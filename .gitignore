@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-electron/
+dist-renderer/
 out/
 release/
 coverage/
