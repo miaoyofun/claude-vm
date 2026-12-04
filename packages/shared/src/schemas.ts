@@ -1,0 +1,343 @@
+import { z } from 'zod';
+
+export const RuntimeModeSchema = z.enum([
+  'local-container',
+  'local-vm',
+  'remote-vps',
+  'preview-sandbox',
+]);
+export type RuntimeMode = z.infer<typeof RuntimeModeSchema>;
+
+export const ProfileStatusSchema = z.enum([
+  'stopped',
+  'verifying_egress',
+  'provisioning',
+  'running',
+  'stopping',
+  'error',
+]);
+export type ProfileStatus = z.infer<typeof ProfileStatusSchema>;
+
+export const LocaleModeSchema = z.enum(['en_US', 'auto-english-by-country']);
+export type LocaleMode = z.infer<typeof LocaleModeSchema>;
+
+export const TimezoneModeSchema = z.literal('auto-from-proxy');
+export type TimezoneMode = z.infer<typeof TimezoneModeSchema>;
+
+export const WebGLPolicySchema = z.enum(['native', 'disabled']);
+export type WebGLPolicy = z.infer<typeof WebGLPolicySchema>;
+
+export const CanvasPolicySchema = z.enum(['native', 'block-readback']);
+export type CanvasPolicy = z.infer<typeof CanvasPolicySchema>;
+
+export const GraphicsBackendSchema = z.enum([
+  'auto',
+  'angle-opengl',
+  'angle-vulkan',
+  'swiftshader',
+]);
+export type GraphicsBackend = z.infer<typeof GraphicsBackendSchema>;
+
+const FORBIDDEN_HOSTNAME_PREFIXES = [
+  'claude',
+  'cage',
+  'lima',
+  'deck',
+  'claudedeck',
+  'docker',
+  'container',
+  'sandbox',
+];
+
+export const HostnameSchema = z
+  .string()
+  .min(3)
+  .max(15)
+  .regex(/^[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]$/, 'Invalid RFC-1123 hostname')
+  .refine(
+    (val) => {
+      const lower = val.toLowerCase();
+      return !FORBIDDEN_HOSTNAME_PREFIXES.some((prefix) => lower.startsWith(prefix));
+    },
+    { message: 'Hostname must not start with telltale virtualization or tool prefixes' },
+  );
+
+export const LocallyAdministeredUnicastMacSchema = z
+  .string()
+  .regex(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/, 'MAC address must be lowercase colon-separated hex')
+  .refine(
+    (mac) => {
+      const firstOctet = Number.parseInt(mac.slice(0, 2), 16);
+      // Bit 0 (multicast) === 0 (unicast), Bit 1 (locally administered) === 1
+      return (firstOctet & 0b11) === 0b10;
+    },
+    { message: 'MAC address must be locally-administered unicast ((octet0 & 0x03) === 0x02)' },
+  );
+
+export const GuestUsersSchema = z
+  .object({
+    workspaceUser: z
+      .string()
+      .min(3)
+      .max(24)
+      .regex(/^[a-z][a-z0-9_]*$/),
+    workspaceHome: z.string().regex(/^\/home\/[a-zA-Z][a-zA-Z0-9._-]{0,62}$/),
+    browserUser: z
+      .string()
+      .min(3)
+      .max(24)
+      .regex(/^[a-z][a-z0-9_]*$/),
+    browserHome: z.string().regex(/^\/home\/[a-zA-Z][a-zA-Z0-9._-]{0,62}$/),
+  })
+  .refine(
+    (u) =>
+      u.workspaceUser !== u.browserUser &&
+      u.workspaceHome !== u.browserHome &&
+      !['root', 'cage', 'cage-browser', 'claude', 'ubuntu', 'debian'].includes(u.workspaceUser) &&
+      !['root', 'cage', 'cage-browser', 'claude', 'ubuntu', 'debian'].includes(u.browserUser),
+    { message: 'Workspace and browser users/homes must be distinct non-reserved accounts' },
+  );
+export type GuestUsers = z.infer<typeof GuestUsersSchema>;
+
+export const SmbiosIdentitySchema = z.object({
+  vendor: z.string().min(1).max(64),
+  productModel: z.string().min(1).max(64),
+  systemSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
+  boardSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
+  chassisSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
+});
+export type SmbiosIdentity = z.infer<typeof SmbiosIdentitySchema>;
+
+export const AudioDeviceIdentitySchema = z.object({
+  vendor: z.string().min(1).max(64),
+  model: z.string().min(1).max(64),
+  sinkName: z.string().regex(/^[a-z0-9_-]{4,64}$/),
+  description: z.string().min(3).max(96),
+});
+export type AudioDeviceIdentity = z.infer<typeof AudioDeviceIdentitySchema>;
+
+export const DisplayIdentitySchema = z
+  .object({
+    screenWidth: z.number().int().min(800).max(3840),
+    screenHeight: z.number().int().min(600).max(2160),
+    windowWidth: z.number().int().min(800).max(3840),
+    windowHeight: z.number().int().min(600).max(2160),
+    pixelRatio: z.union([z.literal(1), z.literal(2)]),
+  })
+  .refine(
+    (d) => d.windowWidth <= d.screenWidth && d.windowHeight <= d.screenHeight,
+    { message: 'Initial window dimensions must not exceed virtual display dimensions' },
+  );
+export type DisplayIdentity = z.infer<typeof DisplayIdentitySchema>;
+
+export const BrowserFingerprintPolicySchema = z.object({
+  webgl: WebGLPolicySchema,
+  canvas: CanvasPolicySchema,
+  graphicsBackend: GraphicsBackendSchema,
+  extensionName: z.string().min(3).max(64).regex(/^[A-Za-z0-9 _-]+$/),
+  extensionId: z.string().regex(/^[a-p]{32}$/),
+});
+export type BrowserFingerprintPolicy = z.infer<typeof BrowserFingerprintPolicySchema>;
+
+export const FingerprintIdentitySchema = z
+  .object({
+    hostname: HostnameSchema,
+    machineId: z.string().regex(/^[0-9a-f]{32}$/),
+    hardwareUuid: z.string().uuid(),
+    macAddress: LocallyAdministeredUnicastMacSchema,
+    gatewayMacAddress: LocallyAdministeredUnicastMacSchema,
+    smbios: SmbiosIdentitySchema,
+    guestUsers: GuestUsersSchema,
+    audioDevice: AudioDeviceIdentitySchema,
+    display: DisplayIdentitySchema,
+    browserPolicy: BrowserFingerprintPolicySchema,
+    createdAt: z.string().datetime(),
+    rotatedAt: z.string().datetime(),
+  })
+  .refine((f) => f.macAddress !== f.gatewayMacAddress, {
+    message: 'Guest MAC and gateway MAC must differ',
+  });
+export type FingerprintIdentity = z.infer<typeof FingerprintIdentitySchema>;
+
+export const GeoAlignmentStateSchema = z.object({
+  timezoneMode: TimezoneModeSchema.default('auto-from-proxy'),
+  localeMode: LocaleModeSchema.default('en_US'),
+  resolvedExitIp: z.string().nullable().default(null),
+  resolvedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+  resolvedCity: z.string().nullable().default(null),
+  resolvedAsn: z.string().nullable().default(null),
+  resolvedTimezone: z.string().nullable().default(null),
+  resolvedLocale: z.string().regex(/^en_[A-Z]{2}\.UTF-8$/).default('en_US.UTF-8'),
+  resolvedBrowserLang: z.string().regex(/^en-[A-Z]{2}$/).default('en-US'),
+  lastVerifiedAt: z.string().datetime().nullable().default(null),
+});
+export type GeoAlignmentState = z.infer<typeof GeoAlignmentStateSchema>;
+
+export const AuthorizedMountSchema = z.object({
+  id: z.string().min(1),
+  hostPath: z.string().min(1),
+  guestAlias: z
+    .string()
+    .min(1)
+    .max(48)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Alias must be safe ASCII identifier'),
+  readOnly: z.boolean().default(false),
+});
+export type AuthorizedMount = z.infer<typeof AuthorizedMountSchema>;
+
+export const ProxyProtocolSchema = z.enum([
+  'vless',
+  'vmess',
+  'trojan',
+  'ss',
+  'hysteria2',
+  'tuic',
+  'anytls',
+  'socks5',
+  'http',
+  'ssh',
+]);
+export type ProxyProtocol = z.infer<typeof ProxyProtocolSchema>;
+
+export const ProxyTransportSchema = z.enum(['tcp', 'ws', 'grpc', 'h2', 'udp']);
+export type ProxyTransport = z.infer<typeof ProxyTransportSchema>;
+
+export const ProxyNodeSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  sourceId: z.string().min(1),
+  protocol: ProxyProtocolSchema,
+  server: z.string().min(1),
+  port: z.number().int().min(1).max(65535),
+  tls: z.boolean().default(false),
+  sni: z.string().optional(),
+  skipCertVerify: z.boolean().default(false),
+  transport: ProxyTransportSchema.default('tcp'),
+  outboundConfig: z.record(z.unknown()),
+  secretRefId: z.string().nullable().default(null),
+  latencyMs: z.number().nullable().default(null),
+  lastError: z.string().nullable().default(null),
+});
+export type ProxyNode = z.infer<typeof ProxyNodeSchema>;
+
+export const ProxyChainSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  hopNodeIds: z.array(z.string().min(1)).min(2).max(5),
+});
+export type ProxyChain = z.infer<typeof ProxyChainSchema>;
+
+export const ProxySourceKindSchema = z.enum([
+  'subscription-url',
+  'yaml-import',
+  'uri-list',
+  'manual',
+  'local-client',
+]);
+export type ProxySourceKind = z.infer<typeof ProxySourceKindSchema>;
+
+export const ProxySourceSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  kind: ProxySourceKindSchema,
+  nodeCount: z.number().int().nonnegative(),
+  secretRefId: z.string().nullable().default(null),
+  updatedAt: z.string().datetime(),
+});
+export type ProxySource = z.infer<typeof ProxySourceSchema>;
+
+export const ProxyBindingSchema = z.object({
+  mode: z.enum(['node', 'chain']).default('node'),
+  targetId: z.string().nullable().default(null),
+  expectedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+  dedicatedMixedPort: z.number().int().min(1024).max(65535),
+  dedicatedDnsPort: z.number().int().min(1024).max(65535),
+});
+export type ProxyBinding = z.infer<typeof ProxyBindingSchema>;
+
+export const RemoteVpsConfigSchema = z.object({
+  endpointUrl: z.string().url().refine((u) => u.startsWith('wss://'), {
+    message: 'Remote VPS endpoint must use encrypted wss:// transport',
+  }),
+  pinnedCertSha256: z
+    .string()
+    .regex(/^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$|^[0-9A-Fa-f]{64}$/, 'Invalid SHA-256 fingerprint'),
+  credentialSecretId: z.string().min(1),
+});
+export type RemoteVpsConfig = z.infer<typeof RemoteVpsConfigSchema>;
+
+export const ClaudeAccountMetaSchema = z.object({
+  email: z.string().email().nullable().default(null),
+  plan: z.string().nullable().default(null),
+  desktopAuthorized: z.boolean().default(false),
+  codeAuthorized: z.boolean().default(false),
+  autoDispatch: z.boolean().default(false),
+});
+export type ClaudeAccountMeta = z.infer<typeof ClaudeAccountMetaSchema>;
+
+export const ProfileSchema = z.object({
+  id: z.string().uuid(),
+  name: z.string().min(1).max(80),
+  group: z.string().min(1).max(48).default('Default'),
+  tags: z.array(z.string().min(1).max(32)).max(16).default([]),
+  notes: z.string().max(1000).default(''),
+  accentColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default('#6366f1'),
+  runtimeMode: RuntimeModeSchema.default('local-container'),
+  fingerprint: FingerprintIdentitySchema,
+  geo: GeoAlignmentStateSchema,
+  proxy: ProxyBindingSchema,
+  authorizedMounts: z.array(AuthorizedMountSchema).max(16).default([]),
+  remoteVps: RemoteVpsConfigSchema.nullable().default(null),
+  claudeAccount: ClaudeAccountMetaSchema.default({}),
+  status: ProfileStatusSchema.default('stopped'),
+  lastError: z.string().nullable().default(null),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Profile = z.infer<typeof ProfileSchema>;
+
+export const EgressCheckResultSchema = z.object({
+  ok: z.boolean(),
+  exitIp: z.string().nullable(),
+  countryCode: z.string().nullable(),
+  countryName: z.string().nullable(),
+  city: z.string().nullable(),
+  asn: z.string().nullable(),
+  timezone: z.string().nullable(),
+  alignedLocale: z.string().nullable(),
+  alignedBrowserLang: z.string().nullable(),
+  latencyMs: z.number().nullable(),
+  checkedAt: z.string().datetime(),
+  error: z.string().nullable(),
+});
+export type EgressCheckResult = z.infer<typeof EgressCheckResultSchema>;
+
+export const WorkbenchSurfaceSchema = z.enum([
+  'claude-desktop',
+  'auth-browser',
+  'claude-code',
+  'project-files',
+  'diagnostics',
+]);
+export type WorkbenchSurface = z.infer<typeof WorkbenchSurfaceSchema>;
+
+export const RuntimeInstanceInfoSchema = z.object({
+  profileId: z.string().uuid(),
+  status: ProfileStatusSchema,
+  runtimeMode: RuntimeModeSchema,
+  activeSurfaces: z.array(WorkbenchSurfaceSchema),
+  vncEndpoint: z.string().nullable(),
+  codeSessionId: z.string().nullable(),
+  tunnelConnected: z.boolean(),
+  appliedEnv: z.record(z.string()),
+  mountedPaths: z.array(
+    z.object({
+      guestPath: z.string(),
+      guestAlias: z.string(),
+      readOnly: z.boolean(),
+    }),
+  ),
+  bundleDir: z.string().nullable(),
+  startedAt: z.string().datetime().nullable(),
+});
+export type RuntimeInstanceInfo = z.infer<typeof RuntimeInstanceInfoSchema>;
