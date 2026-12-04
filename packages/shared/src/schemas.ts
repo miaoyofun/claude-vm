@@ -99,9 +99,19 @@ export const GuestUsersSchema = z
   );
 export type GuestUsers = z.infer<typeof GuestUsersSchema>;
 
+const SAFE_HARDWARE_IDENTITY_TEXT_REGEX = /^[A-Za-z0-9 ._()/-]{2,96}$/;
+
 export const SmbiosIdentitySchema = z.object({
-  vendor: z.string().min(1).max(64),
-  productModel: z.string().min(1).max(64),
+  vendor: z
+    .string()
+    .min(2)
+    .max(64)
+    .regex(SAFE_HARDWARE_IDENTITY_TEXT_REGEX, 'SMBIOS vendor contains forbidden characters'),
+  productModel: z
+    .string()
+    .min(2)
+    .max(64)
+    .regex(SAFE_HARDWARE_IDENTITY_TEXT_REGEX, 'SMBIOS productModel contains forbidden characters'),
   systemSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
   boardSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
   chassisSerial: z.string().regex(/^[A-Z0-9]{10,16}$/),
@@ -109,10 +119,22 @@ export const SmbiosIdentitySchema = z.object({
 export type SmbiosIdentity = z.infer<typeof SmbiosIdentitySchema>;
 
 export const AudioDeviceIdentitySchema = z.object({
-  vendor: z.string().min(1).max(64),
-  model: z.string().min(1).max(64),
+  vendor: z
+    .string()
+    .min(2)
+    .max(64)
+    .regex(SAFE_HARDWARE_IDENTITY_TEXT_REGEX, 'Audio vendor contains forbidden characters'),
+  model: z
+    .string()
+    .min(2)
+    .max(64)
+    .regex(SAFE_HARDWARE_IDENTITY_TEXT_REGEX, 'Audio model contains forbidden characters'),
   sinkName: z.string().regex(/^[a-z0-9_-]{4,64}$/),
-  description: z.string().min(3).max(96),
+  description: z
+    .string()
+    .min(3)
+    .max(96)
+    .regex(SAFE_HARDWARE_IDENTITY_TEXT_REGEX, 'Audio description contains forbidden characters'),
 });
 export type AudioDeviceIdentity = z.infer<typeof AudioDeviceIdentitySchema>;
 

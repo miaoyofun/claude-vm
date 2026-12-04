@@ -45,6 +45,12 @@ const FORBIDDEN_ENV_KEY_PATTERNS = [
   /^TERM_SESSION_ID$/i,
   /^ITERM_/i,
   /^VSCODE_/i,
+  /^LD_/i,
+  /^DYLD_/i,
+  /^NODE_OPTIONS$/i,
+  /^LC_/i,
+  /^BASH_ENV$/i,
+  /^ENV$/i,
 ];
 
 function assertSafeKeyAndValue(key: string, value: string): void {
@@ -171,7 +177,17 @@ export function assertZeroHostEnvLeak(
   hostInfo: { hostHomeDir: string; hostUsername?: string },
 ): void {
   for (const [key, val] of Object.entries(candidateEnv)) {
-    if (FORBIDDEN_ENV_KEY_PATTERNS.some((rx) => rx.test(key))) {
+    const upperKey = key.toUpperCase();
+    if (upperKey === 'LANG' || upperKey === 'LC_ALL') {
+      if (key !== 'LANG' && key !== 'LC_ALL') {
+        throw new EnvIsolationError(`Leaked non-canonical locale env key: ${key}`);
+      }
+      if (!VALID_ENGLISH_UTF8_LOCALE.test(val)) {
+        throw new EnvIsolationError(
+          `Leaked non-aligned locale "${val}" in env var ${key} (must match en_XX.UTF-8)`,
+        );
+      }
+    } else if (FORBIDDEN_ENV_KEY_PATTERNS.some((rx) => rx.test(key))) {
       throw new EnvIsolationError(`Leaked forbidden env key: ${key}`);
     }
     if (hostInfo.hostHomeDir && val === hostInfo.hostHomeDir) {

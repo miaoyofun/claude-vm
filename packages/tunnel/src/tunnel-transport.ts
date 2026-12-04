@@ -1,0 +1,1266 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import type { IncomingMessage } from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { Duplex } from 'node:stream';
+import tls from 'node:tls';
+import { MountSecurityError } from '@claudedeck/shared';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  TunnelTlsPinError,
+  computeCertSha256,
+  generateSelfSignedTlsCert,
+  normalizeCertFingerprintSha256,
+  verifyBearerTokenConstantTime,
+  verifyPinnedCertSha256,
+} from './cert-pin.js';
+import type {
+  JailedDirEntry,
+  JailedExecOptions,
+  JailedExecResult,
+  JailedMountInfo,
+  JailedProjectBridge,
+  JailedReadResult,
+  JailedStatResult,
+} from './jailed-bridge.js';
+import {
+  ProjectExecParamsSchema,
+  ProjectListDirParamsSchema,
+  ProjectReadFileParamsSchema,
+  ProjectStatParamsSchema,
+  ProjectWriteFileParamsSchema,
+  TunnelFrameSchema,
+  type TunnelFrame,
+  type TunnelRpcMethod,
+  type TunnelRpcRequestFrame,
+  type TunnelRpcResponseFrame,
+} from './protocol.js';
+
+export class TunnelAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TunnelAuthError';
+  }
+}
+
+export class TunnelRpcError extends Error {
+  public readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'TunnelRpcError';
+    this.code = code;
+  }
+}
+
+interface PendingRpc {
+  resolve: (val: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface FailedAuthRecord {
+  count: number;
+  windowStartedAt: number;
+  blockedUntil: number;
+}
+
+const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
+const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
+const MAX_TRACKED_AUTH_IPS = 4096;
+
+export interface TunnelServerOptions {
+  host?: string;
+  port?: number;
+  token: string;
+  certPem?: string;
+  keyPem?: string;
+  maxFailedAuthAttempts?: number;
+  authLockoutWindowMs?: number;
+  onUpgradeAttempt?: (info: {
+    authorized: boolean;
+    url: string;
+    rateLimited?: boolean;
+  }) => void;
+}
+
+export interface TunnelEndpointInfo {
+  host: string;
+  port: number;
+  endpointUrl: string;
+  fingerprintSha256: string;
+}
+
+interface RegisteredClientSession {
+  sessionId: string;
+  ws: WebSocket;
+  connectedAt: string;
+}
+
+function extractBearerToken(req: IncomingMessage): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (match?.[1]) {
+      return match[1].trim();
+    }
+  }
+  const customHeader = req.headers['x-claudedeck-token'];
+  if (typeof customHeader === 'string' && customHeader.trim().length > 0) {
+    return customHeader.trim();
+  }
+  return null;
+}
+
+function sendJsonFrame(ws: WebSocket, frame: TunnelFrame): void {
+  if (ws.readyState !== WebSocket.OPEN) {
+    throw new Error('Tunnel WebSocket is not open.');
+  }
+  ws.send(JSON.stringify(frame));
+}
+
+function redactFallbackHostPaths(message: string): string {
+  if (!message) return message;
+  const rawHome = path.resolve(os.homedir()).replace(/[\\/]+$/, '');
+  let realHome = rawHome;
+  try {
+    realHome = fs.realpathSync(rawHome).replace(/[\\/]+$/, '');
+  } catch {
+    // ignore
+  }
+  let out = message;
+  if (realHome && realHome !== '/') {
+    out = out.split(realHome).join('/home/claudedeck');
+  }
+  if (rawHome && rawHome !== '/') {
+    out = out.split(rawHome).join('/home/claudedeck');
+  }
+  return out;
+}
+
+/**
+ * Encrypted WSS server authenticating clients via constant-time Bearer/frame token
+ * comparison, enforcing per-IP upgrade auth rate limiting, and dispatching RPC calls
+ * to a paired `TunnelClient`'s `JailedProjectBridge`.
+ */
+export class TunnelServer {
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly token: string;
+  private readonly maxFailedAuthAttempts: number;
+  private readonly authLockoutWindowMs: number;
+  private certPem?: string;
+  private keyPem?: string;
+  private fingerprintSha256: string | null = null;
+  private httpsServer: https.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private endpointInfo: TunnelEndpointInfo | null = null;
+
+  private readonly sessions = new Map<string, RegisteredClientSession>();
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly failedAuthByIp = new Map<string, FailedAuthRecord>();
+  private readonly sessionWaiters = new Set<{
+    targetSessionId?: string;
+    resolve: (sessionId: string) => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+  }>();
+  private readonly onUpgradeAttempt?: (info: {
+    authorized: boolean;
+    url: string;
+    rateLimited?: boolean;
+  }) => void;
+
+  constructor(options: TunnelServerOptions) {
+    if (!options.token || options.token.trim().length < 8) {
+      throw new TunnelAuthError('TunnelServer token must be at least 8 characters.');
+    }
+    this.host = options.host ?? '127.0.0.1';
+    this.requestedPort = options.port ?? 0;
+    this.token = options.token;
+    this.certPem = options.certPem;
+    this.keyPem = options.keyPem;
+    this.maxFailedAuthAttempts = Math.max(
+      1,
+      options.maxFailedAuthAttempts ?? DEFAULT_MAX_FAILED_AUTH_ATTEMPTS,
+    );
+    this.authLockoutWindowMs = Math.max(
+      250,
+      options.authLockoutWindowMs ?? DEFAULT_AUTH_LOCKOUT_WINDOW_MS,
+    );
+    this.onUpgradeAttempt = options.onUpgradeAttempt;
+  }
+
+  private pruneFailedAuthMap(now: number): void {
+    for (const [ip, entry] of this.failedAuthByIp.entries()) {
+      const windowExpired = now - entry.windowStartedAt > this.authLockoutWindowMs;
+      const lockoutExpired = entry.blockedUntil <= now;
+      if (windowExpired && lockoutExpired) {
+        this.failedAuthByIp.delete(ip);
+      }
+    }
+    while (this.failedAuthByIp.size >= MAX_TRACKED_AUTH_IPS) {
+      const oldestKey = this.failedAuthByIp.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.failedAuthByIp.delete(oldestKey);
+    }
+  }
+
+  private recordFailedAuthAttempt(remoteIp: string, now: number): void {
+    this.pruneFailedAuthMap(now);
+    const existing = this.failedAuthByIp.get(remoteIp);
+    const count =
+      !existing || now - existing.windowStartedAt > this.authLockoutWindowMs
+        ? 1
+        : existing.count + 1;
+    const windowStartedAt =
+      !existing || now - existing.windowStartedAt > this.authLockoutWindowMs
+        ? now
+        : existing.windowStartedAt;
+
+    let blockedUntil = existing?.blockedUntil ?? 0;
+    if (count >= this.maxFailedAuthAttempts) {
+      const over = Math.min(count - this.maxFailedAuthAttempts, 4);
+      const backoffMs = Math.min(
+        this.authLockoutWindowMs * Math.pow(2, over),
+        15 * 60_000,
+      );
+      blockedUntil = now + backoffMs;
+    }
+
+    this.failedAuthByIp.set(remoteIp, {
+      count,
+      windowStartedAt,
+      blockedUntil,
+    });
+  }
+
+  public async start(): Promise<TunnelEndpointInfo> {
+    if (this.endpointInfo) {
+      return this.endpointInfo;
+    }
+
+    if (!this.certPem || !this.keyPem) {
+      const generated = await generateSelfSignedTlsCert({
+        commonName: 'claudedeck-tunnel-server',
+        sanDns: ['localhost'],
+        sanIps: ['127.0.0.1'],
+      });
+      this.certPem = generated.certPem;
+      this.keyPem = generated.keyPem;
+      this.fingerprintSha256 = generated.fingerprintSha256;
+    } else {
+      const x509 = new crypto.X509Certificate(this.certPem);
+      this.fingerprintSha256 = computeCertSha256(x509.raw);
+    }
+
+    const httpsServer = https.createServer(
+      {
+        cert: this.certPem,
+        key: this.keyPem,
+        minVersion: 'TLSv1.2',
+      },
+      (_req, res) => {
+        res.writeHead(426, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Upgrade Required: WSS tunnel only' }));
+      },
+    );
+
+    httpsServer.on('tlsClientError', (_err, tlsSocket) => {
+      try {
+        tlsSocket.destroy();
+      } catch {
+        // ignore TLS handshake socket errors
+      }
+    });
+
+    const wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: 16 * 1024 * 1024,
+    });
+
+    wss.on('error', () => {
+      // Prevent unhandled WebSocketServer errors from crashing the process
+    });
+
+    httpsServer.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      socket.on('error', () => {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore upgrade socket errors
+        }
+      });
+
+      const remoteIp = (req.socket?.remoteAddress ?? 'unknown').trim() || 'unknown';
+      const now = Date.now();
+      const authState = this.failedAuthByIp.get(remoteIp);
+
+      if (authState && authState.blockedUntil > now) {
+        this.onUpgradeAttempt?.({
+          authorized: false,
+          url: req.url ?? '/',
+          rateLimited: true,
+        });
+        const retryAfterSec = Math.max(1, Math.ceil((authState.blockedUntil - now) / 1000));
+        try {
+          socket.write(
+            `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${retryAfterSec}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo Many Failed Authentication Attempts\r\n`,
+          );
+        } catch {
+          // ignore write error
+        }
+        socket.destroy();
+        return;
+      }
+
+      const providedToken = extractBearerToken(req) ?? '';
+      const authorized = verifyBearerTokenConstantTime(providedToken, this.token);
+      this.onUpgradeAttempt?.({ authorized, url: req.url ?? '/' });
+
+      if (!authorized) {
+        this.recordFailedAuthAttempt(remoteIp, now);
+        try {
+          socket.write(
+            'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized\r\n',
+          );
+        } catch {
+          // ignore write error
+        }
+        socket.destroy();
+        return;
+      }
+
+      this.failedAuthByIp.delete(remoteIp);
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    });
+
+    wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+      this.handleClientSocket(ws, req);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      httpsServer.once('error', reject);
+      httpsServer.listen(this.requestedPort, this.host, () => {
+        httpsServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+
+    // Attach persistent error handler post-bind so runtime socket/accept errors never crash Node
+    httpsServer.on('error', () => {
+      // swallow post-bind server-level errors safely
+    });
+
+    const addr = httpsServer.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to bind TunnelServer TCP port.');
+    }
+
+    const connectHost = this.host === '0.0.0.0' || this.host === '::' ? '127.0.0.1' : this.host;
+    const info: TunnelEndpointInfo = {
+      host: this.host,
+      port: addr.port,
+      endpointUrl: `wss://${connectHost}:${addr.port}/tunnel`,
+      fingerprintSha256: this.fingerprintSha256,
+    };
+
+    this.httpsServer = httpsServer;
+    this.wss = wss;
+    this.endpointInfo = info;
+    return info;
+  }
+
+  private handleClientSocket(ws: WebSocket, req: IncomingMessage): void {
+    // Persistent error listener prevents oversized/malformed frames (e.g. >16MiB maxPayload) from crashing TunnelServer
+    ws.on('error', () => {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore cleanup errors
+      }
+    });
+
+    const remoteIp = (req.socket?.remoteAddress ?? 'unknown').trim() || 'unknown';
+    const headerSession = req.headers['x-claudedeck-session-id'];
+    let registeredSessionId: string | null =
+      typeof headerSession === 'string' && headerSession.trim().length > 0
+        ? headerSession.trim()
+        : null;
+
+    if (registeredSessionId) {
+      this.registerSession(registeredSessionId, ws);
+    }
+
+    ws.on('message', (rawData) => {
+      let parsedJson: unknown;
+      try {
+        const text =
+          typeof rawData === 'string'
+            ? rawData
+            : Buffer.isBuffer(rawData)
+              ? rawData.toString('utf8')
+              : Buffer.from(rawData as ArrayBuffer).toString('utf8');
+        parsedJson = JSON.parse(text);
+      } catch {
+        try {
+          ws.close(1003, 'Invalid JSON frame');
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      const frameResult = TunnelFrameSchema.safeParse(parsedJson);
+      if (!frameResult.success) {
+        try {
+          ws.close(1002, 'Invalid tunnel protocol frame');
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      const frame = frameResult.data;
+      if (frame.type === 'hello') {
+        if (frame.token !== undefined && !verifyBearerTokenConstantTime(frame.token, this.token)) {
+          this.recordFailedAuthAttempt(remoteIp, Date.now());
+          try {
+            ws.close(4001, 'Invalid hello token');
+          } catch {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+        if (registeredSessionId && registeredSessionId !== frame.sessionId) {
+          this.sessions.delete(registeredSessionId);
+        }
+        registeredSessionId = frame.sessionId;
+        this.registerSession(frame.sessionId, ws);
+        try {
+          sendJsonFrame(ws, {
+            type: 'hello_ack',
+            sessionId: frame.sessionId,
+            serverTime: new Date().toISOString(),
+          });
+        } catch {
+          // ignore if socket closed concurrently
+        }
+        return;
+      }
+
+      if (frame.type === 'rpc_response') {
+        const pending = this.pendingRpcs.get(frame.id);
+        if (!pending) return;
+        this.pendingRpcs.delete(frame.id);
+        clearTimeout(pending.timer);
+        if (frame.ok) {
+          pending.resolve(frame.result);
+        } else {
+          pending.reject(new TunnelRpcError(frame.error.code, frame.error.message));
+        }
+        return;
+      }
+
+      if (frame.type === 'rpc_request') {
+        void this.handleServerInboundRpc(ws, frame);
+      }
+    });
+
+    ws.on('close', () => {
+      if (registeredSessionId) {
+        const current = this.sessions.get(registeredSessionId);
+        if (current?.ws === ws) {
+          this.sessions.delete(registeredSessionId);
+        }
+      }
+    });
+  }
+
+  private registerSession(sessionId: string, ws: WebSocket): void {
+    const existing = this.sessions.get(sessionId);
+    if (existing && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
+      try {
+        existing.ws.close(4000, 'Replaced by newer tunnel session');
+      } catch {
+        try {
+          existing.ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.sessions.set(sessionId, {
+      sessionId,
+      ws,
+      connectedAt: new Date().toISOString(),
+    });
+
+    for (const waiter of Array.from(this.sessionWaiters)) {
+      if (!waiter.targetSessionId || waiter.targetSessionId === sessionId) {
+        this.sessionWaiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve(sessionId);
+      }
+    }
+  }
+
+  private async handleServerInboundRpc(
+    ws: WebSocket,
+    req: TunnelRpcRequestFrame,
+  ): Promise<void> {
+    if (req.method === 'session.ping') {
+      const response: TunnelRpcResponseFrame = {
+        type: 'rpc_response',
+        id: req.id,
+        ok: true,
+        result: {
+          pong: true,
+          serverTime: new Date().toISOString(),
+        },
+      };
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          sendJsonFrame(ws, response);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    const unsupported: TunnelRpcResponseFrame = {
+      type: 'rpc_response',
+      id: req.id,
+      ok: false,
+      error: {
+        code: 'METHOD_NOT_SUPPORTED_ON_SERVER',
+        message: `Method "${req.method}" must be invoked from server to client bridge.`,
+      },
+    };
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        sendJsonFrame(ws, unsupported);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public getEndpointInfo(): TunnelEndpointInfo | null {
+    return this.endpointInfo ? { ...this.endpointInfo } : null;
+  }
+
+  public getConnectedSessionIds(): string[] {
+    return Array.from(this.sessions.keys());
+  }
+
+  public isClientConnected(sessionId?: string): boolean {
+    if (sessionId) {
+      const s = this.sessions.get(sessionId);
+      return Boolean(s && s.ws.readyState === WebSocket.OPEN);
+    }
+    for (const s of this.sessions.values()) {
+      if (s.ws.readyState === WebSocket.OPEN) return true;
+    }
+    return false;
+  }
+
+  public async waitForClient(timeoutMs = 5_000, sessionId?: string): Promise<string> {
+    if (sessionId) {
+      const s = this.sessions.get(sessionId);
+      if (s && s.ws.readyState === WebSocket.OPEN) return sessionId;
+    } else {
+      for (const [id, s] of this.sessions.entries()) {
+        if (s.ws.readyState === WebSocket.OPEN) return id;
+      }
+    }
+
+    return await new Promise<string>((resolve, reject) => {
+      const waiter = {
+        targetSessionId: sessionId,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.sessionWaiters.delete(waiter);
+          reject(new Error(`Timed out waiting for TunnelClient connection after ${timeoutMs}ms.`));
+        }, timeoutMs),
+      };
+      this.sessionWaiters.add(waiter);
+    });
+  }
+
+  private resolveTargetSocket(sessionId?: string): WebSocket {
+    if (sessionId) {
+      const entry = this.sessions.get(sessionId);
+      if (!entry || entry.ws.readyState !== WebSocket.OPEN) {
+        throw new TunnelRpcError(
+          'SESSION_NOT_CONNECTED',
+          `Tunnel session "${sessionId}" is not connected.`,
+        );
+      }
+      return entry.ws;
+    }
+    for (const entry of this.sessions.values()) {
+      if (entry.ws.readyState === WebSocket.OPEN) {
+        return entry.ws;
+      }
+    }
+    throw new TunnelRpcError('NO_CLIENT_CONNECTED', 'No active TunnelClient is connected.');
+  }
+
+  public async callRpc<T = unknown>(
+    method: TunnelRpcMethod,
+    params: Record<string, unknown> = {},
+    options?: { sessionId?: string; timeoutMs?: number },
+  ): Promise<T> {
+    const ws = this.resolveTargetSocket(options?.sessionId);
+    const id = crypto.randomUUID();
+    const timeoutMs = options?.timeoutMs ?? 30_000;
+
+    return await new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new TunnelRpcError('RPC_TIMEOUT', `RPC "${method}" timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+
+      this.pendingRpcs.set(id, {
+        resolve: (val) => resolve(val as T),
+        reject,
+        timer,
+      });
+
+      try {
+        sendJsonFrame(ws, {
+          type: 'rpc_request',
+          id,
+          method,
+          params,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public async pingClient(
+    sessionId?: string,
+  ): Promise<{ pong: true; clientTime: string }> {
+    return await this.callRpc('session.ping', {}, { sessionId });
+  }
+
+  public async listProjectMounts(sessionId?: string): Promise<JailedMountInfo[]> {
+    return await this.callRpc('project.listMounts', {}, { sessionId });
+  }
+
+  public async listProjectDir(
+    guestAlias: string,
+    relativePath?: string,
+    sessionId?: string,
+  ): Promise<JailedDirEntry[]> {
+    return await this.callRpc(
+      'project.listDir',
+      { guestAlias, relativePath },
+      { sessionId },
+    );
+  }
+
+  public async statProjectPath(
+    guestAlias: string,
+    relativePath?: string,
+    sessionId?: string,
+  ): Promise<JailedStatResult> {
+    return await this.callRpc(
+      'project.stat',
+      { guestAlias, relativePath },
+      { sessionId },
+    );
+  }
+
+  public async readProjectFile(
+    guestAlias: string,
+    relativePath: string,
+    sessionId?: string,
+  ): Promise<JailedReadResult> {
+    return await this.callRpc(
+      'project.readFile',
+      { guestAlias, relativePath },
+      { sessionId },
+    );
+  }
+
+  public async writeProjectFile(
+    guestAlias: string,
+    relativePath: string,
+    contentBase64: string,
+    sessionId?: string,
+  ): Promise<void> {
+    await this.callRpc(
+      'project.writeFile',
+      { guestAlias, relativePath, contentBase64 },
+      { sessionId },
+    );
+  }
+
+  public async execInProject(
+    guestAlias: string,
+    command: string,
+    args: string[] = [],
+    execOptions?: JailedExecOptions,
+    sessionId?: string,
+  ): Promise<JailedExecResult> {
+    return await this.callRpc(
+      'project.exec',
+      { guestAlias, command, args, options: execOptions },
+      { sessionId, timeoutMs: (execOptions?.timeoutMs ?? 30_000) + 5_000 },
+    );
+  }
+
+  public async stop(): Promise<void> {
+    for (const [id, pending] of this.pendingRpcs.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new TunnelRpcError('SERVER_STOPPING', 'TunnelServer is shutting down.'));
+      this.pendingRpcs.delete(id);
+    }
+    for (const waiter of this.sessionWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('TunnelServer stopped before client connected.'));
+    }
+    this.sessionWaiters.clear();
+    this.failedAuthByIp.clear();
+
+    for (const session of this.sessions.values()) {
+      try {
+        session.ws.terminate();
+      } catch {
+        // ignore socket cleanup errors
+      }
+    }
+    this.sessions.clear();
+
+    if (this.wss) {
+      const wss = this.wss;
+      this.wss = null;
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+
+    if (this.httpsServer) {
+      const server = this.httpsServer;
+      this.httpsServer = null;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    this.endpointInfo = null;
+  }
+}
+
+export interface TunnelClientOptions {
+  endpointUrl: string;
+  pinnedCertSha256: string;
+  token: string;
+  sessionId?: string;
+  bridge?: JailedProjectBridge;
+  handshakeTimeoutMs?: number;
+}
+
+/**
+ * Connects over `wss://` with mandatory X.509 raw DER SHA-256 certificate pinning
+ * verified during `secureConnect` BEFORE any HTTP Upgrade or Bearer token bytes
+ * are sent over the socket.
+ */
+export class TunnelClient {
+  private readonly endpointUrl: string;
+  private readonly normalizedPin: string;
+  private readonly token: string;
+  private readonly sessionId: string;
+  private readonly bridge?: JailedProjectBridge;
+  private readonly handshakeTimeoutMs: number;
+
+  private ws: WebSocket | null = null;
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+
+  constructor(options: TunnelClientOptions) {
+    let parsed: URL;
+    try {
+      parsed = new URL(options.endpointUrl);
+    } catch {
+      throw new TunnelTlsPinError(`Invalid tunnel endpoint URL: "${options.endpointUrl}"`);
+    }
+    if (parsed.protocol !== 'wss:') {
+      throw new TunnelTlsPinError(
+        `TunnelClient requires encrypted wss:// protocol, got "${parsed.protocol}"`,
+      );
+    }
+    if (!options.token || options.token.trim().length === 0) {
+      throw new TunnelAuthError('TunnelClient requires a non-empty auth token.');
+    }
+
+    this.endpointUrl = options.endpointUrl;
+    this.normalizedPin = normalizeCertFingerprintSha256(options.pinnedCertSha256);
+    this.token = options.token;
+    this.sessionId = options.sessionId ?? crypto.randomUUID();
+    this.bridge = options.bridge;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000;
+  }
+
+  public getSessionId(): string {
+    return this.sessionId;
+  }
+
+  public isConnected(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  /**
+   * Establishes a TLS connection, verifies the server's raw DER X.509 certificate
+   * against `pinnedCertSha256` in constant time, and only then performs the
+   * authenticated WebSocket upgrade and hello handshake.
+   */
+  public async connect(): Promise<void> {
+    if (this.isConnected()) {
+      return;
+    }
+
+    const parsedUrl = new URL(this.endpointUrl);
+    const rawHostname = parsedUrl.hostname.startsWith('[')
+      ? parsedUrl.hostname.slice(1, -1)
+      : parsedUrl.hostname;
+    const port = parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : 443;
+    const servername = net.isIP(rawHostname) === 0 ? rawHostname : undefined;
+
+    // Phase 1: Establish TLS and verify certificate SHA-256 pin BEFORE transmitting
+    // any HTTP Upgrade headers or Bearer credentials!
+    const verifiedTlsSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+      let settled = false;
+      const socket = tls.connect({
+        host: rawHostname,
+        port,
+        servername,
+        rejectUnauthorized: false,
+        ALPNProtocols: ['http/1.1'],
+        minVersion: 'TLSv1.2',
+        checkServerIdentity: (_host, cert) => {
+          if (!cert?.raw || !verifyPinnedCertSha256(cert.raw, this.normalizedPin)) {
+            return new TunnelTlsPinError('Server certificate failed SHA-256 pin check.');
+          }
+          return undefined;
+        },
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        reject(
+          new Error(`TLS handshake timed out after ${this.handshakeTimeoutMs}ms.`),
+        );
+      }, this.handshakeTimeoutMs);
+
+      socket.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        reject(err);
+      });
+
+      socket.once('secureConnect', () => {
+        if (settled) return;
+        clearTimeout(timer);
+
+        const peerCert = socket.getPeerCertificate(false);
+        const rawDer = peerCert?.raw;
+        if (!rawDer || !Buffer.isBuffer(rawDer) || !verifyPinnedCertSha256(rawDer, this.normalizedPin)) {
+          settled = true;
+          const actual =
+            rawDer && Buffer.isBuffer(rawDer) && rawDer.byteLength > 0
+              ? computeCertSha256(rawDer)
+              : 'empty-certificate';
+          socket.destroy();
+          reject(
+            new TunnelTlsPinError(
+              `Server TLS certificate SHA-256 pin mismatch: expected ${this.normalizedPin}, received ${actual}.`,
+            ),
+          );
+          return;
+        }
+
+        // Attach persistent error handler after TLS verification so later socket errors never go unhandled
+        socket.on('error', () => {
+          try {
+            socket.destroy();
+          } catch {
+            // ignore
+          }
+        });
+
+        socket.pause();
+        settled = true;
+        resolve(socket);
+      });
+    });
+
+    // Phase 2: Upgrade the already-pinned TLS socket to WebSocket and complete hello_ack
+    await new Promise<void>((resolve, reject) => {
+      let handshakeDone = false;
+
+      const ws = new WebSocket(this.endpointUrl, {
+        handshakeTimeout: this.handshakeTimeoutMs,
+        maxPayload: 16 * 1024 * 1024,
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          'x-claudedeck-session-id': this.sessionId,
+        },
+        createConnection: () => {
+          verifiedTlsSocket.resume();
+          return verifiedTlsSocket;
+        },
+      });
+
+      const timer = setTimeout(() => {
+        if (handshakeDone) return;
+        handshakeDone = true;
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`Tunnel hello handshake timed out after ${this.handshakeTimeoutMs}ms.`));
+      }, this.handshakeTimeoutMs);
+
+      ws.on('unexpected-response', (_req, res) => {
+        if (handshakeDone) return;
+        handshakeDone = true;
+        clearTimeout(timer);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
+          reject(new TunnelAuthError(`Tunnel authentication rejected (HTTP ${res.statusCode}).`));
+        } else {
+          reject(new Error(`Unexpected HTTP status during WSS upgrade: ${res.statusCode}`));
+        }
+      });
+
+      // Persistent error listener handles both handshake failures and post-open WS protocol/payload errors
+      ws.on('error', (err) => {
+        if (!handshakeDone) {
+          handshakeDone = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      });
+
+      ws.once('open', () => {
+        try {
+          sendJsonFrame(ws, {
+            type: 'hello',
+            sessionId: this.sessionId,
+            token: this.token,
+            timestamp: new Date().toISOString(),
+          });
+        } catch (err) {
+          if (!handshakeDone) {
+            handshakeDone = true;
+            clearTimeout(timer);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
+      });
+
+      ws.on('message', (rawData) => {
+        let parsedJson: unknown;
+        try {
+          const text =
+            typeof rawData === 'string'
+              ? rawData
+              : Buffer.isBuffer(rawData)
+                ? rawData.toString('utf8')
+                : Buffer.from(rawData as ArrayBuffer).toString('utf8');
+          parsedJson = JSON.parse(text);
+        } catch {
+          return;
+        }
+
+        const frameResult = TunnelFrameSchema.safeParse(parsedJson);
+        if (!frameResult.success) return;
+        const frame = frameResult.data;
+
+        if (frame.type === 'hello_ack') {
+          if (!handshakeDone) {
+            handshakeDone = true;
+            clearTimeout(timer);
+            this.ws = ws;
+            resolve();
+          }
+          return;
+        }
+
+        if (frame.type === 'rpc_response') {
+          const pending = this.pendingRpcs.get(frame.id);
+          if (!pending) return;
+          this.pendingRpcs.delete(frame.id);
+          clearTimeout(pending.timer);
+          if (frame.ok) {
+            pending.resolve(frame.result);
+          } else {
+            pending.reject(new TunnelRpcError(frame.error.code, frame.error.message));
+          }
+          return;
+        }
+
+        if (frame.type === 'rpc_request') {
+          void this.handleServerRequest(ws, frame);
+        }
+      });
+
+      ws.once('close', (code, reason) => {
+        if (!handshakeDone) {
+          handshakeDone = true;
+          clearTimeout(timer);
+          if (code === 4001) {
+            reject(new TunnelAuthError(`Tunnel hello rejected: ${reason.toString()}`));
+          } else {
+            reject(new Error(`Tunnel closed during handshake (code ${code})`));
+          }
+          return;
+        }
+        if (this.ws === ws) {
+          this.ws = null;
+        }
+        for (const [id, pending] of this.pendingRpcs.entries()) {
+          clearTimeout(pending.timer);
+          pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
+          this.pendingRpcs.delete(id);
+        }
+      });
+    });
+  }
+
+  private redactErrorMessage(rawMessage: string): string {
+    const redactedByBridge = this.bridge
+      ? this.bridge.redactHostText(rawMessage, undefined, { redactScratchToolDir: true })
+      : rawMessage;
+    return redactFallbackHostPaths(redactedByBridge);
+  }
+
+  private async handleServerRequest(
+    ws: WebSocket,
+    req: TunnelRpcRequestFrame,
+  ): Promise<void> {
+    const replyOk = (result: unknown) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          sendJsonFrame(ws, {
+            type: 'rpc_response',
+            id: req.id,
+            ok: true,
+            result,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const replyErr = (code: string, message: string) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          sendJsonFrame(ws, {
+            type: 'rpc_response',
+            id: req.id,
+            ok: false,
+            error: {
+              code,
+              message: this.redactErrorMessage(message),
+            },
+          });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    try {
+      if (req.method === 'session.ping') {
+        replyOk({
+          pong: true,
+          clientTime: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (!this.bridge) {
+        replyErr('NO_PROJECT_BRIDGE', 'TunnelClient has no JailedProjectBridge attached.');
+        return;
+      }
+
+      switch (req.method) {
+        case 'project.listMounts': {
+          replyOk(this.bridge.listMounts());
+          return;
+        }
+        case 'project.listDir': {
+          const params = ProjectListDirParamsSchema.parse(req.params);
+          const entries = await this.bridge.listDirectory(params.guestAlias, params.relativePath);
+          replyOk(entries);
+          return;
+        }
+        case 'project.stat': {
+          const params = ProjectStatParamsSchema.parse(req.params);
+          const st = await this.bridge.stat(params.guestAlias, params.relativePath);
+          replyOk(st);
+          return;
+        }
+        case 'project.readFile': {
+          const params = ProjectReadFileParamsSchema.parse(req.params);
+          const data = await this.bridge.readFile(params.guestAlias, params.relativePath);
+          replyOk(data);
+          return;
+        }
+        case 'project.writeFile': {
+          const params = ProjectWriteFileParamsSchema.parse(req.params);
+          await this.bridge.writeFile(
+            params.guestAlias,
+            params.relativePath,
+            params.contentBase64,
+          );
+          replyOk({ written: true });
+          return;
+        }
+        case 'project.exec': {
+          const params = ProjectExecParamsSchema.parse(req.params);
+          // Do not forward untrusted remote tz or posixLocale overrides; bridge locks aligned values
+          const res = await this.bridge.execInProject(
+            params.guestAlias,
+            params.command,
+            params.args,
+            {
+              relativeCwd: params.options?.relativeCwd,
+              timeoutMs: params.options?.timeoutMs,
+            },
+          );
+          replyOk(res);
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof MountSecurityError) {
+        replyErr('MOUNT_SECURITY_ERROR', err.message);
+        return;
+      }
+      replyErr(
+        'BRIDGE_EXECUTION_ERROR',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  public async ping(timeoutMs = 5_000): Promise<{ pong: true; serverTime: string }> {
+    return await this.callRpc('session.ping', {}, timeoutMs);
+  }
+
+  public async callRpc<T = unknown>(
+    method: TunnelRpcMethod,
+    params: Record<string, unknown> = {},
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new TunnelRpcError('NOT_CONNECTED', 'TunnelClient is not connected.');
+    }
+    const ws = this.ws;
+    const id = crypto.randomUUID();
+
+    return await new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new TunnelRpcError('RPC_TIMEOUT', `RPC "${method}" timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+
+      this.pendingRpcs.set(id, {
+        resolve: (val) => resolve(val as T),
+        reject,
+        timer,
+      });
+
+      try {
+        sendJsonFrame(ws, {
+          type: 'rpc_request',
+          id,
+          method,
+          params,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public async close(): Promise<void> {
+    for (const [id, pending] of this.pendingRpcs.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient is closing.'));
+      this.pendingRpcs.delete(id);
+    }
+
+    if (!this.ws) return;
+    const ws = this.ws;
+    this.ws = null;
+
+    if (ws.readyState === WebSocket.CLOSED) return;
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 1_500);
+      ws.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try {
+        ws.close(1000, 'Client closed');
+      } catch {
+        clearTimeout(timer);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }
+    });
+  }
+}

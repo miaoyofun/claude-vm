@@ -58,6 +58,14 @@ export function resolveAlignedGeoLocale(
     );
   }
 
+  const canonicalTz = new Intl.DateTimeFormat('en-US', { timeZone: rawTz }).resolvedOptions()
+    .timeZone;
+  if (!canonicalTz || !isValidIanaTimezone(canonicalTz)) {
+    throw new GeoAlignmentError(
+      `Proxy exit node timezone "${rawTz}" resolved to invalid IANA timezone "${canonicalTz || 'empty'}"; aborting profile launch to prevent timezone leak.`,
+    );
+  }
+
   const cc = egress.countryCode?.trim().toUpperCase() ?? 'US';
   const mapped =
     localeMode === 'auto-english-by-country'
@@ -68,7 +76,7 @@ export function resolveAlignedGeoLocale(
     mapped.browser === 'en-US' ? 'en-US,en;q=0.9' : `${mapped.browser},en-US;q=0.9,en;q=0.8`;
 
   return {
-    tz: rawTz,
+    tz: canonicalTz,
     posixLocale: mapped.posix,
     browserLang: mapped.browser,
     acceptLanguage,

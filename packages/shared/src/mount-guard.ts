@@ -12,6 +12,7 @@ export class MountSecurityError extends Error {
 }
 
 const SYSTEM_FORBIDDEN_PREFIXES = [
+  '/root',
   '/System',
   '/Library',
   '/etc',
@@ -56,10 +57,10 @@ function safeCanonicalizeExistingDir(targetPath: string): string {
   try {
     stat = fs.statSync(targetPath);
   } catch {
-    throw new MountSecurityError(`Authorized project directory does not exist: ${targetPath}`);
+    throw new MountSecurityError('Authorized project directory does not exist.');
   }
   if (!stat.isDirectory()) {
-    throw new MountSecurityError(`Authorized project path must be a directory: ${targetPath}`);
+    throw new MountSecurityError('Authorized project path must be a directory.');
   }
   return normalizeNoTrailingSep(fs.realpathSync(targetPath));
 }
@@ -119,6 +120,16 @@ export function validateAuthorizedMount(
     throw new MountSecurityError(
       'Mounting the host home directory or any of its parent directories is strictly forbidden.',
     );
+  }
+
+  // 1b. Block sibling user home directories under /Users or /home
+  const homeParent = path.dirname(realHome);
+  if (
+    (homeParent === '/Users' || homeParent === '/home') &&
+    isSameOrParentPath(homeParent, realHostPath) &&
+    !isSameOrParentPath(realHome, realHostPath)
+  ) {
+    throw new MountSecurityError('Mounting another user home directory is strictly forbidden.');
   }
 
   // 2. Block OS system directories
@@ -218,33 +229,105 @@ export function resolveJailedProjectPath(
     throw new MountSecurityError('Null byte in path is forbidden.');
   }
   const canonicalMountRoot = safeCanonicalizeExistingDir(mount.hostPath);
-  const candidate = path.resolve(canonicalMountRoot, relativeSubpath);
+  const candidate = normalizeNoTrailingSep(path.resolve(canonicalMountRoot, relativeSubpath));
 
   if (!isSameOrParentPath(canonicalMountRoot, candidate)) {
     throw new MountSecurityError(
-      `Path traversal blocked: "${relativeSubpath}" escapes project "${mount.guestAlias}".`,
+      `Path traversal blocked: requested path escapes project "${mount.guestAlias}".`,
     );
   }
 
-  // Walk upward to the deepest existing ancestor to resolve symlinks even when creating a new file
-  let probe = candidate;
-  const suffixParts: string[] = [];
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    suffixParts.unshift(path.basename(probe));
-    probe = parent;
+  const relFromRoot = path.relative(canonicalMountRoot, candidate);
+  const queue: string[] = relFromRoot ? relFromRoot.split(path.sep).filter(Boolean) : [];
+
+  let cur = canonicalMountRoot;
+  let symlinkHops = 0;
+  const MAX_SYMLINK_HOPS = 32;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(cur);
+      if (!isSameOrParentPath(canonicalMountRoot, cur)) {
+        throw new MountSecurityError(
+          `Path traversal blocked: requested path escapes project "${mount.guestAlias}".`,
+        );
+      }
+      continue;
+    }
+
+    const nextCur = path.join(cur, seg);
+    if (!isSameOrParentPath(canonicalMountRoot, nextCur)) {
+      throw new MountSecurityError(
+        `Path traversal blocked: requested path escapes project "${mount.guestAlias}".`,
+      );
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(nextCur);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const remainderCandidate = normalizeNoTrailingSep(path.resolve(nextCur, ...queue));
+        if (!isSameOrParentPath(canonicalMountRoot, remainderCandidate)) {
+          throw new MountSecurityError(
+            `Path traversal blocked: requested path escapes project "${mount.guestAlias}".`,
+          );
+        }
+        return remainderCandidate;
+      }
+      throw new MountSecurityError(`Unable to inspect path inside project "${mount.guestAlias}".`);
+    }
+
+    if (stat.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > MAX_SYMLINK_HOPS) {
+        throw new MountSecurityError(`Symlink loop blocked inside project "${mount.guestAlias}".`);
+      }
+
+      let resolvedTarget: string;
+      let targetExists = false;
+      try {
+        resolvedTarget = normalizeNoTrailingSep(fs.realpathSync(nextCur));
+        targetExists = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ELOOP') {
+          throw new MountSecurityError(
+            `Symlink loop blocked inside project "${mount.guestAlias}".`,
+          );
+        }
+        const rawLink = fs.readlinkSync(nextCur);
+        resolvedTarget = normalizeNoTrailingSep(path.resolve(path.dirname(nextCur), rawLink));
+      }
+
+      if (!isSameOrParentPath(canonicalMountRoot, resolvedTarget)) {
+        throw new MountSecurityError(
+          `Symlink escape blocked: path resolves outside project "${mount.guestAlias}".`,
+        );
+      }
+
+      if (targetExists) {
+        cur = resolvedTarget;
+      } else {
+        const targetRel = path.relative(canonicalMountRoot, resolvedTarget);
+        const targetSegments = targetRel ? targetRel.split(path.sep).filter(Boolean) : [];
+        cur = canonicalMountRoot;
+        queue.unshift(...targetSegments);
+      }
+    } else {
+      cur = nextCur;
+    }
   }
 
-  const realExisting = normalizeNoTrailingSep(fs.realpathSync(probe));
-  const finalRealCandidate =
-    suffixParts.length > 0 ? path.join(realExisting, ...suffixParts) : realExisting;
-
-  if (!isSameOrParentPath(canonicalMountRoot, finalRealCandidate)) {
+  const finalResolved = normalizeNoTrailingSep(cur);
+  if (!isSameOrParentPath(canonicalMountRoot, finalResolved)) {
     throw new MountSecurityError(
-      `Symlink escape blocked: "${relativeSubpath}" resolves outside project "${mount.guestAlias}".`,
+      `Symlink escape blocked: path resolves outside project "${mount.guestAlias}".`,
     );
   }
 
-  return finalRealCandidate;
+  return finalResolved;
 }

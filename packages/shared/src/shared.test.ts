@@ -3,11 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  AudioDeviceIdentitySchema,
   EnvIsolationError,
   GeoAlignmentError,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
   MountSecurityError,
+  SmbiosIdentitySchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
@@ -80,6 +82,20 @@ describe('@claudedeck/shared security invariants', () => {
       expect(() => resolveAlignedGeoLocale({ timezone: 'Not/ATimezone' })).toThrow(
         GeoAlignmentError,
       );
+    });
+
+    it('canonicalizes lowercase IANA timezone identifiers to exact zoneinfo casing', () => {
+      const aligned = resolveAlignedGeoLocale(
+        { timezone: 'america/los_angeles', countryCode: 'US' },
+        'en_US',
+      );
+      expect(aligned.tz).toBe('America/Los_Angeles');
+
+      const uk = resolveAlignedGeoLocale(
+        { timezone: 'europe/london', countryCode: 'GB' },
+        'auto-english-by-country',
+      );
+      expect(uk.tz).toBe('Europe/London');
     });
   });
 
@@ -165,6 +181,64 @@ describe('@claudedeck/shared security invariants', () => {
       expect(() => resolveJailedProjectPath(mount, 'leak-key')).toThrow(MountSecurityError);
       expect(resolveJailedProjectPath(mount, 'src/index.ts')).toContain('webapp/src/index.ts');
     });
+
+    it('blocks dangling symlinks (leaf, intermediate dir, and multi-hop) and sibling user homes, and redacts raw hostPath in errors', () => {
+      const fakeHome = makeTempDir('cd-home3-');
+      const projDir = path.join(fakeHome, 'projects', 'app');
+      fs.mkdirSync(path.join(projDir, 'sub'), { recursive: true });
+
+      // 1. Dangling leaf symlink pointing to non-existent file outside mount
+      const nonexistentOutsideFile = path.join(fakeHome, '.ssh', 'authorized_keys_missing');
+      fs.symlinkSync(nonexistentOutsideFile, path.join(projDir, 'dangling-leaf'));
+
+      // 2. Dangling intermediate directory symlink pointing outside mount
+      const nonexistentOutsideDir = path.join(fakeHome, 'outside-missing-dir');
+      fs.symlinkSync(nonexistentOutsideDir, path.join(projDir, 'dangling-dir'));
+
+      // 3. Multi-hop broken symlink chain (hop1 -> sub/hop2 -> ../../outside-missing)
+      fs.symlinkSync('../../outside-missing', path.join(projDir, 'sub', 'hop2'));
+      fs.symlinkSync('sub/hop2', path.join(projDir, 'hop1'));
+
+      const mount = validateAuthorizedMount(
+        { hostPath: projDir, guestAlias: 'app' },
+        [],
+        { homeDir: fakeHome },
+      );
+
+      expect(() => resolveJailedProjectPath(mount, 'dangling-leaf')).toThrow(MountSecurityError);
+      expect(() => resolveJailedProjectPath(mount, 'dangling-dir/nested/evil.txt')).toThrow(
+        MountSecurityError,
+      );
+      expect(() => resolveJailedProjectPath(mount, 'hop1/payload.sh')).toThrow(MountSecurityError);
+
+      // Redact raw targetPath when directory does not exist
+      const secretMissingPath = path.join(fakeHome, 'secret-user-folder-name', 'missing-proj');
+      try {
+        validateAuthorizedMount(
+          { hostPath: secretMissingPath, guestAlias: 'missing' },
+          [],
+          { homeDir: fakeHome },
+        );
+        throw new Error('Expected validateAuthorizedMount to throw');
+      } catch (err) {
+        expect(err).toBeInstanceOf(MountSecurityError);
+        expect((err as Error).message).not.toContain('secret-user-folder-name');
+      }
+
+      // Block mounting /root or sibling user home directory under /Users or /home
+      const realOsHome = fs.realpathSync(os.homedir());
+      const homeParent = path.dirname(realOsHome);
+      if (homeParent === '/Users' || homeParent === '/home') {
+        const fakeSiblingHome = path.join(homeParent, 'claudedeck_other_sibling_user_test');
+        expect(() =>
+          validateAuthorizedMount(
+            { hostPath: realOsHome, guestAlias: 'other-home' },
+            [],
+            { homeDir: fakeSiblingHome },
+          ),
+        ).toThrow(/another user home directory/i);
+      }
+    });
   });
 
   describe('EnvSanitizer zero host env inheritance', () => {
@@ -226,6 +300,58 @@ describe('@claudedeck/shared security invariants', () => {
       });
       expect(toolEnv.HOME).toBe('/tmp/claudedeck-sidecar');
       expect(toolEnv.LANG).toBe('en_US.UTF-8');
+
+      // Block dynamic linker / shell startup / locale overrides
+      for (const badKey of [
+        'LD_PRELOAD',
+        'DYLD_INSERT_LIBRARIES',
+        'NODE_OPTIONS',
+        'LC_CTYPE',
+        'BASH_ENV',
+        'ENV',
+      ]) {
+        expect(() =>
+          buildIsolatedGuestEnv({
+            tz: 'America/Chicago',
+            posixLocale: 'en_US.UTF-8',
+            workspaceUser: 'alex42',
+            workspaceHome: '/home/alex42',
+            proxyHost: '127.0.0.1',
+            proxyPort: 24101,
+            extraSafeVars: { [badKey]: 'injected' },
+          }),
+        ).toThrow(EnvIsolationError);
+
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { [badKey]: 'injected' },
+            { hostHomeDir: '/Users/alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      // Enforce strict en_XX.UTF-8 format on LANG and LC_ALL in assertZeroHostEnvLeak
+      expect(() =>
+        assertZeroHostEnvLeak(
+          { LANG: 'en_GB.UTF-8', LC_ALL: 'en_GB.UTF-8' },
+          { hostHomeDir: '/Users/alice' },
+        ),
+      ).not.toThrow();
+
+      for (const badLocale of ['C', 'POSIX', 'en_US', 'fr_FR.UTF-8', 'de_DE.UTF-8']) {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { LANG: badLocale },
+            { hostHomeDir: '/Users/alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { LC_ALL: badLocale },
+            { hostHomeDir: '/Users/alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
     });
   });
 
@@ -246,6 +372,77 @@ describe('@claudedeck/shared security invariants', () => {
       expect(LocallyAdministeredUnicastMacSchema.safeParse('00:12:34:56:78:9a').success).toBe(
         false,
       );
+    });
+
+    it('rejects shell metacharacters in SMBIOS and AudioDevice identity schemas', () => {
+      expect(
+        SmbiosIdentitySchema.safeParse({
+          vendor: 'ASRock',
+          productModel: 'B650M-HDV/M.2',
+          systemSerial: 'ABCD1234EFGH',
+          boardSerial: 'IJKL5678MNOP',
+          chassisSerial: 'QRST9012UVWX',
+        }).success,
+      ).toBe(true);
+
+      for (const payload of [
+        '$(touch /tmp/pwn)',
+        '`id`',
+        'Dell; rm -rf /',
+        'Lenovo "ThinkPad"',
+        "HP 'EliteBook'",
+        'Line1\nLine2',
+        'X',
+      ]) {
+        expect(
+          SmbiosIdentitySchema.safeParse({
+            vendor: payload,
+            productModel: 'ThinkPad T14 Gen 4',
+            systemSerial: 'ABCD1234EFGH',
+            boardSerial: 'IJKL5678MNOP',
+            chassisSerial: 'QRST9012UVWX',
+          }).success,
+        ).toBe(false);
+
+        expect(
+          SmbiosIdentitySchema.safeParse({
+            vendor: 'Lenovo',
+            productModel: payload,
+            systemSerial: 'ABCD1234EFGH',
+            boardSerial: 'IJKL5678MNOP',
+            chassisSerial: 'QRST9012UVWX',
+          }).success,
+        ).toBe(false);
+
+        expect(
+          AudioDeviceIdentitySchema.safeParse({
+            vendor: payload,
+            model: 'Scarlett 2i2 4th Gen',
+            sinkName: 'usb_focusrite_1234',
+            description: 'Focusrite Scarlett 2i2 USB Audio',
+          }).success,
+        ).toBe(false);
+
+        expect(
+          AudioDeviceIdentitySchema.safeParse({
+            vendor: 'Focusrite',
+            model: payload,
+            sinkName: 'usb_focusrite_1234',
+            description: 'Focusrite Scarlett 2i2 USB Audio',
+          }).success,
+        ).toBe(false);
+
+        if (payload.length >= 3) {
+          expect(
+            AudioDeviceIdentitySchema.safeParse({
+              vendor: 'Focusrite',
+              model: 'Scarlett 2i2 4th Gen',
+              sinkName: 'usb_focusrite_1234',
+              description: payload,
+            }).success,
+          ).toBe(false);
+        }
+      }
     });
   });
 });

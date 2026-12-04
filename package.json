@@ -10,7 +10,7 @@
   "scripts": {
     "build": "pnpm -r --filter './packages/*' build && pnpm --filter @claudedeck/server build && pnpm --filter @claudedeck/desktop build",
     "build:packages": "pnpm --filter @claudedeck/shared build && pnpm --filter @claudedeck/fingerprint build && pnpm --filter @claudedeck/proxy-core build && pnpm --filter @claudedeck/tunnel build && pnpm --filter @claudedeck/runtime-driver build",
-    "test": "vitest run",
+    "test": "vitest run && pnpm --filter @claudedeck/desktop test",
     "test:watch": "vitest",
     "typecheck": "pnpm -r typecheck",
     "dev": "pnpm run build:packages && pnpm --filter @claudedeck/desktop dev",

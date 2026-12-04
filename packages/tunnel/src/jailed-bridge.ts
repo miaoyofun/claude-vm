@@ -1,0 +1,817 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  MountSecurityError,
+  assertZeroHostEnvLeak,
+  buildIsolatedHostToolEnv,
+  isValidIanaTimezone,
+  resolveJailedProjectPath,
+  toGuestMountPath,
+  type AuthorizedMount,
+} from '@claudedeck/shared';
+
+export const MAX_TUNNEL_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+export const DEFAULT_ALLOWED_EXEC_COMMANDS = [
+  'git',
+  'rg',
+  'node',
+  'npm',
+  'pnpm',
+  'python3',
+  'tsc',
+  'vitest',
+] as const;
+
+const VALID_BARE_COMMAND_NAME = /^[a-zA-Z0-9._-]+$/;
+const VALID_ENGLISH_UTF8_LOCALE = /^en_[A-Z]{2}\.UTF-8$/;
+const PATH_LIKE_TOKEN_REGEX = /^[A-Za-z0-9._@+ -]+(\/[A-Za-z0-9._@+ -]+)*\/?$/;
+
+export interface JailedMountInfo {
+  guestAlias: string;
+  guestPath: string;
+  readOnly: boolean;
+}
+
+export interface JailedDirEntry {
+  name: string;
+  kind: 'file' | 'dir';
+  size: number;
+}
+
+export interface JailedStatResult {
+  kind: 'file' | 'dir';
+  size: number;
+  mtimeMs: number;
+}
+
+export interface JailedReadResult {
+  contentBase64: string;
+  size: number;
+}
+
+export interface JailedExecOptions {
+  relativeCwd?: string;
+  tz?: string;
+  posixLocale?: string;
+  timeoutMs?: number;
+}
+
+export interface JailedExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface JailedProjectBridgeOptions {
+  authorizedMounts: readonly AuthorizedMount[];
+  scratchToolDir: string;
+  allowExec?: boolean;
+  allowedCommands?: readonly string[];
+  alignedTz?: string;
+  alignedLocale?: string;
+}
+
+function getHostUsernameSafe(): string | undefined {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeNoTrailingSep(p: string): string {
+  const resolved = path.resolve(p);
+  if (resolved === path.parse(resolved).root) {
+    return resolved;
+  }
+  return resolved.replace(/[\\/]+$/, '');
+}
+
+function canonicalizeSafe(p: string): string {
+  try {
+    return normalizeNoTrailingSep(fs.realpathSync(p));
+  } catch {
+    return normalizeNoTrailingSep(p);
+  }
+}
+
+function isSameOrSubPath(parentPath: string, childPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isPathLikeToken(token: string): boolean {
+  if (!token || token.length > 1024 || token.startsWith('-')) {
+    return false;
+  }
+  if (!PATH_LIKE_TOKEN_REGEX.test(token)) {
+    return false;
+  }
+  const segments = token.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every((seg) => Buffer.byteLength(seg, 'utf8') <= 255);
+}
+
+function assertNoSymlinkEscapeAlongPath(
+  canonicalMountRoot: string,
+  candidateAbsPath: string,
+  guestAlias: string,
+): void {
+  if (!isSameOrSubPath(canonicalMountRoot, candidateAbsPath)) {
+    throw new MountSecurityError(
+      `Path traversal outside "${toGuestMountPath(guestAlias)}" is forbidden.`,
+    );
+  }
+  const rel = path.relative(canonicalMountRoot, candidateAbsPath);
+  if (!rel) return;
+
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = canonicalMountRoot;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+
+    if (stat.isSymbolicLink()) {
+      let resolvedTarget: string;
+      try {
+        resolvedTarget = normalizeNoTrailingSep(fs.realpathSync(cur));
+      } catch {
+        const rawLink = fs.readlinkSync(cur);
+        resolvedTarget = normalizeNoTrailingSep(path.resolve(path.dirname(cur), rawLink));
+      }
+      if (!isSameOrSubPath(canonicalMountRoot, resolvedTarget)) {
+        throw new MountSecurityError(
+          `Symlink escape outside "${toGuestMountPath(guestAlias)}" is forbidden.`,
+        );
+      }
+      cur = resolvedTarget;
+    }
+  }
+}
+
+function formatGuestDisplayPath(guestAlias: string, relativePath?: string): string {
+  const guestRoot = toGuestMountPath(guestAlias);
+  if (!relativePath) {
+    return guestRoot;
+  }
+  const trimmed = relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (trimmed === '' || trimmed === '.') {
+    return guestRoot;
+  }
+  return path.posix.join(guestRoot, trimmed);
+}
+
+function replaceAllLiteral(haystack: string, needle: string, replacement: string): string {
+  if (!needle || needle === '/' || !haystack.includes(needle)) {
+    return haystack;
+  }
+  return haystack.split(needle).join(replacement);
+}
+
+/**
+ * Enforces strict project-only filesystem and (opt-in) command execution access keyed solely
+ * by `guestAlias` + `relativePath`.
+ *
+ * Security invariants:
+ * - Never exposes `hostPath` or `os.homedir()` in `listMounts()`, errors, or command output.
+ * - Every path resolution invokes `resolveJailedProjectPath` + lstat walk to defeat `..` traversal
+ *   and symlink escapes (including dangling symlinks) out of the canonicalized mount directory.
+ * - `writeFile` refuses `readOnly` mounts and opens target descriptors with `O_NOFOLLOW`.
+ * - `execInProject` is disabled by default (`allowExec: false`). Even when opted-in, it rejects
+ *   `readOnly` mounts, restricts `command` to a bare binary allowlist, blocks `/`, `~`, `..`, and
+ *   symlink-escaping arguments, locks `TZ`/`LANG`/`LC_ALL` to aligned profile values, and scrubs
+ *   `hostPath` from `stdout`/`stderr`.
+ */
+export class JailedProjectBridge {
+  private readonly mountsByAlias = new Map<string, AuthorizedMount>();
+  private readonly scratchToolDir: string;
+  private readonly allowExec: boolean;
+  private readonly allowedCommands: ReadonlySet<string>;
+  private readonly alignedTz: string;
+  private readonly alignedLocale: string;
+  private readonly hostHomeRaw: string;
+  private readonly hostHomeCanonical: string;
+
+  constructor(authorizedMounts: readonly AuthorizedMount[], scratchToolDir: string);
+  constructor(options: JailedProjectBridgeOptions);
+  constructor(
+    mountsOrOptions: readonly AuthorizedMount[] | JailedProjectBridgeOptions,
+    maybeScratchToolDir?: string,
+  ) {
+    let authorizedMounts: readonly AuthorizedMount[];
+    let scratchToolDir: string;
+    let allowExec = false;
+    let allowedCommands: readonly string[] = DEFAULT_ALLOWED_EXEC_COMMANDS;
+    let alignedTz = 'UTC';
+    let alignedLocale = 'en_US.UTF-8';
+
+    if (Array.isArray(mountsOrOptions)) {
+      authorizedMounts = mountsOrOptions;
+      scratchToolDir = maybeScratchToolDir ?? '';
+    } else {
+      const opts = mountsOrOptions as JailedProjectBridgeOptions;
+      authorizedMounts = opts.authorizedMounts;
+      scratchToolDir = opts.scratchToolDir;
+      allowExec = Boolean(opts.allowExec ?? false);
+      if (opts.allowedCommands !== undefined) {
+        allowedCommands = opts.allowedCommands;
+      }
+      if (opts.alignedTz !== undefined) {
+        alignedTz = opts.alignedTz;
+      }
+      if (opts.alignedLocale !== undefined) {
+        alignedLocale = opts.alignedLocale;
+      }
+    }
+
+    if (!scratchToolDir || scratchToolDir.trim() === '' || scratchToolDir.trim() === '/') {
+      throw new Error('JailedProjectBridge requires a dedicated non-root scratchToolDir.');
+    }
+
+    this.hostHomeRaw = normalizeNoTrailingSep(os.homedir());
+    this.hostHomeCanonical = canonicalizeSafe(this.hostHomeRaw);
+
+    const resolvedScratch = normalizeNoTrailingSep(scratchToolDir);
+    const canonicalScratch = canonicalizeSafe(resolvedScratch);
+    if (
+      resolvedScratch === this.hostHomeRaw ||
+      canonicalScratch === this.hostHomeCanonical
+    ) {
+      throw new MountSecurityError(
+        'JailedProjectBridge scratchToolDir must not equal the host HOME directory.',
+      );
+    }
+
+    if (!isValidIanaTimezone(alignedTz)) {
+      throw new MountSecurityError(`Invalid alignedTz "${alignedTz}" for JailedProjectBridge.`);
+    }
+    if (!VALID_ENGLISH_UTF8_LOCALE.test(alignedLocale)) {
+      throw new MountSecurityError(
+        `Invalid alignedLocale "${alignedLocale}" for JailedProjectBridge (must match en_XX.UTF-8).`,
+      );
+    }
+
+    const commandSet = new Set<string>();
+    for (const cmd of allowedCommands) {
+      if (!VALID_BARE_COMMAND_NAME.test(cmd)) {
+        throw new MountSecurityError(
+          `Invalid command "${cmd}" in allowedCommands (must be a bare executable name).`,
+        );
+      }
+      commandSet.add(cmd);
+    }
+
+    this.scratchToolDir = resolvedScratch;
+    this.allowExec = allowExec;
+    this.allowedCommands = commandSet;
+    this.alignedTz = alignedTz;
+    this.alignedLocale = alignedLocale;
+
+    for (const mount of authorizedMounts) {
+      toGuestMountPath(mount.guestAlias);
+      if (this.mountsByAlias.has(mount.guestAlias)) {
+        throw new MountSecurityError(`Duplicate guestAlias "${mount.guestAlias}" in bridge.`);
+      }
+      this.mountsByAlias.set(mount.guestAlias, { ...mount });
+    }
+  }
+
+  private getAuthorizedMount(guestAlias: string): AuthorizedMount {
+    const mount = this.mountsByAlias.get(guestAlias);
+    if (!mount) {
+      throw new MountSecurityError(`Unauthorized or unknown project alias "${guestAlias}".`);
+    }
+    return mount;
+  }
+
+  /**
+   * Redacts any canonical or raw `mount.hostPath` and `os.homedir()` occurrences from a string,
+   * mapping authorized mount roots to `/workspace/projects/<guestAlias>`.
+   */
+  public redactHostText(
+    text: string,
+    focusMount?: AuthorizedMount,
+    options?: { redactScratchToolDir?: boolean },
+  ): string {
+    if (!text) return text;
+
+    const replacements: Array<[string, string]> = [];
+    const addMountPair = (m: AuthorizedMount) => {
+      const guestPath = toGuestMountPath(m.guestAlias);
+      replacements.push([canonicalizeSafe(m.hostPath), guestPath]);
+      replacements.push([normalizeNoTrailingSep(m.hostPath), guestPath]);
+    };
+
+    if (focusMount) {
+      addMountPair(focusMount);
+    }
+    for (const m of this.mountsByAlias.values()) {
+      if (!focusMount || m.guestAlias !== focusMount.guestAlias) {
+        addMountPair(m);
+      }
+    }
+
+    if (options?.redactScratchToolDir) {
+      replacements.push([canonicalizeSafe(this.scratchToolDir), '/tmp/claudedeck-tool-home']);
+      replacements.push([this.scratchToolDir, '/tmp/claudedeck-tool-home']);
+    }
+
+    replacements.push([this.hostHomeCanonical, '/home/claudedeck']);
+    replacements.push([this.hostHomeRaw, '/home/claudedeck']);
+
+    // Replace longest host paths first so nested paths map cleanly to their deepest guest alias
+    replacements.sort((a, b) => b[0].length - a[0].length);
+
+    let out = text;
+    for (const [needle, replacement] of replacements) {
+      out = replaceAllLiteral(out, needle, replacement);
+    }
+    return out;
+  }
+
+  private sanitizeBridgeError(
+    err: unknown,
+    mount?: AuthorizedMount,
+    relativePath?: string,
+  ): Error {
+    if (err instanceof MountSecurityError) {
+      return new MountSecurityError(
+        this.redactHostText(err.message, mount, { redactScratchToolDir: true }),
+      );
+    }
+
+    const errno = err as NodeJS.ErrnoException | undefined;
+    if (errno && typeof errno.code === 'string') {
+      const guestTarget = mount
+        ? formatGuestDisplayPath(mount.guestAlias, relativePath)
+        : '/workspace/projects';
+
+      if (errno.code === 'ELOOP' || errno.code === 'EMLINK' || errno.code === 'EFTYPE') {
+        return new MountSecurityError(
+          `Refusing to access symbolic link at "${guestTarget}".`,
+        );
+      }
+
+      const sanitized = new Error(
+        `Filesystem error (${errno.code}) at ${guestTarget}`,
+      ) as NodeJS.ErrnoException;
+      sanitized.code = errno.code;
+      return sanitized;
+    }
+
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    return new Error(
+      this.redactHostText(rawMessage, mount, { redactScratchToolDir: true }),
+    );
+  }
+
+  private resolveCheckedPath(mount: AuthorizedMount, relativeSubpath: string): string {
+    const resolved = resolveJailedProjectPath(mount, relativeSubpath);
+    const canonicalMountRoot = canonicalizeSafe(mount.hostPath);
+    assertNoSymlinkEscapeAlongPath(canonicalMountRoot, resolved, mount.guestAlias);
+    return resolved;
+  }
+
+  public listMounts(): JailedMountInfo[] {
+    const list: JailedMountInfo[] = [];
+    for (const mount of this.mountsByAlias.values()) {
+      list.push({
+        guestAlias: mount.guestAlias,
+        guestPath: toGuestMountPath(mount.guestAlias),
+        readOnly: Boolean(mount.readOnly),
+      });
+    }
+    return list;
+  }
+
+  public async stat(
+    guestAlias: string,
+    relativePath = '.',
+  ): Promise<JailedStatResult> {
+    const mount = this.getAuthorizedMount(guestAlias);
+    const normalizedRel = relativePath.trim() === '' ? '.' : relativePath;
+    try {
+      const targetPath = this.resolveCheckedPath(mount, normalizedRel);
+      const st = await fs.promises.stat(targetPath);
+      if (!st.isFile() && !st.isDirectory()) {
+        throw new MountSecurityError(
+          `Target "${formatGuestDisplayPath(guestAlias, normalizedRel)}" is not a regular file or directory.`,
+        );
+      }
+      return {
+        kind: st.isDirectory() ? 'dir' : 'file',
+        size: st.isDirectory() ? 0 : st.size,
+        mtimeMs: st.mtimeMs,
+      };
+    } catch (err) {
+      throw this.sanitizeBridgeError(err, mount, normalizedRel);
+    }
+  }
+
+  public async listDirectory(
+    guestAlias: string,
+    relativePath = '.',
+  ): Promise<JailedDirEntry[]> {
+    const mount = this.getAuthorizedMount(guestAlias);
+    const normalizedRel = relativePath.trim() === '' ? '.' : relativePath;
+
+    try {
+      const targetDir = this.resolveCheckedPath(mount, normalizedRel);
+
+      const dirStat = await fs.promises.stat(targetDir);
+      if (!dirStat.isDirectory()) {
+        throw new MountSecurityError(
+          `Target path "${formatGuestDisplayPath(guestAlias, normalizedRel)}" is not a directory.`,
+        );
+      }
+
+      const dirents = await fs.promises.readdir(targetDir, { withFileTypes: true });
+      const entries: JailedDirEntry[] = [];
+
+      for (const dirent of dirents) {
+        const childRel = path.join(normalizedRel, dirent.name);
+        let resolvedChild: string;
+        try {
+          resolvedChild = this.resolveCheckedPath(mount, childRel);
+        } catch {
+          // Omit entries whose symlinks escape outside the jailed project root
+          continue;
+        }
+
+        let childStat: fs.Stats;
+        try {
+          childStat = await fs.promises.stat(resolvedChild);
+        } catch {
+          // Broken symlink or transient file disappearance
+          continue;
+        }
+
+        if (!childStat.isFile() && !childStat.isDirectory()) {
+          continue;
+        }
+
+        entries.push({
+          name: dirent.name,
+          kind: childStat.isDirectory() ? 'dir' : 'file',
+          size: childStat.isDirectory() ? 0 : childStat.size,
+        });
+      }
+
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      return entries;
+    } catch (err) {
+      throw this.sanitizeBridgeError(err, mount, normalizedRel);
+    }
+  }
+
+  public async readFile(
+    guestAlias: string,
+    relativePath: string,
+  ): Promise<JailedReadResult> {
+    const mount = this.getAuthorizedMount(guestAlias);
+    if (!relativePath || relativePath.trim() === '') {
+      throw new MountSecurityError('File relativePath must not be empty.');
+    }
+
+    try {
+      const targetFile = this.resolveCheckedPath(mount, relativePath);
+      const stat = await fs.promises.stat(targetFile);
+      if (!stat.isFile()) {
+        throw new MountSecurityError(
+          `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+        );
+      }
+      if (stat.size > MAX_TUNNEL_FILE_BYTES) {
+        throw new Error(
+          `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
+        );
+      }
+
+      const buf = await fs.promises.readFile(targetFile);
+      if (buf.byteLength > MAX_TUNNEL_FILE_BYTES) {
+        throw new Error(
+          `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
+        );
+      }
+
+      return {
+        contentBase64: buf.toString('base64'),
+        size: buf.byteLength,
+      };
+    } catch (err) {
+      throw this.sanitizeBridgeError(err, mount, relativePath);
+    }
+  }
+
+  public async writeFile(
+    guestAlias: string,
+    relativePath: string,
+    contentBase64: string,
+  ): Promise<void> {
+    const mount = this.getAuthorizedMount(guestAlias);
+    if (mount.readOnly) {
+      throw new MountSecurityError(
+        `Mount "${guestAlias}" is read-only; writing "${formatGuestDisplayPath(guestAlias, relativePath)}" is forbidden.`,
+      );
+    }
+    if (!relativePath || relativePath.trim() === '' || relativePath === '.') {
+      throw new MountSecurityError('Target relativePath for writeFile must name a file.');
+    }
+
+    try {
+      const buf = Buffer.from(contentBase64, 'base64');
+      if (buf.byteLength > MAX_TUNNEL_FILE_BYTES) {
+        throw new Error(
+          `Payload for "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
+        );
+      }
+
+      // Validate full destination path and parent directory within jail
+      this.resolveCheckedPath(mount, relativePath);
+      const parentRel = path.dirname(relativePath);
+      const resolvedParent = this.resolveCheckedPath(mount, parentRel);
+      await fs.promises.mkdir(resolvedParent, { recursive: true });
+
+      // Re-verify canonical parent after mkdir and keep leaf un-dereferenced so lstat + O_NOFOLLOW catch symlinks
+      const verifiedParent = this.resolveCheckedPath(mount, parentRel);
+      const leafName = path.basename(relativePath);
+      if (!leafName || leafName === '.' || leafName === '..') {
+        throw new MountSecurityError('Target relativePath for writeFile must name a file.');
+      }
+      const finalTarget = path.join(verifiedParent, leafName);
+
+      try {
+        const existingLstat = await fs.promises.lstat(finalTarget);
+        if (existingLstat.isDirectory()) {
+          throw new MountSecurityError(
+            `Cannot overwrite directory "${formatGuestDisplayPath(guestAlias, relativePath)}" with a file.`,
+          );
+        }
+        if (existingLstat.isSymbolicLink()) {
+          throw new MountSecurityError(
+            `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+          );
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      // Open atomically with O_NOFOLLOW to eliminate TOCTOU symlink race between lstat and write
+      const openFlags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_TRUNC |
+        (fs.constants.O_NOFOLLOW ?? 0);
+
+      let fh: fs.promises.FileHandle;
+      try {
+        fh = await fs.promises.open(finalTarget, openFlags, 0o600);
+      } catch (openErr) {
+        const code = (openErr as NodeJS.ErrnoException).code;
+        if (code === 'ELOOP' || code === 'EMLINK' || code === 'EFTYPE') {
+          throw new MountSecurityError(
+            `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+          );
+        }
+        if (code === 'EISDIR') {
+          throw new MountSecurityError(
+            `Cannot overwrite directory "${formatGuestDisplayPath(guestAlias, relativePath)}" with a file.`,
+          );
+        }
+        throw openErr;
+      }
+
+      try {
+        const openedStat = await fh.stat();
+        if (!openedStat.isFile()) {
+          throw new MountSecurityError(
+            `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+          );
+        }
+        await fh.writeFile(buf);
+      } finally {
+        await fh.close();
+      }
+    } catch (err) {
+      throw this.sanitizeBridgeError(err, mount, relativePath);
+    }
+  }
+
+  public async execInProject(
+    guestAlias: string,
+    command: string,
+    args: string[],
+    options?: JailedExecOptions,
+  ): Promise<JailedExecResult> {
+    if (!this.allowExec) {
+      throw new MountSecurityError(
+        'Remote host command execution is disabled by policy; project tunnel is restricted to jailed file operations.',
+      );
+    }
+
+    const mount = this.getAuthorizedMount(guestAlias);
+    const cwdRel = options?.relativeCwd?.trim() ? options.relativeCwd.trim() : '.';
+
+    try {
+      if (mount.readOnly) {
+        throw new MountSecurityError(
+          `Mount "${guestAlias}" is read-only; command execution is forbidden.`,
+        );
+      }
+
+      if (
+        !command ||
+        typeof command !== 'string' ||
+        command.includes('\0') ||
+        !VALID_BARE_COMMAND_NAME.test(command)
+      ) {
+        throw new MountSecurityError(
+          'Invalid executable command: must be a bare binary name without slashes or metacharacters.',
+        );
+      }
+
+      if (!this.allowedCommands.has(command)) {
+        throw new MountSecurityError(
+          `Executable command "${command}" is not in the allowed project tool allowlist.`,
+        );
+      }
+
+      if (
+        cwdRel.startsWith('/') ||
+        cwdRel.startsWith('~') ||
+        cwdRel.includes('..') ||
+        cwdRel.includes('\0')
+      ) {
+        throw new MountSecurityError(
+          `Working directory "${cwdRel}" must be a safe relative path within "${toGuestMountPath(guestAlias)}".`,
+        );
+      }
+
+      const canonicalMountRoot = canonicalizeSafe(mount.hostPath);
+      const jailedCwd = this.resolveCheckedPath(mount, cwdRel);
+      const cwdStat = await fs.promises.stat(jailedCwd);
+      if (!cwdStat.isDirectory()) {
+        throw new MountSecurityError(
+          `Working directory "${formatGuestDisplayPath(guestAlias, cwdRel)}" is not a directory.`,
+        );
+      }
+
+      for (const arg of args) {
+        if (typeof arg !== 'string' || arg.includes('\0')) {
+          throw new MountSecurityError('Invalid command argument (null byte or non-string).');
+        }
+        if (
+          arg.startsWith('/') ||
+          arg.startsWith('~') ||
+          arg.includes('..') ||
+          /^file:/i.test(arg)
+        ) {
+          throw new MountSecurityError(
+            'Command arguments must not reference absolute paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
+          );
+        }
+
+        let flagValue: string | undefined;
+        if (arg.startsWith('-')) {
+          const eqIdx = arg.indexOf('=');
+          if (eqIdx > 0) {
+            flagValue = arg.slice(eqIdx + 1);
+            if (
+              flagValue.startsWith('/') ||
+              flagValue.startsWith('~') ||
+              flagValue.includes('..') ||
+              /^file:/i.test(flagValue)
+            ) {
+              throw new MountSecurityError(
+                'Command flag values must not reference absolute paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
+              );
+            }
+          }
+        }
+
+        const candidatePathTokens: string[] = [];
+        if (isPathLikeToken(arg)) {
+          candidatePathTokens.push(arg);
+        }
+        if (flagValue !== undefined && isPathLikeToken(flagValue)) {
+          candidatePathTokens.push(flagValue);
+        }
+
+        for (const token of candidatePathTokens) {
+          const candidateAbs = path.resolve(jailedCwd, token);
+          if (!isSameOrSubPath(canonicalMountRoot, candidateAbs)) {
+            throw new MountSecurityError(
+              `Command argument escapes jailed project "${toGuestMountPath(guestAlias)}".`,
+            );
+          }
+          const relFromRoot = path.relative(canonicalMountRoot, candidateAbs) || '.';
+          this.resolveCheckedPath(mount, relFromRoot);
+        }
+      }
+
+      // Ensure scratch HOME, TMPDIR, and clean tool bin directory exist with restricted permissions
+      const scratchTmp = path.join(this.scratchToolDir, 'tmp');
+      const scratchBin = path.join(this.scratchToolDir, 'bin');
+      await Promise.all([
+        fs.promises.mkdir(scratchTmp, { recursive: true, mode: 0o700 }),
+        fs.promises.mkdir(scratchBin, { recursive: true, mode: 0o700 }),
+      ]);
+
+      if (this.allowedCommands.has('node')) {
+        const nodeShimPath = path.join(scratchBin, 'node');
+        try {
+          await fs.promises.symlink(process.execPath, nodeShimPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+            throw err;
+          }
+        }
+      }
+
+      // Strictly lock TZ and LANG/LC_ALL to bridge's aligned profile configuration
+      const isolatedEnv = buildIsolatedHostToolEnv({
+        scratchHomeDir: this.scratchToolDir,
+        tz: this.alignedTz,
+        posixLocale: this.alignedLocale,
+        extraPathDirs: [scratchBin],
+      });
+
+      assertZeroHostEnvLeak(isolatedEnv, {
+        hostHomeDir: os.homedir(),
+        hostUsername: getHostUsernameSafe(),
+      });
+
+      const timeoutMs = options?.timeoutMs ?? 30_000;
+
+      return await new Promise<JailedExecResult>((resolve, reject) => {
+        execFile(
+          command,
+          args,
+          {
+            cwd: jailedCwd,
+            env: isolatedEnv,
+            shell: false,
+            timeout: timeoutMs,
+            maxBuffer: 4 * 1024 * 1024,
+            windowsHide: true,
+          },
+          (err, stdout, stderr) => {
+            const safeStdout = this.redactHostText(String(stdout ?? ''), mount);
+            const safeStderr = this.redactHostText(String(stderr ?? ''), mount);
+
+            if (!err) {
+              resolve({
+                exitCode: 0,
+                stdout: safeStdout,
+                stderr: safeStderr,
+              });
+              return;
+            }
+
+            const execErr = err as NodeJS.ErrnoException & {
+              killed?: boolean;
+              signal?: NodeJS.Signals | null;
+            };
+
+            if (typeof execErr.code === 'number') {
+              resolve({
+                exitCode: execErr.code,
+                stdout: safeStdout,
+                stderr: safeStderr,
+              });
+              return;
+            }
+
+            if (execErr.killed || execErr.signal === 'SIGTERM') {
+              reject(new Error(`Command "${command}" timed out after ${timeoutMs}ms.`));
+              return;
+            }
+
+            reject(
+              new Error(
+                `Failed to execute "${command}": ${this.redactHostText(execErr.message, mount, { redactScratchToolDir: true })}`,
+              ),
+            );
+          },
+        );
+      });
+    } catch (err) {
+      throw this.sanitizeBridgeError(err, mount, cwdRel);
+    }
+  }
+}

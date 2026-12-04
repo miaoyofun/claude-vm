@@ -1,0 +1,1240 @@
+import { createHash, randomUUID } from 'node:crypto';
+import YAML from 'yaml';
+import {
+  AddManualProxyInputSchema,
+  ProxyNodeSchema,
+  type AddManualProxyInput,
+  type ProxyNode,
+  type ProxyProtocol,
+  type ProxyTransport,
+} from '@claudedeck/shared';
+
+export interface ParseProxyResult {
+  nodes: ProxyNode[];
+  warnings: string[];
+}
+
+const SUPPORTED_PROTOCOLS = new Set<ProxyProtocol>([
+  'vless',
+  'vmess',
+  'trojan',
+  'ss',
+  'hysteria2',
+  'tuic',
+  'anytls',
+  'socks5',
+  'http',
+  'ssh',
+]);
+
+const PROTOCOL_ALIASES: Readonly<Record<string, ProxyProtocol>> = {
+  vless: 'vless',
+  vmess: 'vmess',
+  trojan: 'trojan',
+  ss: 'ss',
+  shadowsocks: 'ss',
+  hysteria2: 'hysteria2',
+  hy2: 'hysteria2',
+  tuic: 'tuic',
+  anytls: 'anytls',
+  socks5: 'socks5',
+  socks5h: 'socks5',
+  socks: 'socks5',
+  http: 'http',
+  https: 'http',
+  ssh: 'ssh',
+};
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function decodeBase64Flexible(input: string): string | null {
+  const cleaned = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!cleaned || !/^[A-Za-z0-9+/]+=*$/.test(cleaned)) {
+    return null;
+  }
+  const padLen = (4 - (cleaned.length % 4)) % 4;
+  if (padLen === 3) {
+    return null;
+  }
+  const padded = cleaned + '='.repeat(padLen);
+  try {
+    const buf = Buffer.from(padded, 'base64');
+    if (buf.length === 0) return null;
+    const text = buf.toString('utf8');
+    if (text.includes('\uFFFD')) return null;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
+        return null;
+      }
+    }
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+function isSelfReferentialLoopback(server: string, port: number): boolean {
+  const host = server.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    return false;
+  }
+  // Reject well-known Clash/Mihomo default ports & ClaudeDeck dedicated port ranges to avoid proxy loops
+  if ((port >= 7890 && port <= 7899) || port === 9090) {
+    return true;
+  }
+  if ((port >= 24100 && port <= 28999) || (port >= 34100 && port <= 38999)) {
+    return true;
+  }
+  return false;
+}
+
+const SAFE_MIHOMO_OUTBOUND_KEYS = new Set<string>([
+  'uuid',
+  'password',
+  'username',
+  'cipher',
+  'alterId',
+  'udp',
+  'tls',
+  'servername',
+  'sni',
+  'skip-cert-verify',
+  'fingerprint',
+  'client-fingerprint',
+  'alpn',
+  'network',
+  'flow',
+  'packet-encoding',
+  'xudp',
+  'udp-over-tcp',
+  'udp-over-tcp-version',
+  'global-padding',
+  'authenticated-length',
+  'reality-opts',
+  'ws-opts',
+  'grpc-opts',
+  'h2-opts',
+  'http-opts',
+  'ech-opts',
+  'smux',
+  'plugin',
+  'plugin-opts',
+  'ports',
+  'hop-interval',
+  'up',
+  'down',
+  'obfs',
+  'obfs-password',
+  'ca',
+  'ca-str',
+  'token',
+  'ip',
+  'heartbeat-interval',
+  'reduce-rtt',
+  'request-timeout',
+  'udp-relay-mode',
+  'congestion-controller',
+  'max-udp-relay-packet-size',
+  'fast-open',
+  'disable-sni',
+  'max-open-streams',
+  'idle-session-check-interval',
+  'idle-session-timeout',
+  'min-idle-session',
+  'headers',
+  'private-key',
+  'private-key-passphrase',
+  'host-key',
+  'host-key-algorithms',
+]);
+
+function buildDeterministicNodeId(
+  sourceId: string,
+  index: number,
+  protocol: ProxyProtocol,
+  server: string,
+  port: number,
+  name: string,
+): string {
+  const digest = createHash('sha256')
+    .update(`${sourceId}:${index}:${protocol}:${server}:${port}:${name}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `node-${digest}`;
+}
+
+function normalizeTransport(raw: unknown, protocol: ProxyProtocol): ProxyTransport {
+  const net = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  switch (net) {
+    case 'ws':
+    case 'websocket':
+      return 'ws';
+    case 'grpc':
+      return 'grpc';
+    case 'h2':
+    case 'http':
+      return 'h2';
+    case 'udp':
+    case 'quic':
+      return 'udp';
+    case 'tcp':
+      return 'tcp';
+    default:
+      return protocol === 'hysteria2' || protocol === 'tuic' ? 'udp' : 'tcp';
+  }
+}
+
+function parseTruthyFlag(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val === 1;
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase();
+    return lower === '1' || lower === 'true' || lower === 'tls' || lower === 'yes';
+  }
+  return false;
+}
+
+interface SplitUriParts {
+  scheme: string;
+  userInfo: string | null;
+  host: string;
+  port: number;
+  extraPortSpec?: string;
+  params: URLSearchParams;
+  fragment: string;
+}
+
+function splitHostAndPort(hostPortRaw: string): {
+  host: string;
+  port: number;
+  extraPortSpec?: string;
+} | null {
+  const trimmed = hostPortRaw.replace(/\/+$/, '').trim();
+  if (!trimmed) return null;
+
+  let host = '';
+  let portPart = '';
+
+  if (trimmed.startsWith('[')) {
+    const closeBracket = trimmed.indexOf(']');
+    if (closeBracket === -1) return null;
+    host = trimmed.slice(1, closeBracket);
+    const rest = trimmed.slice(closeBracket + 1);
+    if (!rest.startsWith(':')) return null;
+    portPart = rest.slice(1);
+  } else {
+    const colonIdx = trimmed.lastIndexOf(':');
+    if (colonIdx === -1) return null;
+    host = trimmed.slice(0, colonIdx);
+    portPart = trimmed.slice(colonIdx + 1);
+  }
+
+  if (!host || !portPart) return null;
+
+  // Support hysteria2 port hopping syntax like 443,8443 or 20000-30000
+  const firstPortMatch = /^(\d{1,5})(?:[,-].+)?$/.exec(portPart);
+  if (!firstPortMatch?.[1]) return null;
+  const port = Number.parseInt(firstPortMatch[1], 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+
+  const extraPortSpec = portPart !== String(port) ? portPart : undefined;
+  return { host, port, extraPortSpec };
+}
+
+function splitProxyUri(rawUri: string): SplitUriParts | null {
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(rawUri.trim());
+  if (!schemeMatch?.[1] || schemeMatch[2] === undefined) {
+    return null;
+  }
+  const scheme = schemeMatch[1].toLowerCase();
+  let remainder = schemeMatch[2];
+
+  let fragment = '';
+  const hashIdx = remainder.indexOf('#');
+  if (hashIdx !== -1) {
+    fragment = safeDecodeURIComponent(remainder.slice(hashIdx + 1).trim());
+    remainder = remainder.slice(0, hashIdx);
+  }
+
+  let queryStr = '';
+  const qIdx = remainder.indexOf('?');
+  if (qIdx !== -1) {
+    queryStr = remainder.slice(qIdx + 1);
+    remainder = remainder.slice(0, qIdx);
+  }
+
+  // Strip path suffix after authority if any
+  const slashIdx = remainder.indexOf('/');
+  const authority = slashIdx !== -1 ? remainder.slice(0, slashIdx) : remainder;
+
+  const atIdx = authority.lastIndexOf('@');
+  const userInfo = atIdx !== -1 ? authority.slice(0, atIdx) : null;
+  const hostPortPart = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
+
+  const hp = splitHostAndPort(hostPortPart);
+  if (!hp) return null;
+
+  return {
+    scheme,
+    userInfo,
+    host: hp.host,
+    port: hp.port,
+    extraPortSpec: hp.extraPortSpec,
+    params: new URLSearchParams(queryStr),
+    fragment,
+  };
+}
+
+function applyTransportOptsFromQuery(
+  transport: ProxyTransport,
+  params: URLSearchParams,
+  outboundConfig: Record<string, unknown>,
+): void {
+  const pathParam = params.get('path');
+  const hostParam = params.get('host') ?? params.get('obfsParam');
+  const serviceName = params.get('serviceName') ?? params.get('grpc-service-name');
+
+  if (transport === 'ws') {
+    outboundConfig.network = 'ws';
+    const wsOpts: Record<string, unknown> = {
+      path: pathParam || '/',
+    };
+    if (hostParam) {
+      wsOpts.headers = { Host: hostParam };
+    }
+    outboundConfig['ws-opts'] = wsOpts;
+  } else if (transport === 'grpc') {
+    outboundConfig.network = 'grpc';
+    outboundConfig['grpc-opts'] = {
+      'grpc-service-name': serviceName || pathParam || '',
+    };
+  } else if (transport === 'h2') {
+    outboundConfig.network = 'h2';
+    const h2Opts: Record<string, unknown> = {
+      path: pathParam || '/',
+    };
+    if (hostParam) {
+      h2Opts.host = hostParam.split(',').map((h) => h.trim()).filter(Boolean);
+    }
+    outboundConfig['h2-opts'] = h2Opts;
+  }
+}
+
+function parseVmessUri(
+  rawUri: string,
+  sourceId: string,
+  index: number,
+  warnings: string[],
+): ProxyNode | null {
+  const withoutScheme = rawUri.trim().slice('vmess://'.length);
+  let fragment = '';
+  let mainPart = withoutScheme;
+  const hashIdx = mainPart.indexOf('#');
+  if (hashIdx !== -1) {
+    fragment = safeDecodeURIComponent(mainPart.slice(hashIdx + 1).trim());
+    mainPart = mainPart.slice(0, hashIdx);
+  }
+
+  let queryPart = '';
+  const qIdx = mainPart.indexOf('?');
+  if (qIdx !== -1) {
+    queryPart = mainPart.slice(qIdx + 1);
+    mainPart = mainPart.slice(0, qIdx);
+  }
+
+  const decodedJsonCandidate = decodeBase64Flexible(mainPart.replace(/\/+$/, ''));
+  if (decodedJsonCandidate && decodedJsonCandidate.trim().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(decodedJsonCandidate);
+      if (!isRecord(parsed)) {
+        warnings.push(`Malformed vmess JSON payload at entry ${index + 1}`);
+        return null;
+      }
+      const server = String(parsed.add ?? '').trim().replace(/^\[|\]$/g, '');
+      const port = Number.parseInt(String(parsed.port ?? ''), 10);
+      const uuid = String(parsed.id ?? '').trim();
+      if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !uuid) {
+        warnings.push(`Incomplete vmess JSON fields (add/port/id) at entry ${index + 1}`);
+        return null;
+      }
+
+      const name =
+        fragment || String(parsed.ps ?? '').trim() || `vmess-${server}:${port}`;
+      if (isSelfReferentialLoopback(server, port)) {
+        warnings.push(
+          `Skipped self-referential loopback proxy ${server}:${port} ("${name}") to prevent routing loops.`,
+        );
+        return null;
+      }
+
+      const transport = normalizeTransport(parsed.net, 'vmess');
+      const tls = parseTruthyFlag(parsed.tls);
+      const rawSni =
+        String(parsed.sni || (tls ? parsed.host : '') || '').trim() || undefined;
+      const skipCertVerify = parseTruthyFlag(parsed.allowInsecure ?? parsed.verify_cert === false);
+      const alterId = Number.parseInt(String(parsed.aid ?? '0'), 10) || 0;
+      const cipher = String(parsed.scy || parsed.cipher || 'auto').trim() || 'auto';
+
+      const outboundConfig: Record<string, unknown> = {
+        uuid,
+        alterId,
+        cipher,
+        udp: true,
+      };
+      if (typeof parsed.fp === 'string' && parsed.fp.trim()) {
+        outboundConfig['client-fingerprint'] = parsed.fp.trim();
+      }
+      if (typeof parsed.alpn === 'string' && parsed.alpn.trim()) {
+        outboundConfig.alpn = parsed.alpn.split(',').map((a) => a.trim()).filter(Boolean);
+      }
+
+      const synthParams = new URLSearchParams();
+      if (typeof parsed.path === 'string' && parsed.path) synthParams.set('path', parsed.path);
+      if (typeof parsed.host === 'string' && parsed.host) synthParams.set('host', parsed.host);
+      applyTransportOptsFromQuery(transport, synthParams, outboundConfig);
+
+      return ProxyNodeSchema.parse({
+        id: buildDeterministicNodeId(sourceId, index, 'vmess', server, port, name),
+        name,
+        sourceId,
+        protocol: 'vmess',
+        server,
+        port,
+        tls,
+        ...(rawSni ? { sni: rawSni } : {}),
+        skipCertVerify,
+        transport,
+        outboundConfig,
+        secretRefId: null,
+        latencyMs: null,
+        lastError: null,
+      });
+    } catch (err) {
+      warnings.push(
+        `Failed to parse vmess JSON at entry ${index + 1}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
+  // Variant 2: vmess://<base64(cipher:uuid@host:port)>?remarks=...
+  const authorityText = decodedJsonCandidate ?? mainPart;
+  const atIdx = authorityText.lastIndexOf('@');
+  if (atIdx === -1) {
+    warnings.push(`Unrecognized vmess URI format at entry ${index + 1}`);
+    return null;
+  }
+  const userInfo = authorityText.slice(0, atIdx);
+  const hp = splitHostAndPort(authorityText.slice(atIdx + 1));
+  if (!hp) {
+    warnings.push(`Invalid host:port in vmess URI at entry ${index + 1}`);
+    return null;
+  }
+
+  const colonIdx = userInfo.indexOf(':');
+  const cipher = colonIdx !== -1 ? userInfo.slice(0, colonIdx) || 'auto' : 'auto';
+  const uuid = colonIdx !== -1 ? userInfo.slice(colonIdx + 1) : userInfo;
+  if (!uuid) {
+    warnings.push(`Missing UUID in vmess URI at entry ${index + 1}`);
+    return null;
+  }
+
+  const params = new URLSearchParams(queryPart);
+  const name =
+    fragment || params.get('remarks') || `vmess-${hp.host}:${hp.port}`;
+  if (isSelfReferentialLoopback(hp.host, hp.port)) {
+    warnings.push(
+      `Skipped self-referential loopback proxy ${hp.host}:${hp.port} ("${name}") to prevent routing loops.`,
+    );
+    return null;
+  }
+
+  const rawObfs = params.get('obfs') ?? params.get('type') ?? params.get('network');
+  const transport = normalizeTransport(rawObfs, 'vmess');
+  const tls = parseTruthyFlag(params.get('tls'));
+  const sni = params.get('sni') ?? params.get('peer') ?? undefined;
+  const skipCertVerify = parseTruthyFlag(
+    params.get('allowInsecure') ?? params.get('insecure'),
+  );
+  const alterId = Number.parseInt(params.get('alterId') ?? '0', 10) || 0;
+
+  const outboundConfig: Record<string, unknown> = {
+    uuid,
+    alterId,
+    cipher,
+    udp: true,
+  };
+  applyTransportOptsFromQuery(transport, params, outboundConfig);
+
+  return ProxyNodeSchema.parse({
+    id: buildDeterministicNodeId(sourceId, index, 'vmess', hp.host, hp.port, name),
+    name,
+    sourceId,
+    protocol: 'vmess',
+    server: hp.host,
+    port: hp.port,
+    tls,
+    ...(sni ? { sni } : {}),
+    skipCertVerify,
+    transport,
+    outboundConfig,
+    secretRefId: null,
+    latencyMs: null,
+    lastError: null,
+  });
+}
+
+function parseShadowsocksUri(
+  rawUri: string,
+  sourceId: string,
+  index: number,
+  warnings: string[],
+): ProxyNode | null {
+  let remainder = rawUri.trim().slice('ss://'.length);
+  let fragment = '';
+  const hashIdx = remainder.indexOf('#');
+  if (hashIdx !== -1) {
+    fragment = safeDecodeURIComponent(remainder.slice(hashIdx + 1).trim());
+    remainder = remainder.slice(0, hashIdx);
+  }
+
+  let queryStr = '';
+  const qIdx = remainder.indexOf('?');
+  if (qIdx !== -1) {
+    queryStr = remainder.slice(qIdx + 1);
+    remainder = remainder.slice(0, qIdx);
+  }
+  remainder = remainder.replace(/\/+$/, '');
+
+  let method = '';
+  let password = '';
+  let host = '';
+  let port = 0;
+
+  if (remainder.includes('@')) {
+    // SIP002: ss://<base64(method:password)>@host:port or ss://method:password@host:port
+    const atIdx = remainder.lastIndexOf('@');
+    const rawUser = safeDecodeURIComponent(remainder.slice(0, atIdx));
+    const hp = splitHostAndPort(remainder.slice(atIdx + 1));
+    if (!hp) {
+      warnings.push(`Invalid host:port in ss URI at entry ${index + 1}`);
+      return null;
+    }
+    host = hp.host;
+    port = hp.port;
+
+    let decodedCreds = rawUser;
+    if (!rawUser.includes(':')) {
+      const b64 = decodeBase64Flexible(rawUser);
+      if (!b64 || !b64.includes(':')) {
+        warnings.push(`Invalid SIP002 credentials in ss URI at entry ${index + 1}`);
+        return null;
+      }
+      decodedCreds = b64;
+    }
+    const colonIdx = decodedCreds.indexOf(':');
+    method = decodedCreds.slice(0, colonIdx);
+    password = decodedCreds.slice(colonIdx + 1);
+  } else {
+    // Legacy: ss://<base64(method:password@host:port)>
+    const decoded = decodeBase64Flexible(remainder);
+    if (!decoded || !decoded.includes('@')) {
+      warnings.push(`Invalid legacy base64 payload in ss URI at entry ${index + 1}`);
+      return null;
+    }
+    const atIdx = decoded.lastIndexOf('@');
+    const creds = decoded.slice(0, atIdx);
+    const hp = splitHostAndPort(decoded.slice(atIdx + 1));
+    if (!hp) {
+      warnings.push(`Invalid host:port in legacy ss URI at entry ${index + 1}`);
+      return null;
+    }
+    host = hp.host;
+    port = hp.port;
+    const colonIdx = creds.indexOf(':');
+    if (colonIdx === -1) {
+      warnings.push(`Missing cipher:password in legacy ss URI at entry ${index + 1}`);
+      return null;
+    }
+    method = creds.slice(0, colonIdx);
+    password = creds.slice(colonIdx + 1);
+  }
+
+  if (!method || !host || !port) {
+    warnings.push(`Incomplete ss URI fields at entry ${index + 1}`);
+    return null;
+  }
+
+  const name = fragment || `ss-${host}:${port}`;
+  if (isSelfReferentialLoopback(host, port)) {
+    warnings.push(
+      `Skipped self-referential loopback proxy ${host}:${port} ("${name}") to prevent routing loops.`,
+    );
+    return null;
+  }
+
+  const outboundConfig: Record<string, unknown> = {
+    cipher: method,
+    password,
+    udp: true,
+  };
+
+  if (queryStr) {
+    const params = new URLSearchParams(queryStr);
+    const plugin = params.get('plugin');
+    if (plugin) {
+      outboundConfig['plugin-raw'] = plugin;
+    }
+  }
+
+  return ProxyNodeSchema.parse({
+    id: buildDeterministicNodeId(sourceId, index, 'ss', host, port, name),
+    name,
+    sourceId,
+    protocol: 'ss',
+    server: host,
+    port,
+    tls: false,
+    skipCertVerify: false,
+    transport: 'tcp',
+    outboundConfig,
+    secretRefId: null,
+    latencyMs: null,
+    lastError: null,
+  });
+}
+
+function parseSingleShareUri(
+  rawLine: string,
+  sourceId: string,
+  index: number,
+  warnings: string[],
+): ProxyNode | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
+    return null;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('vmess://')) {
+    return parseVmessUri(trimmed, sourceId, index, warnings);
+  }
+  if (lower.startsWith('ss://')) {
+    return parseShadowsocksUri(trimmed, sourceId, index, warnings);
+  }
+
+  const parts = splitProxyUri(trimmed);
+  if (!parts) {
+    warnings.push(`Could not parse proxy URI at line ${index + 1}: "${trimmed.slice(0, 64)}"`);
+    return null;
+  }
+
+  const protocol = PROTOCOL_ALIASES[parts.scheme];
+  if (!protocol) {
+    warnings.push(`Skipped unsupported URI scheme "${parts.scheme}://" at line ${index + 1}`);
+    return null;
+  }
+
+  const name = parts.fragment || `${protocol}-${parts.host}:${parts.port}`;
+  if (isSelfReferentialLoopback(parts.host, parts.port)) {
+    warnings.push(
+      `Skipped self-referential loopback proxy ${parts.host}:${parts.port} ("${name}") to prevent routing loops.`,
+    );
+    return null;
+  }
+
+  const params = parts.params;
+  const sniParam =
+    params.get('sni') ?? params.get('peer') ?? params.get('servername') ?? undefined;
+  const skipCertVerify = parseTruthyFlag(
+    params.get('allowInsecure') ?? params.get('allow_insecure') ?? params.get('insecure'),
+  );
+  const fp = params.get('fp') ?? params.get('client-fingerprint') ?? undefined;
+  const alpnParam = params.get('alpn');
+  const alpn = alpnParam
+    ? alpnParam.split(',').map((a) => a.trim()).filter(Boolean)
+    : undefined;
+
+  if (protocol === 'vless') {
+    const uuid = safeDecodeURIComponent(parts.userInfo ?? '').trim();
+    if (!uuid) {
+      warnings.push(`Missing UUID in vless URI "${name}"`);
+      return null;
+    }
+    const security = (params.get('security') ?? 'none').toLowerCase();
+    const pbk = params.get('pbk');
+    const sid = params.get('sid');
+    const flow = params.get('flow');
+    const tls = security === 'tls' || security === 'reality' || Boolean(pbk);
+    const transport = normalizeTransport(params.get('type') ?? params.get('net'), 'vless');
+
+    const outboundConfig: Record<string, unknown> = {
+      uuid,
+      udp: true,
+    };
+    if (flow) outboundConfig.flow = flow;
+    if (fp) outboundConfig['client-fingerprint'] = fp;
+    if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
+    if (security === 'reality' || pbk) {
+      if (!pbk) {
+        warnings.push(`VLESS Reality URI "${name}" is missing public key (pbk)`);
+        return null;
+      }
+      outboundConfig['reality-opts'] = {
+        'public-key': pbk,
+        ...(sid ? { 'short-id': sid } : {}),
+      };
+    }
+    applyTransportOptsFromQuery(transport, params, outboundConfig);
+
+    const resolvedSni = sniParam ?? (tls ? params.get('host') ?? undefined : undefined);
+    return ProxyNodeSchema.parse({
+      id: buildDeterministicNodeId(sourceId, index, 'vless', parts.host, parts.port, name),
+      name,
+      sourceId,
+      protocol: 'vless',
+      server: parts.host,
+      port: parts.port,
+      tls,
+      ...(resolvedSni ? { sni: resolvedSni } : {}),
+      skipCertVerify,
+      transport,
+      outboundConfig,
+      secretRefId: null,
+      latencyMs: null,
+      lastError: null,
+    });
+  }
+
+  if (protocol === 'trojan') {
+    const password = safeDecodeURIComponent(parts.userInfo ?? '');
+    if (!password) {
+      warnings.push(`Missing password in trojan URI "${name}"`);
+      return null;
+    }
+    const security = (params.get('security') ?? 'tls').toLowerCase();
+    const tls = security !== 'none';
+    const transport = normalizeTransport(params.get('type') ?? params.get('net'), 'trojan');
+    const pbk = params.get('pbk');
+    const sid = params.get('sid');
+
+    const outboundConfig: Record<string, unknown> = {
+      password,
+      udp: true,
+    };
+    if (fp) outboundConfig['client-fingerprint'] = fp;
+    if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
+    if (security === 'reality' && pbk) {
+      outboundConfig['reality-opts'] = {
+        'public-key': pbk,
+        ...(sid ? { 'short-id': sid } : {}),
+      };
+    }
+    applyTransportOptsFromQuery(transport, params, outboundConfig);
+
+    return ProxyNodeSchema.parse({
+      id: buildDeterministicNodeId(sourceId, index, 'trojan', parts.host, parts.port, name),
+      name,
+      sourceId,
+      protocol: 'trojan',
+      server: parts.host,
+      port: parts.port,
+      tls,
+      ...(sniParam ? { sni: sniParam } : {}),
+      skipCertVerify,
+      transport,
+      outboundConfig,
+      secretRefId: null,
+      latencyMs: null,
+      lastError: null,
+    });
+  }
+
+  if (protocol === 'hysteria2') {
+    const auth = safeDecodeURIComponent(parts.userInfo ?? params.get('auth') ?? '');
+    if (!auth) {
+      warnings.push(`Missing auth password in hysteria2 URI "${name}"`);
+      return null;
+    }
+    const outboundConfig: Record<string, unknown> = {
+      password: auth,
+    };
+    const obfs = params.get('obfs');
+    const obfsPassword = params.get('obfs-password') ?? params.get('obfsParam');
+    if (obfs && obfs !== 'none') {
+      outboundConfig.obfs = obfs;
+      if (obfsPassword) {
+        outboundConfig['obfs-password'] = obfsPassword;
+      }
+    }
+    if (parts.extraPortSpec) {
+      outboundConfig.ports = parts.extraPortSpec;
+    }
+    if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
+    const pinSha256 = params.get('pinSHA256');
+    if (pinSha256) outboundConfig.fingerprint = pinSha256;
+
+    return ProxyNodeSchema.parse({
+      id: buildDeterministicNodeId(sourceId, index, 'hysteria2', parts.host, parts.port, name),
+      name,
+      sourceId,
+      protocol: 'hysteria2',
+      server: parts.host,
+      port: parts.port,
+      tls: true,
+      ...(sniParam ? { sni: sniParam } : {}),
+      skipCertVerify,
+      transport: 'udp',
+      outboundConfig,
+      secretRefId: null,
+      latencyMs: null,
+      lastError: null,
+    });
+  }
+
+  if (protocol === 'tuic') {
+    const rawUserInfo = parts.userInfo ?? '';
+    const colonIdx = rawUserInfo.indexOf(':');
+    const uuid = safeDecodeURIComponent(
+      colonIdx !== -1 ? rawUserInfo.slice(0, colonIdx) : rawUserInfo,
+    );
+    const password =
+      colonIdx !== -1
+        ? safeDecodeURIComponent(rawUserInfo.slice(colonIdx + 1))
+        : safeDecodeURIComponent(params.get('password') ?? '');
+    if (!uuid) {
+      warnings.push(`Missing UUID in tuic URI "${name}"`);
+      return null;
+    }
+
+    const congestionControl =
+      params.get('congestion_control') ?? params.get('congestion-controller') ?? 'bbr';
+    const udpRelayMode = params.get('udp_relay_mode') ?? params.get('udp-relay-mode');
+
+    const outboundConfig: Record<string, unknown> = {
+      uuid,
+      password,
+      'congestion-controller': congestionControl,
+    };
+    if (udpRelayMode) outboundConfig['udp-relay-mode'] = udpRelayMode;
+    if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
+
+    return ProxyNodeSchema.parse({
+      id: buildDeterministicNodeId(sourceId, index, 'tuic', parts.host, parts.port, name),
+      name,
+      sourceId,
+      protocol: 'tuic',
+      server: parts.host,
+      port: parts.port,
+      tls: true,
+      ...(sniParam ? { sni: sniParam } : {}),
+      skipCertVerify,
+      transport: 'udp',
+      outboundConfig,
+      secretRefId: null,
+      latencyMs: null,
+      lastError: null,
+    });
+  }
+
+  if (protocol === 'anytls') {
+    const password = safeDecodeURIComponent(parts.userInfo ?? params.get('password') ?? '');
+    if (!password) {
+      warnings.push(`Missing password in anytls URI "${name}"`);
+      return null;
+    }
+    const outboundConfig: Record<string, unknown> = {
+      password,
+      udp: true,
+    };
+    if (fp) outboundConfig['client-fingerprint'] = fp;
+    if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
+
+    return ProxyNodeSchema.parse({
+      id: buildDeterministicNodeId(sourceId, index, 'anytls', parts.host, parts.port, name),
+      name,
+      sourceId,
+      protocol: 'anytls',
+      server: parts.host,
+      port: parts.port,
+      tls: true,
+      ...(sniParam ? { sni: sniParam } : {}),
+      skipCertVerify,
+      transport: 'tcp',
+      outboundConfig,
+      secretRefId: null,
+      latencyMs: null,
+      lastError: null,
+    });
+  }
+
+  // socks5, http, ssh
+  let username: string | undefined;
+  let password: string | undefined;
+  if (parts.userInfo !== null && parts.userInfo.length > 0) {
+    let rawAuth = parts.userInfo;
+    if (protocol === 'socks5' && !rawAuth.includes(':')) {
+      const maybeDecoded = decodeBase64Flexible(rawAuth);
+      if (maybeDecoded && maybeDecoded.includes(':')) {
+        rawAuth = maybeDecoded;
+      }
+    }
+    const colonIdx = rawAuth.indexOf(':');
+    if (colonIdx !== -1) {
+      username = safeDecodeURIComponent(rawAuth.slice(0, colonIdx));
+      password = safeDecodeURIComponent(rawAuth.slice(colonIdx + 1));
+    } else {
+      username = safeDecodeURIComponent(rawAuth);
+    }
+  }
+
+  const outboundConfig: Record<string, unknown> = {};
+  if (username !== undefined && username.length > 0) outboundConfig.username = username;
+  if (password !== undefined && password.length > 0) outboundConfig.password = password;
+  if (protocol === 'socks5') outboundConfig.udp = true;
+
+  const tls = parts.scheme === 'https' || parseTruthyFlag(params.get('tls'));
+
+  return ProxyNodeSchema.parse({
+    id: buildDeterministicNodeId(sourceId, index, protocol, parts.host, parts.port, name),
+    name,
+    sourceId,
+    protocol,
+    server: parts.host,
+    port: parts.port,
+    tls,
+    ...(sniParam ? { sni: sniParam } : {}),
+    skipCertVerify,
+    transport: 'tcp',
+    outboundConfig,
+    secretRefId: null,
+    latencyMs: null,
+    lastError: null,
+  });
+}
+
+function parseYamlProxyEntries(
+  entries: readonly unknown[],
+  sourceId: string,
+  sourceName: string,
+  warnings: string[],
+): ProxyNode[] {
+  const nodes: ProxyNode[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (typeof entry === 'string') {
+      const parsed = parseSingleShareUri(entry, sourceId, i, warnings);
+      if (parsed) nodes.push(parsed);
+      continue;
+    }
+    if (!isRecord(entry)) {
+      warnings.push(`Invalid non-object proxy entry at index ${i}`);
+      continue;
+    }
+
+    const rawName = String(entry.name ?? '').trim() || `${sourceName}-${i + 1}`;
+    const rawType = String(entry.type ?? '').trim().toLowerCase();
+    const protocol = PROTOCOL_ALIASES[rawType];
+
+    if (!protocol || !SUPPORTED_PROTOCOLS.has(protocol)) {
+      warnings.push(
+        `Skipped unsupported proxy protocol "${rawType || 'unknown'}" on node "${rawName}".`,
+      );
+      continue;
+    }
+
+    const server = String(entry.server ?? '').trim().replace(/^\[|\]$/g, '');
+    const port = Number.parseInt(String(entry.port ?? ''), 10);
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+      warnings.push(
+        `Invalid server/port (${server || '<empty>'}:${String(entry.port ?? '')}) on node "${rawName}"; skipped.`,
+      );
+      continue;
+    }
+
+    if (isSelfReferentialLoopback(server, port)) {
+      warnings.push(
+        `Skipped self-referential loopback proxy ${server}:${port} ("${rawName}") to prevent routing loops.`,
+      );
+      continue;
+    }
+
+    const transport = normalizeTransport(entry.network, protocol);
+    const inherentTls =
+      protocol === 'trojan' ||
+      protocol === 'hysteria2' ||
+      protocol === 'tuic' ||
+      protocol === 'anytls' ||
+      rawType === 'https';
+    const tls = inherentTls
+      ? entry.tls === false
+        ? false
+        : true
+      : Boolean(parseTruthyFlag(entry.tls) || isRecord(entry['reality-opts']));
+
+    const sniCandidate = entry.servername ?? entry.sni ?? entry.peer;
+    const sni =
+      typeof sniCandidate === 'string' && sniCandidate.trim().length > 0
+        ? sniCandidate.trim()
+        : undefined;
+    const skipCertVerify = Boolean(
+      parseTruthyFlag(entry['skip-cert-verify'] ?? entry.skipCertVerify),
+    );
+
+    const outboundConfig: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(entry)) {
+      if (!SAFE_MIHOMO_OUTBOUND_KEYS.has(key)) {
+        continue;
+      }
+      outboundConfig[key] = val;
+    }
+
+    nodes.push(
+      ProxyNodeSchema.parse({
+        id: buildDeterministicNodeId(sourceId, i, protocol, server, port, rawName),
+        name: rawName,
+        sourceId,
+        protocol,
+        server,
+        port,
+        tls,
+        ...(sni ? { sni } : {}),
+        skipCertVerify,
+        transport,
+        outboundConfig,
+        secretRefId: null,
+        latencyMs: null,
+        lastError: null,
+      }),
+    );
+  }
+
+  return nodes;
+}
+
+function tryParseAsClashYaml(
+  text: string,
+  sourceId: string,
+  sourceName: string,
+  warnings: string[],
+): ProxyNode[] | null {
+  const looksLikeYaml = /(?:^|\n)\s*(?:proxies|payload)\s*:/m.test(text);
+  if (!looksLikeYaml) {
+    return null;
+  }
+  try {
+    const doc: unknown = YAML.parse(text);
+    if (!isRecord(doc)) {
+      warnings.push('YAML content did not parse into a mapping object.');
+      return [];
+    }
+    const entries = Array.isArray(doc.proxies)
+      ? doc.proxies
+      : Array.isArray(doc.payload)
+        ? doc.payload
+        : null;
+    if (!entries) {
+      warnings.push('YAML content does not contain a "proxies" or "payload" array.');
+      return [];
+    }
+    return parseYamlProxyEntries(entries, sourceId, sourceName, warnings);
+  } catch (err) {
+    warnings.push(
+      `YAML parse error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+}
+
+export function parseProxyContent(input: {
+  sourceId: string;
+  sourceName: string;
+  content: string;
+}): ParseProxyResult {
+  const warnings: string[] = [];
+  const raw = input.content.replace(/^\uFEFF/, '').trim();
+
+  if (!raw) {
+    warnings.push('Proxy content is empty.');
+    return { nodes: [], warnings };
+  }
+
+  // 1. Direct Clash / Mihomo YAML
+  const yamlNodes = tryParseAsClashYaml(raw, input.sourceId, input.sourceName, warnings);
+  if (yamlNodes !== null) {
+    return { nodes: yamlNodes, warnings };
+  }
+
+  // 2. If not already containing URI schemes, attempt Base64 subscription decode
+  const hasExplicitScheme =
+    /(?:^|\s)[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw);
+
+  let textToParseAsUris = raw;
+  if (!hasExplicitScheme) {
+    const decoded = decodeBase64Flexible(raw);
+    if (decoded) {
+      const decodedTrimmed = decoded.replace(/^\uFEFF/, '').trim();
+      const decodedYamlNodes = tryParseAsClashYaml(
+        decodedTrimmed,
+        input.sourceId,
+        input.sourceName,
+        warnings,
+      );
+      if (decodedYamlNodes !== null) {
+        return { nodes: decodedYamlNodes, warnings };
+      }
+      textToParseAsUris = decodedTrimmed;
+    }
+  }
+
+  // 3. Line-separated share URIs
+  const lines = textToParseAsUris.split(/\r?\n/);
+  const nodes: ProxyNode[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]?.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    const node = parseSingleShareUri(line, input.sourceId, i, warnings);
+    if (node) {
+      nodes.push(node);
+    }
+  }
+
+  if (nodes.length === 0 && warnings.length === 0) {
+    warnings.push('No recognizable proxy nodes found in content.');
+  }
+
+  return { nodes, warnings };
+}
+
+export function createManualProxyNode(
+  sourceId: string,
+  rawInput: AddManualProxyInput,
+): ProxyNode {
+  const input = AddManualProxyInputSchema.parse(rawInput);
+  const protocol = input.protocol;
+  const server = input.server.trim().replace(/^\[|\]$/g, '');
+  if (!server) {
+    throw new Error('Proxy server address must not be empty.');
+  }
+  if (isSelfReferentialLoopback(server, input.port)) {
+    throw new Error(
+      `Refusing self-referential loopback proxy ${server}:${input.port} to prevent routing loops.`,
+    );
+  }
+
+  const inherentTls =
+    protocol === 'trojan' ||
+    protocol === 'hysteria2' ||
+    protocol === 'tuic' ||
+    protocol === 'anytls';
+  const tls = Boolean(input.tls || inherentTls);
+  const sni = input.sni?.trim() || undefined;
+  const transport: ProxyTransport =
+    protocol === 'hysteria2' || protocol === 'tuic' ? 'udp' : 'tcp';
+
+  const outboundConfig: Record<string, unknown> = {};
+  switch (protocol) {
+    case 'http':
+      if (input.username) outboundConfig.username = input.username;
+      if (input.password) outboundConfig.password = input.password;
+      break;
+    case 'socks5':
+      if (input.username) outboundConfig.username = input.username;
+      if (input.password) outboundConfig.password = input.password;
+      outboundConfig.udp = true;
+      break;
+    case 'ssh':
+      if (input.username) outboundConfig.username = input.username;
+      if (input.password) outboundConfig.password = input.password;
+      if (input.privateKeyPem) outboundConfig['private-key'] = input.privateKeyPem;
+      break;
+    case 'vless': {
+      const uuid = (input.username || input.password || '').trim();
+      if (!uuid) {
+        throw new Error('Manual vless proxy requires a non-empty UUID.');
+      }
+      outboundConfig.uuid = uuid;
+      outboundConfig.udp = true;
+      break;
+    }
+    case 'vmess': {
+      const uuid = (input.username || input.password || '').trim();
+      if (!uuid) {
+        throw new Error('Manual vmess proxy requires a non-empty UUID.');
+      }
+      outboundConfig.uuid = uuid;
+      outboundConfig.alterId = 0;
+      outboundConfig.cipher = 'auto';
+      outboundConfig.udp = true;
+      break;
+    }
+    case 'trojan':
+    case 'anytls': {
+      const password = (input.password || input.username || '').trim();
+      if (!password) {
+        throw new Error(`Manual ${protocol} proxy requires a non-empty password.`);
+      }
+      outboundConfig.password = password;
+      outboundConfig.udp = true;
+      break;
+    }
+    case 'hysteria2': {
+      const password = (input.password || input.username || '').trim();
+      if (!password) {
+        throw new Error('Manual hysteria2 proxy requires a non-empty password.');
+      }
+      outboundConfig.password = password;
+      break;
+    }
+    case 'tuic': {
+      const uuid = (input.username || '').trim();
+      const password = (input.password || '').trim();
+      if (!uuid || !password) {
+        throw new Error('Manual tuic proxy requires non-empty UUID and password.');
+      }
+      outboundConfig.uuid = uuid;
+      outboundConfig.password = password;
+      outboundConfig['congestion-controller'] = 'bbr';
+      break;
+    }
+    case 'ss': {
+      const password = (input.password || '').trim();
+      if (!password) {
+        throw new Error('Manual ss proxy requires a non-empty password.');
+      }
+      outboundConfig.cipher = (input.username || '').trim() || 'aes-256-gcm';
+      outboundConfig.password = password;
+      outboundConfig.udp = true;
+      break;
+    }
+  }
+
+  return ProxyNodeSchema.parse({
+    id: `manual-${randomUUID()}`,
+    name: input.name.trim(),
+    sourceId,
+    protocol,
+    server,
+    port: input.port,
+    tls,
+    ...(sni ? { sni } : {}),
+    skipCertVerify: false,
+    transport,
+    outboundConfig,
+    secretRefId: null,
+    latencyMs: null,
+    lastError: null,
+  });
+}

@@ -5,10 +5,11 @@
   "type": "module",
   "main": "./dist-electron/main/index.js",
   "scripts": {
-    "build:main": "tsc -p tsconfig.electron.json",
+    "build:main": "tsc -p tsconfig.electron.json && node ./scripts/build-preload.mjs",
     "build:renderer": "vite build",
     "build": "pnpm run build:main && pnpm run build:renderer",
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "dev": "vite --port 5179",
     "dev:renderer": "vite --port 5179",
     "preview": "electron ./dist-electron/main/index.js",
     "test": "vitest run"

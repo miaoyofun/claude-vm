@@ -1,0 +1,59 @@
+#!/usr/sbin/nft -f
+# ClaudeDeck Per-Profile Fail-Closed Network Namespace Firewall
+# Parameters:
+#   ${PROXY_GATEWAY_IP} - Dedicated host-bridge veth IPv4 gateway (e.g. 10.200.<slot>.1)
+#   ${PROXY_PORT}       - Profile-dedicated Mihomo mixed SOCKS5/HTTP port
+#   ${DNS_PORT}         - Profile-dedicated Mihomo DNS port
+#
+# Invariants:
+#   1. Default policy DROP across input, forward, and output in table inet (IPv4 + IPv6).
+#   2. Transparent output DNAT redirects any guest IPv4 UDP/TCP :53 DNS query to ${PROXY_GATEWAY_IP}:${DNS_PORT}.
+#   3. Zero direct outbound internet access: if the Mihomo listener is down, 100% of packets drop.
+#   4. Blocks all IPv6, raw ICMP, LAN broadcast/multicast, direct QUIC UDP, and WebRTC STUN/TURN leaks.
+
+flush ruleset
+
+table inet claudedeck_failclosed {
+  chain nat_output {
+    type nat hook output priority -100;
+
+    meta nfproto ipv4 udp dport 53 dnat ip to ${PROXY_GATEWAY_IP}:${DNS_PORT}
+    meta nfproto ipv4 tcp dport 53 dnat ip to ${PROXY_GATEWAY_IP}:${DNS_PORT}
+  }
+
+  chain input {
+    type filter hook input priority 0; policy drop;
+
+    iif "lo" accept
+    ct state invalid drop
+    meta nfproto ipv6 drop
+    ct state established,related accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy drop;
+
+    oif "lo" accept
+    ct state invalid drop
+
+    # Unconditionally drop all non-loopback IPv6 traffic to prevent dual-stack bypass leaks
+    meta nfproto ipv6 counter drop
+
+    ct state established,related accept
+
+    # Permit DNS queries ONLY to the profile's dedicated Mihomo DNS endpoint
+    ip daddr ${PROXY_GATEWAY_IP} udp dport ${DNS_PORT} accept
+    ip daddr ${PROXY_GATEWAY_IP} tcp dport ${DNS_PORT} accept
+
+    # Permit proxy tunnel traffic ONLY to the profile's dedicated Mihomo mixed listener
+    ip daddr ${PROXY_GATEWAY_IP} tcp dport ${PROXY_PORT} accept
+    ip daddr ${PROXY_GATEWAY_IP} udp dport ${PROXY_PORT} accept
+
+    # Explicitly drop all remaining IPv4 traffic (WebRTC STUN UDP, QUIC direct, raw DNS, ICMP, LAN)
+    ip daddr 0.0.0.0/0 counter drop
+  }
+}
