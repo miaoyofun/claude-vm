@@ -1,5 +1,6 @@
 import {
   FleetAuditReportSchema,
+  computeProfileSubnetSlot,
   isValidIanaTimezone,
   validateAuthorizedMount,
   type AuthorizedMount,
@@ -20,13 +21,7 @@ interface CollisionOccurrence {
   fieldLabel: string;
 }
 
-/**
- * Mirrors packages/runtime-driver/src/bundle-generator.ts subnet slot assignment
- * for the per-profile 10.200.<slot>.0/30 virtual network.
- */
-export function computeProfileSubnetSlot(dedicatedMixedPort: number): number {
-  return Math.max(1, ((dedicatedMixedPort - 24100) % 250) + 1);
-}
+export { computeProfileSubnetSlot };
 
 function addOccurrence(
   index: Map<string, CollisionOccurrence[]>,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  computeProfileSubnetSlot,
   toGuestMountPath,
   validateAuthorizedMount,
   type AlignedGeoLocale,
@@ -56,13 +57,13 @@ export interface MaterializedProfileBundle {
 
 const IPV4_REGEX = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const SAFE_BOOTSTRAP_KEY_REGEX = /^[A-Z][A-Z0-9_]*$/;
-const SAFE_BOOTSTRAP_VALUE_REGEX = /^[A-Za-z0-9 ._:()\/+-]+$/;
+const SAFE_BOOTSTRAP_VALUE_REGEX = /^[A-Za-z0-9 ._:()/+-]+$/;
 
 export function deriveProfileNetworkAllocation(
   dedicatedMixedPort: number,
   overrideGatewayIp?: string,
 ): ProfileNetworkAllocation {
-  const slot = Math.max(1, ((dedicatedMixedPort - 24100) % 250) + 1);
+  const slot = computeProfileSubnetSlot(dedicatedMixedPort);
   const proxyGatewayIp = overrideGatewayIp ?? `10.200.${slot}.1`;
   const guestIp = overrideGatewayIp
     ? overrideGatewayIp.replace(/\.\d+$/, '.2')

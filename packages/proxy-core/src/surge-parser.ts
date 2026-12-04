@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import {
   ProxyChainSchema,
   ProxyNodeSchema,
+  isSelfReferentialProxyLoopback,
   type ProxyChain,
   type ProxyNode,
   type ProxyProtocol,
@@ -127,17 +128,7 @@ const KNOWN_SURGE_OPTION_KEYS = new Set<string>([
 ]);
 
 function isSelfReferentialLoopback(server: string, port: number): boolean {
-  const host = server.trim().replace(/^\[|\]$/g, '').toLowerCase();
-  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
-    return false;
-  }
-  if ((port >= 7890 && port <= 7899) || port === 9090) {
-    return true;
-  }
-  if ((port >= 24100 && port <= 28999) || (port >= 34100 && port <= 38999)) {
-    return true;
-  }
-  return false;
+  return isSelfReferentialProxyLoopback(server, port);
 }
 
 function buildDeterministicNodeId(

@@ -1,4 +1,3 @@
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -10,6 +9,7 @@ import {
   IsolatedWindowInfoSchema,
   IsolatedWindowTargetSchema,
   OpenIsolatedWindowInputSchema,
+  isPrivateOrLocalHostname,
   isValidIanaTimezone,
   type AlignedGeoLocale,
   type CanvasPolicy,
@@ -118,136 +118,6 @@ export interface ElectronRuntimeLike {
 export interface IsolatedWindowManagerOptions {
   preloadPath?: string;
   electronModule?: ElectronRuntimeLike;
-}
-
-function parseIpv6Words(ipv6: string): number[] | null {
-  let normalized = ipv6.toLowerCase();
-  const lastColon = normalized.lastIndexOf(':');
-  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
-    const ipv4Part = normalized.slice(lastColon + 1);
-    if (!net.isIPv4(ipv4Part)) {
-      return null;
-    }
-    const octets = ipv4Part.split('.').map((part) => Number.parseInt(part, 10));
-    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
-    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
-    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-
-  const doubleColonParts = normalized.split('::');
-  if (doubleColonParts.length > 2) {
-    return null;
-  }
-
-  let hexGroups: string[];
-  if (doubleColonParts.length === 2) {
-    const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
-    const right = doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
-    const missing = 8 - left.length - right.length;
-    if (missing < 1) {
-      return null;
-    }
-    hexGroups = [...left, ...Array<string>(missing).fill('0'), ...right];
-  } else {
-    hexGroups = normalized.split(':');
-  }
-
-  if (hexGroups.length !== 8) {
-    return null;
-  }
-
-  const words: number[] = [];
-  for (const group of hexGroups) {
-    if (!/^[0-9a-f]{1,4}$/.test(group)) {
-      return null;
-    }
-    words.push(Number.parseInt(group, 16));
-  }
-  return words;
-}
-
-function isForbiddenTargetIp(rawIp: string): boolean {
-  const cleaned = (rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '').trim();
-  if (!cleaned) {
-    return true;
-  }
-
-  if (net.isIPv4(cleaned)) {
-    const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10));
-    const a = parts[0]!;
-    const b = parts[1]!;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
-    if (a >= 224) return true; // Multicast & reserved
-    return false;
-  }
-
-  if (net.isIPv6(cleaned)) {
-    const words = parseIpv6Words(cleaned);
-    if (!words) {
-      return true;
-    }
-
-    const allZeroPrefix5 =
-      words[0] === 0 &&
-      words[1] === 0 &&
-      words[2] === 0 &&
-      words[3] === 0 &&
-      words[4] === 0;
-
-    if (allZeroPrefix5 && words[5] === 0) {
-      if (words[6] === 0 && (words[7] === 0 || words[7] === 1)) {
-        return true;
-      }
-      const a = (words[6]! >> 8) & 0xff;
-      const b = words[6]! & 0xff;
-      const c = (words[7]! >> 8) & 0xff;
-      const d = words[7]! & 0xff;
-      return isForbiddenTargetIp(`${a}.${b}.${c}.${d}`);
-    }
-
-    if (allZeroPrefix5 && words[5] === 0xffff) {
-      const a = (words[6]! >> 8) & 0xff;
-      const b = words[6]! & 0xff;
-      const c = (words[7]! >> 8) & 0xff;
-      const d = words[7]! & 0xff;
-      return isForbiddenTargetIp(`${a}.${b}.${c}.${d}`);
-    }
-
-    if ((words[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7
-    if ((words[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10
-    if ((words[0]! & 0xff00) === 0xff00) return true; // ff00::/8
-    return false;
-  }
-
-  return false;
-}
-
-function isPrivateOrLocalHostname(hostname: string): boolean {
-  const lower = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-  if (
-    !lower ||
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal')
-  ) {
-    return true;
-  }
-  const withoutZone = (lower.split('%')[0] ?? '').trim();
-  if (net.isIP(withoutZone) !== 0) {
-    return isForbiddenTargetIp(withoutZone);
-  }
-  return false;
 }
 
 function validateStrictHttpsUrl(rawUrl: string): string {

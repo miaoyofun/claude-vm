@@ -777,7 +777,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const parsedNodes: ProxyNode[] = [];
       for (const line of lines) {
         if (input.kind === 'surge-import') {
-          const surgeMatch = /^([^=#\[]+?)\s*=\s*(socks5|http|https|trojan|ss|vmess|vless|snell)\s*,\s*([^,\s]+)\s*,\s*(\d+)/i.exec(
+          const surgeMatch = /^([^=#[]+?)\s*=\s*(socks5|http|https|trojan|ss|vmess|vless|snell)\s*,\s*([^,\s]+)\s*,\s*(\d+)/i.exec(
             line,
           );
           if (surgeMatch) {
@@ -1885,8 +1885,12 @@ export function resetMockBridgeForTesting(): void {
   singletonMockBridge = null;
 }
 
+interface ViteImportMeta {
+  env?: { DEV?: boolean; MODE?: string };
+}
+
 export function isMockFallbackAllowed(envOverride?: { DEV?: boolean; MODE?: string }): boolean {
-  const env = envOverride ?? (import.meta as any).env;
+  const env = envOverride ?? (import.meta as unknown as ViteImportMeta).env;
   return Boolean(env?.DEV || env?.MODE === 'test');
 }
 

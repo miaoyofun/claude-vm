@@ -12,14 +12,20 @@
     "build:packages": "pnpm --filter @claudedeck/shared build && pnpm --filter @claudedeck/fingerprint build && pnpm --filter @claudedeck/proxy-core build && pnpm --filter @claudedeck/tunnel build && pnpm --filter @claudedeck/runtime-driver build",
     "test": "vitest run && pnpm --filter @claudedeck/desktop test",
     "test:watch": "vitest",
+    "lint": "eslint --max-warnings=0 .",
     "smoke": "node ./scripts/smoke-electron.mjs",
     "typecheck": "pnpm -r typecheck",
     "dev": "pnpm run build:packages && pnpm --filter @claudedeck/desktop dev",
     "start": "pnpm run build && pnpm --filter @claudedeck/desktop preview"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.13.10",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^16.5.0",
     "typescript": "^5.8.2",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^3.0.8"
   },
   "pnpm": {

@@ -13,6 +13,10 @@ import {
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
+  computeProfileSubnetSlot,
+  isForbiddenPrivateIp,
+  isPrivateOrLocalHostname,
+  isSelfReferentialProxyLoopback,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   resolveJailedProjectPath,
@@ -443,6 +447,42 @@ describe('@claudedeck/shared security invariants', () => {
           ).toBe(false);
         }
       }
+    });
+  });
+
+  describe('Canonical network-guard helpers', () => {
+    it('blocks private IPv4, CGNAT, FakeIP, IPv6 ULA/link-local, IPv4-mapped IPv6, and trailing-dot local hostnames', () => {
+      expect(isForbiddenPrivateIp('127.0.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('10.200.1.1')).toBe(true);
+      expect(isForbiddenPrivateIp('100.64.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('169.254.169.254')).toBe(true);
+      expect(isForbiddenPrivateIp('198.18.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('::1')).toBe(true);
+      expect(isForbiddenPrivateIp('fc00::1')).toBe(true);
+      expect(isForbiddenPrivateIp('fe80::1')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:127.0.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:7f00:1')).toBe(true);
+      expect(isForbiddenPrivateIp('8.8.8.8')).toBe(false);
+      expect(isForbiddenPrivateIp('2606:4700:4700::1111')).toBe(false);
+
+      expect(isPrivateOrLocalHostname('localhost.')).toBe(true);
+      expect(isPrivateOrLocalHostname('metadata.google.internal.')).toBe(true);
+      expect(isPrivateOrLocalHostname('printer.local.')).toBe(true);
+      expect(isPrivateOrLocalHostname('2130706433')).toBe(true);
+      expect(isPrivateOrLocalHostname('claude.ai')).toBe(false);
+    });
+
+    it('detects self-referential proxy loopback ports and computes deterministic subnet slots', () => {
+      expect(isSelfReferentialProxyLoopback('127.0.0.1', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('localhost.', 24100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('[::1]', 34100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('127.0.0.1', 10808)).toBe(false);
+      expect(isSelfReferentialProxyLoopback('proxy.example.com', 7890)).toBe(false);
+
+      expect(computeProfileSubnetSlot(24100)).toBe(1);
+      expect(computeProfileSubnetSlot(24101)).toBe(2);
+      expect(computeProfileSubnetSlot(24349)).toBe(250);
+      expect(computeProfileSubnetSlot(24350)).toBe(1);
     });
   });
 });
