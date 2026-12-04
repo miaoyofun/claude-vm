@@ -5,10 +5,17 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   DeckService,
+  extractAndStripNodeSecrets,
   isForbiddenSubscriptionIp,
   isPrivateOrLoopbackHost,
   type MihomoManagerLike,
 } from './deck-service.js';
+import {
+  IsolatedWindowManager,
+  type Bounds,
+  type ElectronRuntimeLike,
+  type IsolatedBrowserWindowLike,
+} from './isolated-window-manager.js';
 import { DeckStateStore } from './state-store.js';
 
 const tempRoots: string[] = [];
@@ -548,5 +555,1067 @@ describe('DeckStateStore & DeckService', () => {
     for (const ip of allowedPublicIps) {
       expect(isForbiddenSubscriptionIp(ip), `Expected ${ip} to be allowed`).toBe(false);
     }
+  });
+
+  it('discovers and imports local proxy clients (Surge & Clash), strips secrets from state.json, and imports Surge chains', async () => {
+    const dataDir = makeWorkspaceTemp('svc-local-disc-data-');
+    const fakeHome = makeWorkspaceTemp('svc-local-disc-home-');
+
+    const surgeSecretPass = 'SurgeSuperSecretPass#2026!';
+    const clashSecretPass = 'ClashTrojanSecret#9988!';
+
+    const surgeConf = [
+      '[General]',
+      'loglevel = notify',
+      '',
+      '[Proxy]',
+      `JP-Relay = trojan, jp-relay.example.net, 443, password=${surgeSecretPass}, sni=jp.example.net`,
+      `US-Resi = socks5, us-resi.example.net, 1080, username=resiuser, password=${surgeSecretPass}, underlying-proxy=JP-Relay`,
+    ].join('\n');
+
+    const clashYaml = [
+      'proxies:',
+      '  - name: DE-Edge-Trojan',
+      '    type: trojan',
+      '    server: de-edge.example.net',
+      '    port: 443',
+      `    password: ${clashSecretPass}`,
+      '    sni: de-edge.example.net',
+    ].join('\n');
+
+    const surgeDir =
+      process.platform === 'darwin'
+        ? path.join(fakeHome, 'Documents', 'Surge')
+        : path.join(fakeHome, '.config', 'clash');
+    const surgeFileName = process.platform === 'darwin' ? 'TeamRelay.conf' : 'TeamRelay.yaml';
+    fs.mkdirSync(surgeDir, { recursive: true });
+    fs.writeFileSync(path.join(surgeDir, surgeFileName), surgeConf, 'utf8');
+
+    const clashDir = path.join(fakeHome, '.config', 'clash');
+    fs.mkdirSync(clashDir, { recursive: true });
+    fs.writeFileSync(path.join(clashDir, 'EdgePool.yaml'), clashYaml, 'utf8');
+
+    let appliedNodes: Array<{ name: string; outboundConfig: Record<string, unknown> }> = [];
+    let appliedChains: Array<{ name: string; hopNodeIds: string[] }> = [];
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => null,
+      isRunning: () => false,
+      async applyConfig(params) {
+        appliedNodes = params.nodes.map((n) => ({
+          name: n.name,
+          outboundConfig: structuredClone(n.outboundConfig),
+        }));
+        appliedChains = params.chains.map((c) => ({
+          name: c.name,
+          hopNodeIds: [...c.hopNodeIds],
+        }));
+        return {
+          running: false,
+          binaryPath: null,
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {},
+    };
+
+    const service = new DeckService({
+      dataDir,
+      homeDir: fakeHome,
+      mihomoManager: spyMihomo,
+    });
+
+    // Reject importing an arbitrary/traversal ID never discovered
+    await expect(service.importLocalProxyClient('../../etc/passwd')).rejects.toThrow(/not found/i);
+
+    const discovered = await service.discoverLocalProxyClients();
+    expect(discovered.length).toBeGreaterThanOrEqual(2);
+
+    const surgeEntry = discovered.find((d) => d.profileName === 'TeamRelay');
+    const clashEntry = discovered.find((d) => d.profileName === 'EdgePool');
+    expect(surgeEntry).toBeDefined();
+    expect(surgeEntry?.format).toBe('surge-conf');
+    expect(surgeEntry?.importable).toBe(true);
+    expect(surgeEntry?.estimatedNodeCount).toBe(2);
+    expect(clashEntry).toBeDefined();
+    expect(clashEntry?.format).toBe('clash-yaml');
+    expect(clashEntry?.importable).toBe(true);
+
+    // Import Surge local client -> nodes + synthesized underlying-proxy chain!
+    const afterSurge = await service.importLocalProxyClient(surgeEntry!.id);
+    expect(afterSurge.sources).toHaveLength(1);
+    expect(afterSurge.sources[0]!.kind).toBe('local-client');
+    expect(afterSurge.nodes).toHaveLength(2);
+    expect(afterSurge.chains).toHaveLength(1);
+    expect(afterSurge.chains[0]!.hopNodeIds).toHaveLength(2);
+
+    // Also import Clash local client and direct surge-import paste
+    await service.importLocalProxyClient(clashEntry!.id);
+    const afterPasteSurge = await service.importProxyContent({
+      sourceName: 'Pasted Surge',
+      kind: 'surge-import',
+      contentOrUrl: surgeConf,
+    });
+    expect(afterPasteSurge.nodes).toHaveLength(5);
+    expect(afterPasteSurge.chains).toHaveLength(2);
+
+    // Secrets MUST be stripped from both IPC snapshot and state.json on disk
+    for (const node of afterPasteSurge.nodes) {
+      expect(node.outboundConfig).not.toHaveProperty('password');
+      expect(node.secretRefId).toBeTruthy();
+      expect(service.vault.hasSecret(node.secretRefId!)).toBe(true);
+    }
+    const rawState = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    expect(rawState).not.toContain(surgeSecretPass);
+    expect(rawState).not.toContain(clashSecretPass);
+
+    // Mihomo receives rehydrated credentials & imported Surge chains in-memory
+    const mihomoJp = appliedNodes.find((n) => n.name === 'JP-Relay');
+    const mihomoDe = appliedNodes.find((n) => n.name === 'DE-Edge-Trojan');
+    expect(mihomoJp?.outboundConfig.password).toBe(surgeSecretPass);
+    expect(mihomoDe?.outboundConfig.password).toBe(clashSecretPass);
+    expect(appliedChains).toHaveLength(2);
+
+    await service.shutdown();
+  });
+
+  it('lists and reads jailed project mounts with clean guest paths, binary/128KiB handling, zero hostPath leak, and traversal rejection', async () => {
+    const dataDir = makeWorkspaceTemp('svc-mounts-data-');
+    const projectParent = fs.mkdtempSync('/var/tmp/claudedeck_jail_');
+    tempRoots.push(projectParent);
+
+    const projectDir = path.join(projectParent, 'repo-alpha');
+    const nestedDir = path.join(projectDir, 'src');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(path.join(projectParent, 'outside-secret.txt'), 'TOP_SECRET_OUTSIDE', 'utf8');
+    fs.writeFileSync(path.join(projectDir, 'README.md'), '# Repo Alpha\nHello Jailed World!', 'utf8');
+    fs.writeFileSync(path.join(nestedDir, 'index.ts'), 'export const answer = 42;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(projectDir, 'binary.bin'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]),
+    );
+    // >128 KiB UTF-8 file containing 4-byte emoji characters straddling the 128 KiB cut
+    const bigEmojiText = 'A'.repeat(128 * 1024 - 2) + '🚀'.repeat(20);
+    fs.writeFileSync(path.join(projectDir, 'large-utf8.txt'), bigEmojiText, 'utf8');
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+    });
+
+    const profile = await service.createProfile({
+      name: 'Jailed-Browse-Profile',
+      group: 'Dev',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [{ hostPath: projectDir, guestAlias: 'repo-alpha', readOnly: true }],
+    });
+
+    // 1. Root listing returns clean /workspace/projects/repo-alpha/... paths and zero hostPath leakage
+    const rootEntries = await service.listJailedMountDir({
+      profileId: profile.id,
+      guestAlias: 'repo-alpha',
+      relativePath: '',
+    });
+    expect(rootEntries.map((e) => e.guestPath)).toEqual([
+      '/workspace/projects/repo-alpha/binary.bin',
+      '/workspace/projects/repo-alpha/large-utf8.txt',
+      '/workspace/projects/repo-alpha/README.md',
+      '/workspace/projects/repo-alpha/src',
+    ]);
+    const serializedRoot = JSON.stringify(rootEntries);
+    expect(serializedRoot).not.toContain(projectDir);
+    expect(serializedRoot).not.toContain(projectParent);
+    expect(serializedRoot).not.toContain('hostPath');
+
+    // 2. Nested directory listing
+    const srcEntries = await service.listJailedMountDir({
+      profileId: profile.id,
+      guestAlias: 'repo-alpha',
+      relativePath: 'src',
+    });
+    expect(srcEntries).toEqual([
+      {
+        name: 'index.ts',
+        guestPath: '/workspace/projects/repo-alpha/src/index.ts',
+        kind: 'file',
+        size: Buffer.byteLength('export const answer = 42;\n', 'utf8'),
+      },
+    ]);
+
+    // 3. UTF-8 text preview
+    const readme = await service.readJailedMountFile({
+      profileId: profile.id,
+      guestAlias: 'repo-alpha',
+      relativePath: 'README.md',
+    });
+    expect(readme.guestAlias).toBe('repo-alpha');
+    expect(readme.guestPath).toBe('/workspace/projects/repo-alpha/README.md');
+    expect(readme.isBinary).toBe(false);
+    expect(readme.truncated).toBe(false);
+    expect(readme.textContent).toBe('# Repo Alpha\nHello Jailed World!');
+    expect(JSON.stringify(readme)).not.toContain(projectDir);
+
+    // 4. Binary file detection (NUL byte in first 4 KiB)
+    const binPreview = await service.readJailedMountFile({
+      profileId: profile.id,
+      guestAlias: 'repo-alpha',
+      relativePath: 'binary.bin',
+    });
+    expect(binPreview.isBinary).toBe(true);
+    expect(binPreview.truncated).toBe(false);
+    expect(binPreview.textContent).toBeNull();
+    expect(binPreview.size).toBe(8);
+
+    // 5. >128 KiB UTF-8 truncation cleanly aligned on character boundary
+    const largePreview = await service.readJailedMountFile({
+      profileId: profile.id,
+      guestAlias: 'repo-alpha',
+      relativePath: 'large-utf8.txt',
+    });
+    expect(largePreview.isBinary).toBe(false);
+    expect(largePreview.truncated).toBe(true);
+    expect(largePreview.textContent).not.toBeNull();
+    expect(largePreview.textContent!).not.toContain('\uFFFD');
+    expect(Buffer.byteLength(largePreview.textContent!, 'utf8')).toBeLessThanOrEqual(128 * 1024);
+
+    // 6. Reject ../ traversal and absolute paths without leaking hostPath
+    let traversalError: unknown;
+    try {
+      await service.readJailedMountFile({
+        profileId: profile.id,
+        guestAlias: 'repo-alpha',
+        relativePath: '../outside-secret.txt',
+      });
+    } catch (err) {
+      traversalError = err;
+    }
+    expect(traversalError).toBeInstanceOf(Error);
+    expect((traversalError as Error).message).toMatch(/traversal|escapes/i);
+    expect((traversalError as Error).message).not.toContain(projectDir);
+    expect((traversalError as Error).message).not.toContain(projectParent);
+
+    await expect(
+      service.listJailedMountDir({
+        profileId: profile.id,
+        guestAlias: 'repo-alpha',
+        relativePath: '../',
+      }),
+    ).rejects.toThrow(/traversal|escapes/i);
+
+    await expect(
+      service.readJailedMountFile({
+        profileId: profile.id,
+        guestAlias: 'repo-alpha',
+        relativePath: '/etc/passwd',
+      }),
+    ).rejects.toThrow(/traversal|escapes/i);
+
+    await service.shutdown();
+  });
+
+  it('runs fleet isolation audit, host capabilities, Mihomo install info, encrypted backup roundtrip, and isolated window lifecycle', async () => {
+    const dataDir = makeWorkspaceTemp('svc-iter4-all-');
+
+    let nextWinId = 500;
+    const closedWindowIds: number[] = [];
+    const boundsByWinId = new Map<number, Bounds>();
+
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class FakeBrowserWindow implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds(bounds: Bounds) {
+          boundsByWinId.set(this.id, bounds);
+        }
+        show() {}
+        close() {
+          if (!this.destroyed) {
+            this.destroyed = true;
+            closedWindowIds.push(this.id);
+            for (const fn of this.listeners.get('closed') ?? []) {
+              fn();
+            }
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 24, width: 1920, height: 1056 } };
+        },
+      },
+    };
+
+    const isolatedWindowManager = new IsolatedWindowManager({
+      electronModule: mockElectron,
+    });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      isolatedWindowManager,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '73.162.88.99',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'San Jose',
+        asn: 'AS7922 Comcast',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 31,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    // 1. Host runtime capabilities & Mihomo install info
+    const caps = await service.getHostRuntimeCapabilities();
+    expect(caps.platform).toBe(process.platform);
+    expect(caps.arch).toBe(process.arch);
+    expect(caps.supportsNativeIsolatedWindow).toBe(true);
+
+    const mihomoInfo = await service.getMihomoInstallInfo();
+    expect(mihomoInfo.installed).toBe(true);
+    expect(mihomoInfo.binaryPath).toBe('/usr/local/bin/mihomo-stub');
+    expect(mihomoInfo.targetInstallPath).toContain(path.join(dataDir, 'mihomo', 'bin'));
+
+    // 2. Empty fleet audit -> 100%
+    const emptyAudit = await service.runFleetIsolationAudit();
+    expect(emptyAudit.totalProfiles).toBe(0);
+    expect(emptyAudit.scorePercent).toBe(100);
+
+    // 3. Create bound + unbound profiles and verify fail-closed isolated window gate
+    const imported = await service.importProxyContent({
+      sourceName: 'US Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u1:p1@us-1.example.net:1080#US-1',
+    });
+    const nodeId = imported.nodes[0]!.id;
+
+    const unboundProfile = await service.createProfile({
+      name: 'Unbound-Profile',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
+    await expect(
+      service.openIsolatedWindow({
+        profileId: unboundProfile.id,
+        target: 'self-test',
+      }),
+    ).rejects.toThrow(/no bound proxy/i);
+
+    const profileA = await service.createProfile({
+      name: 'Alpha-US',
+      group: 'Team',
+      tags: ['us'],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    const profileB = await service.createProfile({
+      name: 'Beta-US',
+      group: 'Team',
+      tags: ['us'],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    // Opening isolated window auto-verifies egress and locks TZ/locale
+    const winA = await service.openIsolatedWindow({
+      profileId: profileA.id,
+      target: 'self-test',
+    });
+    expect(winA.profileId).toBe(profileA.id);
+    expect(winA.appliedTz).toBe('America/Los_Angeles');
+    expect(winA.appliedLocale).toBe('en-US');
+    expect(winA.cdpOverridesApplied).toBe(true);
+
+    const winB = await service.openIsolatedWindow({
+      profileId: profileB.id,
+      target: 'claude-web',
+    });
+    expect(await service.listIsolatedWindows()).toHaveLength(2);
+
+    const tiled = await service.tileIsolatedWindows([profileA.id, profileB.id]);
+    expect(tiled).toHaveLength(2);
+    expect(boundsByWinId.get(winA.windowId)?.x).toBe(0);
+    expect(boundsByWinId.get(winB.windowId)?.x).toBeGreaterThan(0);
+
+    // deleteProfile closes open isolated window cleanly
+    await service.deleteProfile(profileB.id);
+    expect(closedWindowIds).toContain(winB.windowId);
+    expect(await service.listIsolatedWindows()).toHaveLength(1);
+
+    // 4. Fleet isolation audit reports warning for unboundProfile while profileA is clean
+    const fleetAudit = await service.runFleetIsolationAudit();
+    expect(fleetAudit.totalProfiles).toBe(2);
+    expect(
+      fleetAudit.findings.some(
+        (f) => f.category === 'proxy-binding' && f.profileIds.includes(unboundProfile.id),
+      ),
+    ).toBe(true);
+
+    // 5. Encrypted backup export -> import roundtrip (collision-free ports & fingerprints!)
+    const exported = await service.exportProfilesBackup({
+      profileIds: [profileA.id],
+      passphrase: 'correct-horse-battery-staple',
+    });
+    expect(exported.count).toBe(1);
+    expect(exported.payload).not.toContain('Alpha-US');
+
+    const restored = await service.importProfilesBackup({
+      payload: exported.payload,
+      passphrase: 'correct-horse-battery-staple',
+      regenerateFingerprints: true,
+    });
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.name).toBe('Alpha-US');
+    expect(restored[0]!.id).not.toBe(profileA.id);
+    expect(restored[0]!.fingerprint.hostname).not.toBe(profileA.fingerprint.hostname);
+    expect(restored[0]!.proxy.dedicatedMixedPort).not.toBe(profileA.proxy.dedicatedMixedPort);
+
+    const allProfilesAfterRestore = await service.listProfiles();
+    expect(allProfilesAfterRestore).toHaveLength(3);
+
+    // shutdown closes any remaining isolated windows
+    await service.shutdown();
+    expect(closedWindowIds).toContain(winA.windowId);
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+  });
+
+  it('recursively strips nested secrets (plugin-raw, plugin-opts.password, ws-opts.headers.Authorization, http-opts.headers, headers) and rehydrates them for Mihomo', async () => {
+    // 1. Direct unit check on extractAndStripNodeSecrets
+    const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets({
+      type: 'ss',
+      server: 'edge.example.net',
+      port: 443,
+      password: 'top-level-ss-password',
+      'plugin-raw': 'mode=websocket;password=raw-plugin-secret',
+      'plugin-opts': {
+        mode: 'websocket',
+        host: 'cdn.example.net',
+        password: 'nested-plugin-password',
+        token: 'nested-plugin-token',
+      },
+      'ws-opts': {
+        path: '/ws',
+        headers: {
+          Host: 'cdn.example.net',
+          Authorization: 'Bearer nested-ws-jwt-secret',
+          Cookie: 'session=secret-cookie-value',
+        },
+      },
+      'http-opts': {
+        method: 'GET',
+        headers: {
+          'Proxy-Authorization': 'Basic c2VjcmV0OnBhc3M=',
+          'User-Agent': 'CustomUA/1.0',
+        },
+      },
+      headers: {
+        secret: 'header-secret-val',
+        passphrase: 'header-passphrase-val',
+      },
+    });
+
+    expect(sanitizedOutbound).toEqual({
+      type: 'ss',
+      server: 'edge.example.net',
+      port: 443,
+      'plugin-opts': {
+        mode: 'websocket',
+        host: 'cdn.example.net',
+      },
+      'ws-opts': {
+        path: '/ws',
+        headers: {
+          Host: 'cdn.example.net',
+        },
+      },
+      'http-opts': {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'CustomUA/1.0',
+        },
+      },
+    });
+    expect(secretPayload).toEqual({
+      password: 'top-level-ss-password',
+      'plugin-raw': 'mode=websocket;password=raw-plugin-secret',
+      'plugin-opts': {
+        password: 'nested-plugin-password',
+        token: 'nested-plugin-token',
+      },
+      'ws-opts': {
+        headers: {
+          Authorization: 'Bearer nested-ws-jwt-secret',
+          Cookie: 'session=secret-cookie-value',
+        },
+      },
+      'http-opts': {
+        headers: {
+          'Proxy-Authorization': 'Basic c2VjcmV0OnBhc3M=',
+        },
+      },
+      headers: {
+        secret: 'header-secret-val',
+        passphrase: 'header-passphrase-val',
+      },
+    });
+
+    // 2. End-to-end Clash YAML import -> state.json + IPC strip + Mihomo rehydration
+    const dataDir = makeWorkspaceTemp('svc-nested-secrets-');
+    let lastMihomoNodes: Array<{ name: string; outboundConfig: Record<string, unknown> }> = [];
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => lastMihomoNodes.length > 0,
+      async applyConfig(params) {
+        lastMihomoNodes = params.nodes.map((n) => ({
+          name: n.name,
+          outboundConfig: structuredClone(n.outboundConfig),
+        }));
+        return {
+          running: params.nodes.length > 0,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {},
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+    });
+
+    const clashYamlWithNestedSecrets = [
+      'proxies:',
+      '  - name: Nested-WS-Node',
+      '    type: vless',
+      '    server: ws-edge.example.net',
+      '    port: 443',
+      '    uuid: 11223344-5566-4777-8888-999900001111',
+      '    tls: true',
+      '    network: ws',
+      '    plugin: v2ray-plugin',
+      '    plugin-opts:',
+      '      mode: websocket',
+      '      password: plugin-opt-secret-888',
+      '    ws-opts:',
+      '      path: /socket',
+      '      headers:',
+      '        Host: ws-edge.example.net',
+      '        Authorization: "Bearer super-secret-ws-auth-777"',
+      '        Cookie: "sid=secret-cookie-666"',
+      '    http-opts:',
+      '      headers:',
+      '        Proxy-Authorization: "Basic cHJveHk6c2VjcmV0"',
+    ].join('\n');
+
+    await service.importProxyContent({
+      sourceName: 'Nested Secret YAML',
+      kind: 'yaml-import',
+      contentOrUrl: clashYamlWithNestedSecrets,
+    });
+
+    // Also test SS URI with plugin=... producing `plugin-raw`
+    const ssAuthB64 = Buffer.from('aes-256-gcm:ss-pass-555', 'utf8').toString('base64');
+    const snap = await service.importProxyContent({
+      sourceName: 'SS Plugin Raw URI',
+      kind: 'uri-list',
+      contentOrUrl: `ss://${ssAuthB64}@ss-edge.example.net:8388?plugin=${encodeURIComponent(
+        'obfs-local;obfs=tls;password=raw-plugin-secret-999',
+      )}#SS-PluginRaw-Node`,
+    });
+
+    expect(snap.nodes).toHaveLength(2);
+    const ipcWsNode = snap.nodes.find((n) => n.name === 'Nested-WS-Node')!;
+    const ipcSsNode = snap.nodes.find((n) => n.name === 'SS-PluginRaw-Node')!;
+    expect(JSON.stringify(snap.nodes)).not.toContain('raw-plugin-secret-999');
+    expect(JSON.stringify(snap.nodes)).not.toContain('plugin-opt-secret-888');
+    expect(JSON.stringify(snap.nodes)).not.toContain('super-secret-ws-auth-777');
+    expect(JSON.stringify(snap.nodes)).not.toContain('secret-cookie-666');
+    expect(JSON.stringify(snap.nodes)).not.toContain('cHJveHk6c2VjcmV0');
+    expect(ipcSsNode.outboundConfig).not.toHaveProperty('plugin-raw');
+    expect((ipcWsNode.outboundConfig['ws-opts'] as Record<string, unknown>)?.headers).toEqual({
+      Host: 'ws-edge.example.net',
+    });
+
+    const rawState = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    expect(rawState).not.toContain('raw-plugin-secret-999');
+    expect(rawState).not.toContain('plugin-opt-secret-888');
+    expect(rawState).not.toContain('super-secret-ws-auth-777');
+    expect(rawState).not.toContain('secret-cookie-666');
+    expect(rawState).not.toContain('cHJveHk6c2VjcmV0');
+
+    const mihomoWsNode = lastMihomoNodes.find((n) => n.name === 'Nested-WS-Node');
+    const mihomoSsNode = lastMihomoNodes.find((n) => n.name === 'SS-PluginRaw-Node');
+    expect(mihomoWsNode).toBeDefined();
+    expect(mihomoSsNode?.outboundConfig['plugin-raw']).toBe(
+      'obfs-local;obfs=tls;password=raw-plugin-secret-999',
+    );
+    expect((mihomoWsNode?.outboundConfig['plugin-opts'] as Record<string, unknown>)?.password).toBe(
+      'plugin-opt-secret-888',
+    );
+    expect((mihomoWsNode?.outboundConfig['plugin-opts'] as Record<string, unknown>)?.mode).toBe(
+      'websocket',
+    );
+    expect(
+      ((mihomoWsNode?.outboundConfig['ws-opts'] as Record<string, unknown>)?.headers as Record<string, unknown>)
+        ?.Authorization,
+    ).toBe('Bearer super-secret-ws-auth-777');
+    expect(
+      ((mihomoWsNode?.outboundConfig['ws-opts'] as Record<string, unknown>)?.headers as Record<string, unknown>)
+        ?.Host,
+    ).toBe('ws-edge.example.net');
+    expect(
+      ((mihomoWsNode?.outboundConfig['http-opts'] as Record<string, unknown>)?.headers as Record<string, unknown>)
+        ?.['Proxy-Authorization'],
+    ).toBe('Basic cHJveHk6c2VjcmV0');
+
+    // 3. Cold-startup migration strips legacy nested plaintext secrets from state.json into SecretVault
+    const migrateDataDir = makeWorkspaceTemp('svc-migrate-nested-');
+    const legacyStore = new DeckStateStore({ dataDir: migrateDataDir });
+    legacyStore.save({
+      version: 1,
+      profiles: [],
+      proxySources: [
+        {
+          id: 'src_legacy',
+          name: 'Legacy',
+          kind: 'yaml-import',
+          nodeCount: 1,
+          secretRefId: null,
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      proxyNodes: [
+        {
+          id: 'node_legacy_1',
+          name: 'Legacy-Nested-Node',
+          sourceId: 'src_legacy',
+          protocol: 'vless',
+          server: 'legacy.example.net',
+          port: 443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'ws',
+          outboundConfig: {
+            type: 'vless',
+            'ws-opts': {
+              path: '/ws',
+              headers: {
+                Host: 'legacy.example.net',
+                Authorization: 'Bearer legacy-disk-plaintext-secret',
+              },
+            },
+          },
+          secretRefId: null,
+          latencyMs: null,
+          lastError: null,
+        },
+      ],
+      proxyChains: [],
+    });
+
+    const migratedService = new DeckService({
+      dataDir: migrateDataDir,
+      mihomoManager: createStubMihomo(),
+    });
+    const migratedStateRaw = fs.readFileSync(path.join(migrateDataDir, 'state.json'), 'utf8');
+    expect(migratedStateRaw).not.toContain('legacy-disk-plaintext-secret');
+    const migratedSnap = await migratedService.getProxiesState();
+    expect(migratedSnap.nodes[0]!.secretRefId).toBeTruthy();
+    expect(migratedService.vault.hasSecret(migratedSnap.nodes[0]!.secretRefId!)).toBe(true);
+    await migratedService.shutdown();
+
+    await service.shutdown();
+  });
+
+  it('auto-opens and rolls back tileIsolatedWindows, clears partitions on delete/full-reset, enforces strict sync + egress freshness + kill-switches, and sanitizes backup imports', async () => {
+    const dataDir = makeWorkspaceTemp('svc-hardening-');
+    let nextWinId = 900;
+    const partitionClearCounts = new Map<
+      string,
+      { storage: number; cache: number; authCache: number }
+    >();
+    const boundsByWinId = new Map<number, Bounds>();
+
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class FakeBrowserWindow implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds(bounds: Bounds) {
+          boundsByWinId.set(this.id, bounds);
+        }
+        show() {}
+        close() {
+          if (!this.destroyed) {
+            this.destroyed = true;
+            for (const fn of this.listeners.get('closed') ?? []) {
+              fn();
+            }
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition(partition: string) {
+          if (!partitionClearCounts.has(partition)) {
+            partitionClearCounts.set(partition, { storage: 0, cache: 0, authCache: 0 });
+          }
+          const rec = partitionClearCounts.get(partition)!;
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: {
+              onBeforeRequest() {},
+            },
+            async clearStorageData() {
+              rec.storage += 1;
+            },
+            async clearCache() {
+              rec.cache += 1;
+            },
+            async clearAuthCache() {
+              rec.authCache += 1;
+            },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 24, width: 1920, height: 1056 } };
+        },
+      },
+    };
+
+    let mihomoFailSync = false;
+    let unexpectedExitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | null =
+      null;
+    const controllableMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => true,
+      async applyConfig() {
+        if (mihomoFailSync) {
+          throw new Error('Mihomo sidecar failed to bind listener');
+        }
+        return {
+          running: true,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {},
+      setOnUnexpectedExit(handler) {
+        unexpectedExitCb = handler;
+      },
+    };
+
+    let verifyCallCount = 0;
+    const isolatedWindowManager = new IsolatedWindowManager({
+      electronModule: mockElectron,
+    });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: controllableMihomo,
+      isolatedWindowManager,
+      verifyExitFn: async () => {
+        verifyCallCount += 1;
+        return {
+          ok: true,
+          exitIp: '73.162.88.99',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'San Jose',
+          asn: 'AS7922 Comcast',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 22,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        };
+      },
+    });
+
+    const proxies = await service.importProxyContent({
+      sourceName: 'US Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u1:p1@us-1.example.net:1080#US-Node-1',
+        'socks5://u2:p2@us-2.example.net:1080#US-Node-2',
+      ].join('\n'),
+    });
+    const node1Id = proxies.nodes[0]!.id;
+    const node2Id = proxies.nodes[1]!.id;
+    const withChain = await service.saveProxyChain({
+      name: 'US-2Hop',
+      hopNodeIds: [node1Id, node2Id],
+    });
+    const chainId = withChain.chains[0]!.id;
+
+    const pA = await service.createProfile({
+      name: 'Tile-A',
+      group: 'Team',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: node1Id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const pB = await service.createProfile({
+      name: 'Tile-B',
+      group: 'Team',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'chain',
+      proxyTargetId: chainId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const pUnbound = await service.createProfile({
+      name: 'Tile-Unbound',
+      group: 'Team',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
+    // 1. tileIsolatedWindows rollback: pA auto-opens, pUnbound fails -> pA MUST be rolled back (closed)
+    await expect(service.tileIsolatedWindows([pA.id, pUnbound.id])).rejects.toThrow(
+      /no bound proxy/i,
+    );
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // 2. tileIsolatedWindows auto-opens BOTH pA & pB and tiles side-by-side
+    const tiled = await service.tileIsolatedWindows([pA.id, pB.id]);
+    expect(tiled).toHaveLength(2);
+    expect(await service.listIsolatedWindows()).toHaveLength(2);
+    expect(boundsByWinId.get(tiled[0]!.windowId)?.x).toBe(0);
+    expect(boundsByWinId.get(tiled[1]!.windowId)?.x).toBeGreaterThan(0);
+
+    // 3. updateProfile blocks security-field edits while an isolated window is open (benign name edit allowed)
+    await expect(
+      service.updateProfile({ id: pA.id, proxyTargetId: node2Id }),
+    ).rejects.toThrow(/open isolated window/i);
+    const renamed = await service.updateProfile({ id: pA.id, name: 'Tile-A-Renamed' });
+    expect(renamed.name).toBe('Tile-A-Renamed');
+
+    // 4. deleteProxyChain closes open isolated window bound to that chain (leaving pA open)
+    await service.deleteProxyChain(chainId);
+    expect((await service.listIsolatedWindows()).map((w) => w.profileId)).toEqual([pA.id]);
+
+    // 5. Mihomo onUnexpectedExit kill-switch immediately closes ALL open isolated windows
+    expect(unexpectedExitCb).toBeTypeOf('function');
+    unexpectedExitCb!(1, null);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // 6. openIsolatedWindow hard-fails when syncMihomoSidecar throws (never swallowed)
+    mihomoFailSync = true;
+    await expect(
+      service.openIsolatedWindow({ profileId: pA.id, target: 'claude-web' }),
+    ).rejects.toThrow(/Mihomo sidecar failed to bind listener/i);
+    mihomoFailSync = false;
+
+    // 7. openIsolatedWindow re-verifies egress when lastVerifiedAt is stale (> 5 min)
+    await service.openIsolatedWindow({ profileId: pA.id, target: 'claude-web' });
+    const countAfterFresh = verifyCallCount;
+    // Mark stored lastVerifiedAt as 10 minutes old
+    service.store.mutate((draft) => {
+      const target = draft.profiles.find((p) => p.id === pA.id);
+      if (target) {
+        target.geo.lastVerifiedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      }
+    });
+    await service.openIsolatedWindow({ profileId: pA.id, target: 'self-test' });
+    expect(verifyCallCount).toBe(countAfterFresh + 1);
+
+    // 8. deleteProxySource closes open isolated windows bound to deleted nodes
+    await service.deleteProxySource(proxies.sources[0]!.id);
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // 9. resetProfileIdentity('quick') does NOT wipe partition; 'full' & deleteProfile DO wipe partition
+    const partKeyA = `persist:claudedeck-p-${pA.id}`;
+    await service.resetProfileIdentity(pA.id, 'quick');
+    expect(partitionClearCounts.get(partKeyA)?.storage ?? 0).toBe(0);
+
+    await service.resetProfileIdentity(pA.id, 'full');
+    expect(partitionClearCounts.get(partKeyA)).toEqual({ storage: 1, cache: 1, authCache: 1 });
+
+    await service.deleteProfile(pA.id);
+    expect(partitionClearCounts.get(partKeyA)).toEqual({ storage: 2, cache: 2, authCache: 2 });
+
+    // 10. importProfilesBackup clears stale geo AND nulls dangling proxy.targetId on fresh DeckService
+    const freshProxies = await service.importProxyContent({
+      sourceName: 'Backup Node Source',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u1:p1@us-backup.example.net:1080#US-Backup-Node',
+    });
+    const backupNodeId = freshProxies.nodes[0]!.id;
+    const pExport = await service.createProfile({
+      name: 'Export-Bound',
+      group: 'Team',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: backupNodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    await service.verifyProfileEgress(pExport.id);
+
+    const exported = await service.exportProfilesBackup({
+      profileIds: [pExport.id],
+      passphrase: 'backup-secret-passphrase-2026',
+    });
+
+    // Import into a brand-new DeckService with NO proxy nodes -> dangling proxy.targetId MUST be null + geo cleared
+    const freshDataDir = makeWorkspaceTemp('svc-fresh-import-');
+    const freshService = new DeckService({
+      dataDir: freshDataDir,
+      mihomoManager: createStubMihomo(),
+    });
+    const importedFresh = await freshService.importProfilesBackup({
+      payload: exported.payload,
+      passphrase: 'backup-secret-passphrase-2026',
+    });
+    expect(importedFresh).toHaveLength(1);
+    expect(importedFresh[0]!.proxy.targetId).toBeNull();
+    expect(importedFresh[0]!.geo.resolvedExitIp).toBeNull();
+    expect(importedFresh[0]!.geo.resolvedCountryCode).toBeNull();
+    expect(importedFresh[0]!.geo.resolvedCity).toBeNull();
+    expect(importedFresh[0]!.geo.resolvedAsn).toBeNull();
+    expect(importedFresh[0]!.geo.resolvedTimezone).toBeNull();
+    expect(importedFresh[0]!.geo.lastVerifiedAt).toBeNull();
+
+    await freshService.shutdown();
+    await service.shutdown();
   });
 });

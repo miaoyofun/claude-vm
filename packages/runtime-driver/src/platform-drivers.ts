@@ -1,0 +1,828 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  HostRuntimeCapabilitiesSchema,
+  assertZeroHostEnvLeak,
+  buildIsolatedHostToolEnv,
+  isValidIanaTimezone,
+  type HostRuntimeCapabilities,
+  type Profile,
+  type RuntimeMode,
+} from '@claudedeck/shared';
+import {
+  deriveProfileNetworkAllocation,
+  type MaterializedProfileBundle,
+} from './bundle-generator.js';
+
+const execFileAsync = promisify(execFile);
+
+const UNIX_STANDARD_BIN_DIRS: readonly string[] = [
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+];
+
+const WINDOWS_STANDARD_BIN_DIRS: readonly string[] = [
+  'C:\\Program Files\\Docker\\Docker\\resources\\bin',
+  'C:\\Program Files\\Lima\\bin',
+  'C:\\ProgramData\\chocolatey\\bin',
+  'C:\\Windows\\System32',
+];
+
+const DEFAULT_WINDOWS_SYSTEM32_DIR = 'C:\\Windows\\System32';
+const SAFE_VM_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
+const SAFE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
+const SAFE_MAC_REGEX = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+const SAFE_HOSTNAME_REGEX = /^[A-Za-z][A-Za-z0-9-]{1,13}[A-Za-z0-9]$/;
+const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
+
+export interface DetectHostRuntimeCapabilitiesOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  extraBinDirs?: readonly string[];
+  /** Optional override for standard search directories (primarily for deterministic testing). */
+  standardBinDirs?: readonly string[];
+  /** Optional override for Windows System32 path (default: C:\Windows\System32). */
+  windowsSystem32Dir?: string;
+}
+
+export interface HostCommandSpec {
+  binary: string;
+  args: string[];
+  description: string;
+  requiresShell: false;
+}
+
+export interface HostCommandExecutionResult {
+  stdout: string;
+  stderr: string;
+  command: HostCommandSpec;
+  env: Record<string, string>;
+}
+
+export type HostCommandRunner = (
+  binary: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    timeout: number;
+    windowsHide: true;
+  },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export interface LimaVmOrchestratorOptions {
+  limactlPath?: string;
+  scratchRootDir?: string;
+  tz?: string;
+  posixLocale?: string;
+  timeoutMs?: number;
+  hostHomeDir?: string;
+  hostUsername?: string;
+  commandRunner?: HostCommandRunner;
+}
+
+export interface LinuxNativeNetnsPlan {
+  profileId: string;
+  netnsName: string;
+  vethHost: string;
+  vethGuest: 'eth0';
+  gatewayCidr: string;
+  guestCidr: string;
+  proxyGatewayIp: string;
+  dedicatedMixedPort: number;
+  dedicatedDnsPort: number;
+  macAddress: string;
+  hostname: string;
+  nftablesPath: string;
+  bootstrapEnvPath: string;
+  vncPort: number;
+  browserVncPort: number;
+  setupCommands: HostCommandSpec[];
+  bootstrapCommand: HostCommandSpec;
+  teardownCommands: HostCommandSpec[];
+}
+
+function isExecutableFileSync(candidatePath: string, targetPlatform: NodeJS.Platform): boolean {
+  if (!candidatePath) return false;
+  try {
+    const stat = fs.statSync(candidatePath);
+    if (!stat.isFile()) return false;
+    if (targetPlatform === 'win32') {
+      fs.accessSync(candidatePath, fs.constants.R_OK);
+      return true;
+    }
+    fs.accessSync(candidatePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findBinaryInDirs(
+  binaryName: string,
+  searchDirs: readonly string[],
+  targetPlatform: NodeJS.Platform,
+): string | null {
+  for (const dir of searchDirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binaryName);
+    if (isExecutableFileSync(candidate, targetPlatform)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function assertSafeVmName(vmName: string): string {
+  const trimmed = vmName.trim();
+  if (!SAFE_VM_NAME_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid Lima VM name "${vmName}": must match ${SAFE_VM_NAME_REGEX.source}.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertSafeProfileId(profileId: string): string {
+  const trimmed = profileId.trim();
+  if (!SAFE_PROFILE_ID_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid profileId "${profileId}": must match ${SAFE_PROFILE_ID_REGEX.source}.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertSafePathArg(inputPath: string, label: string): string {
+  const trimmed = inputPath.trim();
+  if (!trimmed) {
+    throw new Error(`${label} must be a non-empty path.`);
+  }
+  if (trimmed.includes('\0') || trimmed.includes('\n') || trimmed.includes('\r')) {
+    throw new Error(`${label} contains forbidden control characters.`);
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error(`${label} must not start with '-' (argument injection guard).`);
+  }
+  const normalizedSegments = trimmed.replace(/\\/g, '/').split('/');
+  if (normalizedSegments.includes('..')) {
+    throw new Error(`${label} must not contain '..' path traversal segments.`);
+  }
+  return trimmed;
+}
+
+function getSafeHostUsername(): string | undefined {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return undefined;
+  }
+}
+
+function psSingleQuote(value: string): string {
+  if (value.includes('\0') || value.includes('\r') || value.includes('\n')) {
+    throw new Error('Refusing to embed control characters into PowerShell script literal.');
+  }
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Probes host runtime capabilities strictly via fixed safe filesystem paths (zero shell invocation,
+ * never reading untrusted `process.env.PATH`).
+ */
+export function detectHostRuntimeCapabilities(
+  options: DetectHostRuntimeCapabilitiesOptions = {},
+): HostRuntimeCapabilities {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const isWindows = platform === 'win32';
+  const exeSuffix = isWindows ? '.exe' : '';
+
+  const defaultStandardDirs = isWindows ? WINDOWS_STANDARD_BIN_DIRS : UNIX_STANDARD_BIN_DIRS;
+  const standardDirs = options.standardBinDirs ?? defaultStandardDirs;
+  const searchDirs = Array.from(new Set([...(options.extraBinDirs ?? []), ...standardDirs]));
+
+  const limactlPath = findBinaryInDirs(`limactl${exeSuffix}`, searchDirs, platform);
+  const dockerPath = findBinaryInDirs(`docker${exeSuffix}`, searchDirs, platform);
+  const mihomoPath = findBinaryInDirs(`mihomo${exeSuffix}`, searchDirs, platform);
+
+  let hasNativeNetns = false;
+  if (platform === 'linux') {
+    const unsharePath = findBinaryInDirs('unshare', searchDirs, platform);
+    const ipPath = findBinaryInDirs('ip', searchDirs, platform);
+    const nftPath = findBinaryInDirs('nft', searchDirs, platform);
+    hasNativeNetns = Boolean(unsharePath && ipPath && nftPath);
+  }
+
+  let hasWsl = false;
+  if (isWindows) {
+    const wslSearchDirs = Array.from(
+      new Set([
+        ...(options.extraBinDirs ?? []),
+        options.windowsSystem32Dir ?? DEFAULT_WINDOWS_SYSTEM32_DIR,
+      ]),
+    );
+    hasWsl = findBinaryInDirs('wsl.exe', wslSearchDirs, platform) !== null;
+  }
+
+  const hasLimactl = limactlPath !== null;
+  const hasDocker = dockerPath !== null;
+  const hasMihomo = mihomoPath !== null;
+
+  const recommendedMode: RuntimeMode =
+    hasLimactl || hasNativeNetns ? 'local-container' : 'preview-sandbox';
+
+  return HostRuntimeCapabilitiesSchema.parse({
+    platform,
+    arch,
+    hasLimactl,
+    limactlPath,
+    hasDocker,
+    dockerPath,
+    hasMihomo,
+    mihomoPath,
+    hasNativeNetns,
+    hasWsl,
+    supportsNativeIsolatedWindow: true,
+    recommendedMode,
+  });
+}
+
+/**
+ * Pure command-spec builder to ensure/start a Lima Debian 13 base VM non-interactively.
+ */
+export function buildEnsureBaseVmCommand(
+  vmName: string,
+  limaYamlPath: string,
+  limactlBinary = 'limactl',
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(vmName);
+  const safeYaml = assertSafePathArg(limaYamlPath, 'limaYamlPath');
+  const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+
+  return {
+    binary: safeBin,
+    args: ['start', '--tty=false', `--name=${safeVm}`, safeYaml],
+    description: `Ensure and start Lima base VM "${safeVm}" using ${safeYaml}`,
+    requiresShell: false,
+  };
+}
+
+/**
+ * Pure command-spec builder to bootstrap an isolated profile namespace inside a running Lima VM
+ * using `/opt/claudedeck/guest/profile-netns-init.sh --env-file <bundleDir>/bootstrap.env`.
+ */
+export function buildStartProfileNamespaceCommand(
+  vmName: string,
+  bundleDir: string,
+  limactlBinary = 'limactl',
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(vmName);
+  const safeBundleDir = assertSafePathArg(bundleDir, 'bundleDir');
+  const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+  const posixBundleDir = safeBundleDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const bootstrapEnvPath = `${posixBundleDir}/bootstrap.env`;
+
+  return {
+    binary: safeBin,
+    args: [
+      'shell',
+      '--workdir',
+      '/',
+      safeVm,
+      '--',
+      'sudo',
+      '-n',
+      '/opt/claudedeck/guest/profile-netns-init.sh',
+      '--env-file',
+      bootstrapEnvPath,
+    ],
+    description: `Start isolated profile namespace in Lima VM "${safeVm}" from ${bootstrapEnvPath}`,
+    requiresShell: false,
+  };
+}
+
+const STOP_NAMESPACE_GUEST_SCRIPT = [
+  'set -euo pipefail',
+  'PROFILE_ID="$1"',
+  'NETNS_NAME="$2"',
+  'VETH_HOST="$3"',
+  'PID_FILE="/var/lib/claudedeck/${PROFILE_ID}/namespace.pid"',
+  'if [[ -f "${PID_FILE}" ]]; then',
+  '  NS_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
+  '  if [[ "${NS_PID}" =~ ^[0-9]+$ ]]; then',
+  '    kill -TERM "${NS_PID}" 2>/dev/null || true',
+  '  fi',
+  '  rm -f "${PID_FILE}"',
+  'fi',
+  'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
+  '  ip netns del "${NETNS_NAME}"',
+  'fi',
+  'if ip link show "${VETH_HOST}" >/dev/null 2>&1; then',
+  '  ip link del "${VETH_HOST}"',
+  'fi',
+].join('\n');
+
+/**
+ * Pure command-spec builder to cleanly terminate a profile namespace, network namespace,
+ * and veth pair inside a Lima VM without interpolating profile identifiers into shell code.
+ */
+export function buildStopProfileNamespaceCommand(
+  vmName: string,
+  profileId: string,
+  limactlBinary = 'limactl',
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(vmName);
+  const safeProfileId = assertSafeProfileId(profileId);
+  const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+
+  const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+  const netnsName = `cd_prof_${shortId}`;
+  const vethHost = `vh_${shortId}`;
+
+  return {
+    binary: safeBin,
+    args: [
+      'shell',
+      '--workdir',
+      '/',
+      safeVm,
+      '--',
+      'sudo',
+      '-n',
+      '/usr/bin/env',
+      '-i',
+      'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      '/bin/bash',
+      '-c',
+      STOP_NAMESPACE_GUEST_SCRIPT,
+      '--',
+      safeProfileId,
+      netnsName,
+      vethHost,
+    ],
+    description: `Stop isolated profile namespace "${netnsName}" for profile ${safeProfileId} in Lima VM "${safeVm}"`,
+    requiresShell: false,
+  };
+}
+
+/**
+ * Generates a direct Linux host `ip netns` + fail-closed `nft` + `unshare` isolation plan
+ * requiring NO intermediate hypervisor/VM when running natively on Linux.
+ */
+export function generateLinuxNativeNetnsPlan(
+  profile: Profile,
+  bundle: MaterializedProfileBundle,
+): LinuxNativeNetnsPlan {
+  const safeProfileId = assertSafeProfileId(profile.id);
+  const macAddress = profile.fingerprint.macAddress;
+  const hostname = profile.fingerprint.hostname;
+  if (!SAFE_MAC_REGEX.test(macAddress)) {
+    throw new Error(`Invalid profile MAC address "${macAddress}" for Linux netns plan.`);
+  }
+  if (!SAFE_HOSTNAME_REGEX.test(hostname)) {
+    throw new Error(`Invalid profile hostname "${hostname}" for Linux netns plan.`);
+  }
+
+  const safeNftPath = assertSafePathArg(bundle.nftablesPath, 'bundle.nftablesPath');
+  const safeBootstrapEnvPath = assertSafePathArg(
+    bundle.bootstrapEnvPath,
+    'bundle.bootstrapEnvPath',
+  );
+
+  const netAlloc = deriveProfileNetworkAllocation(
+    profile.proxy.dedicatedMixedPort,
+    bundle.proxyGatewayIp,
+  );
+  const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+  const netnsName = `cd_prof_${shortId}`;
+  const vethHost = `vh_${shortId}`;
+
+  const alignedTz = profile.geo.resolvedTimezone?.trim();
+  if (!alignedTz || !isValidIanaTimezone(alignedTz)) {
+    throw new Error(
+      `Fail-closed: profile "${safeProfileId}" is missing a valid IANA resolvedTimezone ("${profile.geo.resolvedTimezone ?? ''}"). Verify proxy egress before generating a Linux native netns plan.`,
+    );
+  }
+  const alignedLocale = profile.geo.resolvedLocale || 'en_US.UTF-8';
+  const proxyHttpUrl = `http://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
+  const proxySocksUrl = `socks5h://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
+
+  const setupCommands: HostCommandSpec[] = [
+    {
+      binary: 'ip',
+      args: ['netns', 'add', netnsName],
+      description: `Create isolated Linux network namespace ${netnsName}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['link', 'add', vethHost, 'type', 'veth', 'peer', 'name', 'eth0', 'netns', netnsName],
+      description: `Attach veth pair ${vethHost} <-> eth0 inside ${netnsName}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['addr', 'add', netAlloc.gatewayCidr, 'dev', vethHost],
+      description: `Assign proxy bridge CIDR ${netAlloc.gatewayCidr} on ${vethHost}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['link', 'set', vethHost, 'up'],
+      description: `Bring up host-side veth ${vethHost}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'sysctl', '-qw', 'net.ipv6.conf.all.disable_ipv6=1'],
+      description: 'Disable IPv6 (all) inside profile netns to prevent IPv6 bypass',
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'sysctl', '-qw', 'net.ipv6.conf.default.disable_ipv6=1'],
+      description: 'Disable IPv6 (default) inside profile netns',
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'ip', 'link', 'set', 'dev', 'lo', 'up'],
+      description: 'Bring up loopback interface inside profile netns',
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'ip', 'link', 'set', 'dev', 'eth0', 'address', macAddress],
+      description: `Apply per-profile synthetic MAC ${macAddress} to eth0`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'ip', 'addr', 'add', netAlloc.guestCidr, 'dev', 'eth0'],
+      description: `Assign guest CIDR ${netAlloc.guestCidr} to eth0`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'ip', 'link', 'set', 'dev', 'eth0', 'up'],
+      description: 'Bring up guest eth0 inside profile netns',
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: [
+        'netns',
+        'exec',
+        netnsName,
+        'ip',
+        'route',
+        'replace',
+        'default',
+        'via',
+        netAlloc.proxyGatewayIp,
+        'dev',
+        'eth0',
+      ],
+      description: `Route default egress exclusively via proxy gateway ${netAlloc.proxyGatewayIp}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['netns', 'exec', netnsName, 'nft', '-f', safeNftPath],
+      description: 'Load fail-closed nftables ruleset + DNS :53 DNAT BEFORE launching userland',
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: [
+        'netns',
+        'exec',
+        netnsName,
+        'unshare',
+        '--uts',
+        '--mount',
+        '--pid',
+        '--fork',
+        '--',
+        '/usr/bin/env',
+        '-i',
+        `HOME=${profile.fingerprint.guestUsers.workspaceHome}`,
+        `USER=${profile.fingerprint.guestUsers.workspaceUser}`,
+        `LOGNAME=${profile.fingerprint.guestUsers.workspaceUser}`,
+        'PATH=/usr/local/bin:/usr/bin:/bin',
+        `TZ=${alignedTz}`,
+        `LANG=${alignedLocale}`,
+        `LC_ALL=${alignedLocale}`,
+        `HTTP_PROXY=${proxyHttpUrl}`,
+        `HTTPS_PROXY=${proxyHttpUrl}`,
+        `ALL_PROXY=${proxySocksUrl}`,
+        'NO_PROXY=127.0.0.1,localhost',
+        '/bin/bash',
+        '--norc',
+        '--noprofile',
+      ],
+      description: `Enter isolated UTS/mount/PID namespaces via unshare for hostname ${hostname}`,
+      requiresShell: false,
+    },
+  ];
+
+  const bootstrapCommand: HostCommandSpec = {
+    binary: '/opt/claudedeck/guest/profile-netns-init.sh',
+    args: ['--env-file', safeBootstrapEnvPath],
+    description: `Execute full guest namespace bootstrap for profile ${safeProfileId}`,
+    requiresShell: false,
+  };
+
+  const teardownCommands: HostCommandSpec[] = [
+    {
+      binary: 'ip',
+      args: ['netns', 'del', netnsName],
+      description: `Delete isolated network namespace ${netnsName}`,
+      requiresShell: false,
+    },
+    {
+      binary: 'ip',
+      args: ['link', 'del', vethHost],
+      description: `Remove host-side veth interface ${vethHost}`,
+      requiresShell: false,
+    },
+  ];
+
+  return {
+    profileId: safeProfileId,
+    netnsName,
+    vethHost,
+    vethGuest: 'eth0',
+    gatewayCidr: netAlloc.gatewayCidr,
+    guestCidr: netAlloc.guestCidr,
+    proxyGatewayIp: netAlloc.proxyGatewayIp,
+    dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+    dedicatedDnsPort: profile.proxy.dedicatedDnsPort,
+    macAddress,
+    hostname,
+    nftablesPath: safeNftPath,
+    bootstrapEnvPath: safeBootstrapEnvPath,
+    vncPort: bundle.vncPort,
+    browserVncPort: bundle.browserVncPort,
+    setupCommands,
+    bootstrapCommand,
+    teardownCommands,
+  };
+}
+
+/**
+ * Generates a hardened PowerShell bootstrap script for running an isolated Debian 13
+ * ClaudeDeck profile inside Windows WSL2 without leaking Windows environment variables,
+ * host PATH, or C:\Users automounts into the guest namespace.
+ */
+export function generateWindowsWsl2BootstrapScript(
+  profile: Profile,
+  bundle: MaterializedProfileBundle,
+): string {
+  const safeProfileId = assertSafeProfileId(profile.id);
+  const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+  const netnsName = `cd_prof_${shortId}`;
+  const distroName = 'ClaudeDeck-Debian13';
+  const guestStateDir = `/var/lib/claudedeck/${safeProfileId}`;
+  const safeBundleDir = assertSafePathArg(bundle.bundleDir, 'bundle.bundleDir');
+
+  const lines = [
+    '#Requires -Version 5.1',
+    '<#',
+    '  ClaudeDeck Isolated Windows WSL2 (Debian 13) Profile Bootstrap Script',
+    `  Profile ID   : ${safeProfileId}`,
+    `  Profile Name : ${profile.name.replace(/[\r\n<>#]/g, ' ')}`,
+    `  NetNS        : ${netnsName}`,
+    `  Hostname     : ${profile.fingerprint.hostname}`,
+    `  Proxy Port   : ${profile.proxy.dedicatedMixedPort} (DNS: ${profile.proxy.dedicatedDnsPort})`,
+    `  VNC Ports    : Workspace=${bundle.vncPort}, Browser=${bundle.browserVncPort}`,
+    '#>',
+    'Set-StrictMode -Version Latest',
+    '$ErrorActionPreference = \'Stop\'',
+    '',
+    '# Prevent Windows host environment variables from leaking across WSLENV into Debian 13',
+    '$env:WSLENV = \'\'',
+    '',
+    `$WslExe = Join-Path $env:SystemRoot 'System32\\wsl.exe'`,
+    'if (-not (Test-Path -LiteralPath $WslExe)) {',
+    '  throw \'wsl.exe was not found in System32. Install WSL2 first: wsl --install --no-distribution\'',
+    '}',
+    '',
+    `$DistroName = ${psSingleQuote(distroName)}`,
+    `$ProfileId = ${psSingleQuote(safeProfileId)}`,
+    `$NetnsName = ${psSingleQuote(netnsName)}`,
+    `$BundleDir = ${psSingleQuote(safeBundleDir)}`,
+    `$GuestStateDir = ${psSingleQuote(guestStateDir)}`,
+    `$WorkspaceVncPort = ${bundle.vncPort}`,
+    `$BrowserVncPort = ${bundle.browserVncPort}`,
+    '',
+    '# 1. Verify Debian 13 WSL2 distribution exists and runs on WSL version 2',
+    '$InstalledDistros = @(& $WslExe --list --quiet 2>$null | ForEach-Object { ($_ -replace "`0", \'\').Trim() } | Where-Object { $_ -ne \'\' })',
+    'if ($InstalledDistros -notcontains $DistroName) {',
+    '  Write-Host "Distribution \'$DistroName\' not found. Provision Debian 13 base image first:"',
+    '  Write-Host "  wsl --import $DistroName C:\\ProgramData\\ClaudeDeck\\wsl\\$DistroName <debian-13-rootfs.tar.gz> --version 2"',
+    '  throw "Missing WSL2 Debian 13 distribution: $DistroName"',
+    '}',
+    '& $WslExe --set-version $DistroName 2 | Out-Null',
+    '',
+    '# 2. Enforce hardened /etc/wsl.conf (disable Windows C:\\Users automount, PATH inheritance, and Win32 interop)',
+    '$HardenedWslConf = @"',
+    '[automount]',
+    'enabled = false',
+    '',
+    '[interop]',
+    'enabled = false',
+    'appendWindowsPath = false',
+    '',
+    '[network]',
+    'generateResolvConf = false',
+    '"@',
+    '$WslConfBytes = [System.Text.Encoding]::UTF8.GetBytes(($HardenedWslConf -replace "`r`n", "`n") + "`n")',
+    '$WslConfB64 = [System.Convert]::ToBase64String($WslConfBytes)',
+    '$WslConfB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c \'umask 022 && base64 -d > /etc/wsl.conf\'',
+    'if ($LASTEXITCODE -ne 0) {',
+    '  throw "Failed to write hardened /etc/wsl.conf in $DistroName (exit code $LASTEXITCODE)"',
+    '}',
+    '# Terminate distro immediately so /etc/wsl.conf automount and interop disablement take effect before staging',
+    '& $WslExe --terminate $DistroName',
+    'if ($LASTEXITCODE -ne 0) {',
+    '  throw "Failed to restart $DistroName via wsl --terminate (exit code $LASTEXITCODE)"',
+    '}',
+    '',
+    '# 3. Create isolated per-profile state directory and stage ONLY profile bundle artifacts (zero host $HOME exposure)',
+    '& $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/mkdir -p -m 0700 $GuestStateDir',
+    'if ($LASTEXITCODE -ne 0) {',
+    '  throw "Failed to create guest state directory $GuestStateDir (exit code $LASTEXITCODE)"',
+    '}',
+    '$BundleArtifacts = @(',
+    '  \'nftables.conf\',',
+    '  \'bootstrap.env\',',
+    '  \'chromium-flags.json\',',
+    '  \'guest-env.json\',',
+    '  \'launch-manifest.json\'',
+    ')',
+    'foreach ($ArtifactName in $BundleArtifacts) {',
+    '  $LocalArtifactPath = Join-Path $BundleDir $ArtifactName',
+    '  if (-not (Test-Path -LiteralPath $LocalArtifactPath)) {',
+    '    throw "Required profile bundle artifact missing: $LocalArtifactPath"',
+    '  }',
+    '  $TargetGuestPath = "$GuestStateDir/$ArtifactName"',
+    '  $ArtifactB64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($LocalArtifactPath))',
+    '  $ArtifactB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c \'umask 077 && base64 -d > "$1"\' -- $TargetGuestPath',
+    '  if ($LASTEXITCODE -ne 0) {',
+    '    throw "Failed to stage profile bundle artifact $ArtifactName (exit code $LASTEXITCODE)"',
+    '  }',
+    '}',
+    '',
+    '# 4. Bootstrap isolated network/UTS/mount/PID namespace inside Debian 13 WSL2 with clean environment',
+    '& $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /opt/claudedeck/guest/profile-netns-init.sh --env-file "$GuestStateDir/bootstrap.env"',
+    'if ($LASTEXITCODE -ne 0) {',
+    '  throw "profile-netns-init.sh failed with exit code $LASTEXITCODE"',
+    '}',
+    '',
+    'Write-Host "ClaudeDeck WSL2 profile $ProfileId ($NetnsName) started."',
+    'Write-Host "Loopback VNC endpoints: Workspace=127.0.0.1:$WorkspaceVncPort Browser=127.0.0.1:$BrowserVncPort"',
+    '',
+  ];
+
+  return lines.join('\n');
+}
+
+/**
+ * Orchestrates Lima base VM and per-profile guest namespaces using pure command-spec
+ * builders and isolated host-tool execution (`buildIsolatedHostToolEnv`, `shell: false`,
+ * NEVER inheriting `process.env`).
+ */
+export class LimaVmOrchestrator {
+  private readonly limactlPath: string;
+  private readonly scratchRootDir: string;
+  private readonly tz: string;
+  private readonly posixLocale: string;
+  private readonly timeoutMs: number;
+  private readonly hostHomeDir: string;
+  private readonly hostUsername?: string;
+  private readonly commandRunner: HostCommandRunner;
+
+  constructor(options: LimaVmOrchestratorOptions = {}) {
+    this.limactlPath = options.limactlPath ?? 'limactl';
+    this.scratchRootDir = path.resolve(
+      options.scratchRootDir ?? path.join(os.tmpdir(), 'claudedeck-lima-scratch'),
+    );
+    this.tz = options.tz ?? 'UTC';
+    this.posixLocale = options.posixLocale ?? 'en_US.UTF-8';
+    this.timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS);
+    this.hostHomeDir = options.hostHomeDir ?? os.homedir();
+    this.hostUsername = options.hostUsername ?? getSafeHostUsername();
+    this.commandRunner =
+      options.commandRunner ??
+      (async (binary, args, execOpts) => {
+        const result = await execFileAsync(binary, [...args], execOpts);
+        return {
+          stdout: typeof result.stdout === 'string' ? result.stdout : String(result.stdout),
+          stderr: typeof result.stderr === 'string' ? result.stderr : String(result.stderr),
+        };
+      });
+  }
+
+  public static buildEnsureBaseVmCommand(
+    vmName: string,
+    limaYamlPath: string,
+    limactlBinary = 'limactl',
+  ): HostCommandSpec {
+    return buildEnsureBaseVmCommand(vmName, limaYamlPath, limactlBinary);
+  }
+
+  public static buildStartProfileNamespaceCommand(
+    vmName: string,
+    bundleDir: string,
+    limactlBinary = 'limactl',
+  ): HostCommandSpec {
+    return buildStartProfileNamespaceCommand(vmName, bundleDir, limactlBinary);
+  }
+
+  public static buildStopProfileNamespaceCommand(
+    vmName: string,
+    profileId: string,
+    limactlBinary = 'limactl',
+  ): HostCommandSpec {
+    return buildStopProfileNamespaceCommand(vmName, profileId, limactlBinary);
+  }
+
+  public buildEnsureBaseVmCommand(vmName: string, limaYamlPath: string): HostCommandSpec {
+    return buildEnsureBaseVmCommand(vmName, limaYamlPath, this.limactlPath);
+  }
+
+  public buildStartProfileNamespaceCommand(vmName: string, bundleDir: string): HostCommandSpec {
+    return buildStartProfileNamespaceCommand(vmName, bundleDir, this.limactlPath);
+  }
+
+  public buildStopProfileNamespaceCommand(vmName: string, profileId: string): HostCommandSpec {
+    return buildStopProfileNamespaceCommand(vmName, profileId, this.limactlPath);
+  }
+
+  public async executeCommandSpec(spec: HostCommandSpec): Promise<HostCommandExecutionResult> {
+    await fs.promises.mkdir(path.join(this.scratchRootDir, 'tmp'), {
+      recursive: true,
+      mode: 0o700,
+    });
+
+    const isolatedEnv = buildIsolatedHostToolEnv({
+      scratchHomeDir: this.scratchRootDir,
+      tz: this.tz,
+      posixLocale: this.posixLocale,
+    });
+
+    assertZeroHostEnvLeak(isolatedEnv, {
+      hostHomeDir: this.hostHomeDir,
+      hostUsername: this.hostUsername,
+    });
+
+    const { stdout, stderr } = await this.commandRunner(spec.binary, spec.args, {
+      cwd: this.scratchRootDir,
+      env: isolatedEnv,
+      shell: false,
+      timeout: this.timeoutMs,
+      windowsHide: true,
+    });
+
+    return {
+      stdout,
+      stderr,
+      command: spec,
+      env: isolatedEnv,
+    };
+  }
+
+  public async ensureBaseVm(
+    vmName: string,
+    limaYamlPath: string,
+  ): Promise<HostCommandExecutionResult> {
+    const spec = this.buildEnsureBaseVmCommand(vmName, limaYamlPath);
+    return await this.executeCommandSpec(spec);
+  }
+
+  public async startProfileNamespace(
+    vmName: string,
+    bundleDir: string,
+  ): Promise<HostCommandExecutionResult> {
+    const spec = this.buildStartProfileNamespaceCommand(vmName, bundleDir);
+    return await this.executeCommandSpec(spec);
+  }
+
+  public async stopProfileNamespace(
+    vmName: string,
+    profileId: string,
+  ): Promise<HostCommandExecutionResult> {
+    const spec = this.buildStopProfileNamespaceCommand(vmName, profileId);
+    return await this.executeCommandSpec(spec);
+  }
+}

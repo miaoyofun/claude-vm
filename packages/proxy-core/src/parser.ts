@@ -4,13 +4,16 @@ import {
   AddManualProxyInputSchema,
   ProxyNodeSchema,
   type AddManualProxyInput,
+  type ProxyChain,
   type ProxyNode,
   type ProxyProtocol,
   type ProxyTransport,
 } from '@claudedeck/shared';
+import { isSurgeConfig, parseSurgeConfig } from './surge-parser.js';
 
 export interface ParseProxyResult {
   nodes: ProxyNode[];
+  chains?: ProxyChain[];
   warnings: string[];
 }
 
@@ -420,9 +423,9 @@ function parseVmessUri(
         latencyMs: null,
         lastError: null,
       });
-    } catch (err) {
+    } catch {
       warnings.push(
-        `Failed to parse vmess JSON at entry ${index + 1}: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to parse vmess JSON at entry ${index + 1}: invalid JSON syntax.`,
       );
       return null;
     }
@@ -636,7 +639,11 @@ function parseSingleShareUri(
 
   const parts = splitProxyUri(trimmed);
   if (!parts) {
-    warnings.push(`Could not parse proxy URI at line ${index + 1}: "${trimmed.slice(0, 64)}"`);
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+    const reason = hasScheme
+      ? 'invalid or missing host:port authority'
+      : 'missing valid URI scheme';
+    warnings.push(`Malformed proxy URI at line ${index + 1}: ${reason}.`);
     return null;
   }
 
@@ -959,7 +966,7 @@ function parseYamlProxyEntries(
     const port = Number.parseInt(String(entry.port ?? ''), 10);
     if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
       warnings.push(
-        `Invalid server/port (${server || '<empty>'}:${String(entry.port ?? '')}) on node "${rawName}"; skipped.`,
+        `Invalid server or port on node "${rawName}" at index ${i}; skipped.`,
       );
       continue;
     }
@@ -1050,10 +1057,8 @@ function tryParseAsClashYaml(
       return [];
     }
     return parseYamlProxyEntries(entries, sourceId, sourceName, warnings);
-  } catch (err) {
-    warnings.push(
-      `YAML parse error: ${err instanceof Error ? err.message : String(err)}`,
-    );
+  } catch {
+    warnings.push('YAML parse error: invalid YAML syntax.');
     return [];
   }
 }
@@ -1062,6 +1067,8 @@ export function parseProxyContent(input: {
   sourceId: string;
   sourceName: string;
   content: string;
+  baseDir?: string;
+  entryFilePath?: string;
 }): ParseProxyResult {
   const warnings: string[] = [];
   const raw = input.content.replace(/^\uFEFF/, '').trim();
@@ -1077,7 +1084,22 @@ export function parseProxyContent(input: {
     return { nodes: yamlNodes, warnings };
   }
 
-  // 2. If not already containing URI schemes, attempt Base64 subscription decode
+  // 2. Direct Surge .conf format
+  if (isSurgeConfig(raw)) {
+    const surgeResult = parseSurgeConfig({
+      sourceId: input.sourceId,
+      content: raw,
+      baseDir: input.baseDir,
+      entryFilePath: input.entryFilePath,
+    });
+    return {
+      nodes: surgeResult.nodes,
+      chains: surgeResult.chains,
+      warnings: [...warnings, ...surgeResult.warnings],
+    };
+  }
+
+  // 3. If not already containing URI schemes, attempt Base64 subscription decode
   const hasExplicitScheme =
     /(?:^|\s)[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw);
 
@@ -1095,11 +1117,24 @@ export function parseProxyContent(input: {
       if (decodedYamlNodes !== null) {
         return { nodes: decodedYamlNodes, warnings };
       }
+      if (isSurgeConfig(decodedTrimmed)) {
+        const surgeResult = parseSurgeConfig({
+          sourceId: input.sourceId,
+          content: decodedTrimmed,
+          baseDir: input.baseDir,
+          entryFilePath: input.entryFilePath,
+        });
+        return {
+          nodes: surgeResult.nodes,
+          chains: surgeResult.chains,
+          warnings: [...warnings, ...surgeResult.warnings],
+        };
+      }
       textToParseAsUris = decodedTrimmed;
     }
   }
 
-  // 3. Line-separated share URIs
+  // 4. Line-separated share URIs
   const lines = textToParseAsUris.split(/\r?\n/);
   const nodes: ProxyNode[] = [];
   for (let i = 0; i < lines.length; i++) {

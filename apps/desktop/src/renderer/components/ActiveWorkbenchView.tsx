@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
+  AlertTriangle,
+  AppWindow,
   CheckCircle2,
+  ChevronRight,
+  FileCode2,
+  Folder,
   FolderLock,
   Globe,
   Monitor,
@@ -10,18 +15,25 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  XCircle,
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
+  IsolatedWindowInfo,
+  IsolatedWindowTarget,
+  JailedMountDirEntry,
+  JailedMountFilePreview,
   Profile,
   ProfileDiagnosticsReport,
   RuntimeInstanceInfo,
   WorkbenchSurface,
 } from '@claudedeck/shared';
+import { VncCanvasViewer } from './VncCanvasViewer.js';
 
 export interface ActiveWorkbenchViewProps {
   profiles: readonly Profile[];
   selectedProfileId: string | null;
+  busyProfileIds?: ReadonlySet<string>;
   api: ClaudeDeckBridgeApi;
   onSelectProfileId: (profileId: string) => void;
   onLaunchProfile: (profileId: string) => void;
@@ -40,9 +52,124 @@ const SURFACE_TABS: ReadonlyArray<{
   { id: 'diagnostics', zh: '安全与指纹自检', en: 'Security Audit' },
 ];
 
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+interface IsolatedWindowControlBarProps {
+  profile: Profile;
+  windowInfo: IsolatedWindowInfo | null;
+  busy: boolean;
+  error: string | null;
+  onOpen: (target: IsolatedWindowTarget) => void;
+  onClose: () => void;
+}
+
+function IsolatedWindowControlBar({
+  profile,
+  windowInfo,
+  busy,
+  error,
+  onOpen,
+  onClose,
+}: IsolatedWindowControlBarProps) {
+  return (
+    <div className="isolated-window-bar" aria-label="Isolated Anti-Detect Window Controls">
+      <div className="card__header">
+        <div className="badge-row">
+          <AppWindow size={15} aria-hidden="true" />
+          <strong className="card__title">
+            独立反关联隔离窗口控制栏 (Isolated Anti-Detect Window)
+          </strong>
+          {windowInfo ? (
+            <span className="badge badge--ok">● Window Open (#{windowInfo.windowId})</span>
+          ) : (
+            <span className="badge">Standby</span>
+          )}
+        </div>
+        <span className="badge mono">
+          Proxy: 127.0.0.1:{profile.proxy.dedicatedMixedPort}
+        </span>
+      </div>
+
+      <div className="toolbar-group">
+        <button
+          type="button"
+          className="btn btn--sm btn--primary"
+          disabled={busy}
+          onClick={() => onOpen('claude-web')}
+        >
+          <AppWindow size={13} aria-hidden="true" />
+          打开 Claude.ai 独立隔离窗口
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm"
+          disabled={busy}
+          onClick={() => onOpen('ip-check')}
+        >
+          <Globe size={13} aria-hidden="true" />
+          出口 IP 核验 (ip.sb)
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm"
+          disabled={busy}
+          onClick={() => onOpen('self-test')}
+        >
+          <ShieldCheck size={13} aria-hidden="true" />
+          离线指纹 / TZ / WebRTC 自检页
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm btn--danger"
+          disabled={busy || !windowInfo}
+          onClick={onClose}
+        >
+          <XCircle size={13} aria-hidden="true" />
+          关闭独立窗口
+        </button>
+      </div>
+
+      {error ? (
+        <div role="alert" className="alert alert--error">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {windowInfo ? (
+        <div
+          className="telemetry-strip"
+          role="status"
+          aria-label="Isolated Window Live Telemetry"
+        >
+          <span className="badge badge--cyan mono">Partition: {windowInfo.partition}</span>
+          <span className="badge badge--ok mono">TZ: {windowInfo.appliedTz}</span>
+          <span className="badge badge--cyan mono">Locale: {windowInfo.appliedLocale}</span>
+          <span className={windowInfo.cdpOverridesApplied ? 'badge badge--ok' : 'badge badge--warn'}>
+            CDP Overrides: {windowInfo.cdpOverridesApplied ? 'Active' : 'Inactive'}
+          </span>
+          <span className="badge mono">Proxy Port: :{windowInfo.proxyPort}</span>
+          <span className="badge mono">
+            Viewport: {windowInfo.screenWidth}×{windowInfo.screenHeight}
+          </span>
+          <span className="badge mono" title={windowInfo.currentUrl}>
+            URL: {windowInfo.currentUrl.slice(0, 44)}
+            {windowInfo.currentUrl.length > 44 ? '…' : ''}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function ActiveWorkbenchView({
   profiles,
   selectedProfileId,
+  busyProfileIds,
   api,
   onSelectProfileId,
   onLaunchProfile,
@@ -60,10 +187,26 @@ export function ActiveWorkbenchView({
   const [diagnostics, setDiagnostics] = useState<ProfileDiagnosticsReport | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
 
+  // Isolated Anti-Detect Window state
+  const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
+  const [windowBusy, setWindowBusy] = useState(false);
+  const [windowError, setWindowError] = useState<string | null>(null);
+
+  // Jailed Project File Explorer state
+  const [selectedMountAlias, setSelectedMountAlias] = useState<string | null>(null);
+  const [explorerRelPath, setExplorerRelPath] = useState('');
+  const [dirEntries, setDirEntries] = useState<JailedMountDirEntry[]>([]);
+  const [loadingDir, setLoadingDir] = useState(false);
+  const [filePreview, setFilePreview] = useState<JailedMountFilePreview | null>(null);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [explorerError, setExplorerError] = useState<string | null>(null);
+
   const baseTabId = useId();
   const profileTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const surfaceTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const telemetryReqSeqRef = useRef(0);
+  const dirReqSeqRef = useRef(0);
+  const fileReqSeqRef = useRef(0);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
 
   activeProfileIdRef.current = activeProfile?.id ?? null;
@@ -71,6 +214,8 @@ export function ActiveWorkbenchView({
   useEffect(() => {
     return () => {
       telemetryReqSeqRef.current += 1;
+      dirReqSeqRef.current += 1;
+      fileReqSeqRef.current += 1;
       activeProfileIdRef.current = null;
     };
   }, []);
@@ -79,15 +224,17 @@ export function ActiveWorkbenchView({
     const reqId = ++telemetryReqSeqRef.current;
     setLoadingDiag(true);
     try {
-      const [rt, diag] = await Promise.all([
+      const [rt, diag, openWindows] = await Promise.all([
         api.getRuntimeStatus(profileId),
         api.getProfileDiagnostics(profileId),
+        api.listIsolatedWindows ? api.listIsolatedWindows() : Promise.resolve([]),
       ]);
       if (reqId !== telemetryReqSeqRef.current || activeProfileIdRef.current !== profileId) {
         return;
       }
       setRuntimeInfo(rt);
       setDiagnostics(diag);
+      setIsolatedWindowInfo(openWindows.find((w) => w.profileId === profileId) ?? null);
     } catch {
       // Handled gracefully if profile was deleted concurrently
     } finally {
@@ -98,16 +245,142 @@ export function ActiveWorkbenchView({
   };
 
   useEffect(() => {
+    dirReqSeqRef.current += 1;
+    fileReqSeqRef.current += 1;
+    setSelectedMountAlias(null);
+    setExplorerRelPath('');
+    setDirEntries([]);
+    setLoadingDir(false);
+    setFilePreview(null);
+    setLoadingFile(false);
+    setExplorerError(null);
+    setWindowError(null);
+
     if (!activeProfile) {
       telemetryReqSeqRef.current += 1;
       setRuntimeInfo(null);
       setDiagnostics(null);
+      setIsolatedWindowInfo(null);
       setLoadingDiag(false);
       return;
     }
     void refreshTelemetry(activeProfile.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProfile?.id, activeProfile?.status]);
+
+  const handleOpenIsolatedWindow = async (target: IsolatedWindowTarget) => {
+    if (!activeProfile) return;
+    if (!api.openIsolatedWindow) {
+      setWindowError('Current Electron bridge does not expose openIsolatedWindow.');
+      return;
+    }
+    const targetProfileId = activeProfile.id;
+    setWindowBusy(true);
+    setWindowError(null);
+    try {
+      const info = await api.openIsolatedWindow({
+        profileId: targetProfileId,
+        target,
+      });
+      if (activeProfileIdRef.current === targetProfileId) {
+        setIsolatedWindowInfo(info);
+      }
+    } catch (err) {
+      if (activeProfileIdRef.current === targetProfileId) {
+        setWindowError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setWindowBusy(false);
+    }
+  };
+
+  const handleCloseIsolatedWindow = async () => {
+    if (!activeProfile || !api.closeIsolatedWindow) return;
+    const targetProfileId = activeProfile.id;
+    setWindowBusy(true);
+    setWindowError(null);
+    try {
+      await api.closeIsolatedWindow(targetProfileId);
+      if (activeProfileIdRef.current === targetProfileId) {
+        setIsolatedWindowInfo(null);
+      }
+    } catch (err) {
+      if (activeProfileIdRef.current === targetProfileId) {
+        setWindowError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setWindowBusy(false);
+    }
+  };
+
+  const loadJailedDirectory = async (guestAlias: string, relativePath: string) => {
+    if (!activeProfile) return;
+    if (!api.listJailedMountDir) {
+      setExplorerError('Current Electron bridge does not expose listJailedMountDir.');
+      return;
+    }
+    const reqId = ++dirReqSeqRef.current;
+    fileReqSeqRef.current += 1;
+    const targetProfileId = activeProfile.id;
+    setSelectedMountAlias(guestAlias);
+    setExplorerRelPath(relativePath);
+    setLoadingDir(true);
+    setLoadingFile(false);
+    setExplorerError(null);
+    setFilePreview(null);
+    try {
+      const entries = await api.listJailedMountDir({
+        profileId: targetProfileId,
+        guestAlias,
+        relativePath,
+      });
+      if (reqId !== dirReqSeqRef.current || activeProfileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setDirEntries(entries);
+    } catch (err) {
+      if (reqId === dirReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
+        setExplorerError(err instanceof Error ? err.message : String(err));
+        setDirEntries([]);
+      }
+    } finally {
+      if (reqId === dirReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
+        setLoadingDir(false);
+      }
+    }
+  };
+
+  const handleOpenJailedFile = async (entry: JailedMountDirEntry) => {
+    if (!activeProfile || !selectedMountAlias) return;
+    if (!api.readJailedMountFile) {
+      setExplorerError('Current Electron bridge does not expose readJailedMountFile.');
+      return;
+    }
+    const relativePath = explorerRelPath ? `${explorerRelPath}/${entry.name}` : entry.name;
+    const reqId = ++fileReqSeqRef.current;
+    const targetProfileId = activeProfile.id;
+    setLoadingFile(true);
+    setExplorerError(null);
+    try {
+      const preview = await api.readJailedMountFile({
+        profileId: targetProfileId,
+        guestAlias: selectedMountAlias,
+        relativePath,
+      });
+      if (reqId !== fileReqSeqRef.current || activeProfileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setFilePreview(preview);
+    } catch (err) {
+      if (reqId === fileReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
+        setExplorerError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (reqId === fileReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
+        setLoadingFile(false);
+      }
+    }
+  };
 
   const handleActivateSurface = async (surface: WorkbenchSurface) => {
     setActiveSurface(surface);
@@ -200,6 +473,9 @@ export function ActiveWorkbenchView({
     );
   }
 
+  const breadcrumbSegments = explorerRelPath ? explorerRelPath.split('/').filter(Boolean) : [];
+  const isActiveBusy = activeProfile ? Boolean(busyProfileIds?.has(activeProfile.id)) : false;
+
   return (
     <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
       <header className="page-header">
@@ -226,6 +502,7 @@ export function ActiveWorkbenchView({
               <button
                 type="button"
                 className="btn btn--sm btn--danger"
+                disabled={isActiveBusy}
                 onClick={() => onStopProfile(activeProfile.id)}
               >
                 <Square size={12} aria-hidden="true" />
@@ -235,6 +512,7 @@ export function ActiveWorkbenchView({
               <button
                 type="button"
                 className="btn btn--sm btn--success"
+                disabled={isActiveBusy}
                 onClick={() => onLaunchProfile(activeProfile.id)}
               >
                 <Play size={12} aria-hidden="true" />
@@ -335,6 +613,15 @@ export function ActiveWorkbenchView({
                 </span>
               </div>
 
+              <IsolatedWindowControlBar
+                profile={activeProfile}
+                windowInfo={isolatedWindowInfo}
+                busy={windowBusy}
+                error={windowError}
+                onOpen={(target) => void handleOpenIsolatedWindow(target)}
+                onClose={() => void handleCloseIsolatedWindow()}
+              />
+
               <div className="grid-4">
                 <div className="kv-item">
                   <span className="kv-item__key">Virtual Display</span>
@@ -364,6 +651,17 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
               </div>
+
+              <VncCanvasViewer
+                key={activeProfile.id}
+                endpoint={runtimeInfo?.vncEndpoint ?? null}
+                hostname={activeProfile.fingerprint.hostname}
+                profileName={activeProfile.name}
+                runtimeMode={activeProfile.runtimeMode}
+                screenWidth={activeProfile.fingerprint.display.screenWidth}
+                screenHeight={activeProfile.fingerprint.display.screenHeight}
+                isRunning={activeProfile.status === 'running'}
+              />
 
               <pre className="code-pre">
                 {[
@@ -398,6 +696,15 @@ export function ActiveWorkbenchView({
                   Lang: {activeProfile.geo.resolvedBrowserLang}
                 </span>
               </div>
+
+              <IsolatedWindowControlBar
+                profile={activeProfile}
+                windowInfo={isolatedWindowInfo}
+                busy={windowBusy}
+                error={windowError}
+                onOpen={(target) => void handleOpenIsolatedWindow(target)}
+                onClose={() => void handleCloseIsolatedWindow()}
+              />
 
               <pre className="code-pre">
                 {[
@@ -459,7 +766,7 @@ export function ActiveWorkbenchView({
             </div>
           </div>
 
-          {/* Panel 4: Project Mounts & Runtime Bundle */}
+          {/* Panel 4: Project Mounts & Jailed Project File Explorer */}
           <div
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-project-files`}
@@ -469,10 +776,10 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <FolderLock size={15} aria-hidden="true" /> 白名单项目隧道与运行时隔离清单 (Jailed Mounts &amp; Bundle)
+                    <FolderLock size={15} aria-hidden="true" /> 白名单项目隧道与沙箱文件浏览器 (Jailed Mounts &amp; Explorer)
                   </h2>
                   <span className="field__hint">
-                    宿主机真实路径经 realpath 规范化校验后，仅映射至容器内 /workspace/projects/&lt;alias&gt;
+                    点击下方任一已授权挂载目录，即可通过只读沙箱通道浏览 /workspace/projects/&lt;alias&gt; 内文件
                   </span>
                 </div>
                 {activeProfile.runtimeMode === 'remote-vps' ? (
@@ -493,21 +800,176 @@ export function ActiveWorkbenchView({
                   <span>当前环境未挂载任何宿主机目录（Strict Zero-Mount 模式，宿主机文件系统 100% 不可见）。</span>
                 </div>
               ) : (
-                <div className="cell-stack">
-                  {activeProfile.authorizedMounts.map((m) => (
-                    <div key={m.id} className="check-row">
-                      <div className="cell-stack">
-                        <span className="badge badge--cyan mono">
-                          /workspace/projects/{m.guestAlias}
+                <>
+                  <div className="cell-stack">
+                    {activeProfile.authorizedMounts.map((m) => {
+                      const isActiveMount = selectedMountAlias === m.guestAlias;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={
+                            isActiveMount
+                              ? 'check-row mount-row-btn mount-row-btn--active'
+                              : 'check-row mount-row-btn'
+                          }
+                          aria-pressed={isActiveMount}
+                          onClick={() => void loadJailedDirectory(m.guestAlias, '')}
+                        >
+                          <div className="cell-stack" style={{ textAlign: 'start' }}>
+                            <span className="badge badge--cyan mono">
+                              /workspace/projects/{m.guestAlias}
+                            </span>
+                            <span className="field__hint">
+                              点击浏览沙箱项目文件 · Click to open Jailed Read-Only File Explorer
+                            </span>
+                          </div>
+                          <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
+                            {m.readOnly ? 'READ-ONLY' : 'READ-WRITE'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Jailed Project File Explorer */}
+                  {selectedMountAlias ? (
+                    <div
+                      className="file-explorer"
+                      aria-label="Jailed Project File Explorer"
+                    >
+                      <div className="file-explorer__header">
+                        <nav aria-label="Jailed mount breadcrumbs" className="breadcrumbs">
+                          <button
+                            type="button"
+                            className="breadcrumb-btn mono"
+                            onClick={() => void loadJailedDirectory(selectedMountAlias, '')}
+                          >
+                            /workspace/projects/{selectedMountAlias}
+                          </button>
+                          {breadcrumbSegments.map((seg, idx) => {
+                            const nextPath = breadcrumbSegments.slice(0, idx + 1).join('/');
+                            return (
+                              <span key={nextPath} className="badge-row">
+                                <ChevronRight size={12} aria-hidden="true" />
+                                <button
+                                  type="button"
+                                  className="breadcrumb-btn mono"
+                                  onClick={() =>
+                                    void loadJailedDirectory(selectedMountAlias, nextPath)
+                                  }
+                                >
+                                  {seg}
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </nav>
+                        <span className="badge badge--ok">
+                          <ShieldCheck size={11} aria-hidden="true" /> Host path redacted · Jailed read-only explorer
                         </span>
-                        <span className="mono field__hint">Canonical Host: {m.hostPath}</span>
                       </div>
-                      <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
-                        {m.readOnly ? 'READ-ONLY' : 'READ-WRITE'}
-                      </span>
+
+                      {explorerError ? (
+                        <div role="alert" className="alert alert--error">
+                          <AlertTriangle size={15} aria-hidden="true" />
+                          <span>{explorerError}</span>
+                        </div>
+                      ) : null}
+
+                      <div className="file-explorer__layout">
+                        <div className="file-explorer__list" aria-label="Directory entries">
+                          {loadingDir ? (
+                            <span className="field__hint">正在读取目录...</span>
+                          ) : dirEntries.length === 0 ? (
+                            <span className="field__hint">目录为空 (Empty directory)</span>
+                          ) : (
+                            dirEntries.map((entry) => {
+                              const isSelectedFile =
+                                filePreview?.guestPath === entry.guestPath;
+                              return (
+                                <button
+                                  key={entry.guestPath}
+                                  type="button"
+                                  className={
+                                    isSelectedFile
+                                      ? 'explorer-entry explorer-entry--active'
+                                      : 'explorer-entry'
+                                  }
+                                  onClick={() => {
+                                    if (entry.kind === 'dir') {
+                                      const nextRel = explorerRelPath
+                                        ? `${explorerRelPath}/${entry.name}`
+                                        : entry.name;
+                                      void loadJailedDirectory(selectedMountAlias, nextRel);
+                                    } else {
+                                      void handleOpenJailedFile(entry);
+                                    }
+                                  }}
+                                >
+                                  <span className="badge-row">
+                                    {entry.kind === 'dir' ? (
+                                      <Folder size={14} color="#22d3ee" aria-hidden="true" />
+                                    ) : (
+                                      <FileCode2 size={14} color="#94a3b8" aria-hidden="true" />
+                                    )}
+                                    <span className="mono">{entry.name}</span>
+                                  </span>
+                                  <span className="badge mono">
+                                    {entry.kind === 'dir' ? 'DIR' : formatBytes(entry.size)}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="file-explorer__preview" aria-label="Jailed file preview">
+                          {loadingFile ? (
+                            <span className="field__hint">正在加载文件只读预览...</span>
+                          ) : filePreview ? (
+                            <div className="cell-stack" style={{ gap: '0.5rem' }}>
+                              <div className="card__header">
+                                <span className="badge badge--cyan mono">
+                                  {filePreview.guestPath}
+                                </span>
+                                <div className="badge-row">
+                                  <span className="badge mono">
+                                    {formatBytes(filePreview.size)}
+                                  </span>
+                                  {filePreview.truncated ? (
+                                    <span className="badge badge--warn">TRUNCATED</span>
+                                  ) : null}
+                                  {filePreview.isBinary ? (
+                                    <span className="badge badge--warn">BINARY</span>
+                                  ) : (
+                                    <span className="badge badge--ok">UTF-8 TEXT</span>
+                                  )}
+                                </div>
+                              </div>
+                              <span className="field__hint">
+                                Host path redacted · Jailed read-only explorer
+                              </span>
+                              {filePreview.isBinary ? (
+                                <div className="alert alert--info">
+                                  <span>
+                                    二进制文件不支持纯文本预览 (Binary payload — {formatBytes(filePreview.size)})。
+                                  </span>
+                                </div>
+                              ) : (
+                                <pre className="code-pre">{filePreview.textContent ?? ''}</pre>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="field__hint">
+                              点击左侧任一文件即可在此只读预览内容（宿主机真实路径已完全脱敏）。
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  ))}
-                </div>
+                  ) : null}
+                </>
               )}
 
               {runtimeInfo?.bundleDir ? (

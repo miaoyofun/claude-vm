@@ -1,0 +1,1128 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { generateFingerprint } from '@claudedeck/fingerprint';
+import {
+  FleetAuditReportSchema,
+  ProfileSchema,
+  type AlignedGeoLocale,
+  type Profile,
+} from '@claudedeck/shared';
+import { computeProfileSubnetSlot, runFleetIsolationAudit } from './fleet-audit.js';
+import {
+  IsolatedWindowManager,
+  buildIsolatedPageWorldScript,
+  buildSelfTestHtml,
+  computeSideBySideBounds,
+  isAllowedIsolatedNavigationUrl,
+  isAllowedIsolatedRequestUrl,
+  resolveIsolatedTargetUrl,
+  type Bounds,
+  type ElectronRuntimeLike,
+  type IsolatedBrowserWindowLike,
+} from './isolated-window-manager.js';
+import {
+  exportEncryptedProfilesBackup,
+  importEncryptedProfilesBackup,
+} from './profile-backup.js';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const base = path.join(os.tmpdir(), 'claudedeck-iter2-tests');
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(base, prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeProfile(overrides: {
+  id?: string;
+  name?: string;
+  status?: Profile['status'];
+  mixedPort?: number;
+  dnsPort?: number;
+  proxyTargetId?: string | null;
+  expectedCountryCode?: string | null;
+  resolvedCountryCode?: string | null;
+  resolvedTimezone?: string | null;
+  resolvedLocale?: string;
+  resolvedBrowserLang?: string;
+  resolvedExitIp?: string | null;
+  authorizedMounts?: Profile['authorizedMounts'];
+  remoteVps?: Profile['remoteVps'];
+  fingerprint?: Profile['fingerprint'];
+  webgl?: 'native' | 'disabled';
+  canvas?: 'native' | 'block-readback';
+} = {}): Profile {
+  const nowIso = new Date().toISOString();
+  const fp =
+    overrides.fingerprint ??
+    generateFingerprint({
+      webgl: overrides.webgl ?? 'native',
+      canvas: overrides.canvas ?? 'native',
+    });
+
+  return ProfileSchema.parse({
+    id: overrides.id ?? crypto.randomUUID(),
+    name: overrides.name ?? 'US-West-Alpha',
+    group: 'Default',
+    tags: ['work'],
+    notes: 'Test profile',
+    accentColor: '#6366f1',
+    runtimeMode: 'local-container',
+    fingerprint: fp,
+    geo: {
+      timezoneMode: 'auto-from-proxy',
+      localeMode: 'en_US',
+      resolvedExitIp: overrides.resolvedExitIp !== undefined ? overrides.resolvedExitIp : '73.162.10.22',
+      resolvedCountryCode:
+        overrides.resolvedCountryCode !== undefined ? overrides.resolvedCountryCode : 'US',
+      resolvedCity: 'San Jose',
+      resolvedAsn: 'AS7922',
+      resolvedTimezone:
+        overrides.resolvedTimezone !== undefined ? overrides.resolvedTimezone : 'America/Los_Angeles',
+      resolvedLocale: overrides.resolvedLocale ?? 'en_US.UTF-8',
+      resolvedBrowserLang: overrides.resolvedBrowserLang ?? 'en-US',
+      lastVerifiedAt: nowIso,
+    },
+    proxy: {
+      mode: 'node',
+      targetId: overrides.proxyTargetId !== undefined ? overrides.proxyTargetId : 'node-us-1',
+      expectedCountryCode:
+        overrides.expectedCountryCode !== undefined ? overrides.expectedCountryCode : 'US',
+      dedicatedMixedPort: overrides.mixedPort ?? 24100,
+      dedicatedDnsPort: overrides.dnsPort ?? 34100,
+    },
+    authorizedMounts: overrides.authorizedMounts ?? [],
+    remoteVps: overrides.remoteVps ?? null,
+    claudeAccount: {
+      email: null,
+      plan: null,
+      desktopAuthorized: false,
+      codeAuthorized: false,
+      autoDispatch: false,
+    },
+    status: overrides.status ?? 'stopped',
+    lastError: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+}
+
+function createMockElectronRuntime(
+  workArea: Bounds = { x: 0, y: 24, width: 1920, height: 1056 },
+  options: { loadDelayMs?: number; cancellableClose?: boolean } = {},
+) {
+  let nextWinId = 100;
+
+  const sessionCalls: Array<{
+    partition: string;
+    proxyConfig: unknown;
+    permissionHandler: ((wc: unknown, perm: string, cb: (granted: boolean) => void) => void) | null;
+    userAgentCalls: Array<{ userAgent: string; acceptLanguages?: string }>;
+    beforeRequestListener:
+      | ((
+          details: { url: string; resourceType?: string },
+          callback: (response: { cancel?: boolean }) => void,
+        ) => void)
+      | null;
+    clearStorageDataCalls: number;
+    clearCacheCalls: number;
+    clearAuthCacheCalls: number;
+  }> = [];
+
+  const sessionsByPartition = new Map<string, (typeof sessionCalls)[number]>();
+
+  const createdWindows: Array<{
+    id: number;
+    options: Record<string, unknown>;
+    webrtcPolicy: string | null;
+    cdpAttachedVersion: string | null;
+    cdpAttached: boolean;
+    cdpDetachCalls: number;
+    cdpCommands: Array<{ method: string; params: Record<string, unknown> | undefined }>;
+    loadedUrls: string[];
+    boundsHistory: Bounds[];
+    closed: boolean;
+    destroyed: boolean;
+    webContentsListeners: Map<string, Array<(...args: unknown[]) => void>>;
+    debuggerListeners: Map<string, Array<(...args: unknown[]) => void>>;
+    windowListeners: Map<string, Array<(...args: unknown[]) => void>>;
+    windowOpenHandler: ((details: { url: string }) => { action: 'allow' | 'deny' }) | null;
+  }> = [];
+
+  const runtime: ElectronRuntimeLike = {
+    session: {
+      fromPartition(partition: string) {
+        let record = sessionsByPartition.get(partition);
+        if (!record) {
+          record = {
+            partition,
+            proxyConfig: null as unknown,
+            permissionHandler: null,
+            userAgentCalls: [],
+            beforeRequestListener: null,
+            clearStorageDataCalls: 0,
+            clearCacheCalls: 0,
+            clearAuthCacheCalls: 0,
+          };
+          sessionsByPartition.set(partition, record);
+          sessionCalls.push(record);
+        }
+        return {
+          async setProxy(config) {
+            record.proxyConfig = config;
+          },
+          setPermissionRequestHandler(handler) {
+            record.permissionHandler = handler;
+          },
+          setPermissionCheckHandler() {
+            // no-op
+          },
+          getUserAgent() {
+            return 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36';
+          },
+          setUserAgent(userAgent: string, acceptLanguages?: string) {
+            record.userAgentCalls.push({ userAgent, acceptLanguages });
+          },
+          webRequest: {
+            onBeforeRequest(listener) {
+              record.beforeRequestListener = listener;
+            },
+          },
+          async clearStorageData() {
+            record.clearStorageDataCalls += 1;
+          },
+          async clearCache() {
+            record.clearCacheCalls += 1;
+          },
+          async clearAuthCache() {
+            record.clearAuthCacheCalls += 1;
+          },
+        };
+      },
+    },
+    screen: {
+      getPrimaryDisplay() {
+        return { workArea };
+      },
+    },
+    BrowserWindow: class MockBrowserWindow implements IsolatedBrowserWindowLike {
+      public readonly id: number;
+      public readonly webContents: IsolatedBrowserWindowLike['webContents'];
+      private readonly rec: (typeof createdWindows)[number];
+
+      constructor(winOptions?: Record<string, unknown>) {
+        this.id = nextWinId++;
+        const rec: (typeof createdWindows)[number] = {
+          id: this.id,
+          options: winOptions ?? {},
+          webrtcPolicy: null,
+          cdpAttachedVersion: null,
+          cdpAttached: false,
+          cdpDetachCalls: 0,
+          cdpCommands: [],
+          loadedUrls: [],
+          boundsHistory: [],
+          closed: false,
+          destroyed: false,
+          webContentsListeners: new Map(),
+          debuggerListeners: new Map(),
+          windowListeners: new Map(),
+          windowOpenHandler: null,
+        };
+        this.rec = rec;
+        createdWindows.push(rec);
+
+        this.webContents = {
+          debugger: {
+            isAttached: () => rec.cdpAttached,
+            attach: (version?: string) => {
+              rec.cdpAttached = true;
+              rec.cdpAttachedVersion = version ?? null;
+            },
+            detach: () => {
+              rec.cdpAttached = false;
+              rec.cdpDetachCalls += 1;
+            },
+            sendCommand: async (method: string, params?: Record<string, unknown>) => {
+              rec.cdpCommands.push({ method, params });
+              return {};
+            },
+            on: (event, listener) => {
+              const list = rec.debuggerListeners.get(event) ?? [];
+              list.push(listener);
+              rec.debuggerListeners.set(event, list);
+            },
+          },
+          setWebRTCIPHandlingPolicy: (policy) => {
+            rec.webrtcPolicy = policy;
+          },
+          setWindowOpenHandler: (handler) => {
+            rec.windowOpenHandler = handler;
+          },
+          on: (event, listener) => {
+            const list = rec.webContentsListeners.get(event) ?? [];
+            list.push(listener);
+            rec.webContentsListeners.set(event, list);
+          },
+        };
+      }
+
+      isDestroyed(): boolean {
+        return this.rec.destroyed;
+      }
+
+      async loadURL(url: string): Promise<void> {
+        if (options.loadDelayMs && options.loadDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, options.loadDelayMs));
+        }
+        this.rec.loadedUrls.push(url);
+      }
+
+      setBounds(bounds: Bounds): void {
+        this.rec.boundsHistory.push(bounds);
+      }
+
+      show(): void {
+        // no-op
+      }
+
+      close(): void {
+        this.rec.closed = true;
+        if (options.cancellableClose) {
+          return;
+        }
+        this.rec.destroyed = true;
+        for (const fn of this.rec.windowListeners.get('closed') ?? []) {
+          fn();
+        }
+      }
+
+      destroy(): void {
+        this.rec.destroyed = true;
+      }
+
+      on(event: string, listener: (...args: unknown[]) => void): void {
+        const list = this.rec.windowListeners.get(event) ?? [];
+        list.push(listener);
+        this.rec.windowListeners.set(event, list);
+      }
+    } as unknown as ElectronRuntimeLike['BrowserWindow'],
+  };
+
+  return { runtime, sessionCalls, sessionsByPartition, createdWindows };
+}
+
+describe('Isolated Window Helpers & Manager', () => {
+  it('resolves built-in targets and strictly validates custom-url against non-https & local/private hosts', () => {
+    expect(resolveIsolatedTargetUrl('claude-web')).toBe('https://claude.ai');
+    expect(resolveIsolatedTargetUrl('ip-check')).toBe('https://ip.sb');
+    expect(resolveIsolatedTargetUrl('self-test')).toBe('self-test');
+    expect(resolveIsolatedTargetUrl('custom-url', 'https://console.anthropic.com/settings')).toBe(
+      'https://console.anthropic.com/settings',
+    );
+
+    const rejectedUrls = [
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'http://claude.ai',
+      'http://127.0.0.1:8080',
+      'https://127.0.0.1/admin',
+      'https://127.0.0.1./admin',
+      'https://localhost/internal',
+      'https://localhost./internal',
+      'https://foo.localhost/test',
+      'https://foo.local./printer',
+      'https://metadata.google.internal./computeMetadata/v1/',
+      'https://[::1]/secret',
+      'https://10.0.0.1/router',
+      'https://192.168.1.1/login',
+      'https://172.16.0.1/meta',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://user:pass@example.com/',
+      'data:text/html,<script>alert(1)</script>',
+      'chrome://settings',
+    ];
+
+    for (const bad of rejectedUrls) {
+      expect(() => resolveIsolatedTargetUrl('custom-url', bad)).toThrow();
+    }
+
+    expect(() => resolveIsolatedTargetUrl('custom-url')).toThrow();
+    expect(isAllowedIsolatedNavigationUrl('https://claude.ai/new')).toBe(true);
+    // Arbitrary data:text/html navigations MUST be blocked
+    expect(isAllowedIsolatedNavigationUrl('data:text/html;charset=utf-8,%3Ch1%3Eok%3C%2Fh1%3E')).toBe(
+      false,
+    );
+    expect(isAllowedIsolatedNavigationUrl('file:///etc/hosts')).toBe(false);
+    expect(isAllowedIsolatedNavigationUrl('javascript:void(0)')).toBe(false);
+    expect(isAllowedIsolatedNavigationUrl('https://127.0.0.1:24100')).toBe(false);
+    expect(isAllowedIsolatedNavigationUrl('https://localhost./')).toBe(false);
+    expect(isAllowedIsolatedNavigationUrl('https://foo.local./')).toBe(false);
+    expect(isAllowedIsolatedNavigationUrl('https://metadata.google.internal./')).toBe(false);
+
+    // Request filter allows public https:/wss: and exact self-test data URL only
+    const exactSelfTest = 'data:text/html;charset=utf-8,%3Ch1%3Eself%3C%2Fh1%3E';
+    expect(isAllowedIsolatedRequestUrl('https://claude.ai/api/bootstrap', exactSelfTest)).toBe(true);
+    expect(isAllowedIsolatedRequestUrl('wss://claude.ai/socket', exactSelfTest)).toBe(true);
+    expect(isAllowedIsolatedRequestUrl(exactSelfTest, exactSelfTest)).toBe(true);
+    expect(isAllowedIsolatedRequestUrl('data:text/html;charset=utf-8,%3Cscript%3Eevil%3C%2Fscript%3E', exactSelfTest)).toBe(false);
+    expect(isAllowedIsolatedRequestUrl('http://claude.ai/insecure', exactSelfTest)).toBe(false);
+    expect(isAllowedIsolatedRequestUrl('ws://claude.ai/insecure', exactSelfTest)).toBe(false);
+    expect(isAllowedIsolatedRequestUrl('https://localhost./api', exactSelfTest)).toBe(false);
+    expect(isAllowedIsolatedRequestUrl('wss://127.0.0.1:8787/ws', exactSelfTest)).toBe(false);
+  });
+
+  it('builds XSS-safe zero-dependency self-test HTML with live TZ, Locale, Screen, WebGL, Canvas, and WebRTC probes', () => {
+    const html = buildSelfTestHtml({
+      profileName: 'Team <script>alert("xss")</script> & "Prod"',
+      hostname: 'DESKTOP-9X4K2M1',
+      expectedTz: 'America/Los_Angeles',
+      expectedLocale: 'en-US',
+      expectedExitIp: '73.162.10.22</script><img src=x onerror=alert(1)>',
+      proxyPort: 24100,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      screenWidth: 1920,
+      screenHeight: 1080,
+    });
+
+    // Zero external dependencies
+    expect(html).not.toMatch(/https?:\/\//i);
+
+    // Strict HTML & inline script XSS escaping
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).not.toContain('</script><img');
+    expect(html).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+    expect(html).toContain('73.162.10.22&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;');
+
+    // Required diagnostic probes & expected values
+    expect(html).toContain('America/Los_Angeles');
+    expect(html).toContain('en-US');
+    expect(html).toContain('127.0.0.1:24100');
+    expect(html).toContain('Intl.DateTimeFormat().resolvedOptions().timeZone');
+    expect(html).toContain('getTimezoneOffset');
+    expect(html).toContain('navigator.language');
+    expect(html).toContain('navigator.languages');
+    expect(html).toContain('devicePixelRatio');
+    expect(html).toContain("getContext('webgl')");
+    expect(html).toContain('toDataURL');
+    expect(html).toContain('RTCPeerConnection');
+  });
+
+  it('computes side-by-side bounds cleanly with an exact 8px gutter for even and odd widths', () => {
+    const [leftEven, rightEven] = computeSideBySideBounds({
+      x: 0,
+      y: 25,
+      width: 1920,
+      height: 1055,
+    });
+    expect(leftEven).toEqual({ x: 0, y: 25, width: 956, height: 1055 });
+    expect(rightEven).toEqual({ x: 964, y: 25, width: 956, height: 1055 });
+    expect(rightEven.x - (leftEven.x + leftEven.width)).toBe(8);
+    expect(rightEven.x + rightEven.width).toBe(1920);
+
+    const [leftOdd, rightOdd] = computeSideBySideBounds({
+      x: 100,
+      y: 40,
+      width: 1441,
+      height: 900,
+    });
+    expect(leftOdd).toEqual({ x: 100, y: 40, width: 716, height: 900 });
+    expect(rightOdd).toEqual({ x: 824, y: 40, width: 717, height: 900 });
+    expect(rightOdd.x - (leftOdd.x + leftOdd.width)).toBe(8);
+    expect(rightOdd.x + rightOdd.width).toBe(100 + 1441);
+  });
+
+  it('enforces fail-closed preconditions, isolated session proxy, CDP overrides, navigation guards, and side-by-side tiling in IsolatedWindowManager', async () => {
+    const { runtime, sessionCalls, createdWindows } = createMockElectronRuntime({
+      x: 0,
+      y: 24,
+      width: 1920,
+      height: 1056,
+    });
+    const manager = new IsolatedWindowManager({
+      preloadPath: '/app/dist-electron/preload/isolated-window.cjs',
+      electronModule: runtime,
+    });
+
+    const unboundProfile = makeProfile({ proxyTargetId: null });
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/New_York',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    // Fail-closed: no bound proxy
+    await expect(
+      manager.openWindow(unboundProfile, geoUs, {
+        profileId: unboundProfile.id,
+        target: 'claude-web',
+      }),
+    ).rejects.toThrow(/no proxy/i);
+
+    // Fail-closed: missing or invalid timezone
+    const profileA = makeProfile({
+      name: 'Profile-A',
+      mixedPort: 24100,
+      dnsPort: 34100,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+    });
+    await expect(
+      manager.openWindow(
+        profileA,
+        { ...geoUs, tz: '' },
+        { profileId: profileA.id, target: 'claude-web' },
+      ),
+    ).rejects.toThrow(/timezone/i);
+
+    // Happy path: open self-test window for Profile-A
+    const infoA = await manager.openWindow(profileA, geoUs, {
+      profileId: profileA.id,
+      target: 'self-test',
+    });
+
+    expect(infoA.profileId).toBe(profileA.id);
+    expect(infoA.partition).toBe(`persist:claudedeck-p-${profileA.id}`);
+    expect(infoA.appliedTz).toBe('America/New_York');
+    expect(infoA.appliedLocale).toBe('en-US');
+    expect(infoA.appliedAcceptLanguage).toBe('en-US,en;q=0.9');
+    expect(infoA.cdpOverridesApplied).toBe(true);
+    expect(infoA.currentUrl).toBe('self-test');
+
+    // Verify isolated session proxy (with <-loopback>), userAgent, webRequest, & permission denial
+    expect(sessionCalls).toHaveLength(1);
+    expect(sessionCalls[0]!.proxyConfig).toEqual({
+      mode: 'fixed_servers',
+      proxyRules: 'http=http://127.0.0.1:24100;https=http://127.0.0.1:24100;socks=socks5://127.0.0.1:24100',
+      proxyBypassRules: '<-loopback>',
+    });
+    expect(sessionCalls[0]!.userAgentCalls).toEqual([
+      {
+        userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+        acceptLanguages: 'en-US,en;q=0.9',
+      },
+    ]);
+    const permCb = vi.fn();
+    sessionCalls[0]!.permissionHandler?.({}, 'geolocation', permCb);
+    expect(permCb).toHaveBeenCalledWith(false);
+
+    // Verify BrowserWindow hardening (including devTools: false), preload arg, WebRTC policy, and all 7 CDP commands
+    const winA = createdWindows[0]!;
+    const webPrefs = winA.options.webPreferences as Record<string, unknown>;
+    expect(webPrefs.contextIsolation).toBe(true);
+    expect(webPrefs.nodeIntegration).toBe(false);
+    expect(webPrefs.sandbox).toBe(true);
+    expect(webPrefs.webSecurity).toBe(true);
+    expect(webPrefs.devTools).toBe(false);
+    expect(webPrefs.preload).toBe('/app/dist-electron/preload/isolated-window.cjs');
+
+    const extraArgs = webPrefs.additionalArguments as string[];
+    const fpArg = extraArgs.find((a) => a.startsWith('--claudedeck-fp-b64='));
+    expect(fpArg).toBeDefined();
+    const decodedFp = JSON.parse(
+      Buffer.from(fpArg!.slice('--claudedeck-fp-b64='.length), 'base64').toString('utf8'),
+    );
+    expect(decodedFp).toEqual({
+      screenWidth: profileA.fingerprint.display.screenWidth,
+      screenHeight: profileA.fingerprint.display.screenHeight,
+      pixelRatio: profileA.fingerprint.display.pixelRatio,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+
+    expect(winA.webrtcPolicy).toBe('disable_non_proxied_udp');
+    expect(winA.cdpAttachedVersion).toBe('1.3');
+    expect(winA.cdpCommands.map((c) => c.method)).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Network.enable',
+      'Network.setExtraHTTPHeaders',
+      'Emulation.setDeviceMetricsOverride',
+      'Page.enable',
+      'Page.addScriptToEvaluateOnNewDocument',
+    ]);
+    expect(winA.cdpCommands[0]!.params).toEqual({ timezoneId: 'America/New_York' });
+    expect(winA.cdpCommands[1]!.params).toEqual({ locale: 'en-US' });
+    expect(winA.cdpCommands[3]!.params).toEqual({
+      headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+    });
+    const injectedSource = String(winA.cdpCommands[6]!.params?.source ?? '');
+    expect(injectedSource).toContain('Navigator.prototype');
+    expect(injectedSource).toContain('"disableWebgl":true');
+    expect(injectedSource).toContain('"blockCanvasReadback":true');
+
+    // Verify self-test data URL loaded, webRequest allows exact self-test + public https/wss and blocks loopback/untrusted data
+    const exactSelfTestUrl = winA.loadedUrls[0]!;
+    expect(exactSelfTestUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+    const reqFilter = sessionCalls[0]!.beforeRequestListener;
+    expect(reqFilter).toBeTypeOf('function');
+
+    const checkReq = (url: string): boolean => {
+      let cancelled = false;
+      reqFilter!({ url }, (resp) => {
+        cancelled = Boolean(resp.cancel);
+      });
+      return !cancelled;
+    };
+    expect(checkReq(exactSelfTestUrl)).toBe(true);
+    expect(checkReq('https://claude.ai/api/chat')).toBe(true);
+    expect(checkReq('wss://claude.ai/stream')).toBe(true);
+    expect(checkReq('data:text/html;charset=utf-8,%3Ch1%3Euntrusted%3C%2Fh1%3E')).toBe(false);
+    expect(checkReq('http://127.0.0.1:24100/')).toBe(false);
+    expect(checkReq('https://localhost./secret')).toBe(false);
+    expect(checkReq('https://metadata.google.internal./v1')).toBe(false);
+    expect(checkReq('ws://claude.ai/plaintext')).toBe(false);
+
+    // Verify will-navigate, will-redirect, and will-frame-navigate block untrusted data:, file:, and trailing-dot local hosts
+    const preventFileNav = vi.fn();
+    const preventDataNav = vi.fn();
+    const preventFrameLocal = vi.fn();
+    const preventUnload = vi.fn();
+    for (const listener of winA.webContentsListeners.get('will-navigate') ?? []) {
+      listener({ preventDefault: preventFileNav }, 'file:///etc/passwd');
+      listener({ preventDefault: preventDataNav }, 'data:text/html;charset=utf-8,%3Cscript%3E1%3C%2Fscript%3E');
+    }
+    for (const listener of winA.webContentsListeners.get('will-frame-navigate') ?? []) {
+      listener({ url: 'https://foo.local./iframe', preventDefault: preventFrameLocal });
+    }
+    for (const listener of winA.webContentsListeners.get('will-prevent-unload') ?? []) {
+      listener({ preventDefault: preventUnload });
+    }
+    expect(preventFileNav).toHaveBeenCalledTimes(1);
+    expect(preventDataNav).toHaveBeenCalledTimes(1);
+    expect(preventFrameLocal).toHaveBeenCalledTimes(1);
+    expect(preventUnload).toHaveBeenCalledTimes(1);
+
+    // Open second profile window & tile side-by-side (verifying CDP device metrics update after setBounds!)
+    const profileB = makeProfile({ name: 'Profile-B', mixedPort: 24101, dnsPort: 34101 });
+    await manager.openWindow(profileB, geoUs, {
+      profileId: profileB.id,
+      target: 'claude-web',
+    });
+    expect(manager.listOpen()).toHaveLength(2);
+
+    const tiled = await manager.tileSideBySide([profileA.id, profileB.id]);
+    expect(tiled).toHaveLength(2);
+    expect(createdWindows[0]!.boundsHistory[0]).toEqual({ x: 0, y: 24, width: 956, height: 1056 });
+    expect(createdWindows[1]!.boundsHistory[0]).toEqual({
+      x: 964,
+      y: 24,
+      width: 956,
+      height: 1056,
+    });
+    const lastMetricsA = createdWindows[0]!.cdpCommands
+      .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride')
+      .at(-1);
+    const lastMetricsB = createdWindows[1]!.cdpCommands
+      .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride')
+      .at(-1);
+    expect(lastMetricsA?.params).toMatchObject({ width: 956, height: 1056 });
+    expect(lastMetricsB?.params).toMatchObject({ width: 956, height: 1056 });
+
+    await manager.closeWindow(profileA.id);
+    expect(manager.listOpen()).toHaveLength(1);
+
+    await manager.closeAll();
+    expect(manager.listOpen()).toHaveLength(0);
+  });
+
+  it('enforces CDP detach fail-closed kill-switch, preserves CDP on cancellable close, serializes concurrent openWindow, and clears profile partitions', async () => {
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/New_York',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    // 1. CDP detach kill-switch destroys window immediately
+    const mock1 = createMockElectronRuntime();
+    const mgr1 = new IsolatedWindowManager({ electronModule: mock1.runtime });
+    const profileA = makeProfile({ name: 'Detach-Kill', mixedPort: 24110, dnsPort: 34110 });
+
+    await mgr1.openWindow(profileA, geoUs, { profileId: profileA.id, target: 'claude-web' });
+    const winA = mock1.createdWindows[0]!;
+    expect(winA.destroyed).toBe(false);
+    expect(mgr1.listOpen()).toHaveLength(1);
+
+    for (const listener of winA.debuggerListeners.get('detach') ?? []) {
+      listener({}, 'target_closed');
+    }
+    expect(winA.destroyed).toBe(true);
+    expect(mgr1.listOpen()).toHaveLength(0);
+
+    // 2. Never strip CDP before a cancellable close(); detach only on 'closed'
+    const mock2 = createMockElectronRuntime(undefined, { cancellableClose: true });
+    const mgr2 = new IsolatedWindowManager({ electronModule: mock2.runtime });
+    await mgr2.openWindow(profileA, geoUs, { profileId: profileA.id, target: 'claude-web' });
+    const winCancellable = mock2.createdWindows[0]!;
+    await mgr2.closeWindow(profileA.id);
+    expect(winCancellable.closed).toBe(true);
+    expect(winCancellable.destroyed).toBe(false);
+    expect(winCancellable.cdpAttached).toBe(true);
+    expect(winCancellable.cdpDetachCalls).toBe(0);
+    // Once Electron emits 'closed', CDP detaches cleanly
+    for (const listener of winCancellable.windowListeners.get('closed') ?? []) {
+      listener();
+    }
+    expect(winCancellable.cdpAttached).toBe(false);
+    expect(winCancellable.cdpDetachCalls).toBe(1);
+
+    // 3. Concurrent openWindow calls for the same profileId serialize cleanly (no orphan window)
+    const mock3 = createMockElectronRuntime(undefined, { loadDelayMs: 15 });
+    const mgr3 = new IsolatedWindowManager({ electronModule: mock3.runtime });
+    const [firstInfo, secondInfo] = await Promise.all([
+      mgr3.openWindow(profileA, geoUs, { profileId: profileA.id, target: 'claude-web' }),
+      mgr3.openWindow(profileA, geoUs, { profileId: profileA.id, target: 'ip-check' }),
+    ]);
+    expect(firstInfo.windowId).not.toBe(secondInfo.windowId);
+    expect(mock3.createdWindows).toHaveLength(2);
+    expect(mock3.createdWindows[0]!.destroyed).toBe(true);
+    expect(mock3.createdWindows[1]!.destroyed).toBe(false);
+    expect(mgr3.listOpen()).toHaveLength(1);
+    expect(mgr3.listOpen()[0]!.windowId).toBe(secondInfo.windowId);
+
+    // 4. clearProfilePartition closes any open window and clears storage, cache, and auth cache
+    await mgr3.clearProfilePartition(profileA.id);
+    expect(mock3.createdWindows[1]!.destroyed).toBe(true);
+    expect(mgr3.listOpen()).toHaveLength(0);
+    const partRecord = mock3.sessionsByPartition.get(`persist:claudedeck-p-${profileA.id}`);
+    expect(partRecord?.clearStorageDataCalls).toBe(1);
+    expect(partRecord?.clearCacheCalls).toBe(1);
+    expect(partRecord?.clearAuthCacheCalls).toBe(1);
+
+    // 5. Sanitized page-world script rejects untrusted language injection
+    const script = buildIsolatedPageWorldScript({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      browserLang: 'en-GB";alert(1);//',
+      acceptLanguage: 'en-GB,en;q=0.9',
+    });
+    expect(script).not.toContain('alert(1)');
+    expect(script).toContain('"en-GB"');
+  });
+
+  it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {
+    const preloadSourcePath = path.resolve(
+      process.cwd(),
+      'src',
+      'preload',
+      'isolated-window-preload.ts',
+    );
+    const source = fs.readFileSync(preloadSourcePath, 'utf8');
+    expect(source).not.toContain('contextBridge');
+    expect(source).not.toContain('ipcRenderer');
+    expect(source).not.toContain('exposeInMainWorld');
+    expect(source).toContain('webFrame.executeJavaScript');
+    expect(source).toContain('--claudedeck-fp-b64=');
+  });
+});
+
+describe('Fleet Isolation Audit', () => {
+  it('scores a clean isolated fleet at 100% with zero findings', () => {
+    const fakeHome = createTempDir('audit-home-');
+    const projA = path.join(fakeHome, 'projects', 'alpha');
+    const projB = path.join(fakeHome, 'projects', 'beta');
+    fs.mkdirSync(projA, { recursive: true });
+    fs.mkdirSync(projB, { recursive: true });
+
+    const p1 = makeProfile({
+      name: 'Clean-1',
+      mixedPort: 24100,
+      dnsPort: 34100,
+      authorizedMounts: [{ id: 'm1', hostPath: projA, guestAlias: 'alpha', readOnly: false }],
+    });
+    const p2 = makeProfile({
+      name: 'Clean-2',
+      mixedPort: 24101,
+      dnsPort: 34101,
+      resolvedTimezone: 'Europe/London',
+      resolvedLocale: 'en_GB.UTF-8',
+      resolvedBrowserLang: 'en-GB',
+      authorizedMounts: [{ id: 'm2', hostPath: projB, guestAlias: 'beta', readOnly: true }],
+    });
+
+    const report = runFleetIsolationAudit([p1, p2], { homeDir: fakeHome });
+    expect(() => FleetAuditReportSchema.parse(report)).not.toThrow();
+    expect(report.totalProfiles).toBe(2);
+    expect(report.findings).toEqual([]);
+    expect(report.passedChecks).toBe(report.totalChecks);
+    expect(report.scorePercent).toBe(100);
+  });
+
+  it('detects duplicate hostname (case-insensitive), MAC, machineId, hardwareUuid, SMBIOS serials, guest users, ports, and /30 subnet slots', () => {
+    const p1 = makeProfile({ name: 'Alpha', mixedPort: 24100, dnsPort: 34100 });
+    const p2 = makeProfile({
+      name: 'Beta',
+      // Distinct mixed port (24350 != 24100) that wraps to the SAME /30 subnet slot 1!
+      mixedPort: 24350,
+      dnsPort: 34100,
+      fingerprint: {
+        ...p1.fingerprint,
+        hostname: p1.fingerprint.hostname.toLowerCase(),
+        // Swap macAddress with p1.gatewayMacAddress to verify cross-field MAC collision detection
+        macAddress: p1.fingerprint.gatewayMacAddress,
+        gatewayMacAddress: p1.fingerprint.macAddress,
+      },
+    });
+    const p3 = makeProfile({
+      name: 'Gamma',
+      mixedPort: 24100, // Direct duplicate mixed port with Alpha
+      dnsPort: 34102,
+    });
+
+    expect(computeProfileSubnetSlot(24100)).toBe(1);
+    expect(computeProfileSubnetSlot(24350)).toBe(1);
+
+    const report = runFleetIsolationAudit([p1, p2, p3]);
+    expect(report.scorePercent).toBeLessThan(100);
+
+    const summaryText = report.findings.map((f) => `${f.category}:${f.id}:${f.summary}`).join('\n');
+    expect(summaryText).toContain('collision-hostname');
+    expect(summaryText).toContain('collision-mac');
+    expect(summaryText).toContain('collision-machine-id');
+    expect(summaryText).toContain('collision-hardware-uuid');
+    expect(summaryText).toContain('collision-smbios-serial');
+    expect(summaryText).toContain('collision-guest-user');
+    expect(summaryText).toContain('collision-audio-sink');
+    expect(summaryText).toContain('collision-extension-id');
+    expect(summaryText).toContain('collision-mixed-port');
+    expect(summaryText).toContain('collision-dns-port');
+    expect(summaryText).toContain('collision-subnet-slot');
+
+    const subnetFinding = report.findings.find((f) => f.id.startsWith('collision-subnet-slot'));
+    expect(subnetFinding).toBeDefined();
+    expect(subnetFinding!.severity).toBe('critical');
+    expect(subnetFinding!.profileIds).toContain(p1.id);
+    expect(subnetFinding!.profileIds).toContain(p2.id);
+    expect(subnetFinding!.profileIds).toContain(p3.id);
+  });
+
+  it('flags unbound proxy, missing/invalid geo alignment (critical when running, warning when stopped), and dangerous mounts', () => {
+    const fakeHome = createTempDir('audit-danger-home-');
+    const sshDir = path.join(fakeHome, '.ssh');
+    fs.mkdirSync(sshDir, { recursive: true });
+
+    const stoppedUnbound = makeProfile({
+      name: 'Stopped-Unbound',
+      status: 'stopped',
+      proxyTargetId: null,
+      resolvedTimezone: null,
+      mixedPort: 24100,
+      dnsPort: 34100,
+    });
+
+    const runningBadGeoAndMount = makeProfile({
+      name: 'Running-Leaky',
+      status: 'running',
+      resolvedTimezone: null,
+      mixedPort: 24101,
+      dnsPort: 34101,
+      authorizedMounts: [
+        { id: 'bad-mount', hostPath: sshDir, guestAlias: 'sshkeys', readOnly: true },
+      ],
+    });
+
+    const report = runFleetIsolationAudit([stoppedUnbound, runningBadGeoAndMount], {
+      homeDir: fakeHome,
+    });
+
+    const unboundFinding = report.findings.find(
+      (f) => f.category === 'proxy-binding' && f.profileIds.includes(stoppedUnbound.id),
+    );
+    expect(unboundFinding?.severity).toBe('warning');
+
+    const stoppedGeoFinding = report.findings.find(
+      (f) => f.category === 'geo-alignment' && f.profileIds.includes(stoppedUnbound.id),
+    );
+    expect(stoppedGeoFinding?.severity).toBe('warning');
+
+    const runningGeoFinding = report.findings.find(
+      (f) => f.category === 'geo-alignment' && f.profileIds.includes(runningBadGeoAndMount.id),
+    );
+    expect(runningGeoFinding?.severity).toBe('critical');
+
+    const mountFinding = report.findings.find(
+      (f) => f.category === 'mount-isolation' && f.profileIds.includes(runningBadGeoAndMount.id),
+    );
+    expect(mountFinding?.severity).toBe('critical');
+  });
+
+  it('detects isolated smbios.chassisSerial, audioDevice.sinkName, browserPolicy.extensionId collisions and expectedCountryCode mismatch', () => {
+    const base = makeProfile({
+      name: 'Base-US',
+      mixedPort: 24100,
+      dnsPort: 34100,
+      expectedCountryCode: 'US',
+      resolvedCountryCode: 'US',
+    });
+    const collidedAndMismatched = makeProfile({
+      name: 'Mismatch-JP',
+      status: 'running',
+      mixedPort: 24101,
+      dnsPort: 34101,
+      expectedCountryCode: 'US',
+      resolvedCountryCode: 'JP',
+      resolvedTimezone: 'Asia/Tokyo',
+    });
+    collidedAndMismatched.fingerprint.smbios.chassisSerial = base.fingerprint.smbios.chassisSerial;
+    collidedAndMismatched.fingerprint.audioDevice.sinkName = base.fingerprint.audioDevice.sinkName;
+    collidedAndMismatched.fingerprint.browserPolicy.extensionId =
+      base.fingerprint.browserPolicy.extensionId;
+
+    const report = runFleetIsolationAudit([base, collidedAndMismatched]);
+    expect(report.findings.some((f) => f.id.startsWith('collision-smbios-serial'))).toBe(true);
+    expect(report.findings.some((f) => f.id.startsWith('collision-audio-sink'))).toBe(true);
+    expect(report.findings.some((f) => f.id.startsWith('collision-extension-id'))).toBe(true);
+
+    const countryFinding = report.findings.find(
+      (f) => f.id === `geo-country-mismatch-${collidedAndMismatched.id}`,
+    );
+    expect(countryFinding).toBeDefined();
+    expect(countryFinding?.severity).toBe('critical');
+    expect(countryFinding?.category).toBe('geo-alignment');
+    expect(countryFinding?.summary).toContain('US');
+    expect(countryFinding?.summary).toContain('JP');
+  });
+});
+
+describe('Encrypted .cdeck Profile Backup', () => {
+  it('roundtrips profiles with AES-256-GCM + scrypt, stripping authorizedMounts, transient status, and remoteVps credentials', () => {
+    const sourceProfile = makeProfile({
+      name: 'Backup-Primary',
+      status: 'running',
+      mixedPort: 24105,
+      dnsPort: 34105,
+      authorizedMounts: [
+        {
+          id: 'm-secret',
+          hostPath: '/Users/alice/private-repo',
+          guestAlias: 'private-repo',
+          readOnly: false,
+        },
+      ],
+      remoteVps: {
+        endpointUrl: 'wss://vps.example.com:8443/tunnel',
+        pinnedCertSha256: 'a'.repeat(64),
+        credentialSecretId: 'sec_local_vault_token_999',
+      },
+    });
+    sourceProfile.lastError = 'Transient network blip';
+
+    const passphrase = 'correct-horse-battery-staple!';
+    const exported = exportEncryptedProfilesBackup([sourceProfile], passphrase);
+    expect(exported.count).toBe(1);
+
+    // Ciphertext must not leak host paths, profile name, or secret references in plaintext
+    expect(exported.payload).not.toContain('private-repo');
+    expect(exported.payload).not.toContain('Backup-Primary');
+    expect(exported.payload).not.toContain('sec_local_vault_token_999');
+
+    const envelope = JSON.parse(exported.payload) as Record<string, unknown>;
+    expect(envelope.format).toBe('claudedeck-backup');
+    expect(envelope.version).toBe(2);
+    expect(envelope.cipher).toBe('aes-256-gcm');
+    expect(envelope.kdf).toBe('scrypt');
+    expect(Buffer.from(String(envelope.iv), 'base64').length).toBe(12);
+
+    const imported = importEncryptedProfilesBackup({
+      payload: exported.payload,
+      passphrase,
+      existingProfiles: [],
+    });
+
+    expect(imported).toHaveLength(1);
+    const restored = imported[0]!;
+    expect(restored.name).toBe('Backup-Primary');
+    expect(restored.id).toBe(sourceProfile.id);
+    expect(restored.fingerprint.macAddress).toBe(sourceProfile.fingerprint.macAddress);
+    expect(restored.authorizedMounts).toEqual([]);
+    expect(restored.remoteVps).toBeNull();
+    expect(restored.status).toBe('stopped');
+    expect(restored.lastError).toBeNull();
+    expect(restored.proxy.dedicatedMixedPort).toBe(24100);
+    expect(restored.proxy.dedicatedDnsPort).toBe(34100);
+    // Stale geo verification metadata must be cleared on import
+    expect(restored.geo.resolvedExitIp).toBeNull();
+    expect(restored.geo.resolvedCountryCode).toBeNull();
+    expect(restored.geo.resolvedCity).toBeNull();
+    expect(restored.geo.resolvedAsn).toBeNull();
+    expect(restored.geo.resolvedTimezone).toBeNull();
+    expect(restored.geo.lastVerifiedAt).toBeNull();
+  });
+
+  it('rejects wrong passphrase, oversized >16MiB payload, tampered ciphertext/auth tag/header AAD, and supports v1 legacy decrypt', () => {
+    const p1 = makeProfile({ name: 'Tamper-Check' });
+    const exported = exportEncryptedProfilesBackup([p1], 'strong-passphrase-123');
+
+    // Oversized > 16 MiB payload guard directly in importEncryptedProfilesBackup
+    const hugePayload = 'x'.repeat(16 * 1024 * 1024 + 1);
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: hugePayload,
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/maximum allowed size/i);
+
+    // Wrong passphrase
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: exported.payload,
+        passphrase: 'wrong-passphrase-999',
+        existingProfiles: [],
+      }),
+    ).toThrow(/decrypt|passphrase|tampered/i);
+
+    // Tampered ciphertext byte
+    const tamperedCt = JSON.parse(exported.payload) as Record<string, unknown>;
+    const ctBuf = Buffer.from(String(tamperedCt.ciphertext), 'base64');
+    ctBuf[0] = ctBuf[0]! ^ 0xff;
+    tamperedCt.ciphertext = ctBuf.toString('base64');
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: JSON.stringify(tamperedCt),
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/decrypt|passphrase|tampered/i);
+
+    // Tampered auth tag
+    const tamperedTag = JSON.parse(exported.payload) as Record<string, unknown>;
+    const tagBuf = Buffer.from(String(tamperedTag.tag), 'base64');
+    tagBuf[0] = tagBuf[0]! ^ 0x01;
+    tamperedTag.tag = tagBuf.toString('base64');
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: JSON.stringify(tamperedTag),
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/decrypt|passphrase|tampered/i);
+
+    // Downgrading v2 envelope version -> 1 fails GCM AAD verification
+    const downgradedVersion = JSON.parse(exported.payload) as Record<string, unknown>;
+    downgradedVersion.version = 1;
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: JSON.stringify(downgradedVersion),
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/decrypt|passphrase|tampered/i);
+
+    // Unsupported version (3)
+    const wrongVersion = JSON.parse(exported.payload) as Record<string, unknown>;
+    wrongVersion.version = 3;
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: JSON.stringify(wrongVersion),
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/version/i);
+
+    // Legacy v1 envelope backward-compatibility decrypt (with stale geo cleared on import)
+    const legacySalt = crypto.randomBytes(32);
+    const legacyIv = crypto.randomBytes(12);
+    const legacyKey = crypto.scryptSync('legacy-passphrase-v1', legacySalt, 32, {
+      N: 16384,
+      r: 8,
+      p: 1,
+    });
+    const legacyCipher = crypto.createCipheriv('aes-256-gcm', legacyKey, legacyIv);
+    legacyCipher.setAAD(Buffer.from('claudedeck-backup-v1', 'utf8'));
+    const legacyPlaintext = JSON.stringify({
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      profiles: [p1],
+    });
+    const legacyCt = Buffer.concat([legacyCipher.update(legacyPlaintext, 'utf8'), legacyCipher.final()]);
+    const legacyTag = legacyCipher.getAuthTag();
+    const legacyEnvelope = JSON.stringify({
+      format: 'claudedeck-backup',
+      version: 1,
+      kdf: 'scrypt',
+      kdfParams: { N: 16384, r: 8, p: 1 },
+      cipher: 'aes-256-gcm',
+      salt: legacySalt.toString('base64'),
+      iv: legacyIv.toString('base64'),
+      tag: legacyTag.toString('base64'),
+      ciphertext: legacyCt.toString('base64'),
+    });
+
+    const restoredLegacy = importEncryptedProfilesBackup({
+      payload: legacyEnvelope,
+      passphrase: 'legacy-passphrase-v1',
+      existingProfiles: [],
+    });
+    expect(restoredLegacy).toHaveLength(1);
+    expect(restoredLegacy[0]!.name).toBe('Tamper-Check');
+    expect(restoredLegacy[0]!.geo.resolvedExitIp).toBeNull();
+    expect(restoredLegacy[0]!.geo.resolvedTimezone).toBeNull();
+    expect(restoredLegacy[0]!.geo.lastVerifiedAt).toBeNull();
+  });
+
+  it('regenerates UUID, dedicated ports, and hardware fingerprint automatically on collision or when regenerateFingerprints is enabled', () => {
+    const existing = makeProfile({ name: 'Existing-US', mixedPort: 24100, dnsPort: 34100 });
+    const exported = exportEncryptedProfilesBackup([existing], 'vault-secret-passphrase');
+
+    // Re-importing into a fleet that already contains `existing` must resolve all collisions
+    const importedOnCollision = importEncryptedProfilesBackup({
+      payload: exported.payload,
+      passphrase: 'vault-secret-passphrase',
+      existingProfiles: [existing],
+    });
+
+    expect(importedOnCollision).toHaveLength(1);
+    const reimported = importedOnCollision[0]!;
+    expect(reimported.id).not.toBe(existing.id);
+    expect(reimported.proxy.dedicatedMixedPort).toBe(24101);
+    expect(reimported.proxy.dedicatedDnsPort).toBe(34101);
+    expect(reimported.fingerprint.hostname).not.toBe(existing.fingerprint.hostname);
+    expect(reimported.fingerprint.macAddress).not.toBe(existing.fingerprint.macAddress);
+    expect(reimported.fingerprint.machineId).not.toBe(existing.fingerprint.machineId);
+    expect(reimported.fingerprint.hardwareUuid).not.toBe(existing.fingerprint.hardwareUuid);
+    expect(reimported.geo.resolvedTimezone).toBeNull();
+    expect(reimported.geo.resolvedExitIp).toBeNull();
+    expect(reimported.geo.lastVerifiedAt).toBeNull();
+
+    // Combined fleet must have ZERO fingerprint or network collision findings
+    const audit = runFleetIsolationAudit([existing, reimported]);
+    const collisionFindings = audit.findings.filter(
+      (f) => f.category === 'fingerprint-collision' || f.category === 'network-collision',
+    );
+    expect(collisionFindings).toEqual([]);
+
+    // Explicit regenerateFingerprints: true regenerates even on an empty fleet
+    const regeneratedFresh = importEncryptedProfilesBackup({
+      payload: exported.payload,
+      passphrase: 'vault-secret-passphrase',
+      existingProfiles: [],
+      regenerateFingerprints: true,
+    });
+    expect(regeneratedFresh[0]!.fingerprint.hostname).not.toBe(existing.fingerprint.hostname);
+    expect(regeneratedFresh[0]!.fingerprint.macAddress).not.toBe(existing.fingerprint.macAddress);
+    expect(regeneratedFresh[0]!.fingerprint.machineId).not.toBe(existing.fingerprint.machineId);
+  });
+});

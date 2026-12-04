@@ -1,0 +1,431 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  ProfileSchema,
+  resolveAlignedGeoLocale,
+  type Profile,
+} from '@claudedeck/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  LimaVmOrchestrator,
+  WsVncBridge,
+  buildEnsureBaseVmCommand,
+  buildStartProfileNamespaceCommand,
+  buildStopProfileNamespaceCommand,
+  detectHostRuntimeCapabilities,
+  generateLinuxNativeNetnsPlan,
+  generateWindowsWsl2BootstrapScript,
+  materializeProfileBundle,
+} from './index.js';
+
+const execFileAsync = promisify(execFile);
+
+function createTestProfile(overrides: Partial<Profile> = {}): Profile {
+  const now = new Date().toISOString();
+  const base = ProfileSchema.parse({
+    id: crypto.randomUUID(),
+    name: 'Tokyo Ops Profile',
+    group: 'Operations',
+    tags: ['netns'],
+    notes: '',
+    accentColor: '#10b981',
+    runtimeMode: 'local-container',
+    fingerprint: {
+      hostname: 'WS-T14G4-9B1C',
+      machineId: '11223344556677889900aabbccddeeff',
+      hardwareUuid: crypto.randomUUID(),
+      macAddress: '02:7b:3c:4d:5e:6f',
+      gatewayMacAddress: '02:7b:3c:4d:5e:6e',
+      smbios: {
+        vendor: 'Lenovo',
+        productModel: 'ThinkPad T14 Gen 4',
+        systemSerial: 'PF4A9B8C7D6E',
+        boardSerial: 'MB9A8B7C6D5E',
+        chassisSerial: 'CH1A2B3C4D5E',
+      },
+      guestUsers: {
+        workspaceUser: 'ops_kai',
+        workspaceHome: '/home/ops_kai',
+        browserUser: 'web_kai',
+        browserHome: '/home/web_kai',
+      },
+      audioDevice: {
+        vendor: 'Steinberg',
+        model: 'UR22C USB',
+        sinkName: 'usb_steinberg_ur22c',
+        description: 'Steinberg UR22C USB Audio Interface',
+      },
+      display: {
+        screenWidth: 1920,
+        screenHeight: 1080,
+        windowWidth: 1440,
+        windowHeight: 900,
+        pixelRatio: 2,
+      },
+      browserPolicy: {
+        webgl: 'native',
+        canvas: 'block-readback',
+        graphicsBackend: 'angle-opengl',
+        extensionName: 'Window Layout Helper',
+        extensionId: 'abcdefghijklmnopabcdefghijklmnop',
+      },
+      createdAt: now,
+      rotatedAt: now,
+    },
+    geo: {
+      timezoneMode: 'auto-from-proxy',
+      localeMode: 'en_US',
+      resolvedTimezone: 'Asia/Tokyo',
+      resolvedLocale: 'en_US.UTF-8',
+      resolvedBrowserLang: 'en-US',
+    },
+    proxy: {
+      mode: 'node',
+      targetId: 'node-jp-tyo-01',
+      expectedCountryCode: 'JP',
+      dedicatedMixedPort: 24104,
+      dedicatedDnsPort: 25104,
+    },
+    authorizedMounts: [],
+    remoteVps: null,
+    claudeAccount: {},
+    status: 'stopped',
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  return { ...base, ...overrides };
+}
+
+async function createFakeBin(dir: string, name: string, executable = true): Promise<string> {
+  const fullPath = path.join(dir, name);
+  await fs.promises.writeFile(fullPath, '#!/bin/sh\nexit 0\n', 'utf8');
+  await fs.promises.chmod(fullPath, executable ? 0o755 : 0o644);
+  return fullPath;
+}
+
+describe('platform-drivers & guest provisioning', () => {
+  let tempRoot: string;
+
+  beforeEach(async () => {
+    tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-platform-test-'));
+  });
+
+  afterEach(async () => {
+    await fs.promises.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it('re-exports WsVncBridge from @claudedeck/runtime-driver', () => {
+    expect(typeof WsVncBridge).toBe('function');
+  });
+
+  it('detectHostRuntimeCapabilities probes tools via fixed paths without shell across macOS, Linux, and Windows', async () => {
+    const macBins = path.join(tempRoot, 'mac-bins');
+    const linuxFullBins = path.join(tempRoot, 'linux-full');
+    const linuxPartialBins = path.join(tempRoot, 'linux-partial');
+    const winSys32 = path.join(tempRoot, 'win-sys32');
+    const emptyBins = path.join(tempRoot, 'empty-bins');
+    await Promise.all([
+      fs.promises.mkdir(macBins, { recursive: true }),
+      fs.promises.mkdir(linuxFullBins, { recursive: true }),
+      fs.promises.mkdir(linuxPartialBins, { recursive: true }),
+      fs.promises.mkdir(winSys32, { recursive: true }),
+      fs.promises.mkdir(emptyBins, { recursive: true }),
+    ]);
+
+    const fakeLimactl = await createFakeBin(macBins, 'limactl');
+    const fakeMihomo = await createFakeBin(macBins, 'mihomo');
+
+    const macCaps = detectHostRuntimeCapabilities({
+      platform: 'darwin',
+      arch: 'arm64',
+      extraBinDirs: [macBins],
+      standardBinDirs: [],
+    });
+    expect(macCaps.platform).toBe('darwin');
+    expect(macCaps.arch).toBe('arm64');
+    expect(macCaps.hasLimactl).toBe(true);
+    expect(macCaps.limactlPath).toBe(fakeLimactl);
+    expect(macCaps.hasMihomo).toBe(true);
+    expect(macCaps.mihomoPath).toBe(fakeMihomo);
+    expect(macCaps.hasDocker).toBe(false);
+    expect(macCaps.hasNativeNetns).toBe(false);
+    expect(macCaps.hasWsl).toBe(false);
+    expect(macCaps.supportsNativeIsolatedWindow).toBe(true);
+    expect(macCaps.recommendedMode).toBe('local-container');
+
+    // Linux with unshare + ip + nft (no limactl) -> local-container via native netns
+    await Promise.all([
+      createFakeBin(linuxFullBins, 'unshare'),
+      createFakeBin(linuxFullBins, 'ip'),
+      createFakeBin(linuxFullBins, 'nft'),
+      createFakeBin(linuxFullBins, 'docker'),
+    ]);
+    const linuxCaps = detectHostRuntimeCapabilities({
+      platform: 'linux',
+      arch: 'x64',
+      extraBinDirs: [linuxFullBins],
+      standardBinDirs: [],
+    });
+    expect(linuxCaps.hasNativeNetns).toBe(true);
+    expect(linuxCaps.hasDocker).toBe(true);
+    expect(linuxCaps.hasLimactl).toBe(false);
+    expect(linuxCaps.supportsNativeIsolatedWindow).toBe(true);
+    expect(linuxCaps.recommendedMode).toBe('local-container');
+
+    // Linux missing nft -> native netns unavailable -> preview-sandbox
+    await Promise.all([
+      createFakeBin(linuxPartialBins, 'unshare'),
+      createFakeBin(linuxPartialBins, 'ip'),
+    ]);
+    const linuxPartialCaps = detectHostRuntimeCapabilities({
+      platform: 'linux',
+      arch: 'x64',
+      extraBinDirs: [linuxPartialBins],
+      standardBinDirs: [],
+    });
+    expect(linuxPartialCaps.hasNativeNetns).toBe(false);
+    expect(linuxPartialCaps.recommendedMode).toBe('preview-sandbox');
+
+    // Windows with wsl.exe present
+    await createFakeBin(winSys32, 'wsl.exe', false);
+    const winCaps = detectHostRuntimeCapabilities({
+      platform: 'win32',
+      arch: 'x64',
+      extraBinDirs: [],
+      standardBinDirs: [],
+      windowsSystem32Dir: winSys32,
+    });
+    expect(winCaps.hasWsl).toBe(true);
+    expect(winCaps.hasNativeNetns).toBe(false);
+    expect(winCaps.supportsNativeIsolatedWindow).toBe(true);
+    expect(winCaps.recommendedMode).toBe('preview-sandbox');
+
+    // No runtimes installed -> preview-sandbox
+    const bareCaps = detectHostRuntimeCapabilities({
+      platform: 'darwin',
+      arch: 'arm64',
+      extraBinDirs: [emptyBins],
+      standardBinDirs: [],
+    });
+    expect(bareCaps.hasLimactl).toBe(false);
+    expect(bareCaps.hasDocker).toBe(false);
+    expect(bareCaps.hasMihomo).toBe(false);
+    expect(bareCaps.supportsNativeIsolatedWindow).toBe(true);
+    expect(bareCaps.recommendedMode).toBe('preview-sandbox');
+  });
+
+  it('builds safe LimaVmOrchestrator command specs and executes strictly with buildIsolatedHostToolEnv (never process.env)', async () => {
+    const profileId = '12345678-1234-4234-8234-123456789abc';
+    const ensureSpec = buildEnsureBaseVmCommand(
+      'claudedeck-base',
+      '/var/lib/claudedeck/lima-base.yaml',
+      '/opt/homebrew/bin/limactl',
+    );
+    expect(ensureSpec.binary).toBe('/opt/homebrew/bin/limactl');
+    expect(ensureSpec.requiresShell).toBe(false);
+    expect(ensureSpec.args).toEqual([
+      'start',
+      '--tty=false',
+      '--name=claudedeck-base',
+      '/var/lib/claudedeck/lima-base.yaml',
+    ]);
+
+    const startSpec = buildStartProfileNamespaceCommand(
+      'claudedeck-base',
+      `/var/lib/claudedeck/${profileId}`,
+    );
+    expect(startSpec.requiresShell).toBe(false);
+    expect(startSpec.args).toEqual([
+      'shell',
+      '--workdir',
+      '/',
+      'claudedeck-base',
+      '--',
+      'sudo',
+      '-n',
+      '/opt/claudedeck/guest/profile-netns-init.sh',
+      '--env-file',
+      `/var/lib/claudedeck/${profileId}/bootstrap.env`,
+    ]);
+
+    const stopSpec = buildStopProfileNamespaceCommand('claudedeck-base', profileId);
+    expect(stopSpec.requiresShell).toBe(false);
+    expect(stopSpec.args).toContain('/usr/bin/env');
+    expect(stopSpec.args).toContain('-i');
+    expect(stopSpec.args.slice(-3)).toEqual([profileId, 'cd_prof_12345678', 'vh_12345678']);
+
+    // Guardrails reject flag injection, shell metacharacters, and path traversal
+    expect(() => buildEnsureBaseVmCommand('--bad-vm', '/tmp/a.yaml')).toThrow();
+    expect(() => buildEnsureBaseVmCommand('vm;rm -rf /', '/tmp/a.yaml')).toThrow();
+    expect(() => buildStartProfileNamespaceCommand('valid-vm', '/tmp/../etc')).toThrow();
+    expect(() => buildStopProfileNamespaceCommand('valid-vm', 'not;valid')).toThrow();
+
+    // Verify safe executor NEVER inherits host process.env secrets
+    const prevKey = process.env.ANTHROPIC_API_KEY;
+    const prevSsh = process.env.SSH_AUTH_SOCK;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-host-secret-must-not-leak';
+    process.env.SSH_AUTH_SOCK = '/tmp/host-ssh.sock';
+
+    const recordedCalls: Array<{
+      binary: string;
+      args: readonly string[];
+      env: Record<string, string>;
+      shell: false;
+    }> = [];
+
+    try {
+      const scratchRoot = path.join(tempRoot, 'lima-scratch');
+      const orchestrator = new LimaVmOrchestrator({
+        limactlPath: '/opt/homebrew/bin/limactl',
+        scratchRootDir: scratchRoot,
+        tz: 'America/New_York',
+        posixLocale: 'en_US.UTF-8',
+        commandRunner: async (binary, args, opts) => {
+          recordedCalls.push({ binary, args, env: opts.env, shell: opts.shell });
+          return { stdout: 'ok', stderr: '' };
+        },
+      });
+
+      const res = await orchestrator.ensureBaseVm(
+        'claudedeck-base',
+        '/var/lib/claudedeck/lima-base.yaml',
+      );
+      expect(res.stdout).toBe('ok');
+      expect(recordedCalls).toHaveLength(1);
+      const call = recordedCalls[0]!;
+      expect(call.shell).toBe(false);
+      expect(call.env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(call.env.SSH_AUTH_SOCK).toBeUndefined();
+      expect(call.env.HOME).toBe(scratchRoot);
+      expect(call.env.USER).toBe('claudedeck');
+      expect(call.env.TZ).toBe('America/New_York');
+      expect(call.env.LANG).toBe('en_US.UTF-8');
+      expect(call.env.LC_ALL).toBe('en_US.UTF-8');
+    } finally {
+      if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevKey;
+      if (prevSsh === undefined) delete process.env.SSH_AUTH_SOCK;
+      else process.env.SSH_AUTH_SOCK = prevSsh;
+    }
+  });
+
+  it('generates direct Linux native netns plan (nft fail-closed before unshare) and hardened Windows WSL2 PowerShell bootstrap script', async () => {
+    const profile = createTestProfile();
+    const alignedGeo = resolveAlignedGeoLocale(
+      { timezone: 'Asia/Tokyo', countryCode: 'JP' },
+      'en_US',
+    );
+    const workRootDir = path.join(tempRoot, 'work');
+    const bundle = await materializeProfileBundle(
+      workRootDir,
+      profile,
+      alignedGeo,
+      {
+        HOME: profile.fingerprint.guestUsers.workspaceHome,
+        USER: profile.fingerprint.guestUsers.workspaceUser,
+        TZ: 'Asia/Tokyo',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+      },
+      { hostHomeDir: path.join(tempRoot, 'fake-home') },
+    );
+
+    const linuxPlan = generateLinuxNativeNetnsPlan(profile, bundle);
+    expect(linuxPlan.profileId).toBe(profile.id);
+    expect(linuxPlan.netnsName).toMatch(/^cd_prof_[0-9a-f]{8}$/);
+    expect(linuxPlan.vethHost).toMatch(/^vh_[0-9a-f]{8}$/);
+    expect(linuxPlan.vethGuest).toBe('eth0');
+    expect(linuxPlan.macAddress).toBe(profile.fingerprint.macAddress);
+    expect(linuxPlan.setupCommands.every((c) => c.requiresShell === false)).toBe(true);
+    expect(linuxPlan.teardownCommands.every((c) => c.requiresShell === false)).toBe(true);
+
+    // Verify fail-closed ordering: nft -f loads BEFORE unshare enters userland
+    const nftIdx = linuxPlan.setupCommands.findIndex(
+      (c) => c.args.includes('nft') && c.args.includes(bundle.nftablesPath),
+    );
+    const unshareIdx = linuxPlan.setupCommands.findIndex((c) => c.args.includes('unshare'));
+    expect(nftIdx).toBeGreaterThan(-1);
+    expect(unshareIdx).toBeGreaterThan(nftIdx);
+    expect(linuxPlan.bootstrapCommand.binary).toBe('/opt/claudedeck/guest/profile-netns-init.sh');
+    expect(linuxPlan.bootstrapCommand.args).toEqual(['--env-file', bundle.bootstrapEnvPath]);
+
+    // Verify Windows WSL2 Debian 13 PowerShell bootstrap script
+    const wslScript = generateWindowsWsl2BootstrapScript(profile, bundle);
+    expect(wslScript).toContain("Set-StrictMode -Version Latest");
+    expect(wslScript).toContain("$env:WSLENV = ''");
+    expect(wslScript).toContain('enabled = false');
+    expect(wslScript).toContain('appendWindowsPath = false');
+    expect(wslScript).toContain('ClaudeDeck-Debian13');
+    expect(wslScript).toContain(profile.id);
+    expect(wslScript).toContain('profile-netns-init.sh');
+    expect(wslScript).toContain(`$WorkspaceVncPort = ${bundle.vncPort}`);
+    expect(wslScript).toContain(`$BrowserVncPort = ${bundle.browserVncPort}`);
+
+    // Verify wsl --terminate executes AFTER writing /etc/wsl.conf and BEFORE staging artifacts
+    const writeWslConfIdx = wslScript.indexOf('/etc/wsl.conf');
+    const terminateIdx = wslScript.indexOf('& $WslExe --terminate $DistroName');
+    const stagingLoopIdx = wslScript.indexOf('foreach ($ArtifactName in $BundleArtifacts)');
+    expect(writeWslConfIdx).toBeGreaterThan(-1);
+    expect(terminateIdx).toBeGreaterThan(writeWslConfIdx);
+    expect(stagingLoopIdx).toBeGreaterThan(terminateIdx);
+
+    // Verify bit-for-bit UTF-8/LF artifact staging via Base64 encode/decode (never ReadAllText pipe)
+    expect(wslScript).toContain('[System.IO.File]::ReadAllBytes($LocalArtifactPath)');
+    expect(wslScript).toContain('[System.Convert]::ToBase64String(');
+    expect(wslScript).toContain('base64 -d > "$1"');
+    expect(wslScript).not.toContain('ReadAllText');
+
+    // Verify generateLinuxNativeNetnsPlan fails closed if resolvedTimezone is missing or invalid
+    const missingTzProfile = createTestProfile({
+      geo: {
+        ...profile.geo,
+        resolvedTimezone: undefined,
+      },
+    });
+    expect(() => generateLinuxNativeNetnsPlan(missingTzProfile, bundle)).toThrow(
+      /resolvedTimezone/i,
+    );
+
+    const invalidTzProfile = createTestProfile({
+      geo: {
+        ...profile.geo,
+        resolvedTimezone: '+09:00',
+      },
+    });
+    expect(() => generateLinuxNativeNetnsPlan(invalidTzProfile, bundle)).toThrow(
+      /resolvedTimezone/i,
+    );
+  });
+
+  it('validates guest/install-claude-guest.sh syntax and golden-image template cleanup', async () => {
+    const guestScriptPath = path.resolve(__dirname, '../../../guest/install-claude-guest.sh');
+    const content = await fs.promises.readFile(guestScriptPath, 'utf8');
+
+    expect(content).toContain('set -euo pipefail');
+    expect(content).toContain('nftables');
+    expect(content).toContain('iproute2');
+    expect(content).toContain('tigervnc-standalone-server');
+    expect(content).toContain('chromium');
+    expect(content).toContain('pulseaudio');
+    expect(content).toContain('dbus-x11');
+    expect(content).toContain('@anthropic-ai/claude-code');
+    expect(content).toContain('claude-desktop');
+    expect(content).toContain('--prepare-template');
+    expect(content).toContain('truncate -s 0 /etc/machine-id');
+    expect(content).toContain('rm -f /var/lib/dbus/machine-id');
+    expect(content).toContain("^https://[A-Za-z0-9._:/-]+$");
+    expect(content).toContain("--proto '=https' --tlsv1.2 -fsSL");
+    expect(content).toContain('trap - RETURN');
+    expect(content).toContain('mv -f "${ANTHROPIC_SOURCES_PATH}" "${ANTHROPIC_SOURCES_PATH}.disabled"');
+    expect(content).toContain('find /tmp /var/tmp -mindepth 1 -delete');
+
+    const { stderr } = await execFileAsync('bash', ['-n', guestScriptPath]);
+    expect(stderr).toBe('');
+  });
+});

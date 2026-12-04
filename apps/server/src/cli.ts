@@ -36,18 +36,23 @@ async function main(): Promise<void> {
 
   const envTokenFile = process.env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim();
   const tokenFilePath = cfg.tokenFile ?? envTokenFile;
-  if (!cfg.token && tokenFilePath) {
+  const loadedFromTokenFile = !cfg.token && Boolean(tokenFilePath);
+  if (loadedFromTokenFile && tokenFilePath) {
     cfg.token = await resolveServerTokenFromFile(tokenFilePath);
   }
 
   const instance = await startRemoteServer(cfg);
+  const displayToken =
+    loadedFromTokenFile && tokenFilePath
+      ? `<loaded from ${tokenFilePath} (redacted)>`
+      : instance.token;
 
   if (cfg.json) {
     process.stdout.write(
       `${JSON.stringify({
         endpointUrl: instance.endpointUrl,
         pinnedCertSha256: instance.fingerprintSha256,
-        token: instance.token,
+        token: displayToken,
         port: instance.port,
       })}\n`,
     );
@@ -56,7 +61,7 @@ async function main(): Promise<void> {
       `${formatConnectionBanner({
         endpointUrl: instance.endpointUrl,
         fingerprintSha256: instance.fingerprintSha256,
-        token: instance.token,
+        token: displayToken,
       })}\n`,
     );
   }

@@ -120,6 +120,7 @@ export async function startRemoteServer(
     host,
     port,
     token,
+    serviceName: 'claudedeck-server',
     certPem,
     keyPem,
   });
@@ -158,6 +159,7 @@ export function parseServerCliArgs(
     json: false,
     help: false,
   };
+  let portExplicit = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -184,6 +186,7 @@ export function parseServerCliArgs(
           throw new Error(`Invalid --port value: "${next ?? ''}"`);
         }
         cfg.port = parsed;
+        portExplicit = true;
         break;
       }
       case '--public-host': {
@@ -227,6 +230,22 @@ export function parseServerCliArgs(
 
   if (!cfg.token && !cfg.tokenFile && env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim()) {
     cfg.tokenFile = env.CLAUDEDECK_TUNNEL_TOKEN_FILE.trim();
+  }
+  if (!cfg.publicHost && env.CLAUDEDECK_PUBLIC_HOST?.trim()) {
+    cfg.publicHost = env.CLAUDEDECK_PUBLIC_HOST.trim();
+  }
+  if (!cfg.certPath && env.CLAUDEDECK_CERT_PATH?.trim()) {
+    cfg.certPath = env.CLAUDEDECK_CERT_PATH.trim();
+  }
+  if (!cfg.keyPath && env.CLAUDEDECK_KEY_PATH?.trim()) {
+    cfg.keyPath = env.CLAUDEDECK_KEY_PATH.trim();
+  }
+  if (!portExplicit && env.CLAUDEDECK_PORT?.trim()) {
+    const parsedEnvPort = Number.parseInt(env.CLAUDEDECK_PORT.trim(), 10);
+    if (!Number.isInteger(parsedEnvPort) || parsedEnvPort < 0 || parsedEnvPort > 65535) {
+      throw new Error(`Invalid CLAUDEDECK_PORT value: "${env.CLAUDEDECK_PORT}"`);
+    }
+    cfg.port = parsedEnvPort;
   }
 
   return cfg;

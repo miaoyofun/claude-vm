@@ -1,0 +1,51 @@
+services:
+  claudedeck-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: claudedeck/server:latest
+    container_name: claudedeck-server
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    mem_limit: 512m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    environment:
+      NODE_ENV: production
+      CLAUDEDECK_TUNNEL_TOKEN_FILE: /data/tunnel.token
+      CLAUDEDECK_PUBLIC_HOST: ${CLAUDEDECK_PUBLIC_HOST:-127.0.0.1}
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8787"
+      - --cert
+      - /data/server.cert.pem
+      - --key
+      - /data/server.key.pem
+    volumes:
+      - ${CLAUDEDECK_DATA_DIR:-claudedeck-data}:/data:ro
+    ports:
+      - "${CLAUDEDECK_PORT:-8787}:8787"
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --fail
+        - --silent
+        - --show-error
+        - --insecure
+        - https://127.0.0.1:8787/healthz
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  claudedeck-data:

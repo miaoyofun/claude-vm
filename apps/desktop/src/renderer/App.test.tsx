@@ -1,14 +1,24 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Ensure classic JSX transform fallback works even if invoked via root vitest config without plugin-react
 (globalThis as Record<string, unknown>).React = React;
 
 import { App } from './App.js';
-import { resetMockBridgeForTesting } from './bridge/mock-bridge.js';
+import { getBridgeApi, resetMockBridgeForTesting } from './bridge/mock-bridge.js';
+import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
+import { ProxyPoolView } from './components/ProxyPoolView.js';
+import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
+import { VncCanvasViewer } from './components/VncCanvasViewer.js';
+import type {
+  ClaudeDeckBridgeApi,
+  FleetAuditReport,
+  JailedMountDirEntry,
+  JailedMountFilePreview,
+} from '@claudedeck/shared';
 
 beforeAll(() => {
   if (typeof HTMLDialogElement !== 'undefined') {
@@ -32,13 +42,39 @@ beforeAll(() => {
   }
 });
 
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+
+function stubNavigatorClipboard(writeText?: (text: string) => Promise<void>) {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: writeText ? { writeText } : undefined,
+  });
+}
+
 beforeEach(() => {
   delete window.claudedeck;
   resetMockBridgeForTesting();
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+  } else {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+  }
 });
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+  } else {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+  }
 });
 
 describe('ClaudeDeck Desktop Console UI', () => {
@@ -136,7 +172,11 @@ describe('ClaudeDeck Desktop Console UI', () => {
     expect(await screen.findByText('SG-Transit-to-US-Comcast')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /安全基线说明/i }));
-    expect(await screen.findByText(/All Guardrails Enforced/i)).toBeTruthy();
+    const headerBadge = await screen.findByTestId('guardrails-header-badge');
+    await waitFor(() => {
+      expect(headerBadge.textContent).toMatch(/Guardrail Warnings/i);
+      expect(headerBadge.className).toContain('badge--warn');
+    });
     expect(screen.getByText(/Unverified Egress/i)).toBeTruthy();
   });
 
@@ -226,5 +266,830 @@ describe('ClaudeDeck Desktop Console UI', () => {
 
     expect(await screen.findByText('Three-Hop-Chain')).toBeTruthy();
     expect(screen.getByText('3 Hops')).toBeTruthy();
+  });
+
+  it('supports batch selection, tiling 2 profiles side-by-side, and encrypted .cdeck backup export/import modals', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // Clone to get 2 profiles
+    fireEvent.click(screen.getByRole('button', { name: /克隆 \(Clone\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01 (Clone)')).toBeTruthy();
+    });
+
+    // Select 1st profile -> Batch toolbar appears; Tile 2 Selected must be disabled
+    const firstCheckbox = screen.getByLabelText('Select profile Claude-US-Residential-01');
+    fireEvent.click(firstCheckbox);
+
+    const batchBar = await screen.findByRole('region', { name: 'Batch Profile Actions' });
+    const tileBtn = within(batchBar).getByRole('button', {
+      name: /并排双开窗口/i,
+    }) as HTMLButtonElement;
+    expect(tileBtn.disabled).toBe(true);
+
+    // Select 2nd profile -> Tile 2 Selected becomes enabled
+    const secondCheckbox = screen.getByLabelText('Select profile Claude-US-Residential-01 (Clone)');
+    fireEvent.click(secondCheckbox);
+    expect(tileBtn.disabled).toBe(false);
+
+    // Trigger side-by-side tiling
+    fireEvent.click(tileBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/已并排双开 2 个独立反关联隔离窗口/i)).toBeTruthy();
+    });
+
+    // Open Export Encrypted Backup .cdeck modal
+    fireEvent.click(within(batchBar).getByRole('button', { name: /导出加密备份 \.cdeck/i }));
+    const exportDialog = screen.getByRole('dialog', { name: /导出加密备份 \.cdeck/i });
+    expect(within(exportDialog).getByText(/宿主机项目挂载路径/i)).toBeTruthy();
+
+    // Short passphrase must show validation error
+    const exportPassInput = within(exportDialog).getByLabelText(/备份加密口令/i);
+    fireEvent.change(exportPassInput, { target: { value: 'short' } });
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /生成加密 \.cdeck 备份/i }));
+    expect(within(exportDialog).getByRole('alert').textContent).toMatch(/至少为 8 位/);
+
+    // Valid passphrase generates encrypted .cdeck payload
+    fireEvent.change(exportPassInput, { target: { value: 'deck-backup-pass-2026' } });
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /生成加密 \.cdeck 备份/i }));
+
+    const payloadTextarea = (await within(exportDialog).findByLabelText(
+      /加密 \.cdeck JSON 载荷/i,
+    )) as HTMLTextAreaElement;
+    expect(payloadTextarea.value).toContain('"format":"claudedeck-backup"');
+    const exportedPayload = payloadTextarea.value;
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    stubNavigatorClipboard(writeTextMock);
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /一键复制 \.cdeck/i }));
+    expect(await within(exportDialog).findByText(/已复制 \(Copied\)/i)).toBeTruthy();
+    expect(writeTextMock).toHaveBeenCalledWith(exportedPayload);
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /关闭 \(Close\)/i }));
+
+    // Re-opening Export Backup modal confirms passphrase & exported payload were cleared on close
+    fireEvent.click(within(batchBar).getByRole('button', { name: /导出加密备份 \.cdeck/i }));
+    const reopenedExportDialog = screen.getByRole('dialog', { name: /导出加密备份 \.cdeck/i });
+    expect(
+      (within(reopenedExportDialog).getByLabelText(/备份加密口令/i) as HTMLInputElement).value,
+    ).toBe('');
+    expect(within(reopenedExportDialog).queryByLabelText(/加密 \.cdeck JSON 载荷/i)).toBeNull();
+    fireEvent.click(within(reopenedExportDialog).getByRole('button', { name: /关闭 \(Close\)/i }));
+
+    // Open Import .cdeck Backup modal
+    fireEvent.click(screen.getByRole('button', { name: /导入 \.cdeck 备份/i }));
+    const importDialog = screen.getByRole('dialog', { name: /导入加密 \.cdeck 备份/i });
+
+    // Wrong passphrase must fail decryption with clear alert
+    fireEvent.change(within(importDialog).getByLabelText(/备份解密口令/i), {
+      target: { value: 'wrong-passphrase-999' },
+    });
+    fireEvent.change(within(importDialog).getByLabelText(/粘贴 \.cdeck 加密 JSON 载荷/i), {
+      target: { value: exportedPayload },
+    });
+    fireEvent.click(within(importDialog).getByRole('button', { name: /确认解密导入/i }));
+    expect((await within(importDialog).findByRole('alert')).textContent).toMatch(
+      /Failed to decrypt backup/i,
+    );
+
+    // Correct passphrase + Regenerate Fingerprints succeeds and imports 2 fresh profiles
+    fireEvent.change(within(importDialog).getByLabelText(/备份解密口令/i), {
+      target: { value: 'deck-backup-pass-2026' },
+    });
+    fireEvent.click(within(importDialog).getByLabelText(/重新生成全部硬件指纹/i));
+    fireEvent.click(within(importDialog).getByRole('button', { name: /确认解密导入/i }));
+
+    await waitFor(() => {
+      expect(within(importDialog).getByText(/成功导入 2 个隔离环境/i)).toBeTruthy();
+    });
+    fireEvent.click(within(importDialog).getByRole('button', { name: /关闭 \(Close\)/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Total Profiles: 4')).toBeTruthy();
+    });
+  });
+
+  it('discovers local proxy clients, handles encrypted disabled badge, shows Mihomo guide, and imports Surge (.conf)', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: /代理与链路/i }));
+    expect(await screen.findByRole('region', { name: 'Proxy Pool Nodes' })).toBeTruthy();
+
+    // Verify Mihomo install guide bar, official release URL & Pure-Node fallback badge
+    await waitFor(() => {
+      expect(screen.getByText('brew install mihomo')).toBeTruthy();
+      expect(screen.getByText(/Pure-Node HTTP\/SOCKS5 Bridge Fallback Active/i)).toBeTruthy();
+      expect(screen.getByText('https://github.com/MetaCubeX/mihomo/releases/latest')).toBeTruthy();
+    });
+
+    // Scan local proxy clients
+    fireEvent.click(screen.getByRole('button', { name: /扫描本机配置/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Clash Verge Rev')).toBeTruthy();
+      expect(screen.getByText('FlClash (Encrypted Vault)')).toBeTruthy();
+    });
+
+    // Encrypted client has disabled badge button
+    const encryptedBtn = screen.getByRole('button', {
+      name: /加密配置 · 不支持直读/i,
+    }) as HTMLButtonElement;
+    expect(encryptedBtn.disabled).toBe(true);
+
+    // 1-click import Clash Verge Rev
+    const importButtons = screen.getAllByRole('button', { name: /^导入 \(Import\)$/i });
+    expect(importButtons.length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(importButtons[0]!);
+
+    await waitFor(() => {
+      expect(screen.getByText('Verge · US-SJC Residential')).toBeTruthy();
+    });
+
+    // Open Import Modal and import Surge (.conf)
+    fireEvent.click(screen.getByRole('button', { name: /导入订阅 \/ YAML \/ Surge \/ URI/i }));
+    const importDialog = screen.getByRole('dialog', { name: /导入代理池配置/i });
+    fireEvent.change(within(importDialog).getByLabelText(/导入格式/i), {
+      target: { value: 'surge-import' },
+    });
+    fireEvent.click(within(importDialog).getByRole('button', { name: /填入 Surge 示例模板/i }));
+    fireEvent.click(within(importDialog).getByRole('button', { name: /确认导入 \(Import Nodes\)/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('US-SJC-Surge-Static')).toBeTruthy();
+    });
+  });
+
+  it('launches isolated anti-detect window with telemetry, renders VncCanvasViewer, and browses Jailed Project File Explorer', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // Create a profile with an authorized project mount
+    fireEvent.click(screen.getByRole('button', { name: /\+ 新建隔离环境/i }));
+    const profileDialog = screen.getByRole('dialog', { name: /新建隔离环境/i });
+    fireEvent.change(within(profileDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Mounted-Workspace-01' },
+    });
+    const proxySelect = within(profileDialog).getByLabelText(
+      /目标节点 \/ 代理链/i,
+    ) as HTMLSelectElement;
+    fireEvent.change(proxySelect, { target: { value: proxySelect.options[1]!.value } });
+
+    fireEvent.change(within(profileDialog).getByLabelText(/宿主机项目路径/i), {
+      target: { value: '/workspace-host/acme-portal' },
+    });
+    fireEvent.change(within(profileDialog).getByLabelText(/容器内别名/i), {
+      target: { value: 'acme-portal' },
+    });
+    fireEvent.click(within(profileDialog).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    expect(await within(profileDialog).findByText('/workspace/projects/acme-portal')).toBeTruthy();
+
+    fireEvent.click(within(profileDialog).getByRole('button', { name: /创建隔离环境/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Mounted-Workspace-01')).toBeTruthy();
+    });
+
+    // Launch the newly created mounted profile (2nd Launch button in table)
+    const launchBtns = screen.getAllByRole('button', { name: /启动 \(Launch\)/i });
+    fireEvent.click(launchBtns[1]!);
+
+    await waitFor(() => {
+      expect(screen.getByRole('tablist', { name: 'Workbench Isolated Surfaces' })).toBeTruthy();
+    });
+
+    // Verify VncCanvasViewer on Claude Desktop tab (after async runtime telemetry loads)
+    expect(screen.getByText('Linux Guest RFB / VNC Viewport')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByTestId('vnc-status-badge').textContent).toMatch(/Preview Ready/);
+    });
+    const tokenInput = screen.getByLabelText(/Bearer Token/i) as HTMLInputElement;
+    fireEvent.change(tokenInput, { target: { value: 'super-secret-rfb-token-xyz' } });
+    // Secret token must never echo into DOM text content
+    expect(document.body.textContent).not.toContain('super-secret-rfb-token-xyz');
+
+    const nativeScaleBtn = screen.getByRole('button', { name: /1:1/i });
+    fireEvent.click(nativeScaleBtn);
+    expect(nativeScaleBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Launch Isolated Anti-Detect Window and verify live telemetry strip
+    fireEvent.click(screen.getByRole('button', { name: /打开 Claude\.ai 独立隔离窗口/i }));
+    const telemetryStrip = await screen.findByRole('status', {
+      name: 'Isolated Window Live Telemetry',
+    });
+    expect(telemetryStrip.textContent).toContain('persist:claudedeck-');
+    expect(telemetryStrip.textContent).toContain('Locale: en-US');
+    expect(telemetryStrip.textContent).toContain('CDP Overrides: Active');
+    expect(telemetryStrip.textContent).toContain('Proxy Port: :');
+
+    // Close Isolated Window and confirm telemetry disappears
+    fireEvent.click(screen.getByRole('button', { name: /关闭独立窗口/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('status', { name: 'Isolated Window Live Telemetry' }),
+      ).toBeNull();
+    });
+
+    // Switch to Project Mounts tab and explore Jailed Project File Explorer
+    fireEvent.click(screen.getByRole('tab', { name: /项目挂载隧道/i }));
+    const mountBtn = await screen.findByRole('button', {
+      name: /\/workspace\/projects\/acme-portal/i,
+    });
+    fireEvent.click(mountBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Host path redacted · Jailed read-only explorer/i)).toBeTruthy();
+      expect(screen.getByRole('button', { name: /README\.md/i })).toBeTruthy();
+    });
+
+    // Click README.md -> read-only monospace preview loads
+    fireEvent.click(screen.getByRole('button', { name: /README\.md/i }));
+    await waitFor(() => {
+      expect(screen.getByText('/workspace/projects/acme-portal/README.md')).toBeTruthy();
+      expect(screen.getByText(/Jailed workspace project mounted at/i)).toBeTruthy();
+    });
+
+    // Navigate into nested src/assets folder and inspect binary file badge
+    fireEvent.click(screen.getByRole('button', { name: /^src\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^assets\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /banner\.png/i }));
+    await waitFor(() => {
+      expect(screen.getByText('BINARY')).toBeTruthy();
+      expect(screen.getByText(/二进制文件不支持纯文本预览/i)).toBeTruthy();
+    });
+  });
+
+  it('renders Host Runtime Capabilities Matrix and Fleet Isolation Audit Dashboard in SecurityGuardrailsView', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /安全基线说明/i }));
+
+    // Verify Host Runtime Capabilities Matrix
+    await waitFor(() => {
+      expect(screen.getByText(/OS\/Arch: darwin\/arm64/i)).toBeTruthy();
+      expect(screen.getByText('Native Isolated Anti-Detect Window')).toBeTruthy();
+      expect(screen.getByText('Lima Linux VM (limactl)')).toBeTruthy();
+      expect(screen.getByText('Docker Container Engine')).toBeTruthy();
+      expect(screen.getByText('Native Linux NetNS')).toBeTruthy();
+      expect(screen.getByText('Windows WSL2')).toBeTruthy();
+    });
+
+    // Verify Fleet Isolation Audit Dashboard shows warning finding & warning header badge
+    const scoreBadge = await screen.findByTestId('fleet-audit-score');
+    expect(scoreBadge.textContent).toMatch(/%/);
+    expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(/Guardrail Warnings/i);
+    expect(screen.getByText('geo-alignment')).toBeTruthy();
+    expect(screen.getByText(/failed geo\/locale alignment/i)).toBeTruthy();
+
+    // Trigger Re-run Fleet Audit button
+    fireEvent.click(screen.getByRole('button', { name: /重新执行全队列审计/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('fleet-audit-score').textContent).toMatch(/Checks/);
+    });
+
+    // Verify egress on profile and confirm Fleet Audit reaches 100% with 0 findings and green header badge
+    fireEvent.click(screen.getByRole('button', { name: /环境管理/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /测出口 \(Verify IP & TZ\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/出口验证通过/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /安全基线说明/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('fleet-audit-score').textContent).toContain('100%');
+      expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(
+        /All Guardrails Enforced/i,
+      );
+      expect(screen.getByTestId('guardrails-header-badge').className).toContain('badge--ok');
+      expect(screen.getByText(/零防关联碰撞、零策略告警/i)).toBeTruthy();
+    });
+  });
+
+  it('rejects remote cleartext ws:// in VncCanvasViewer, attaches local token in-memory with zero DOM echo, preserves onerror detail, and resets on profile change', () => {
+    const wsInstances: Array<{
+      url: string;
+      protocols: string | string[] | undefined;
+      binaryType: string;
+      readyState: number;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      onopen: (() => void) | null;
+      onmessage: ((ev: unknown) => void) | null;
+      onerror: (() => void) | null;
+      onclose: ((ev: { code?: number }) => void) | null;
+    }> = [];
+
+    class MockWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      protocols: string | string[] | undefined;
+      binaryType = 'blob';
+      readyState = MockWebSocket.CONNECTING;
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = MockWebSocket.CLOSED;
+      });
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: unknown) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: { code?: number }) => void) | null = null;
+
+      constructor(url: string, protocols?: string | string[]) {
+        this.url = url;
+        this.protocols = protocols;
+        wsInstances.push(this);
+      }
+    }
+
+    const originalWebSocket = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWebSocket;
+
+    try {
+      const { rerender } = render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-ALPHA"
+          profileName="Profile-A"
+          runtimeMode="local-container"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      const endpointInput = screen.getByLabelText(/RFB \/ WebSocket 端点/i) as HTMLInputElement;
+      const tokenInput = screen.getByLabelText(/Bearer Token/i) as HTMLInputElement;
+
+      // 1. Remote cleartext ws:// must be rejected without opening a WebSocket
+      fireEvent.change(endpointInput, { target: { value: 'ws://remote-vps.example.net:6080/vnc' } });
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(0);
+      expect(screen.getByText(/Security policy blocked cleartext ws:\/\//i)).toBeTruthy();
+
+      // 2. Query parameters & userinfo in typed endpoint must NEVER echo in DOM text
+      fireEvent.change(endpointInput, {
+        target: { value: 'ws://user:pw-hidden@127.0.0.1:6080/vnc?token=url-secret-leak' },
+      });
+      expect(document.body.textContent).not.toContain('url-secret-leak');
+      expect(document.body.textContent).not.toContain('pw-hidden');
+
+      // 3. Localhost connection attaches bearer token strictly in-memory via ?token= and sends NO JSON frame
+      fireEvent.change(endpointInput, { target: { value: 'ws://127.0.0.1:6080/vnc' } });
+      fireEvent.change(tokenInput, { target: { value: 'bridge-secret-token-99' } });
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+
+      expect(wsInstances).toHaveLength(1);
+      const localWs = wsInstances[0]!;
+      expect(localWs.url).toBe('ws://127.0.0.1:6080/vnc?token=bridge-secret-token-99');
+      expect(localWs.protocols).toEqual(['binary']);
+      expect(document.body.textContent).not.toContain('bridge-secret-token-99');
+
+      localWs.readyState = MockWebSocket.OPEN;
+      act(() => {
+        localWs.onopen?.();
+      });
+      expect(localWs.send).not.toHaveBeenCalled();
+
+      // 4. Switching profileName disconnects active socket and clears bearerToken
+      rerender(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-ALPHA"
+          profileName="Profile-B"
+          runtimeMode="local-container"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+      expect(localWs.close).toHaveBeenCalledTimes(1);
+      expect(tokenInput.value).toBe('');
+
+      // 5. Loopback [::1] and localhost are permitted with ws://, and ws.onerror detail survives subsequent ws.onclose
+      fireEvent.change(endpointInput, { target: { value: 'ws://[::1]:6080/vnc' } });
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(2);
+      const ipv6Ws = wsInstances[1]!;
+      expect(ipv6Ws.url).toBe('ws://[::1]:6080/vnc');
+
+      act(() => {
+        ipv6Ws.onerror?.();
+        ipv6Ws.onclose?.({ code: 1006 });
+      });
+
+      expect(
+        screen.getByText(/RFB WebSocket connection failed or was refused by target endpoint/i),
+      ).toBeTruthy();
+
+      // 6. Remote wss:// is also permitted
+      fireEvent.change(endpointInput, { target: { value: 'wss://secure-vps.example.net/vnc' } });
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(3);
+      expect(wsInstances[2]!.url).toBe('wss://secure-vps.example.net/vnc');
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = originalWebSocket;
+    }
+  });
+
+  it('shows real clipboard error notices instead of false Copied status in ProfilesView and ProxyPoolView', async () => {
+    stubNavigatorClipboard(vi.fn().mockRejectedValue(new Error('Clipboard permission denied')));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // ProfilesView Export Backup clipboard rejection
+    fireEvent.click(screen.getByLabelText('Select profile Claude-US-Residential-01'));
+    const batchBar = await screen.findByRole('region', { name: 'Batch Profile Actions' });
+    fireEvent.click(within(batchBar).getByRole('button', { name: /导出加密备份 \.cdeck/i }));
+    const exportDialog = screen.getByRole('dialog', { name: /导出加密备份 \.cdeck/i });
+
+    fireEvent.change(within(exportDialog).getByLabelText(/备份加密口令/i), {
+      target: { value: 'deck-pass-clipboard-test' },
+    });
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /生成加密 \.cdeck 备份/i }));
+    await within(exportDialog).findByLabelText(/加密 \.cdeck JSON 载荷/i);
+
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /一键复制 \.cdeck/i }));
+    expect((await within(exportDialog).findByRole('alert')).textContent).toMatch(
+      /Clipboard copy failed: Clipboard permission denied/i,
+    );
+    expect(within(exportDialog).queryByText(/已复制 \(Copied\)/i)).toBeNull();
+    fireEvent.click(within(exportDialog).getByRole('button', { name: /关闭 \(Close\)/i }));
+
+    // ProxyPoolView Brew command clipboard rejection
+    fireEvent.click(screen.getByRole('button', { name: /代理与链路/i }));
+    const copyBrewBtn = await screen.findByRole('button', { name: /复制命令/i });
+    fireEvent.click(copyBrewBtn);
+    expect((await screen.findByRole('alert')).textContent).toMatch(
+      /Clipboard copy failed: Clipboard permission denied/i,
+    );
+    expect(screen.queryByText(/已复制/)).toBeNull();
+  });
+
+  it('keeps jailed explorer dir/file loading states independent and disables workbench Launch/Stop while busy', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxyState = await baseApi.importProxyContent({
+      sourceName: 'Test Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+    });
+    const profile = await baseApi.createProfile({
+      name: 'Explorer-Race-Profile',
+      group: 'QA',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [
+        { hostPath: '/workspace-host/race-app', guestAlias: 'race-app', readOnly: true },
+      ],
+    });
+    await baseApi.startProfileRuntime(profile.id);
+    const runningProfiles = await baseApi.listProfiles();
+
+    let resolveFileRead!: (val: JailedMountFilePreview) => void;
+    const pendingFileRead = new Promise<JailedMountFilePreview>((resolve) => {
+      resolveFileRead = resolve;
+    });
+    let resolveSubDir!: (val: JailedMountDirEntry[]) => void;
+    const pendingSubDir = new Promise<JailedMountDirEntry[]>((resolve) => {
+      resolveSubDir = resolve;
+    });
+
+    let dirCallCount = 0;
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      listJailedMountDir: vi.fn(async (): Promise<JailedMountDirEntry[]> => {
+        dirCallCount += 1;
+        if (dirCallCount === 1) {
+          return [
+            { name: 'src', guestPath: '/workspace/projects/race-app/src', kind: 'dir', size: 0 },
+            {
+              name: 'README.md',
+              guestPath: '/workspace/projects/race-app/README.md',
+              kind: 'file',
+              size: 120,
+            },
+          ];
+        }
+        return pendingSubDir;
+      }),
+      readJailedMountFile: vi.fn(async () => pendingFileRead),
+    };
+
+    const { rerender } = render(
+      <ActiveWorkbenchView
+        profiles={runningProfiles}
+        selectedProfileId={profile.id}
+        busyProfileIds={new Set([profile.id])}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+
+    // Header Stop button must be disabled while profile is busy
+    const stopBtn = screen.getByRole('button', {
+      name: /停止实例 \(Stop Runtime\)/i,
+    }) as HTMLButtonElement;
+    expect(stopBtn.disabled).toBe(true);
+
+    rerender(
+      <ActiveWorkbenchView
+        profiles={runningProfiles}
+        selectedProfileId={profile.id}
+        busyProfileIds={new Set()}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+    expect(stopBtn.disabled).toBe(false);
+
+    // Open Project Mounts tab & load root directory
+    fireEvent.click(screen.getByRole('tab', { name: /项目挂载隧道/i }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: /\/workspace\/projects\/race-app/i }),
+    );
+    await screen.findByRole('button', { name: /README\.md/i });
+
+    // Start slow file read -> file loading spinner appears
+    fireEvent.click(screen.getByRole('button', { name: /README\.md/i }));
+    expect(screen.getByText(/正在加载文件只读预览/i)).toBeTruthy();
+
+    // Navigate into src/ while file read is still in flight -> file spinner clears immediately
+    fireEvent.click(screen.getByRole('button', { name: /^src\b/i }));
+    expect(screen.getByText(/正在读取目录/i)).toBeTruthy();
+    expect(screen.queryByText(/正在加载文件只读预览/i)).toBeNull();
+
+    // Resolve stale file read from root dir -> must be ignored without overwriting preview
+    resolveFileRead({
+      guestAlias: 'race-app',
+      guestPath: '/workspace/projects/race-app/README.md',
+      size: 120,
+      isBinary: false,
+      truncated: false,
+      textContent: 'STALE ROOT FILE CONTENT',
+    });
+
+    // Resolve subdirectory listing -> dir spinner clears cleanly and stale file content never appears
+    resolveSubDir([
+      {
+        name: 'index.ts',
+        guestPath: '/workspace/projects/race-app/src/index.ts',
+        kind: 'file',
+        size: 64,
+      },
+    ]);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /index\.ts/i })).toBeTruthy();
+    });
+    expect(screen.queryByText(/正在读取目录/i)).toBeNull();
+    expect(screen.queryByText(/正在加载文件只读预览/i)).toBeNull();
+    expect(screen.queryByText('STALE ROOT FILE CONTENT')).toBeNull();
+  });
+
+  it('shows empty-filter state & hidden-selection indicator in ProfilesView and skips already-running/stopped profiles in batch actions', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const startSpy = vi.spyOn(baseApi, 'startProfileRuntime');
+    const stopSpy = vi.spyOn(baseApi, 'stopProfileRuntime');
+    window.claudedeck = baseApi;
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // Clone to get 2 profiles
+    fireEvent.click(screen.getByRole('button', { name: /克隆 \(Clone\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01 (Clone)')).toBeTruthy();
+    });
+
+    // Launch only the first profile
+    const launchBtns = screen.getAllByRole('button', { name: /启动 \(Launch\)/i });
+    fireEvent.click(launchBtns[0]!);
+    await waitFor(() => {
+      expect(screen.getByRole('tablist', { name: 'Workbench Isolated Surfaces' })).toBeTruthy();
+    });
+    startSpy.mockClear();
+    stopSpy.mockClear();
+
+    // Return to Profiles view and select both profiles (1 running + 1 stopped)
+    fireEvent.click(screen.getByRole('button', { name: /环境管理/i }));
+    fireEvent.click(screen.getByLabelText('Select profile Claude-US-Residential-01'));
+    fireEvent.click(screen.getByLabelText('Select profile Claude-US-Residential-01 (Clone)'));
+
+    // Filter to non-matching query -> empty-filter message AND hidden selection indicator appear
+    const searchInput = screen.getByLabelText('Search isolated profiles');
+    fireEvent.change(searchInput, { target: { value: 'no-such-profile-xyz' } });
+    expect(
+      screen.getByText(/No profiles match the current search or group filter/i),
+    ).toBeTruthy();
+    expect(screen.getByText(/2 Hidden by Filter/i)).toBeTruthy();
+
+    // Reset filter
+    fireEvent.click(screen.getByRole('button', { name: /重置筛选 \(Reset Filters\)/i }));
+    expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+
+    // Batch Launch with 1 running + 1 stopped must ONLY call startProfileRuntime once (for stopped)
+    const batchBar = screen.getByRole('region', { name: 'Batch Profile Actions' });
+    fireEvent.click(within(batchBar).getByRole('button', { name: /批量启动 \(Batch Launch\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/已跳过 1 个运行中环境/i)).toBeTruthy();
+    });
+    expect(startSpy).toHaveBeenCalledTimes(1);
+
+    // Stop one profile, then Batch Stop both -> must ONLY call stopProfileRuntime once
+    const stopBtns = screen.getAllByRole('button', { name: /停止 \(Stop\)/i });
+    fireEvent.click(stopBtns[0]!);
+    await waitFor(() => {
+      expect(screen.getByText(/隔离环境实例已安全停止/i)).toBeTruthy();
+    });
+    stopSpy.mockClear();
+
+    fireEvent.click(within(batchBar).getByRole('button', { name: /批量停止 \(Batch Stop\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/已跳过 1 个已停止环境/i)).toBeTruthy();
+    });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides Pure-Node fallback badge when Mihomo is installed, shows non-encrypted unimportable reason, and prunes deleted hopIds in ProxyPoolView', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const initialProxies = await baseApi.importProxyContent({
+      sourceName: 'Removable Source',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'vless://3b219a01-9f30-4e82-9a11-77a9e0011223@sg-relay.example.net:443#SG-Relay',
+        'socks5://u:p@us-sjc.example.net:1080#US-Exit',
+      ].join('\n'),
+    });
+
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      getMihomoInstallInfo: vi.fn(async () => ({
+        installed: true,
+        binaryPath: '/opt/homebrew/bin/mihomo',
+        platform: 'darwin',
+        arch: 'arm64',
+        recommendedAssetName: 'mihomo-darwin-arm64.gz',
+        recommendedReleaseUrl: 'https://github.com/MetaCubeX/mihomo/releases/latest',
+        targetInstallPath: '/usr/local/bin/mihomo',
+        brewCommand: 'brew install mihomo',
+      })),
+      discoverLocalProxyClients: vi.fn(async () => [
+        {
+          id: 'local-empty-yaml',
+          clientName: 'Clash Verge Rev',
+          profileName: 'Empty.yaml',
+          configPath: '~/profiles/empty.yaml',
+          format: 'clash-yaml' as const,
+          importable: false,
+          estimatedNodeCount: 0,
+          reason: 'No valid proxy nodes found',
+        },
+      ]),
+    };
+
+    const onUpdated = vi.fn();
+    const { rerender } = render(
+      <ProxyPoolView proxiesState={initialProxies} api={customApi} onProxiesUpdated={onUpdated} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Mihomo Core Installed')).toBeTruthy();
+    });
+    expect(screen.queryByText(/Pure-Node HTTP\/SOCKS5 Bridge Fallback Active/i)).toBeNull();
+
+    // Non-encrypted unimportable client shows client.reason instead of encrypted text
+    fireEvent.click(screen.getByRole('button', { name: /扫描本机配置/i }));
+    const disabledBtn = (await screen.findByRole('button', {
+      name: /No valid proxy nodes found/i,
+    })) as HTMLButtonElement;
+    expect(disabledBtn.disabled).toBe(true);
+    expect(screen.queryByText(/加密配置 · 不支持直读/i)).toBeNull();
+
+    // Select node in hop 1, then remove all nodes -> hopIds pruned cleanly
+    const hop1 = screen.getByLabelText(/第 1 跳：中转入口/i) as HTMLSelectElement;
+    fireEvent.change(hop1, { target: { value: initialProxies.nodes[0]!.id } });
+    expect(hop1.value).toBe(initialProxies.nodes[0]!.id);
+
+    rerender(
+      <ProxyPoolView
+        proxiesState={{ ...initialProxies, sources: [], nodes: [] }}
+        api={customApi}
+        onProxiesUpdated={onUpdated}
+      />,
+    );
+    await waitFor(() => {
+      expect(hop1.value).toBe('');
+    });
+  });
+
+  it('guards SecurityGuardrailsView Fleet Audit against stale async responses and shows critical header badge on collisions', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    let callNum = 0;
+    let resolveSlow!: (r: FleetAuditReport) => void;
+    let resolveFast!: (r: FleetAuditReport) => void;
+    const slowP = new Promise<FleetAuditReport>((resolve) => {
+      resolveSlow = resolve;
+    });
+    const fastP = new Promise<FleetAuditReport>((resolve) => {
+      resolveFast = resolve;
+    });
+    const seqApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      runFleetIsolationAudit: vi.fn(() => {
+        callNum += 1;
+        return callNum === 1 ? slowP : fastP;
+      }),
+    };
+
+    const emptyProxies = {
+      sources: [],
+      nodes: [],
+      chains: [],
+      mihomoRunning: false,
+      mihomoBinaryPath: null,
+    };
+
+    const { rerender } = render(
+      <SecurityGuardrailsView profiles={[]} proxiesState={emptyProxies} api={seqApi} />,
+    );
+    expect(callNum).toBe(1);
+    expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(/Auditing/i);
+
+    // Changing profiles reference triggers audit #2 while audit #1 is still in flight
+    rerender(<SecurityGuardrailsView profiles={[]} proxiesState={emptyProxies} api={seqApi} />);
+    expect(callNum).toBe(2);
+
+    // Newer audit #2 resolves first with a CRITICAL collision finding
+    resolveFast({
+      auditedAt: new Date().toISOString(),
+      totalProfiles: 2,
+      passedChecks: 8,
+      totalChecks: 10,
+      scorePercent: 80,
+      findings: [
+        {
+          id: 'collision-hostname-1',
+          severity: 'critical',
+          category: 'fingerprint-collision',
+          profileIds: ['p1', 'p2'],
+          summary: 'Duplicate hostname detected across profiles.',
+          remediation: 'Rotate identity.',
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      const badge = screen.getByTestId('guardrails-header-badge');
+      expect(badge.textContent).toMatch(/Critical Guardrail Alert \(1 Critical\)/i);
+      expect(badge.className).toContain('badge--err');
+    });
+
+    // Now stale audit #1 resolves with 0 findings (100%) — must NOT overwrite newer critical report!
+    resolveSlow({
+      auditedAt: new Date().toISOString(),
+      totalProfiles: 2,
+      passedChecks: 10,
+      totalChecks: 10,
+      scorePercent: 100,
+      findings: [],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(
+        /Critical Guardrail Alert \(1 Critical\)/i,
+      );
+      expect(screen.getByText('Duplicate hostname detected across profiles.')).toBeTruthy();
+    });
   });
 });

@@ -1094,5 +1094,118 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       const portALeaked = await probeNodeTcpLatency({ server: '127.0.0.1', port: newFreePortA }, 300);
       expect(portALeaked).toBeNull();
     });
+
+    it('supports win32 mihomo.exe lookup without POSIX X_OK and invokes onUnexpectedExit only on unexpected child death', async () => {
+      // 1. win32 lookup checks workDir/bin/mihomo.exe without requiring POSIX +x bit
+      const winWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-win-bin-'));
+      tempDirs.push(winWorkDir);
+      const winBinDir = path.join(winWorkDir, 'bin');
+      await fsp.mkdir(winBinDir, { recursive: true });
+      const winExePath = path.join(winBinDir, 'mihomo.exe');
+      await fsp.writeFile(winExePath, 'stub-exe', { mode: 0o644 });
+
+      const winSidecar = new MihomoSidecarManager({ workDir: winWorkDir });
+      expect(winSidecar.findBinaryPath('win32')).toBe(winExePath);
+
+      // 2. onUnexpectedExit fires when running mihomo crashes unexpectedly, NOT on intentional stop()
+      const crashWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-crash-cb-'));
+      tempDirs.push(crashWorkDir);
+      const crashBinDir = path.join(crashWorkDir, 'bin');
+      await fsp.mkdir(crashBinDir, { recursive: true });
+      const crashBinPath = path.join(crashBinDir, 'mihomo');
+      const crashPort = await getUnusedHighPort();
+
+      const selfCrashScript = `#!${process.execPath}
+const net = require('node:net');
+const srv = net.createServer((s) => s.end());
+srv.listen(${crashPort}, '127.0.0.1', () => {
+  setTimeout(() => process.exit(42), 180);
+});
+`;
+      await fsp.writeFile(crashBinPath, selfCrashScript, { mode: 0o755 });
+      await fsp.chmod(crashBinPath, 0o755);
+
+      const exitEvents: Array<{ code: number | null; signal: NodeJS.Signals | null }> = [];
+      let resolveExit!: () => void;
+      const exitSeen = new Promise<void>((r) => {
+        resolveExit = r;
+      });
+
+      const crashSidecar = new MihomoSidecarManager({
+        workDir: crashWorkDir,
+        onUnexpectedExit: (code, signal) => {
+          exitEvents.push({ code, signal });
+          resolveExit();
+        },
+      });
+      sidecarsToStop.push(crashSidecar);
+
+      const res = await crashSidecar.applyConfig({
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+            binding: {
+              mode: 'node',
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: crashPort,
+              dedicatedDnsPort: 34180,
+            },
+          },
+        ],
+      });
+      expect(res.running).toBe(true);
+
+      await exitSeen;
+      expect(exitEvents).toEqual([{ code: 42, signal: null }]);
+      expect(crashSidecar.isRunning()).toBe(false);
+
+      // 3. Intentional stop() MUST NOT invoke onUnexpectedExit
+      const steadyWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-steady-cb-'));
+      tempDirs.push(steadyWorkDir);
+      const steadyBinDir = path.join(steadyWorkDir, 'bin');
+      await fsp.mkdir(steadyBinDir, { recursive: true });
+      const steadyBinPath = path.join(steadyBinDir, 'mihomo');
+      const steadyPort = await getUnusedHighPort();
+
+      const steadyScript = `#!${process.execPath}
+const net = require('node:net');
+const srv = net.createServer((s) => s.end());
+srv.listen(${steadyPort}, '127.0.0.1');
+`;
+      await fsp.writeFile(steadyBinPath, steadyScript, { mode: 0o755 });
+      await fsp.chmod(steadyBinPath, 0o755);
+
+      let unexpectedCalledOnStop = false;
+      const steadySidecar = new MihomoSidecarManager({
+        workDir: steadyWorkDir,
+        onUnexpectedExit: () => {
+          unexpectedCalledOnStop = true;
+        },
+      });
+      sidecarsToStop.push(steadySidecar);
+
+      const steadyRes = await steadySidecar.applyConfig({
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+            binding: {
+              mode: 'node',
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: steadyPort,
+              dedicatedDnsPort: 34181,
+            },
+          },
+        ],
+      });
+      expect(steadyRes.running).toBe(true);
+      await steadySidecar.stop();
+      expect(unexpectedCalledOnStop).toBe(false);
+    });
   });
 });

@@ -18,6 +18,7 @@ export interface MihomoSidecarOptions {
   workDir: string;
   binaryPath?: string;
   bridgeHandshakeTimeoutMs?: number;
+  onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
 }
 
 export interface ApplyMihomoResult {
@@ -32,11 +33,18 @@ interface ActiveLocalBridge {
   close: () => Promise<void>;
 }
 
-function isExecutableFileSync(candidatePath: string): boolean {
+function isExecutableFileSync(
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!candidatePath) return false;
   try {
     const stat = fs.statSync(candidatePath);
     if (!stat.isFile()) return false;
+    if (platform === 'win32') {
+      fs.accessSync(candidatePath, fs.constants.R_OK);
+      return true;
+    }
     fs.accessSync(candidatePath, fs.constants.X_OK);
     return true;
   } catch {
@@ -771,6 +779,9 @@ export class MihomoSidecarManager {
   private readonly workDir: string;
   private readonly explicitBinaryPath: string | undefined;
   private readonly bridgeHandshakeTimeoutMs: number;
+  private readonly onUnexpectedExit:
+    | ((code: number | null, signal: NodeJS.Signals | null) => void)
+    | undefined;
   private childProcess: ChildProcess | null = null;
   private fallbackBridges: ActiveLocalBridge[] = [];
   private mutexChain: Promise<void> = Promise.resolve();
@@ -783,6 +794,7 @@ export class MihomoSidecarManager {
     this.explicitBinaryPath = options.binaryPath;
     this.bridgeHandshakeTimeoutMs =
       options.bridgeHandshakeTimeoutMs ?? DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS;
+    this.onUnexpectedExit = options.onUnexpectedExit;
   }
 
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -798,20 +810,28 @@ export class MihomoSidecarManager {
     return this.recentStderr;
   }
 
-  findBinaryPath(): string | null {
+  findBinaryPath(platform: NodeJS.Platform = process.platform): string | null {
     if (this.explicitBinaryPath !== undefined) {
       if (!this.explicitBinaryPath) return null;
       const resolved = path.resolve(this.explicitBinaryPath);
-      return isExecutableFileSync(resolved) ? resolved : null;
+      return isExecutableFileSync(resolved, platform) ? resolved : null;
     }
 
-    const candidates = [
-      path.join(this.workDir, 'bin', 'mihomo'),
-      '/opt/homebrew/bin/mihomo',
-      '/usr/local/bin/mihomo',
-    ];
+    const candidates =
+      platform === 'win32'
+        ? [
+            path.join(this.workDir, 'bin', 'mihomo.exe'),
+            'C:\\ProgramData\\chocolatey\\bin\\mihomo.exe',
+          ]
+        : [
+            path.join(this.workDir, 'bin', 'mihomo'),
+            '/opt/homebrew/bin/mihomo',
+            '/usr/local/bin/mihomo',
+            ...(platform === 'linux' ? ['/usr/bin/mihomo'] : []),
+          ];
+
     for (const candidate of candidates) {
-      if (isExecutableFileSync(candidate)) {
+      if (isExecutableFileSync(candidate, platform)) {
         return candidate;
       }
     }
@@ -888,19 +908,32 @@ export class MihomoSidecarManager {
       proc.stderr?.on('error', () => {});
 
       this.childProcess = proc;
-      proc.once('exit', () => {
-        if (this.childProcess === proc) {
-          this.childProcess = null;
-          this.lastAppliedHash = null;
-          this.activeBinaryPath = null;
+      let notifiedUnexpectedExit = false;
+      const handleUnexpectedDeath = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+      ) => {
+        if (this.childProcess !== proc) {
+          return;
         }
+        this.childProcess = null;
+        this.lastAppliedHash = null;
+        this.activeBinaryPath = null;
+        if (!notifiedUnexpectedExit) {
+          notifiedUnexpectedExit = true;
+          try {
+            this.onUnexpectedExit?.(code, signal);
+          } catch {
+            // Protect sidecar manager against throwing user callbacks
+          }
+        }
+      };
+
+      proc.once('exit', (code, signal) => {
+        handleUnexpectedDeath(code, signal);
       });
       proc.once('error', () => {
-        if (this.childProcess === proc) {
-          this.childProcess = null;
-          this.lastAppliedHash = null;
-          this.activeBinaryPath = null;
-        }
+        handleUnexpectedDeath(null, null);
       });
 
       const boundPorts = params.profileBindings.map(

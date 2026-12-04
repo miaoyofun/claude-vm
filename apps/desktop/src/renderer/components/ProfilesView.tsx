@@ -1,7 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  AppWindow,
+  Check,
+  CheckCircle2,
+  Columns2,
   Copy,
+  Download,
   Edit3,
   FolderLock,
   Globe,
@@ -10,23 +16,29 @@ import {
   Plus,
   RotateCcw,
   Shield,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
+  ClaudeDeckBridgeApi,
+  IsolatedWindowTarget,
   Profile,
   ProxyChain,
   ProxyNode,
   ResetIdentityMode,
   RuntimeMode,
 } from '@claudedeck/shared';
+import { ModalDialog } from './ModalDialog.js';
 
 export interface ProfilesViewProps {
   profiles: readonly Profile[];
   proxyNodes: readonly ProxyNode[];
   proxyChains: readonly ProxyChain[];
   busyProfileIds: ReadonlySet<string>;
+  api: ClaudeDeckBridgeApi;
   onOpenCreateModal: () => void;
   onOpenEditModal: (profile: Profile) => void;
   onLaunchProfile: (profileId: string) => void;
@@ -37,6 +49,12 @@ export interface ProfilesViewProps {
   onResetIdentity: (profileId: string, mode: ResetIdentityMode) => void;
   onDeleteProfile: (profileId: string) => void;
   onSeedDemoSetup: () => void;
+  onBatchVerifyEgress: (profileIds: string[]) => void;
+  onBatchLaunchProfiles: (profileIds: string[]) => void;
+  onBatchStopProfiles: (profileIds: string[]) => void;
+  onTileTwoProfiles: (profileIds: [string, string]) => void;
+  onOpenIsolatedWindow: (profileId: string, target: IsolatedWindowTarget) => void;
+  onProfilesImported: (imported: Profile[]) => void;
 }
 
 const RUNTIME_LABELS: Readonly<Record<RuntimeMode, string>> = {
@@ -51,6 +69,7 @@ export function ProfilesView({
   proxyNodes,
   proxyChains,
   busyProfileIds,
+  api,
   onOpenCreateModal,
   onOpenEditModal,
   onLaunchProfile,
@@ -61,9 +80,47 @@ export function ProfilesView({
   onResetIdentity,
   onDeleteProfile,
   onSeedDemoSetup,
+  onBatchVerifyEgress,
+  onBatchLaunchProfiles,
+  onBatchStopProfiles,
+  onTileTwoProfiles,
+  onOpenIsolatedWindow,
+  onProfilesImported,
 }: ProfilesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+
+  // Export .cdeck Backup Modal state
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedPayload, setExportedPayload] = useState<string | null>(null);
+  const [exportedCount, setExportedCount] = useState(0);
+  const [copiedPayload, setCopiedPayload] = useState(false);
+
+  // Import .cdeck Backup Modal state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importPayload, setImportPayload] = useState('');
+  const [regenerateFingerprints, setRegenerateFingerprints] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importSuccess, setImportSuccess] = useState<string | null>(null);
+
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const exportPassId = useId();
+  const exportPayloadId = useId();
+  const importPassId = useId();
+  const importPayloadId = useId();
+
+  const existingProfileIdSet = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
+
+  const activeSelectedIds = useMemo(
+    () => Array.from(selectedIds).filter((id) => existingProfileIdSet.has(id)),
+    [selectedIds, existingProfileIdSet],
+  );
 
   const groups = useMemo(() => {
     const set = new Set<string>();
@@ -96,6 +153,58 @@ export function ProfilesView({
     });
   }, [profiles, searchQuery, selectedGroup]);
 
+  useEffect(() => {
+    if (selectedGroup !== 'ALL' && !groups.includes(selectedGroup)) {
+      setSelectedGroup('ALL');
+    }
+  }, [groups, selectedGroup]);
+
+  const visibleProfileIdSet = useMemo(
+    () => new Set(filteredProfiles.map((p) => p.id)),
+    [filteredProfiles],
+  );
+  const visibleSelectedIds = useMemo(
+    () => activeSelectedIds.filter((id) => visibleProfileIdSet.has(id)),
+    [activeSelectedIds, visibleProfileIdSet],
+  );
+  const hiddenSelectedCount = activeSelectedIds.length - visibleSelectedIds.length;
+
+  const allVisibleSelected =
+    filteredProfiles.length > 0 && filteredProfiles.every((p) => selectedIds.has(p.id));
+  const someVisibleSelected =
+    filteredProfiles.some((p) => selectedIds.has(p.id)) && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const p of filteredProfiles) {
+          next.delete(p.id);
+        }
+      } else {
+        for (const p of filteredProfiles) {
+          next.add(p.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectOne = (profileId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(profileId)) next.delete(profileId);
+      else next.add(profileId);
+      return next;
+    });
+  };
+
   const resolveBoundProxyInfo = (
     profile: Profile,
   ): { name: string; missing: boolean } | null => {
@@ -109,6 +218,131 @@ export function ProfilesView({
       ? { name: chain.name, missing: false }
       : { name: 'Missing Chain', missing: true };
   };
+
+  const openExportBackupModal = () => {
+    setExportPassphrase('');
+    setExportError(null);
+    setExportedPayload(null);
+    setExportedCount(0);
+    setCopiedPayload(false);
+    setExportModalOpen(true);
+  };
+
+  const closeExportBackupModal = () => {
+    setExportModalOpen(false);
+    setExportPassphrase('');
+    setExportedPayload(null);
+    setExportedCount(0);
+    setExportError(null);
+    setCopiedPayload(false);
+  };
+
+  const handleGenerateBackup = async () => {
+    if (activeSelectedIds.length === 0) {
+      setExportError('请至少选择一个隔离环境 (Select at least one profile).');
+      return;
+    }
+    if (exportPassphrase.length < 8) {
+      setExportError('加密密码长度至少为 8 位 (Passphrase must be at least 8 characters).');
+      return;
+    }
+    if (!api.exportProfilesBackup) {
+      setExportError('Current Electron bridge does not expose exportProfilesBackup.');
+      return;
+    }
+
+    setExportBusy(true);
+    setExportError(null);
+    setCopiedPayload(false);
+    try {
+      const res = await api.exportProfilesBackup({
+        profileIds: activeSelectedIds,
+        passphrase: exportPassphrase,
+      });
+      setExportedPayload(res.payload);
+      setExportedCount(res.count);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleCopyBackupPayload = async () => {
+    if (!exportedPayload) return;
+    setExportError(null);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setCopiedPayload(false);
+      setExportError(
+        '剪贴板写入不可用，请手动复制下方 .cdeck 载荷 (Clipboard API unavailable; please copy manually).',
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(exportedPayload);
+      setCopiedPayload(true);
+    } catch (err) {
+      setCopiedPayload(false);
+      setExportError(
+        `复制到剪贴板失败，请手动复制下方 .cdeck 载荷 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  };
+
+  const openImportBackupModal = () => {
+    setImportPassphrase('');
+    setImportPayload('');
+    setRegenerateFingerprints(false);
+    setImportError(null);
+    setImportSuccess(null);
+    setImportModalOpen(true);
+  };
+
+  const closeImportBackupModal = () => {
+    setImportModalOpen(false);
+    setImportPassphrase('');
+    setImportPayload('');
+    setImportError(null);
+    setImportSuccess(null);
+  };
+
+  const handleImportBackupSubmit = async () => {
+    if (importPassphrase.length < 8) {
+      setImportError('解密密码长度至少为 8 位 (Passphrase must be at least 8 characters).');
+      return;
+    }
+    if (!importPayload.trim()) {
+      setImportError('请粘贴加密的 .cdeck JSON 备份内容 (Paste encrypted .cdeck payload).');
+      return;
+    }
+    if (!api.importProfilesBackup) {
+      setImportError('Current Electron bridge does not expose importProfilesBackup.');
+      return;
+    }
+
+    setImportBusy(true);
+    setImportError(null);
+    setImportSuccess(null);
+    try {
+      const imported = await api.importProfilesBackup({
+        payload: importPayload.trim(),
+        passphrase: importPassphrase,
+        regenerateFingerprints,
+      });
+      onProfilesImported(imported);
+      setImportSuccess(
+        `成功导入 ${imported.length} 个隔离环境${regenerateFingerprints ? '（已全部重新生成防关联硬件指纹）' : ''}。`,
+      );
+      setImportPassphrase('');
+      setImportPayload('');
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const anySelectedBusy = activeSelectedIds.some((id) => busyProfileIds.has(id));
 
   return (
     <section aria-labelledby="profiles-heading" className="cell-stack" style={{ gap: '1rem' }}>
@@ -128,6 +362,10 @@ export function ProfilesView({
               快速注入示例节点 (Seed Demo Proxy)
             </button>
           ) : null}
+          <button type="button" className="btn" onClick={openImportBackupModal}>
+            <Upload size={14} aria-hidden="true" />
+            导入 .cdeck 备份 (Import Backup)
+          </button>
           <button type="button" className="btn btn--primary" onClick={onOpenCreateModal}>
             <Plus size={15} aria-hidden="true" />+ 新建隔离环境 (New Profile)
           </button>
@@ -174,6 +412,98 @@ export function ProfilesView({
         </div>
       </div>
 
+      {/* Batch Action Toolbar when >= 1 profile is selected */}
+      {activeSelectedIds.length >= 1 ? (
+        <div
+          role="region"
+          aria-label="Batch Profile Actions"
+          className="batch-toolbar"
+        >
+          <div className="badge-row">
+            <span className="badge badge--cyan">
+              已选 {activeSelectedIds.length} 个环境 ({activeSelectedIds.length} Selected)
+            </span>
+            {hiddenSelectedCount > 0 ? (
+              <>
+                <span className="badge badge--warn">
+                  含 {hiddenSelectedCount} 个被筛选隐藏 ({hiddenSelectedCount} Hidden by Filter)
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => setSelectedIds(new Set(visibleSelectedIds))}
+                >
+                  仅保留可见 ({visibleSelectedIds.length})
+                </button>
+              </>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => setSelectedIds(new Set())}
+            >
+              清空选择 (Clear)
+            </button>
+          </div>
+
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={anySelectedBusy}
+              onClick={() => onBatchVerifyEgress(activeSelectedIds)}
+            >
+              <Activity size={13} aria-hidden="true" />
+              批量核验出口 (Batch Verify Egress &amp; TZ)
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm btn--success"
+              disabled={anySelectedBusy}
+              onClick={() => onBatchLaunchProfiles(activeSelectedIds)}
+            >
+              <Play size={13} aria-hidden="true" />
+              批量启动 (Batch Launch)
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm btn--danger"
+              disabled={anySelectedBusy}
+              onClick={() => onBatchStopProfiles(activeSelectedIds)}
+            >
+              <Square size={12} aria-hidden="true" />
+              批量停止 (Batch Stop)
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              disabled={activeSelectedIds.length !== 2 || anySelectedBusy}
+              title={
+                activeSelectedIds.length === 2
+                  ? 'Open both selected profiles side-by-side in isolated anti-detect windows'
+                  : 'Select exactly 2 profiles to tile side-by-side'
+              }
+              onClick={() => {
+                if (activeSelectedIds.length === 2) {
+                  onTileTwoProfiles([activeSelectedIds[0]!, activeSelectedIds[1]!]);
+                }
+              }}
+            >
+              <Columns2 size={13} aria-hidden="true" />
+              并排双开窗口 (Tile 2 Selected Side-by-Side)
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={openExportBackupModal}
+            >
+              <Download size={13} aria-hidden="true" />
+              导出加密备份 .cdeck (Export Encrypted Backup)
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {profiles.length === 0 ? (
         <div role="status" className="empty-state">
           <Shield size={28} color="#22d3ee" aria-hidden="true" />
@@ -202,7 +532,20 @@ export function ProfilesView({
           <table className="deck-table deck-table--profiles">
             <thead>
               <tr>
-                <th scope="col">Profile</th>
+                <th scope="col">
+                  <label className="table-select-label">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      className="deck-checkbox"
+                      aria-label="Select all visible profiles"
+                      checked={allVisibleSelected}
+                      disabled={filteredProfiles.length === 0}
+                      onChange={toggleSelectAllVisible}
+                    />
+                    <span>Profile</span>
+                  </label>
+                </th>
                 <th scope="col">设备指纹 (Fingerprint)</th>
                 <th scope="col">出口与时区对齐 (Egress &amp; TZ/Locale)</th>
                 <th scope="col">项目隧道白名单 (Jailed Mounts)</th>
@@ -210,10 +553,32 @@ export function ProfilesView({
               </tr>
             </thead>
             <tbody>
-              {filteredProfiles.map((profile) => {
+              {filteredProfiles.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
+                    <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
+                      <span role="status">
+                        当前筛选条件下无匹配的隔离环境 (No profiles match the current search or group filter).
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setSelectedGroup('ALL');
+                        }}
+                      >
+                        重置筛选 (Reset Filters)
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                filteredProfiles.map((profile) => {
                 const boundProxy = resolveBoundProxyInfo(profile);
                 const isBusy = busyProfileIds.has(profile.id);
                 const isRunning = profile.status === 'running';
+                const isSelected = selectedIds.has(profile.id);
                 const countryMismatch = Boolean(
                   profile.proxy.expectedCountryCode &&
                     profile.geo.resolvedCountryCode &&
@@ -221,10 +586,20 @@ export function ProfilesView({
                 );
 
                 return (
-                  <tr key={profile.id}>
+                  <tr
+                    key={profile.id}
+                    className={isSelected ? 'deck-table__row--selected' : undefined}
+                  >
                     <th scope="row">
                       <div className="cell-stack">
                         <div className="badge-row">
+                          <input
+                            type="checkbox"
+                            className="deck-checkbox"
+                            aria-label={`Select profile ${profile.name}`}
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(profile.id)}
+                          />
                           <span
                             className="accent-dot"
                             style={{ backgroundColor: profile.accentColor }}
@@ -415,6 +790,28 @@ export function ProfilesView({
                             <Activity size={13} aria-hidden="true" />
                             测出口 (Verify IP &amp; TZ)
                           </button>
+
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled={isBusy}
+                            title="Open isolated anti-detect Claude.ai window for this profile"
+                            onClick={() => onOpenIsolatedWindow(profile.id, 'claude-web')}
+                          >
+                            <AppWindow size={12} aria-hidden="true" />
+                            独立窗口 (Isolated Window)
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled={isBusy}
+                            title="Open offline fingerprint / TZ / WebRTC self-test window"
+                            onClick={() => onOpenIsolatedWindow(profile.id, 'self-test')}
+                          >
+                            <ShieldCheck size={12} aria-hidden="true" />
+                            自检页 (Self-Test)
+                          </button>
                         </div>
 
                         <div className="badge-row">
@@ -469,11 +866,197 @@ export function ProfilesView({
                     </td>
                   </tr>
                 );
-              })}
+              })
+              )}
             </tbody>
           </table>
         </div>
       )}
+
+      {/* Export Encrypted .cdeck Backup Modal */}
+      <ModalDialog
+        open={exportModalOpen}
+        title="导出加密备份 .cdeck · Export Encrypted Profiles Backup"
+        subtitle="使用 scrypt + AES-256-GCM 加密打包所选环境配置，支持跨设备安全迁移"
+        onClose={closeExportBackupModal}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={closeExportBackupModal}
+            >
+              关闭 (Close)
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={exportBusy}
+              onClick={() => void handleGenerateBackup()}
+            >
+              <Download size={13} aria-hidden="true" />
+              {exportBusy ? '加密生成中...' : '生成加密 .cdeck 备份 (Generate Backup)'}
+            </button>
+          </>
+        }
+      >
+        <div className="alert alert--info">
+          <ShieldCheck size={16} aria-hidden="true" />
+          <span>
+            安全剥离说明：所有宿主机项目挂载路径 (Host Mount Paths) 与本地 SecretVault 凭据引用 (Local Secrets / Remote VPS Tokens) 已自动剥离，绝不会写入 .cdeck 导出载荷。
+          </span>
+        </div>
+
+        <div className="badge-row">
+          <span className="badge badge--cyan">
+            即将导出 {activeSelectedIds.length} 个环境 ({activeSelectedIds.length} Selected)
+          </span>
+          <span className="badge">Cipher: scrypt + AES-256-GCM</span>
+        </div>
+
+        {exportError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>{exportError}</span>
+          </div>
+        ) : null}
+
+        <div className="field">
+          <label htmlFor={exportPassId} className="field__label">
+            备份加密口令 (Passphrase · 至少 8 位 / Min 8 chars)
+          </label>
+          <input
+            id={exportPassId}
+            type="password"
+            autoComplete="new-password"
+            className="input input--mono"
+            placeholder="请输入至少 8 位高强度密码..."
+            value={exportPassphrase}
+            onChange={(e) => setExportPassphrase(e.target.value)}
+            autoFocus
+          />
+        </div>
+
+        {exportedPayload ? (
+          <div className="cell-stack" style={{ gap: '0.5rem' }}>
+            <div className="alert alert--ok">
+              <CheckCircle2 size={16} aria-hidden="true" />
+              <span>
+                已成功加密打包 {exportedCount} 个环境（宿主机挂载路径与本地密钥已剥离）。请妥善保管口令与下方 .cdeck 载荷。
+              </span>
+            </div>
+            <div className="card__header">
+              <label htmlFor={exportPayloadId} className="field__label">
+                加密 .cdeck JSON 载荷 (Encrypted Payload)
+              </label>
+              <button
+                type="button"
+                className="btn btn--sm btn--primary"
+                onClick={() => void handleCopyBackupPayload()}
+              >
+                {copiedPayload ? (
+                  <>
+                    <Check size={12} aria-hidden="true" />
+                    已复制 (Copied)
+                  </>
+                ) : (
+                  <>
+                    <Copy size={12} aria-hidden="true" />
+                    一键复制 .cdeck (Copy Payload)
+                  </>
+                )}
+              </button>
+            </div>
+            <textarea
+              id={exportPayloadId}
+              className="textarea textarea--mono"
+              readOnly
+              value={exportedPayload}
+            />
+          </div>
+        ) : null}
+      </ModalDialog>
+
+      {/* Import Encrypted .cdeck Backup Modal */}
+      <ModalDialog
+        open={importModalOpen}
+        title="导入加密 .cdeck 备份 · Import Encrypted Profiles Backup"
+        subtitle="解密导入环境配置并自动分配不冲突的独立代理端口；可选强制重新生成全部防关联硬件指纹"
+        onClose={closeImportBackupModal}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={closeImportBackupModal}
+            >
+              关闭 (Close)
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={importBusy}
+              onClick={() => void handleImportBackupSubmit()}
+            >
+              <Upload size={13} aria-hidden="true" />
+              {importBusy ? '解密导入中...' : '确认解密导入 (Import .cdeck)'}
+            </button>
+          </>
+        }
+      >
+        {importError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>{importError}</span>
+          </div>
+        ) : null}
+
+        {importSuccess ? (
+          <div role="status" className="alert alert--ok">
+            <CheckCircle2 size={16} aria-hidden="true" />
+            <span>{importSuccess}</span>
+          </div>
+        ) : null}
+
+        <div className="field">
+          <label htmlFor={importPassId} className="field__label">
+            备份解密口令 (Backup Passphrase)
+          </label>
+          <input
+            id={importPassId}
+            type="password"
+            autoComplete="off"
+            className="input input--mono"
+            placeholder="输入导出时设置的加密口令 (至少 8 位)..."
+            value={importPassphrase}
+            onChange={(e) => setImportPassphrase(e.target.value)}
+            autoFocus
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor={importPayloadId} className="field__label">
+            粘贴 .cdeck 加密 JSON 载荷 (Encrypted .cdeck JSON Payload)
+          </label>
+          <textarea
+            id={importPayloadId}
+            className="textarea textarea--mono"
+            placeholder='{"format":"claudedeck-backup","version":1,"kdf":"scrypt",...}'
+            value={importPayload}
+            onChange={(e) => setImportPayload(e.target.value)}
+          />
+        </div>
+
+        <label className="badge" style={{ cursor: 'pointer', padding: '0.45rem 0.7rem', inlineSize: 'fit-content' }}>
+          <input
+            type="checkbox"
+            className="deck-checkbox"
+            checked={regenerateFingerprints}
+            onChange={(e) => setRegenerateFingerprints(e.target.checked)}
+          />
+          <span>重新生成全部硬件指纹 (Regenerate Fingerprints)</span>
+        </label>
+      </ModalDialog>
     </section>
   );
 }

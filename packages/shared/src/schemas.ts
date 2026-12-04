@@ -253,6 +253,7 @@ export const ProxySourceKindSchema = z.enum([
   'subscription-url',
   'yaml-import',
   'uri-list',
+  'surge-import',
   'manual',
   'local-client',
 ]);

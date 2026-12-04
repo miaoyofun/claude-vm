@@ -75,6 +75,7 @@ export interface TunnelServerOptions {
   host?: string;
   port?: number;
   token: string;
+  serviceName?: string;
   certPem?: string;
   keyPem?: string;
   maxFailedAuthAttempts?: number;
@@ -262,8 +263,28 @@ export class TunnelServer {
         key: this.keyPem,
         minVersion: 'TLSv1.2',
       },
-      (_req, res) => {
-        res.writeHead(426, { 'Content-Type': 'application/json' });
+      (req, res) => {
+        let pathname = '/';
+        try {
+          pathname = new URL(req.url ?? '/', 'https://localhost').pathname;
+        } catch {
+          pathname = '/';
+        }
+
+        if (req.method === 'GET' && pathname === '/healthz') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+          });
+          res.end(JSON.stringify({ status: 'ok' }));
+          return;
+        }
+
+        res.writeHead(426, {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        });
         res.end(JSON.stringify({ error: 'Upgrade Required: WSS tunnel only' }));
       },
     );

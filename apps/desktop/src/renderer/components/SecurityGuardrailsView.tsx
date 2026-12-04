@@ -1,23 +1,89 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   FolderLock,
   Globe,
+  Info,
   Lock,
   Network,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import type { Profile, ProxiesStateSnapshot } from '@claudedeck/shared';
+import type {
+  ClaudeDeckBridgeApi,
+  FleetAuditFinding,
+  FleetAuditReport,
+  HostRuntimeCapabilities,
+  Profile,
+  ProxiesStateSnapshot,
+} from '@claudedeck/shared';
 
 export interface SecurityGuardrailsViewProps {
   profiles: readonly Profile[];
   proxiesState: ProxiesStateSnapshot;
+  api?: ClaudeDeckBridgeApi;
 }
 
 export function SecurityGuardrailsView({
   profiles,
   proxiesState,
+  api,
 }: SecurityGuardrailsViewProps) {
+  const [hostCaps, setHostCaps] = useState<HostRuntimeCapabilities | null>(null);
+  const [auditReport, setAuditReport] = useState<FleetAuditReport | null>(null);
+  const [auditing, setAuditing] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const auditReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      auditReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const runFleetAudit = useCallback(async () => {
+    if (!api?.runFleetIsolationAudit) return;
+    const reqId = ++auditReqSeqRef.current;
+    setAuditing(true);
+    setAuditError(null);
+    try {
+      const report = await api.runFleetIsolationAudit();
+      if (reqId !== auditReqSeqRef.current) return;
+      setAuditReport(report);
+    } catch (err) {
+      if (reqId !== auditReqSeqRef.current) return;
+      setAuditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === auditReqSeqRef.current) {
+        setAuditing(false);
+      }
+    }
+  }, [api]);
+
+  useEffect(() => {
+    let active = true;
+    if (api?.getHostRuntimeCapabilities) {
+      void api
+        .getHostRuntimeCapabilities()
+        .then((caps) => {
+          if (active) setHostCaps(caps);
+        })
+        .catch(() => {
+          // Non-fatal
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  useEffect(() => {
+    void runFleetAudit();
+  }, [runFleetAudit, profiles]);
+
   const verifiedCount = profiles.filter((p) =>
     Boolean(
       p.proxy.targetId &&
@@ -39,6 +105,80 @@ export function SecurityGuardrailsView({
           ? 'badge badge--warn'
           : 'badge badge--ok';
 
+  const resolveProfileLabel = (profileId: string): string => {
+    const found = profiles.find((p) => p.id === profileId);
+    return found ? `${found.name} (${found.fingerprint.hostname})` : profileId;
+  };
+
+  const severityBadgeClass = (severity: FleetAuditFinding['severity']): string => {
+    if (severity === 'critical') return 'badge badge--err';
+    if (severity === 'warning') return 'badge badge--warn';
+    return 'badge badge--cyan';
+  };
+
+  const criticalAuditCount =
+    auditReport?.findings.filter((f) => f.severity === 'critical').length ?? 0;
+  const warningAuditCount =
+    auditReport?.findings.filter((f) => f.severity === 'warning').length ?? 0;
+  const totalAuditFindings = auditReport?.findings.length ?? 0;
+  const hasCriticalAuditFinding = criticalAuditCount > 0;
+  const auditScoreClass =
+    !auditReport || (auditReport.scorePercent >= 90 && !hasCriticalAuditFinding)
+      ? 'badge badge--ok'
+      : hasCriticalAuditFinding || auditReport.scorePercent < 60
+        ? 'badge badge--err'
+        : 'badge badge--warn';
+
+  const headerBadge = (() => {
+    if (auditError) {
+      return {
+        className: 'badge badge--err',
+        icon: 'alert' as const,
+        label: 'Fleet Audit Error',
+      };
+    }
+    if (hasCriticalAuditFinding) {
+      return {
+        className: 'badge badge--err',
+        icon: 'shield-alert' as const,
+        label: `Critical Guardrail Alert (${criticalAuditCount} Critical)`,
+      };
+    }
+    if (warningAuditCount > 0 || totalAuditFindings > 0) {
+      return {
+        className: 'badge badge--warn',
+        icon: 'alert' as const,
+        label: `Guardrail Warnings (${totalAuditFindings} ${totalAuditFindings === 1 ? 'Issue' : 'Issues'})`,
+      };
+    }
+    if (api?.runFleetIsolationAudit && !auditReport) {
+      return {
+        className: 'badge badge--cyan',
+        icon: 'refresh' as const,
+        label: 'Auditing Guardrails...',
+      };
+    }
+    if (!api?.runFleetIsolationAudit && hasBlockedOrError) {
+      return {
+        className: 'badge badge--err',
+        icon: 'shield-alert' as const,
+        label: 'Guardrail Issues Detected',
+      };
+    }
+    if (!api?.runFleetIsolationAudit && profiles.length > 0 && verifiedCount < profiles.length) {
+      return {
+        className: 'badge badge--warn',
+        icon: 'alert' as const,
+        label: 'Guardrail Warnings (Unverified Egress)',
+      };
+    }
+    return {
+      className: 'badge badge--ok',
+      icon: 'shield-check' as const,
+      label: 'All Guardrails Enforced',
+    };
+  })();
+
   return (
     <section aria-labelledby="guardrails-heading" className="cell-stack" style={{ gap: '1rem' }}>
       <header className="page-header">
@@ -50,10 +190,205 @@ export function SecurityGuardrailsView({
             ClaudeDeck 四层硬核隔离防线：网络防直连泄漏、出口时区与英文 Locale 强绑定、项目白名单沙箱、净室环境变量
           </p>
         </div>
-        <span className="badge badge--ok">
-          <ShieldCheck size={13} aria-hidden="true" /> All Guardrails Enforced
+        <span className={headerBadge.className} data-testid="guardrails-header-badge">
+          {headerBadge.icon === 'shield-alert' ? (
+            <ShieldAlert size={13} aria-hidden="true" />
+          ) : headerBadge.icon === 'alert' ? (
+            <AlertTriangle size={13} aria-hidden="true" />
+          ) : headerBadge.icon === 'refresh' ? (
+            <RefreshCw size={13} aria-hidden="true" />
+          ) : (
+            <ShieldCheck size={13} aria-hidden="true" />
+          )}{' '}
+          {headerBadge.label}
         </span>
       </header>
+
+      {/* Host Runtime Capabilities Matrix */}
+      <div className="card" aria-label="Host Runtime Capabilities Matrix">
+        <div className="card__header">
+          <div className="badge-row">
+            <Cpu size={15} aria-hidden="true" />
+            <h2 className="card__title">
+              宿主机隔离运行时能力矩阵 (Host Runtime Capabilities Matrix)
+            </h2>
+          </div>
+          {hostCaps ? (
+            <div className="badge-row">
+              <span className="badge badge--cyan mono">
+                OS/Arch: {hostCaps.platform}/{hostCaps.arch}
+              </span>
+              <span className="badge badge--ok">
+                Recommended: {hostCaps.recommendedMode}
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        {hostCaps ? (
+          <div className="grid-4">
+            <div className="kv-item">
+              <span className="kv-item__key">Native Isolated Anti-Detect Window</span>
+              <span className="kv-item__val">
+                <span
+                  className={
+                    hostCaps.supportsNativeIsolatedWindow ? 'badge badge--ok' : 'badge badge--err'
+                  }
+                >
+                  {hostCaps.supportsNativeIsolatedWindow ? 'Ready' : 'Unavailable'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Lima Linux VM (limactl)</span>
+              <span className="kv-item__val" title={hostCaps.limactlPath ?? undefined}>
+                <span className={hostCaps.hasLimactl ? 'badge badge--ok' : 'badge'}>
+                  {hostCaps.hasLimactl ? `Ready · ${hostCaps.limactlPath ?? 'limactl'}` : 'Not Installed'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Docker Container Engine</span>
+              <span className="kv-item__val" title={hostCaps.dockerPath ?? undefined}>
+                <span className={hostCaps.hasDocker ? 'badge badge--ok' : 'badge'}>
+                  {hostCaps.hasDocker ? `Ready · ${hostCaps.dockerPath ?? 'docker'}` : 'Not Installed'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Mihomo Proxy Core</span>
+              <span className="kv-item__val" title={hostCaps.mihomoPath ?? undefined}>
+                <span className={hostCaps.hasMihomo ? 'badge badge--ok' : 'badge badge--cyan'}>
+                  {hostCaps.hasMihomo
+                    ? `Installed · ${hostCaps.mihomoPath ?? 'mihomo'}`
+                    : 'Pure-Node Fallback'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Native Linux NetNS</span>
+              <span className="kv-item__val">
+                <span className={hostCaps.hasNativeNetns ? 'badge badge--ok' : 'badge'}>
+                  {hostCaps.hasNativeNetns ? 'Available' : 'Linux Host Only'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Windows WSL2</span>
+              <span className="kv-item__val">
+                <span className={hostCaps.hasWsl ? 'badge badge--ok' : 'badge'}>
+                  {hostCaps.hasWsl ? 'Available' : 'Windows Host Only'}
+                </span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Host Platform / Arch</span>
+              <span className="kv-item__val">
+                {hostCaps.platform} ({hostCaps.arch})
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">Recommended Isolation Mode</span>
+              <span className="kv-item__val">{hostCaps.recommendedMode}</span>
+            </div>
+          </div>
+        ) : (
+          <span className="field__hint">正在探测宿主机虚拟化与隔离能力...</span>
+        )}
+      </div>
+
+      {/* Fleet Isolation Audit Dashboard */}
+      <div className="card" aria-label="Fleet Isolation Audit Dashboard">
+        <div className="card__header">
+          <div>
+            <h2 className="card__title">
+              <ShieldAlert size={15} aria-hidden="true" /> 全队列跨 Profile 防关联碰撞审计看板 (Fleet Isolation Audit Dashboard)
+            </h2>
+            <span className="field__hint">
+              全量扫描主机名、MAC、machineId、hardwareUuid、SMBIOS 序列号、访客账号、代理端口、/30 虚拟子网槽位与出口对齐状态
+            </span>
+          </div>
+          <div className="toolbar-group">
+            {auditReport ? (
+              <span className={`${auditScoreClass} audit-score`} data-testid="fleet-audit-score">
+                {auditReport.scorePercent}% · {auditReport.passedChecks} / {auditReport.totalChecks} Checks
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              disabled={auditing}
+              onClick={() => void runFleetAudit()}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              {auditing ? '审计执行中...' : '重新执行全队列审计 (Re-run Fleet Audit)'}
+            </button>
+          </div>
+        </div>
+
+        {auditError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{auditError}</span>
+          </div>
+        ) : null}
+
+        {auditReport ? (
+          auditReport.findings.length === 0 ? (
+            <div role="status" className="alert alert--ok">
+              <CheckCircle2 size={16} aria-hidden="true" />
+              <span>
+                全队列 {auditReport.totalProfiles} 个隔离环境零防关联碰撞、零策略告警 ({auditReport.passedChecks}/{auditReport.totalChecks} Passed · {auditReport.scorePercent}%)。
+              </span>
+            </div>
+          ) : (
+            <div className="cell-stack" style={{ gap: '0.625rem' }}>
+              {auditReport.findings.map((finding) => (
+                <div
+                  key={finding.id}
+                  className={`audit-finding audit-finding--${finding.severity}`}
+                >
+                  <div className="card__header">
+                    <div className="badge-row">
+                      {finding.severity === 'critical' ? (
+                        <AlertTriangle size={14} color="#f43f5e" aria-hidden="true" />
+                      ) : finding.severity === 'warning' ? (
+                        <AlertTriangle size={14} color="#f59e0b" aria-hidden="true" />
+                      ) : (
+                        <Info size={14} color="#22d3ee" aria-hidden="true" />
+                      )}
+                      <span className={severityBadgeClass(finding.severity)}>
+                        {finding.severity.toUpperCase()}
+                      </span>
+                      <span className="badge mono">{finding.category}</span>
+                    </div>
+                    <span className="badge mono">{finding.id}</span>
+                  </div>
+
+                  <p className="audit-finding__summary">{finding.summary}</p>
+
+                  {finding.profileIds.length > 0 ? (
+                    <div className="badge-row">
+                      <span className="field__hint">受影响环境 (Affected):</span>
+                      {finding.profileIds.map((pid) => (
+                        <span key={pid} className="badge mono">
+                          {resolveProfileLabel(pid)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  <p className="audit-finding__remediation">
+                    <strong>修复建议 (Remediation):</strong> {finding.remediation}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )
+        ) : (
+          <span className="field__hint">正在执行全队列跨 Profile 防关联审计...</span>
+        )}
+      </div>
 
       <div className="grid-2">
         <div className="card">

@@ -488,29 +488,71 @@ export class JailedProjectBridge {
 
     try {
       const targetFile = this.resolveCheckedPath(mount, relativePath);
-      const stat = await fs.promises.stat(targetFile);
-      if (!stat.isFile()) {
-        throw new MountSecurityError(
-          `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
-        );
-      }
-      if (stat.size > MAX_TUNNEL_FILE_BYTES) {
-        throw new Error(
-          `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
-        );
+      if (fs.constants.O_NOFOLLOW === undefined) {
+        const lst = await fs.promises.lstat(targetFile);
+        if (lst.isSymbolicLink()) {
+          throw new MountSecurityError(
+            `Refusing to access symbolic link at "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+          );
+        }
       }
 
-      const buf = await fs.promises.readFile(targetFile);
-      if (buf.byteLength > MAX_TUNNEL_FILE_BYTES) {
-        throw new Error(
-          `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
-        );
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      let fh: fs.promises.FileHandle;
+      try {
+        fh = await fs.promises.open(targetFile, openFlags);
+      } catch (openErr) {
+        if ((openErr as NodeJS.ErrnoException).code === 'EISDIR') {
+          throw new MountSecurityError(
+            `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+          );
+        }
+        throw openErr;
       }
 
-      return {
-        contentBase64: buf.toString('base64'),
-        size: buf.byteLength,
-      };
+      try {
+        const stat = await fh.stat();
+        if (!stat.isFile()) {
+          throw new MountSecurityError(
+            `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+          );
+        }
+        if (stat.size > MAX_TUNNEL_FILE_BYTES) {
+          throw new Error(
+            `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
+          );
+        }
+
+        const limitPlusOne = MAX_TUNNEL_FILE_BYTES + 1;
+        const chunks: Buffer[] = [];
+        let totalRead = 0;
+        const chunkSize = 64 * 1024;
+
+        while (totalRead < limitPlusOne) {
+          const toRead = Math.min(chunkSize, limitPlusOne - totalRead);
+          const buf = Buffer.allocUnsafe(toRead);
+          const { bytesRead } = await fh.read(buf, 0, toRead, null);
+          if (bytesRead === 0) {
+            break;
+          }
+          chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+          totalRead += bytesRead;
+        }
+
+        if (totalRead > MAX_TUNNEL_FILE_BYTES) {
+          throw new Error(
+            `File "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum tunnel transfer size (${MAX_TUNNEL_FILE_BYTES} bytes).`,
+          );
+        }
+
+        const fullBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+        return {
+          contentBase64: fullBuf.toString('base64'),
+          size: fullBuf.byteLength,
+        };
+      } finally {
+        await fh.close();
+      }
     } catch (err) {
       throw this.sanitizeBridgeError(err, mount, relativePath);
     }

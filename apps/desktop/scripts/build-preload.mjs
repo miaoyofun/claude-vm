@@ -45,3 +45,27 @@ await build({
     },
   },
 });
+
+await build({
+  configFile: false,
+  root: rootDir,
+  logLevel: 'warn',
+  build: {
+    outDir: path.join(rootDir, 'dist-electron', 'preload'),
+    emptyOutDir: false,
+    target: 'es2022',
+    minify: false,
+    sourcemap: true,
+    lib: {
+      entry: path.join(rootDir, 'src', 'preload', 'isolated-window-preload.ts'),
+      formats: ['cjs'],
+      fileName: () => 'isolated-window.cjs',
+    },
+    rollupOptions: {
+      external: ['electron'],
+      treeshake: {
+        moduleSideEffects: false,
+      },
+    },
+  },
+});

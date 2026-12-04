@@ -1,6 +1,10 @@
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { TunnelClient } from '@claudedeck/tunnel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -9,6 +13,32 @@ import {
   startRemoteServer,
   type RemoteServerInstance,
 } from './index.js';
+
+const execFileAsync = promisify(execFile);
+
+function httpsGetJson(port: number, urlPath: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      {
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+  });
+}
 
 describe('@claudedeck/server', () => {
   const running: RemoteServerInstance[] = [];
@@ -80,5 +110,224 @@ describe('@claudedeck/server', () => {
     await expect(
       startRemoteServer({ host: '127.0.0.1', port: 0, tokenFile: shortTokenFile }),
     ).rejects.toThrow(/at least 8 characters/);
+  });
+
+  it('serves minimal unauthenticated GET /healthz JSON ({ status: "ok" }) with zero sensitive leaks', async () => {
+    const secretToken = 'healthz-secret-bearer-token-999999';
+    const instance = await startRemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      publicHost: '127.0.0.1',
+      token: secretToken,
+    });
+    running.push(instance);
+
+    const beforeRes = await httpsGetJson(instance.port, '/healthz');
+    expect(beforeRes.status).toBe(200);
+    expect(beforeRes.body).not.toContain(secretToken);
+    expect(beforeRes.body).not.toContain(instance.fingerprintSha256);
+    expect(JSON.parse(beforeRes.body)).toEqual({ status: 'ok' });
+
+    // Connect a pinned TunnelClient and verify /healthz stays minimal without leaking sessionId or counts
+    const client = new TunnelClient({
+      endpointUrl: instance.endpointUrl,
+      pinnedCertSha256: instance.fingerprintSha256,
+      token: secretToken,
+      sessionId: 'private-profile-uuid-session',
+    });
+    await client.connect();
+
+    const duringRes = await httpsGetJson(instance.port, '/healthz');
+    expect(duringRes.status).toBe(200);
+    expect(duringRes.body).not.toContain('private-profile-uuid-session');
+    expect(duringRes.body).not.toContain(secretToken);
+    expect(duringRes.body).not.toContain('claudedeck-server');
+    expect(JSON.parse(duringRes.body)).toEqual({ status: 'ok' });
+
+    await client.close();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const afterRes = await httpsGetJson(instance.port, '/healthz');
+    expect(afterRes.status).toBe(200);
+    expect(JSON.parse(afterRes.body)).toEqual({ status: 'ok' });
+
+    // Non-healthz HTTP paths continue returning 426 Upgrade Required
+    const rootRes = await httpsGetJson(instance.port, '/');
+    expect(rootRes.status).toBe(426);
+  });
+
+  it('redacts file-loaded tokens in cli.ts stdout banner and --json output (--token-file and CLAUDEDECK_TUNNEL_TOKEN_FILE)', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-cli-redact-'));
+    tempDirs.push(tmpDir);
+
+    const secretToken = 'cli-file-secret-token-MUST-BE-REDACTED-123456';
+    const tokenFile = path.join(tmpDir, 'tunnel.token');
+    await fs.promises.writeFile(tokenFile, `${secretToken}\n`, { mode: 0o600 });
+
+    const cliDistPath = path.resolve(__dirname, '../dist/cli.js');
+    const runCliAndCapture = (
+      args: string[],
+      envOverrides: Record<string, string | undefined>,
+      untilPattern: RegExp,
+    ): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [cliDistPath, ...args], {
+          env: {
+            PATH: process.env.PATH,
+            ...envOverrides,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let errOut = '';
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            child.kill('SIGKILL');
+            reject(new Error(`CLI timed out. stdout=${out} stderr=${errOut}`));
+          }
+        }, 8_000);
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          if (!settled && untilPattern.test(out)) {
+            settled = true;
+            clearTimeout(timer);
+            child.kill('SIGTERM');
+            child.once('exit', () => resolve(out));
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          errOut += chunk.toString('utf8');
+        });
+        child.once('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+        child.once('exit', (code) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`CLI exited early with code ${code}: ${errOut}`));
+          }
+        });
+      });
+
+    // 1. --token-file + --json mode
+    const jsonStdout = await runCliAndCapture(
+      ['--host', '127.0.0.1', '--port', '0', '--token-file', tokenFile, '--json'],
+      {},
+      /\n/,
+    );
+    expect(jsonStdout).not.toContain(secretToken);
+    const parsedJson = JSON.parse(jsonStdout.trim()) as { token: string; endpointUrl: string };
+    expect(parsedJson.token).toBe(`<loaded from ${tokenFile} (redacted)>`);
+
+    // 2. CLAUDEDECK_TUNNEL_TOKEN_FILE + banner mode
+    const bannerStdout = await runCliAndCapture(
+      ['--host', '127.0.0.1', '--port', '0'],
+      { CLAUDEDECK_TUNNEL_TOKEN_FILE: tokenFile },
+      /Auth Bearer Token/,
+    );
+    expect(bannerStdout).not.toContain(secretToken);
+    expect(bannerStdout).toContain(`<loaded from ${tokenFile} (redacted)>`);
+  });
+
+  it('validates deploy/install-vps.sh provisioning (--no-start) and boots server with generated token & SAN TLS cert', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-vps-deploy-'));
+    tempDirs.push(tmpDir);
+    const dataDir = path.join(tmpDir, 'data');
+
+    const installScript = path.resolve(__dirname, '../../../deploy/install-vps.sh');
+    const syntaxCheck = await execFileAsync('bash', ['-n', installScript]);
+    expect(syntaxCheck.stderr).toBe('');
+
+    const { stdout } = await execFileAsync('bash', [
+      installScript,
+      '--public-host',
+      '203.0.113.10',
+      '--data-dir',
+      dataDir,
+      '--port',
+      '8787',
+      '--no-start',
+    ]);
+
+    const tokenFile = path.join(dataDir, 'tunnel.token');
+    const certFile = path.join(dataDir, 'server.cert.pem');
+    const keyFile = path.join(dataDir, 'server.key.pem');
+
+    const [tokenRaw, certPem, tokenStat, keyStat] = await Promise.all([
+      fs.promises.readFile(tokenFile, 'utf8'),
+      fs.promises.readFile(certFile, 'utf8'),
+      fs.promises.stat(tokenFile),
+      fs.promises.stat(keyFile),
+    ]);
+
+    const tokenValue = tokenRaw.trim();
+    expect(tokenValue).toMatch(/^[0-9a-f]{64}$/);
+    expect(tokenStat.mode & 0o777).toBe(0o600);
+    expect(keyStat.mode & 0o777).toBe(0o600);
+
+    const x509 = new crypto.X509Certificate(certPem);
+    expect(x509.subjectAltName).toContain('IP Address:203.0.113.10');
+    expect(x509.subjectAltName).toContain('IP Address:127.0.0.1');
+    expect(x509.subjectAltName).toContain('DNS:localhost');
+
+    expect(stdout).toContain('wss://203.0.113.10:8787/tunnel');
+    expect(stdout).toContain(tokenFile);
+    expect(stdout).toContain('Pinned SHA-256');
+    // Must NOT dump the raw secret token to stdout
+    expect(stdout).not.toContain(tokenValue);
+
+    // Boot real server using generated cert, key, and token file and verify /healthz
+    const instance = await startRemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      publicHost: '127.0.0.1',
+      tokenFile,
+      certPath: certFile,
+      keyPath: keyFile,
+    });
+    running.push(instance);
+    expect(stdout).toContain(instance.fingerprintSha256);
+
+    const health = await httpsGetJson(instance.port, '/healthz');
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({ status: 'ok' });
+
+    // Verify .env propagates CLAUDEDECK_PORT=8787
+    const envFileContent = await fs.promises.readFile(path.join(tmpDir, '.env'), 'utf8');
+    expect(envFileContent).toContain('CLAUDEDECK_PORT=8787');
+    expect(envFileContent).toContain(`CLAUDEDECK_DATA_DIR=${dataDir}`);
+
+    // Verify install-vps.sh rejects traversal/invalid --data-dir and symlinks
+    await expect(
+      execFileAsync('bash', [
+        installScript,
+        '--public-host',
+        '203.0.113.10',
+        '--data-dir',
+        '/tmp/../evil',
+        '--no-start',
+      ]),
+    ).rejects.toMatchObject({ code: 2 });
+
+    const symlinkDataDir = path.join(tmpDir, 'symlink-data');
+    await fs.promises.symlink(dataDir, symlinkDataDir);
+    await expect(
+      execFileAsync('bash', [
+        installScript,
+        '--public-host',
+        '203.0.113.10',
+        '--data-dir',
+        symlinkDataDir,
+        '--no-start',
+      ]),
+    ).rejects.toMatchObject({ code: 1 });
   });
 });

@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# ClaudeDeck Debian 13 (Trixie) Base Guest Image Provisioning Script
+#
+# Installs isolated networking/firewall tools, headless Xvnc, Chromium, PulseAudio,
+# official @anthropic-ai/claude-code CLI, and configures Anthropic's official Linux
+# APT repository for claude-desktop.
+#
+# When invoked with --prepare-template (or --prepare-template-only), truncates
+# /etc/machine-id to 0 bytes and removes /var/lib/dbus/machine-id so cloned base
+# images NEVER share a persistent machine-id across profiles.
+
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+PREPARE_TEMPLATE=0
+PREPARE_TEMPLATE_ONLY=0
+SKIP_CLAUDE_DESKTOP_APT=0
+
+ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/releases/linux/gpg.asc}"
+ANTHROPIC_APT_REPO_URL="${ANTHROPIC_APT_REPO_URL:-https://downloads.claude.ai/releases/linux/deb}"
+ANTHROPIC_KEYRING_PATH="/etc/apt/keyrings/anthropic.gpg"
+ANTHROPIC_SOURCES_PATH="/etc/apt/sources.list.d/anthropic.sources"
+
+usage() {
+  cat <<'EOF'
+Usage: install-claude-guest.sh [options]
+
+Options:
+  --prepare-template         Provision guest packages and seal base image as a
+                             golden template (truncates /etc/machine-id to 0 bytes
+                             and removes /var/lib/dbus/machine-id).
+  --prepare-template-only    Only perform golden-image template cleanup (no apt/npm).
+  --skip-claude-desktop-apt  Skip configuring Anthropic Linux APT repository and
+                             installing claude-desktop (CLI + base packages only).
+  -h, --help                 Show this help message.
+
+Environment overrides:
+  ANTHROPIC_APT_KEY_URL      Official Anthropic APT GPG key URL
+  ANTHROPIC_APT_REPO_URL     Official Anthropic Linux APT repository base URL
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prepare-template)
+      PREPARE_TEMPLATE=1
+      shift
+      ;;
+    --prepare-template-only)
+      PREPARE_TEMPLATE=1
+      PREPARE_TEMPLATE_ONLY=1
+      shift
+      ;;
+    --skip-claude-desktop-apt)
+      SKIP_CLAUDE_DESKTOP_APT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown argument '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+validate_https_url() {
+  local var_name="$1"
+  local url_val="$2"
+  if [[ ! "${url_val}" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+    echo "Error: invalid ${var_name} '${url_val}' (must match ^https://[A-Za-z0-9._:/-]+$)" >&2
+    exit 2
+  fi
+}
+
+if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 && "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
+  validate_https_url "ANTHROPIC_APT_KEY_URL" "${ANTHROPIC_APT_KEY_URL}"
+  validate_https_url "ANTHROPIC_APT_REPO_URL" "${ANTHROPIC_APT_REPO_URL}"
+fi
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Error: install-claude-guest.sh must be run as root inside the Debian 13 guest." >&2
+  exit 1
+fi
+
+install_base_packages() {
+  echo "[claudedeck-guest] Updating APT index and installing Debian 13 isolation packages..."
+  apt-get update
+
+  apt-get install -y --no-install-recommends \
+    nftables \
+    iproute2 \
+    tigervnc-standalone-server \
+    xauth \
+    chromium \
+    pulseaudio \
+    pulseaudio-utils \
+    dbus-x11 \
+    ca-certificates \
+    curl \
+    gnupg \
+    jq \
+    python3 \
+    nodejs \
+    npm \
+    locales \
+    tzdata
+
+  # Pre-generate supported English UTF-8 locales used by per-profile geo alignment
+  if [[ -f /etc/locale.gen ]]; then
+    local supported_locales=(
+      "en_US.UTF-8"
+      "en_GB.UTF-8"
+      "en_CA.UTF-8"
+      "en_AU.UTF-8"
+      "en_SG.UTF-8"
+      "en_IE.UTF-8"
+      "en_NZ.UTF-8"
+    )
+    local loc
+    for loc in "${supported_locales[@]}"; do
+      if grep -Eq "^#?[[:space:]]*${loc}[[:space:]]+UTF-8" /etc/locale.gen; then
+        sed -i -E "s|^#?[[:space:]]*(${loc}[[:space:]]+UTF-8)|\1|" /etc/locale.gen
+      else
+        printf '%s UTF-8\n' "${loc}" >> /etc/locale.gen
+      fi
+    done
+    locale-gen
+  fi
+}
+
+install_claude_code_cli() {
+  echo "[claudedeck-guest] Installing official @anthropic-ai/claude-code CLI via npm..."
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "Error: npm is required to install @anthropic-ai/claude-code." >&2
+    exit 1
+  fi
+  npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+}
+
+configure_anthropic_desktop_apt_repo() {
+  validate_https_url "ANTHROPIC_APT_KEY_URL" "${ANTHROPIC_APT_KEY_URL}"
+  validate_https_url "ANTHROPIC_APT_REPO_URL" "${ANTHROPIC_APT_REPO_URL}"
+  echo "[claudedeck-guest] Configuring Anthropic official Linux APT repository for claude-desktop..."
+  # Official Anthropic Linux APT repository setup (DEB822 format + signed-by keyring):
+  #   1. Download and dearmor Anthropic's signing key into /etc/apt/keyrings/anthropic.gpg
+  #   2. Write /etc/apt/sources.list.d/anthropic.sources pinned to Signed-By
+  #   3. Install the `claude-desktop` package via apt-get
+  install -d -m 0755 /etc/apt/keyrings
+
+  local arch
+  arch="$(dpkg --print-architecture)"
+
+  local tmp_key
+  tmp_key="$(mktemp)"
+  trap "rm -f -- $(printf '%q' "${tmp_key}"); trap - RETURN" RETURN
+
+  if curl --proto '=https' --tlsv1.2 -fsSL "${ANTHROPIC_APT_KEY_URL}" -o "${tmp_key}"; then
+    gpg --batch --yes --dearmor -o "${ANTHROPIC_KEYRING_PATH}" "${tmp_key}"
+    chmod 0644 "${ANTHROPIC_KEYRING_PATH}"
+
+    cat > "${ANTHROPIC_SOURCES_PATH}" <<EOF
+Types: deb
+URIs: ${ANTHROPIC_APT_REPO_URL}
+Suites: stable
+Components: main
+Architectures: ${arch}
+Signed-By: ${ANTHROPIC_KEYRING_PATH}
+EOF
+    chmod 0644 "${ANTHROPIC_SOURCES_PATH}"
+
+    if apt-get update && apt-get install -y --no-install-recommends claude-desktop; then
+      echo "[claudedeck-guest] Installed claude-desktop from Anthropic official Linux APT repository."
+    else
+      echo "[claudedeck-guest] Warning: claude-desktop APT install did not complete for arch '${arch}'." >&2
+      mv -f "${ANTHROPIC_SOURCES_PATH}" "${ANTHROPIC_SOURCES_PATH}.disabled"
+      echo "[claudedeck-guest] Disabled broken repo config at ${ANTHROPIC_SOURCES_PATH}.disabled; verify ANTHROPIC_APT_REPO_URL or install manually." >&2
+    fi
+  else
+    echo "[claudedeck-guest] Warning: unable to fetch Anthropic APT signing key from ${ANTHROPIC_APT_KEY_URL}." >&2
+    echo "[claudedeck-guest] Writing documented template at ${ANTHROPIC_SOURCES_PATH}.disabled for manual enablement." >&2
+    cat > "${ANTHROPIC_SOURCES_PATH}.disabled" <<EOF
+# Official Anthropic Linux APT repository for claude-desktop
+# Once ${ANTHROPIC_KEYRING_PATH} is installed, rename this file to:
+#   ${ANTHROPIC_SOURCES_PATH}
+# and run: apt-get update && apt-get install -y claude-desktop
+Types: deb
+URIs: ${ANTHROPIC_APT_REPO_URL}
+Suites: stable
+Components: main
+Architectures: ${arch}
+Signed-By: ${ANTHROPIC_KEYRING_PATH}
+EOF
+    chmod 0644 "${ANTHROPIC_SOURCES_PATH}.disabled"
+  fi
+}
+
+setup_claudedeck_guest_layout() {
+  echo "[claudedeck-guest] Preparing /opt/claudedeck/guest and /var/lib/claudedeck..."
+  install -d -m 0755 /opt/claudedeck/guest /var/lib/claudedeck /workspace /workspace/projects
+
+  local script_dir
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "${script_dir}/profile-netns-init.sh" ]]; then
+    install -m 0755 "${script_dir}/profile-netns-init.sh" /opt/claudedeck/guest/profile-netns-init.sh
+  fi
+}
+
+prepare_golden_template() {
+  echo "[claudedeck-guest] Sealing base image template (stripping machine-id & host caches)..."
+
+  # Truncate /etc/machine-id to 0 bytes so systemd/profiles NEVER inherit a cloned machine-id
+  if [[ -e /etc/machine-id ]]; then
+    truncate -s 0 /etc/machine-id
+    chmod 0444 /etc/machine-id
+  else
+    : > /etc/machine-id
+    chmod 0444 /etc/machine-id
+  fi
+
+  # Remove D-Bus cached machine-id so cloned VMs/profiles never share a static D-Bus ID
+  rm -f /var/lib/dbus/machine-id
+
+  # Remove volatile host keys, caches, and histories so base image stays clean
+  rm -f /etc/ssh/ssh_host_*
+  rm -f /root/.bash_history
+  find /tmp /var/tmp -mindepth 1 -delete
+  apt-get autoremove -y >/dev/null 2>&1 || true
+  apt-get clean >/dev/null 2>&1 || true
+  rm -rf /var/lib/apt/lists/*
+
+  echo "[claudedeck-guest] Template sealed: /etc/machine-id is 0 bytes and /var/lib/dbus/machine-id removed."
+}
+
+if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 ]]; then
+  install_base_packages
+  install_claude_code_cli
+  if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
+    configure_anthropic_desktop_apt_repo
+  fi
+  setup_claudedeck_guest_layout
+fi
+
+if [[ "${PREPARE_TEMPLATE}" -eq 1 ]]; then
+  prepare_golden_template
+fi
+
+echo "[claudedeck-guest] Provisioning complete."

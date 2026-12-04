@@ -46,12 +46,28 @@ export const IPC_CHANNELS = {
   PROXIES_DELETE_CHAIN: 'claudedeck:proxies:delete-chain',
   PROXIES_PROBE_LATENCY: 'claudedeck:proxies:probe-latency',
   PROXIES_VERIFY_PROFILE_EGRESS: 'claudedeck:proxies:verify-profile-egress',
+  PROXIES_DISCOVER_LOCAL: 'claudedeck:proxies:discover-local',
+  PROXIES_IMPORT_LOCAL_CLIENT: 'claudedeck:proxies:import-local-client',
+  PROXIES_MIHOMO_INSTALL_INFO: 'claudedeck:proxies:mihomo-install-info',
 
   RUNTIME_START: 'claudedeck:runtime:start',
   RUNTIME_STOP: 'claudedeck:runtime:stop',
   RUNTIME_OPEN_SURFACE: 'claudedeck:runtime:open-surface',
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
+  RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
+
+  WINDOW_OPEN_ISOLATED: 'claudedeck:window:open-isolated',
+  WINDOW_CLOSE_ISOLATED: 'claudedeck:window:close-isolated',
+  WINDOW_TILE_SIDE_BY_SIDE: 'claudedeck:window:tile-side-by-side',
+  WINDOW_LIST_OPEN: 'claudedeck:window:list-open',
+
+  MOUNTS_LIST_DIR: 'claudedeck:mounts:list-dir',
+  MOUNTS_READ_FILE: 'claudedeck:mounts:read-file',
+
+  AUDIT_FLEET: 'claudedeck:audit:fleet',
+  PROFILES_EXPORT_BACKUP: 'claudedeck:profiles:export-backup',
+  PROFILES_IMPORT_BACKUP: 'claudedeck:profiles:import-backup',
 } as const;
 
 export const CreateProfileInputSchema = z.object({
@@ -120,7 +136,7 @@ export type UpdateProfileInput = z.infer<typeof UpdateProfileInputSchema>;
 
 export const ImportProxyContentInputSchema = z.object({
   sourceName: z.string().min(1).max(80),
-  kind: z.enum(['yaml-import', 'uri-list', 'subscription-url']),
+  kind: z.enum(['yaml-import', 'uri-list', 'subscription-url', 'surge-import']),
   contentOrUrl: z.string().min(1).max(8 * 1024 * 1024),
 });
 export type ImportProxyContentInput = z.infer<typeof ImportProxyContentInputSchema>;
@@ -147,6 +163,148 @@ export type SaveProxyChainInput = z.infer<typeof SaveProxyChainInputSchema>;
 
 export const ResetIdentityModeSchema = z.enum(['quick', 'full']);
 export type ResetIdentityMode = z.infer<typeof ResetIdentityModeSchema>;
+
+export const IsolatedWindowTargetSchema = z.enum([
+  'claude-web',
+  'ip-check',
+  'self-test',
+  'custom-url',
+]);
+export type IsolatedWindowTarget = z.infer<typeof IsolatedWindowTargetSchema>;
+
+export const OpenIsolatedWindowInputSchema = z.object({
+  profileId: z.string().uuid(),
+  target: IsolatedWindowTargetSchema.default('claude-web'),
+  customUrl: z.string().url().optional(),
+});
+export type OpenIsolatedWindowInput = z.infer<typeof OpenIsolatedWindowInputSchema>;
+
+export const IsolatedWindowInfoSchema = z.object({
+  profileId: z.string().uuid(),
+  windowId: z.number().int(),
+  partition: z.string(),
+  currentUrl: z.string(),
+  appliedTz: z.string(),
+  appliedLocale: z.string(),
+  appliedAcceptLanguage: z.string(),
+  proxyPort: z.number().int(),
+  screenWidth: z.number().int(),
+  screenHeight: z.number().int(),
+  cdpOverridesApplied: z.boolean(),
+  openedAt: z.string().datetime(),
+});
+export type IsolatedWindowInfo = z.infer<typeof IsolatedWindowInfoSchema>;
+
+export const LocalProxyClientDiscoverySchema = z.object({
+  id: z.string().min(1),
+  clientName: z.string().min(1),
+  profileName: z.string().min(1),
+  configPath: z.string().min(1),
+  format: z.enum(['clash-yaml', 'surge-conf', 'encrypted-unsupported']),
+  importable: z.boolean(),
+  estimatedNodeCount: z.number().int().nonnegative(),
+  reason: z.string().nullable(),
+});
+export type LocalProxyClientDiscovery = z.infer<typeof LocalProxyClientDiscoverySchema>;
+
+export const MihomoInstallInfoSchema = z.object({
+  installed: z.boolean(),
+  binaryPath: z.string().nullable(),
+  platform: z.string(),
+  arch: z.string(),
+  recommendedAssetName: z.string(),
+  recommendedReleaseUrl: z.string().url(),
+  targetInstallPath: z.string(),
+  brewCommand: z.string().nullable(),
+});
+export type MihomoInstallInfo = z.infer<typeof MihomoInstallInfoSchema>;
+
+export const JailedMountDirEntrySchema = z.object({
+  name: z.string(),
+  guestPath: z.string(),
+  kind: z.enum(['file', 'dir']),
+  size: z.number().int().nonnegative(),
+});
+export type JailedMountDirEntry = z.infer<typeof JailedMountDirEntrySchema>;
+
+export const JailedMountFilePreviewSchema = z.object({
+  guestAlias: z.string(),
+  guestPath: z.string(),
+  size: z.number().int().nonnegative(),
+  isBinary: z.boolean(),
+  truncated: z.boolean(),
+  textContent: z.string().nullable(),
+});
+export type JailedMountFilePreview = z.infer<typeof JailedMountFilePreviewSchema>;
+
+export const FleetAuditFindingSchema = z.object({
+  id: z.string(),
+  severity: z.enum(['critical', 'warning', 'info']),
+  category: z.enum([
+    'fingerprint-collision',
+    'network-collision',
+    'geo-alignment',
+    'mount-isolation',
+    'proxy-binding',
+  ]),
+  profileIds: z.array(z.string()),
+  summary: z.string(),
+  remediation: z.string(),
+});
+export type FleetAuditFinding = z.infer<typeof FleetAuditFindingSchema>;
+
+export const FleetAuditReportSchema = z.object({
+  auditedAt: z.string().datetime(),
+  totalProfiles: z.number().int().nonnegative(),
+  passedChecks: z.number().int().nonnegative(),
+  totalChecks: z.number().int().nonnegative(),
+  scorePercent: z.number().int().min(0).max(100),
+  findings: z.array(FleetAuditFindingSchema),
+});
+export type FleetAuditReport = z.infer<typeof FleetAuditReportSchema>;
+
+export const HostRuntimeCapabilitiesSchema = z.object({
+  platform: z.string(),
+  arch: z.string(),
+  hasLimactl: z.boolean(),
+  limactlPath: z.string().nullable(),
+  hasDocker: z.boolean(),
+  dockerPath: z.string().nullable(),
+  hasMihomo: z.boolean(),
+  mihomoPath: z.string().nullable(),
+  hasNativeNetns: z.boolean(),
+  hasWsl: z.boolean(),
+  supportsNativeIsolatedWindow: z.boolean(),
+  recommendedMode: RuntimeModeSchema,
+});
+export type HostRuntimeCapabilities = z.infer<typeof HostRuntimeCapabilitiesSchema>;
+
+export const ExportProfilesBackupInputSchema = z.object({
+  profileIds: z.array(z.string().uuid()).min(1).max(200),
+  passphrase: z.string().min(8).max(256),
+});
+export type ExportProfilesBackupInput = z.infer<typeof ExportProfilesBackupInputSchema>;
+
+export const ImportProfilesBackupInputSchema = z.object({
+  payload: z.string().min(32).max(16 * 1024 * 1024),
+  passphrase: z.string().min(8).max(256),
+  regenerateFingerprints: z.boolean().default(false),
+});
+export type ImportProfilesBackupInput = z.infer<typeof ImportProfilesBackupInputSchema>;
+
+export const ListJailedMountDirInputSchema = z.object({
+  profileId: z.string().uuid(),
+  guestAlias: z.string().min(1).max(48),
+  relativePath: z.string().max(1024).default(''),
+});
+export type ListJailedMountDirInput = z.infer<typeof ListJailedMountDirInputSchema>;
+
+export const ReadJailedMountFileInputSchema = z.object({
+  profileId: z.string().uuid(),
+  guestAlias: z.string().min(1).max(48),
+  relativePath: z.string().min(1).max(1024),
+});
+export type ReadJailedMountFileInput = z.infer<typeof ReadJailedMountFileInputSchema>;
 
 export interface ProxiesStateSnapshot {
   sources: ProxySource[];
@@ -191,6 +349,9 @@ export interface ClaudeDeckBridgeApi {
   deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot>;
   probeNodesLatency(nodeIds?: string[]): Promise<ProxiesStateSnapshot>;
   verifyProfileEgress(profileId: string): Promise<EgressCheckResult>;
+  discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]>;
+  importLocalProxyClient(clientId: string): Promise<ProxiesStateSnapshot>;
+  getMihomoInstallInfo(): Promise<MihomoInstallInfo>;
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;
   stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;
@@ -200,6 +361,21 @@ export interface ClaudeDeckBridgeApi {
   ): Promise<RuntimeInstanceInfo>;
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
+  getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
+
+  openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo>;
+  closeIsolatedWindow(profileId: string): Promise<void>;
+  tileIsolatedWindows(profileIds: [string, string]): Promise<IsolatedWindowInfo[]>;
+  listIsolatedWindows(): Promise<IsolatedWindowInfo[]>;
+
+  listJailedMountDir(input: ListJailedMountDirInput): Promise<JailedMountDirEntry[]>;
+  readJailedMountFile(input: ReadJailedMountFileInput): Promise<JailedMountFilePreview>;
+
+  runFleetIsolationAudit(): Promise<FleetAuditReport>;
+  exportProfilesBackup(
+    input: ExportProfilesBackupInput,
+  ): Promise<{ payload: string; count: number }>;
+  importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]>;
 }
 
 export {

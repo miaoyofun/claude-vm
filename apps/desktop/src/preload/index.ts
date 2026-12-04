@@ -5,11 +5,23 @@ import {
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type EgressCheckResult,
+  type ExportProfilesBackupInput,
   type FingerprintIdentity,
+  type FleetAuditReport,
+  type HostRuntimeCapabilities,
+  type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type IsolatedWindowInfo,
+  type JailedMountDirEntry,
+  type JailedMountFilePreview,
+  type ListJailedMountDirInput,
+  type LocalProxyClientDiscovery,
+  type MihomoInstallInfo,
+  type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
   type ProxiesStateSnapshot,
+  type ReadJailedMountFileInput,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
@@ -76,6 +88,15 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   verifyProfileEgress(profileId: string): Promise<EgressCheckResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_VERIFY_PROFILE_EGRESS, profileId);
   },
+  discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_DISCOVER_LOCAL);
+  },
+  importLocalProxyClient(clientId: string): Promise<ProxiesStateSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_IMPORT_LOCAL_CLIENT, clientId);
+  },
+  getMihomoInstallInfo(): Promise<MihomoInstallInfo> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_MIHOMO_INSTALL_INFO);
+  },
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_START, profileId);
@@ -94,6 +115,41 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   },
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_DIAGNOSTICS, profileId);
+  },
+  getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_HOST_CAPABILITIES);
+  },
+
+  openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo> {
+    return ipcRenderer.invoke(IPC_CHANNELS.WINDOW_OPEN_ISOLATED, input);
+  },
+  closeIsolatedWindow(profileId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.WINDOW_CLOSE_ISOLATED, profileId);
+  },
+  tileIsolatedWindows(profileIds: [string, string]): Promise<IsolatedWindowInfo[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TILE_SIDE_BY_SIDE, profileIds);
+  },
+  listIsolatedWindows(): Promise<IsolatedWindowInfo[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.WINDOW_LIST_OPEN);
+  },
+
+  listJailedMountDir(input: ListJailedMountDirInput): Promise<JailedMountDirEntry[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.MOUNTS_LIST_DIR, input);
+  },
+  readJailedMountFile(input: ReadJailedMountFileInput): Promise<JailedMountFilePreview> {
+    return ipcRenderer.invoke(IPC_CHANNELS.MOUNTS_READ_FILE, input);
+  },
+
+  runFleetIsolationAudit(): Promise<FleetAuditReport> {
+    return ipcRenderer.invoke(IPC_CHANNELS.AUDIT_FLEET);
+  },
+  exportProfilesBackup(
+    input: ExportProfilesBackupInput,
+  ): Promise<{ payload: string; count: number }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_EXPORT_BACKUP, input);
+  },
+  importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, input);
   },
 };
 

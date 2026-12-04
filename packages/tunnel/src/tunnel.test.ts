@@ -258,6 +258,18 @@ describe('@claudedeck/tunnel', () => {
         !msg.includes(realRwPath)
       );
     });
+
+    // 5. readFile refuses directory targets via opened FileHandle fstat without leaking hostPath
+    await expect(
+      server.readProjectFile('alpha-repo', 'src', 'strict-default-session'),
+    ).rejects.toSatisfy((e: unknown) => {
+      const msg = (e as Error).message;
+      return (
+        msg.includes('/workspace/projects/alpha-repo/src') &&
+        !msg.includes(rwProjectDir) &&
+        !msg.includes(realRwPath)
+      );
+    });
   });
 
   it('enforces opted-in execInProject allowlist, readOnly/path/symlink blocks, TZ/locale lock, and hostPath output scrubbing', async () => {

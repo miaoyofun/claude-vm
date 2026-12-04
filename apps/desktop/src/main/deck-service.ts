@@ -5,6 +5,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 import {
   buildChromiumFingerprintArgs,
   cloneFingerprintIdentity,
@@ -15,18 +16,32 @@ import {
   MihomoSidecarManager,
   allocateDedicatedPorts,
   createManualProxyNode,
+  discoverLocalProxyClients as discoverLocalProxyClientsCore,
+  getMihomoInstallInfo as getMihomoInstallInfoCore,
   parseProxyContent,
   probeNodeTcpLatency,
+  readDiscoveredProxyClientContent,
   verifyExitThroughProxy,
 } from '@claudedeck/proxy-core';
-import { ProfileRuntimeManager } from '@claudedeck/runtime-driver';
+import {
+  ProfileRuntimeManager,
+  detectHostRuntimeCapabilities,
+} from '@claudedeck/runtime-driver';
+import { JailedProjectBridge } from '@claudedeck/tunnel';
 import {
   AddManualProxyInputSchema,
   CreateProfileInputSchema,
+  ExportProfilesBackupInputSchema,
+  ImportProfilesBackupInputSchema,
   ImportProxyContentInputSchema,
+  JailedMountDirEntrySchema,
+  JailedMountFilePreviewSchema,
+  ListJailedMountDirInputSchema,
+  OpenIsolatedWindowInputSchema,
   ProfileSchema,
   ProxyChainSchema,
   ProxySourceSchema,
+  ReadJailedMountFileInputSchema,
   RemoteVpsConfigSchema,
   ResetIdentityModeSchema,
   SaveProxyChainInputSchema,
@@ -35,6 +50,7 @@ import {
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   isValidIanaTimezone,
+  resolveAlignedGeoLocale,
   toGuestMountPath,
   validateAuthorizedMount,
   type AddManualProxyInput,
@@ -42,14 +58,26 @@ import {
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type EgressCheckResult,
+  type ExportProfilesBackupInput,
   type FingerprintIdentity,
+  type FleetAuditReport,
+  type HostRuntimeCapabilities,
+  type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type IsolatedWindowInfo,
+  type JailedMountDirEntry,
+  type JailedMountFilePreview,
+  type ListJailedMountDirInput,
+  type LocalProxyClientDiscovery,
+  type MihomoInstallInfo,
+  type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
   type ProxiesStateSnapshot,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
+  type ReadJailedMountFileInput,
   type RemoteVpsConfig,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
@@ -57,26 +85,97 @@ import {
   type UpdateProfileInput,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
+import { runFleetIsolationAudit as runFleetIsolationAuditCore } from './fleet-audit.js';
+import type { IsolatedWindowManager } from './isolated-window-manager.js';
+import {
+  exportEncryptedProfilesBackup,
+  importEncryptedProfilesBackup,
+} from './profile-backup.js';
 import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
 
 const MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024;
 const SUBSCRIPTION_TIMEOUT_MS = 15_000;
+const JAILED_PREVIEW_BINARY_SNIFF_BYTES = 4 * 1024;
+const JAILED_PREVIEW_MAX_UTF8_BYTES = 128 * 1024;
+const EGRESS_FRESHNESS_MAX_AGE_MS = 5 * 60 * 1000;
+const MAX_OUTBOUND_SECRET_DEPTH = 12;
+
+const ClientIdSchema = z.string().min(1).max(128);
+const ProfileIdUuidSchema = z.string().uuid();
+const TileProfileIdsSchema = z.tuple([z.string().uuid(), z.string().uuid()]);
 
 export const SENSITIVE_OUTBOUND_KEYS = [
   'password',
   'uuid',
   'private-key',
+  'private-key-passphrase',
   'privateKeyPem',
   'obfs-password',
   'auth',
   'auth-str',
   'token',
+  'plugin-raw',
+  'secret',
+  'passphrase',
+  'authorization',
+  'proxy-authorization',
+  'cookie',
 ] as const;
 
-const SENSITIVE_OUTBOUND_KEY_SET = new Set<string>(SENSITIVE_OUTBOUND_KEYS);
+const SENSITIVE_OUTBOUND_KEY_LOWER_SET = new Set<string>(
+  SENSITIVE_OUTBOUND_KEYS.map((key) => key.toLowerCase()),
+);
 
-export function extractAndStripNodeSecrets(outboundConfig: Record<string, unknown>): {
+const FORBIDDEN_PROTO_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isSensitiveOutboundKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (SENSITIVE_OUTBOUND_KEY_LOWER_SET.has(lower)) {
+    return true;
+  }
+  return (
+    lower.includes('password') ||
+    lower.includes('passphrase') ||
+    lower.includes('private-key') ||
+    lower.includes('privatekey') ||
+    lower === 'auth' ||
+    lower.endsWith('-auth') ||
+    lower.endsWith('_auth') ||
+    lower === 'secret' ||
+    lower.endsWith('-secret') ||
+    lower.endsWith('_secret') ||
+    lower === 'token' ||
+    lower.endsWith('-token') ||
+    lower.endsWith('_token')
+  );
+}
+
+function hasNonEmptySecretValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0;
+  }
+  if (isPlainRecord(value)) {
+    return Object.keys(value).length > 0;
+  }
+  return true;
+}
+
+export function extractAndStripNodeSecrets(
+  outboundConfig: Record<string, unknown>,
+  depth = 0,
+): {
   sanitizedOutbound: Record<string, unknown>;
   secretPayload: Record<string, unknown>;
 } {
@@ -84,16 +183,53 @@ export function extractAndStripNodeSecrets(outboundConfig: Record<string, unknow
   const secretPayload: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(outboundConfig)) {
-    if (SENSITIVE_OUTBOUND_KEY_SET.has(key)) {
-      if (value !== undefined && value !== null && value !== '') {
-        secretPayload[key] = value;
-      }
-    } else {
-      sanitizedOutbound[key] = value;
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      continue;
     }
+
+    if (isSensitiveOutboundKey(key)) {
+      if (hasNonEmptySecretValue(value)) {
+        secretPayload[key] = structuredClone(value);
+      }
+      continue;
+    }
+
+    if (depth < MAX_OUTBOUND_SECRET_DEPTH && isPlainRecord(value)) {
+      const origKeys = Object.keys(value);
+      const child = extractAndStripNodeSecrets(value, depth + 1);
+      if (Object.keys(child.secretPayload).length > 0) {
+        secretPayload[key] = child.secretPayload;
+      }
+      if (origKeys.length === 0 || Object.keys(child.sanitizedOutbound).length > 0) {
+        sanitizedOutbound[key] = child.sanitizedOutbound;
+      }
+      continue;
+    }
+
+    sanitizedOutbound[key] = value;
   }
 
   return { sanitizedOutbound, secretPayload };
+}
+
+function deepMergeOutboundRecords(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key) || value === undefined || value === null) {
+      continue;
+    }
+    const existing = merged[key];
+    if (depth < MAX_OUTBOUND_SECRET_DEPTH && isPlainRecord(existing) && isPlainRecord(value)) {
+      merged[key] = deepMergeOutboundRecords(existing, value, depth + 1);
+    } else {
+      merged[key] = structuredClone(value);
+    }
+  }
+  return merged;
 }
 
 function parseIpv6Words(ipv6: string): number[] | null {
@@ -217,12 +353,17 @@ export function isForbiddenSubscriptionIp(rawIp: string): boolean {
 }
 
 export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const lower = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (
     !lower ||
     lower === 'localhost' ||
     lower.endsWith('.localhost') ||
-    lower.endsWith('.local')
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
   ) {
     return true;
   }
@@ -347,15 +488,20 @@ export interface MihomoManagerLike {
     fallbackBridgePorts: number[];
   }>;
   stop(): Promise<void>;
+  setOnUnexpectedExit?(
+    handler: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): void;
 }
 
 export interface DeckServiceOptions {
   dataDir: string;
+  homeDir?: string;
   safeStorage?: SafeStorageAdapter | null;
   directoryPicker?: () => Promise<string | null>;
   httpsFetch?: (url: string) => Promise<string>;
   mihomoManager?: MihomoManagerLike;
   runtimeManager?: RuntimeDriverLike;
+  isolatedWindowManager?: IsolatedWindowManager;
   verifyExitFn?: typeof verifyExitThroughProxy;
   probeLatencyFn?: typeof probeNodeTcpLatency;
 }
@@ -365,16 +511,20 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public readonly vault: SecretVault;
   public readonly store: DeckStateStore;
 
+  private readonly homeDir?: string;
   private readonly directoryPicker?: () => Promise<string | null>;
   private readonly httpsFetch: (url: string) => Promise<string>;
   private readonly mihomo: MihomoManagerLike;
   private readonly runtimeManager: RuntimeDriverLike;
+  private readonly isolatedWindowManager?: IsolatedWindowManager;
   private readonly verifyExitFn: typeof verifyExitThroughProxy;
   private readonly probeLatencyFn: typeof probeNodeTcpLatency;
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
+  private readonly discoveredLocalClients = new Map<string, LocalProxyClientDiscovery>();
 
   constructor(options: DeckServiceOptions) {
     this.dataDir = path.resolve(options.dataDir);
+    this.homeDir = options.homeDir ? path.resolve(options.homeDir) : undefined;
     this.vault = new SecretVault({
       dataDir: this.dataDir,
       safeStorage: options.safeStorage ?? null,
@@ -382,14 +532,24 @@ export class DeckService implements ClaudeDeckBridgeApi {
     this.store = new DeckStateStore({ dataDir: this.dataDir });
     this.directoryPicker = options.directoryPicker;
     this.httpsFetch = options.httpsFetch ?? ((url) => defaultFetchHttpsText(url));
+    this.isolatedWindowManager = options.isolatedWindowManager;
     this.verifyExitFn = options.verifyExitFn ?? verifyExitThroughProxy;
     this.probeLatencyFn = options.probeLatencyFn ?? probeNodeTcpLatency;
 
-    this.mihomo =
-      options.mihomoManager ??
-      new MihomoSidecarManager({
-        workDir: path.join(this.dataDir, 'mihomo'),
-      });
+    const onMihomoUnexpectedExit = (): void => {
+      void this.handleMihomoUnexpectedExit();
+    };
+    const mihomoOptions: ConstructorParameters<typeof MihomoSidecarManager>[0] & {
+      onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+    } = {
+      workDir: path.join(this.dataDir, 'mihomo'),
+      onUnexpectedExit: onMihomoUnexpectedExit,
+    };
+
+    this.mihomo = options.mihomoManager ?? new MihomoSidecarManager(mihomoOptions);
+    if (options.mihomoManager && typeof options.mihomoManager.setOnUnexpectedExit === 'function') {
+      options.mihomoManager.setOnUnexpectedExit(onMihomoUnexpectedExit);
+    }
 
     this.runtimeManager =
       options.runtimeManager ??
@@ -426,7 +586,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     // Validate all authorized mounts upfront (blocks /, $HOME, ~/.ssh, ~/.claude, symlinks, overlaps)
     const validatedMounts: AuthorizedMount[] = [];
     for (const m of input.initialMounts) {
-      const checked = validateAuthorizedMount(m, validatedMounts);
+      const checked = validateAuthorizedMount(m, validatedMounts, { homeDir: this.homeDir });
       validatedMounts.push(checked);
     }
 
@@ -555,12 +715,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
         nextRuntimeMode !== existing.runtimeMode ||
         remoteVpsChanging;
 
+      const hasOpenIsolatedWindow =
+        this.isolatedWindowManager?.listOpen().some((w) => w.profileId === existing.id) ?? false;
+
       if (
-        this.runtimeManager.getStatus(existing.id)?.status === 'running' &&
+        (this.runtimeManager.getStatus(existing.id)?.status === 'running' ||
+          hasOpenIsolatedWindow) &&
         securityFieldChanging
       ) {
         throw new Error(
-          'Cannot modify proxy, locale, or runtime target while profile is running. Stop the profile first.',
+          'Cannot modify proxy, locale, or runtime target while profile is running or has an open isolated window. Stop the profile and close its isolated window first.',
         );
       }
 
@@ -570,6 +734,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
       const proxyChanged =
         nextProxyMode !== existing.proxy.mode || nextProxyTargetId !== existing.proxy.targetId;
+      if (
+        proxyChanged ||
+        nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
+        nextLocaleMode !== existing.geo.localeMode
+      ) {
+        this.lastEgressByProfile.delete(existing.id);
+      }
 
       let nextRemoteVps = existing.remoteVps;
       if (input.remoteVps === null) {
@@ -647,6 +818,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (live && live.status === 'running') {
       await this.runtimeManager.stop(profileId).catch(() => undefined);
     }
+    await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
 
     const secretIdsToRemove: string[] = [];
     this.store.mutate((draft) => {
@@ -755,6 +927,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (live && live.status === 'running') {
       await this.runtimeManager.stop(profileId);
     }
+    if (mode === 'full') {
+      await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
+    } else {
+      await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
+    }
 
     const updatedProfile = this.store.mutate((draft) => {
       const idx = draft.profiles.findIndex((p) => p.id === profileId);
@@ -806,7 +983,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (existing.authorizedMounts.length >= 16) {
         throw new Error('Maximum of 16 authorized project mounts reached for this profile.');
       }
-      const checked = validateAuthorizedMount(mount, existing.authorizedMounts);
+      const checked = validateAuthorizedMount(mount, existing.authorizedMounts, {
+        homeDir: this.homeDir,
+      });
       const updated = ProfileSchema.parse({
         ...existing,
         authorizedMounts: [...existing.authorizedMounts, checked],
@@ -892,26 +1071,107 @@ export class DeckService implements ClaudeDeckBridgeApi {
       updatedAt: nowIso,
     });
 
-    const sanitizedNodes: ProxyNode[] = parsed.nodes.map((node) => {
-      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(node.outboundConfig);
-      const secretRefId =
-        Object.keys(secretPayload).length > 0
-          ? this.vault.putSecret(JSON.stringify(secretPayload), node.secretRefId ?? undefined)
-          : null;
-      return {
-        ...node,
-        outboundConfig: sanitizedOutbound,
-        secretRefId,
-      };
-    });
+    const sanitizedNodes = this.sanitizeImportedNodes(parsed.nodes);
+    const importedChains = this.collectValidatedImportedChains(parsed.chains, sanitizedNodes);
 
     this.store.mutate((draft) => {
       draft.proxySources.push(sourceRecord);
       draft.proxyNodes.push(...sanitizedNodes);
+      for (const chain of importedChains) {
+        const existingIdx = draft.proxyChains.findIndex((c) => c.id === chain.id);
+        if (existingIdx >= 0) {
+          draft.proxyChains[existingIdx] = chain;
+        } else {
+          draft.proxyChains.push(chain);
+        }
+      }
     });
 
     await this.syncMihomoSidecarSafe();
     return this.getProxiesState();
+  }
+
+  public async discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]> {
+    const discovered = discoverLocalProxyClientsCore({ homeDir: this.homeDir });
+    this.discoveredLocalClients.clear();
+    for (const item of discovered) {
+      this.discoveredLocalClients.set(item.id, item);
+    }
+    return discovered;
+  }
+
+  public async importLocalProxyClient(rawClientId: string): Promise<ProxiesStateSnapshot> {
+    const clientId = ClientIdSchema.parse(rawClientId);
+
+    if (this.discoveredLocalClients.size === 0) {
+      await this.discoverLocalProxyClients();
+    }
+
+    const item = this.discoveredLocalClients.get(clientId);
+    if (!item) {
+      throw new Error(
+        `Discovered local proxy client "${clientId}" was not found. Run discovery before importing.`,
+      );
+    }
+    if (!item.importable) {
+      throw new Error(
+        item.reason ?? `Local proxy client "${item.clientName} — ${item.profileName}" is not importable.`,
+      );
+    }
+
+    const readResult = readDiscoveredProxyClientContent(item);
+    const sourceId = `src_${crypto.randomUUID()}`;
+    const sourceName = `${item.clientName} — ${item.profileName}`.slice(0, 80);
+
+    const parsed = parseProxyContent({
+      sourceId,
+      sourceName,
+      content: readResult.content,
+      baseDir: path.dirname(item.configPath),
+    });
+
+    if (parsed.nodes.length === 0) {
+      const warningSuffix = parsed.warnings.length > 0 ? ` (${parsed.warnings.join('; ')})` : '';
+      throw new Error(
+        `No supported proxy nodes found in local client config "${sourceName}".${warningSuffix}`,
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const sourceRecord: ProxySource = ProxySourceSchema.parse({
+      id: sourceId,
+      name: sourceName,
+      kind: 'local-client',
+      nodeCount: parsed.nodes.length,
+      secretRefId: null,
+      updatedAt: nowIso,
+    });
+
+    const sanitizedNodes = this.sanitizeImportedNodes(parsed.nodes);
+    const importedChains = this.collectValidatedImportedChains(parsed.chains, sanitizedNodes);
+
+    this.store.mutate((draft) => {
+      draft.proxySources.push(sourceRecord);
+      draft.proxyNodes.push(...sanitizedNodes);
+      for (const chain of importedChains) {
+        const existingIdx = draft.proxyChains.findIndex((c) => c.id === chain.id);
+        if (existingIdx >= 0) {
+          draft.proxyChains[existingIdx] = chain;
+        } else {
+          draft.proxyChains.push(chain);
+        }
+      }
+    });
+
+    await this.syncMihomoSidecarSafe();
+    return this.getProxiesState();
+  }
+
+  public async getMihomoInstallInfo(): Promise<MihomoInstallInfo> {
+    return getMihomoInstallInfoCore({
+      workDir: path.join(this.dataDir, 'mihomo'),
+      binaryPath: this.mihomo.findBinaryPath(),
+    });
   }
 
   public async addManualProxy(rawInput: AddManualProxyInput): Promise<ProxiesStateSnapshot> {
@@ -993,8 +1253,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
         (p.proxy.mode === 'chain' &&
           p.proxy.targetId !== null &&
           previewRemovedChainIds.has(p.proxy.targetId));
-      if (boundToAffected && this.runtimeManager.getStatus(p.id)?.status === 'running') {
-        await this.stopProfileRuntime(p.id);
+      if (boundToAffected) {
+        if (this.runtimeManager.getStatus(p.id)?.status === 'running') {
+          await this.stopProfileRuntime(p.id);
+        } else {
+          await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
+        }
+        this.lastEgressByProfile.delete(p.id);
       }
     }
 
@@ -1040,6 +1305,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
             removedChainIds.has(profile.proxy.targetId))
         ) {
           profile.proxy.targetId = null;
+          profile.geo.resolvedExitIp = null;
+          profile.geo.resolvedCountryCode = null;
+          profile.geo.resolvedCity = null;
+          profile.geo.resolvedAsn = null;
+          profile.geo.resolvedTimezone = null;
+          profile.geo.lastVerifiedAt = null;
           profile.updatedAt = new Date().toISOString();
         }
       }
@@ -1060,6 +1331,22 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error('Proxy chain cannot contain duplicate hop nodes (self-loop forbidden).');
     }
 
+    const trimmedChainId = input.id?.trim() || null;
+    let affectedProfileIds: string[] = [];
+    if (trimmedChainId) {
+      const initialState = this.store.getState();
+      const existingChain = initialState.proxyChains.find((c) => c.id === trimmedChainId);
+      const hopsChanged =
+        existingChain !== undefined &&
+        (existingChain.hopNodeIds.length !== input.hopNodeIds.length ||
+          existingChain.hopNodeIds.some((hopId, idx) => hopId !== input.hopNodeIds[idx]));
+      if (hopsChanged) {
+        affectedProfileIds = initialState.profiles
+          .filter((p) => p.proxy.mode === 'chain' && p.proxy.targetId === trimmedChainId)
+          .map((p) => p.id);
+      }
+    }
+
     this.store.mutate((draft) => {
       const nodeIdSet = new Set(draft.proxyNodes.map((n) => n.id));
       for (const hopId of input.hopNodeIds) {
@@ -1069,7 +1356,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
 
       const chainRecord = ProxyChainSchema.parse({
-        id: input.id?.trim() || `chain_${crypto.randomUUID()}`,
+        id: trimmedChainId || `chain_${crypto.randomUUID()}`,
         name: input.name.trim(),
         hopNodeIds: input.hopNodeIds,
       });
@@ -1082,6 +1369,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
     });
 
+    for (const profileId of affectedProfileIds) {
+      await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
+      this.lastEgressByProfile.delete(profileId);
+    }
+
     await this.syncMihomoSidecarSafe();
     return this.getProxiesState();
   }
@@ -1089,12 +1381,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public async deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot> {
     const initialState = this.store.getState();
     for (const p of initialState.profiles) {
-      if (
-        p.proxy.mode === 'chain' &&
-        p.proxy.targetId === chainId &&
-        this.runtimeManager.getStatus(p.id)?.status === 'running'
-      ) {
-        await this.stopProfileRuntime(p.id);
+      if (p.proxy.mode === 'chain' && p.proxy.targetId === chainId) {
+        if (this.runtimeManager.getStatus(p.id)?.status === 'running') {
+          await this.stopProfileRuntime(p.id);
+        } else {
+          await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
+        }
+        this.lastEgressByProfile.delete(p.id);
       }
     }
 
@@ -1103,6 +1396,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
       for (const profile of draft.profiles) {
         if (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) {
           profile.proxy.targetId = null;
+          profile.geo.resolvedExitIp = null;
+          profile.geo.resolvedCountryCode = null;
+          profile.geo.resolvedCity = null;
+          profile.geo.resolvedAsn = null;
+          profile.geo.resolvedTimezone = null;
+          profile.geo.lastVerifiedAt = null;
           profile.updatedAt = new Date().toISOString();
         }
       }
@@ -1274,6 +1573,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
+    await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
     const instance = await this.runtimeManager.stop(profileId);
     this.store.mutate((draft) => {
       const target = draft.profiles.find((p) => p.id === profileId);
@@ -1356,7 +1656,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           const revalidated = validateAuthorizedMount(
             { hostPath: m.hostPath, guestAlias: m.guestAlias, readOnly: m.readOnly },
             checkedSoFar,
-            { id: m.id },
+            { homeDir: this.homeDir, id: m.id },
           );
           checkedSoFar.push(revalidated);
         }
@@ -1450,7 +1750,295 @@ export class DeckService implements ClaudeDeckBridgeApi {
     };
   }
 
+  public async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
+    return detectHostRuntimeCapabilities({
+      extraBinDirs: [path.join(this.dataDir, 'mihomo', 'bin')],
+    });
+  }
+
+  public async openIsolatedWindow(
+    rawInput: OpenIsolatedWindowInput,
+  ): Promise<IsolatedWindowInfo> {
+    const parsed = OpenIsolatedWindowInputSchema.parse(rawInput);
+    const initialProfile = this.store.getState().profiles.find((p) => p.id === parsed.profileId);
+    if (!initialProfile) {
+      throw new Error(`Profile "${parsed.profileId}" not found.`);
+    }
+
+    if (!initialProfile.proxy.targetId) {
+      throw new Error(
+        `Fail-Closed Gate: Profile "${initialProfile.name}" has no bound proxy node or chain.`,
+      );
+    }
+
+    const countryGuardOk =
+      !initialProfile.proxy.expectedCountryCode ||
+      initialProfile.geo.resolvedCountryCode === initialProfile.proxy.expectedCountryCode;
+    const nowMs = Date.now();
+    const lastVerifiedMs = initialProfile.geo.lastVerifiedAt
+      ? Date.parse(initialProfile.geo.lastVerifiedAt)
+      : Number.NaN;
+    const isTimestampFresh =
+      Number.isFinite(lastVerifiedMs) &&
+      nowMs - lastVerifiedMs <= EGRESS_FRESHNESS_MAX_AGE_MS &&
+      lastVerifiedMs <= nowMs + 60_000;
+
+    const sessionEgress = this.lastEgressByProfile.get(initialProfile.id);
+    const sessionCheckedMs = sessionEgress?.checkedAt
+      ? Date.parse(sessionEgress.checkedAt)
+      : Number.NaN;
+    const hasVerifiedSessionEgress = Boolean(
+      sessionEgress?.ok &&
+        sessionEgress.timezone &&
+        Number.isFinite(sessionCheckedMs) &&
+        nowMs - sessionCheckedMs <= EGRESS_FRESHNESS_MAX_AGE_MS,
+    );
+
+    const hasFreshVerifiedEgress = Boolean(
+      initialProfile.geo.resolvedTimezone &&
+        isValidIanaTimezone(initialProfile.geo.resolvedTimezone) &&
+        countryGuardOk &&
+        isTimestampFresh &&
+        hasVerifiedSessionEgress,
+    );
+
+    if (!hasFreshVerifiedEgress) {
+      const egress = await this.verifyProfileEgress(initialProfile.id);
+      if (!egress.ok || !egress.timezone) {
+        throw new Error(
+          egress.error ??
+            `Fail-Closed Gate: Proxy egress verification failed for profile "${initialProfile.name}".`,
+        );
+      }
+    }
+
+    const updatedProfile = this.store.getState().profiles.find((p) => p.id === parsed.profileId);
+    if (!updatedProfile) {
+      throw new Error(`Profile "${parsed.profileId}" not found.`);
+    }
+    if (!updatedProfile.proxy.targetId) {
+      throw new Error(
+        `Fail-Closed Gate: Profile "${updatedProfile.name}" has no bound proxy node or chain.`,
+      );
+    }
+
+    const alignedGeo = resolveAlignedGeoLocale(
+      {
+        timezone: updatedProfile.geo.resolvedTimezone,
+        countryCode: updatedProfile.geo.resolvedCountryCode,
+      },
+      updatedProfile.geo.localeMode,
+    );
+
+    await this.syncMihomoSidecar();
+
+    if (!this.isolatedWindowManager) {
+      throw new Error(
+        'Isolated window manager is unavailable in headless mode. Launch inside Electron desktop app to open isolated browser windows.',
+      );
+    }
+
+    return this.isolatedWindowManager.openWindow(updatedProfile, alignedGeo, parsed);
+  }
+
+  public async closeIsolatedWindow(rawProfileId: string): Promise<void> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    if (!this.isolatedWindowManager) {
+      return;
+    }
+    await this.isolatedWindowManager.closeWindow(profileId);
+  }
+
+  public async tileIsolatedWindows(
+    rawProfileIds: [string, string],
+  ): Promise<IsolatedWindowInfo[]> {
+    const profileIds = TileProfileIdsSchema.parse(rawProfileIds);
+    const [idA, idB] = profileIds;
+    if (idA === idB) {
+      throw new Error('Cannot tile side-by-side: select two distinct profiles.');
+    }
+    if (!this.isolatedWindowManager) {
+      throw new Error(
+        'Isolated window manager is unavailable in headless mode. Launch inside Electron desktop app to tile isolated windows.',
+      );
+    }
+
+    const openIds = new Set(this.isolatedWindowManager.listOpen().map((w) => w.profileId));
+    const newlyOpenedIds: string[] = [];
+
+    try {
+      if (!openIds.has(idA)) {
+        await this.openIsolatedWindow({ profileId: idA, target: 'claude-web' });
+        newlyOpenedIds.push(idA);
+      }
+      if (!openIds.has(idB)) {
+        await this.openIsolatedWindow({ profileId: idB, target: 'claude-web' });
+        newlyOpenedIds.push(idB);
+      }
+      return await this.isolatedWindowManager.tileSideBySide([idA, idB]);
+    } catch (err) {
+      for (const openedId of newlyOpenedIds) {
+        await this.isolatedWindowManager.closeWindow(openedId).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
+  public async listIsolatedWindows(): Promise<IsolatedWindowInfo[]> {
+    if (!this.isolatedWindowManager) {
+      return [];
+    }
+    return this.isolatedWindowManager.listOpen();
+  }
+
+  public async listJailedMountDir(
+    rawInput: ListJailedMountDirInput,
+  ): Promise<JailedMountDirEntry[]> {
+    const parsed = ListJailedMountDirInputSchema.parse(rawInput);
+    const bridge = this.createJailedBridgeForProfile(parsed.profileId);
+    const entries = await bridge.listDirectory(parsed.guestAlias, parsed.relativePath);
+
+    const guestRoot = toGuestMountPath(parsed.guestAlias);
+    const cleanRel = parsed.relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+
+    return entries.map((entry) => {
+      const guestPath = path.posix.join(guestRoot, cleanRel, entry.name);
+      return JailedMountDirEntrySchema.parse({
+        name: entry.name,
+        guestPath,
+        kind: entry.kind,
+        size: entry.size,
+      });
+    });
+  }
+
+  public async readJailedMountFile(
+    rawInput: ReadJailedMountFileInput,
+  ): Promise<JailedMountFilePreview> {
+    const parsed = ReadJailedMountFileInputSchema.parse(rawInput);
+    const bridge = this.createJailedBridgeForProfile(parsed.profileId);
+    const readResult = await bridge.readFile(parsed.guestAlias, parsed.relativePath);
+
+    const guestRoot = toGuestMountPath(parsed.guestAlias);
+    const cleanRel = parsed.relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    const guestPath = path.posix.join(guestRoot, cleanRel);
+
+    const buf = Buffer.from(readResult.contentBase64, 'base64');
+    const sniffLen = Math.min(buf.length, JAILED_PREVIEW_BINARY_SNIFF_BYTES);
+    const isBinary = buf.subarray(0, sniffLen).includes(0);
+
+    if (isBinary) {
+      return JailedMountFilePreviewSchema.parse({
+        guestAlias: parsed.guestAlias,
+        guestPath,
+        size: readResult.size,
+        isBinary: true,
+        truncated: false,
+        textContent: null,
+      });
+    }
+
+    const truncated = buf.length > JAILED_PREVIEW_MAX_UTF8_BYTES;
+    let sliceEnd = Math.min(buf.length, JAILED_PREVIEW_MAX_UTF8_BYTES);
+    if (truncated && sliceEnd < buf.length) {
+      while (sliceEnd > 0 && (buf[sliceEnd]! & 0xc0) === 0x80) {
+        sliceEnd -= 1;
+      }
+    }
+
+    const textContent = (truncated ? buf.subarray(0, sliceEnd) : buf).toString('utf8');
+
+    return JailedMountFilePreviewSchema.parse({
+      guestAlias: parsed.guestAlias,
+      guestPath,
+      size: readResult.size,
+      isBinary: false,
+      truncated,
+      textContent,
+    });
+  }
+
+  public async runFleetIsolationAudit(): Promise<FleetAuditReport> {
+    return runFleetIsolationAuditCore(this.store.getState().profiles, {
+      homeDir: this.homeDir,
+    });
+  }
+
+  public async exportProfilesBackup(
+    rawInput: ExportProfilesBackupInput,
+  ): Promise<{ payload: string; count: number }> {
+    const parsed = ExportProfilesBackupInputSchema.parse(rawInput);
+    const allProfiles = this.store.getState().profiles;
+    const byId = new Map(allProfiles.map((p) => [p.id, p]));
+
+    const seen = new Set<string>();
+    const selected: Profile[] = [];
+    for (const id of parsed.profileIds) {
+      if (seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      const match = byId.get(id);
+      if (!match) {
+        throw new Error(`Profile "${id}" not found.`);
+      }
+      selected.push(match);
+    }
+
+    return exportEncryptedProfilesBackup(selected, parsed.passphrase);
+  }
+
+  public async importProfilesBackup(
+    rawInput: ImportProfilesBackupInput,
+  ): Promise<Profile[]> {
+    const parsed = ImportProfilesBackupInputSchema.parse(rawInput);
+    const imported = this.store.mutate((draft) => {
+      const validNodeIds = new Set(draft.proxyNodes.map((n) => n.id));
+      const validChainIds = new Set(draft.proxyChains.map((c) => c.id));
+
+      const nextProfiles = importEncryptedProfilesBackup({
+        payload: parsed.payload,
+        passphrase: parsed.passphrase,
+        existingProfiles: draft.profiles,
+        regenerateFingerprints: parsed.regenerateFingerprints,
+      }).map((profile) => {
+        const targetExists =
+          profile.proxy.targetId !== null &&
+          (profile.proxy.mode === 'node'
+            ? validNodeIds.has(profile.proxy.targetId)
+            : validChainIds.has(profile.proxy.targetId));
+
+        return ProfileSchema.parse({
+          ...profile,
+          geo: {
+            ...profile.geo,
+            timezoneMode: 'auto-from-proxy',
+            resolvedExitIp: null,
+            resolvedCountryCode: null,
+            resolvedCity: null,
+            resolvedAsn: null,
+            resolvedTimezone: null,
+            resolvedLocale: 'en_US.UTF-8',
+            resolvedBrowserLang: 'en-US',
+            lastVerifiedAt: null,
+          },
+          proxy: {
+            ...profile.proxy,
+            targetId: targetExists ? profile.proxy.targetId : null,
+          },
+        });
+      });
+
+      draft.profiles.push(...nextProfiles);
+      return nextProfiles;
+    });
+
+    await this.syncMihomoSidecarSafe();
+    return imported;
+  }
+
   public async shutdown(): Promise<void> {
+    await this.isolatedWindowManager?.closeAll().catch(() => undefined);
     const state = this.store.getState();
     for (const profile of state.profiles) {
       const live = this.runtimeManager.getStatus(profile.id);
@@ -1459,6 +2047,80 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
     }
     await this.mihomo.stop().catch(() => undefined);
+  }
+
+  private createJailedBridgeForProfile(profileId: string): JailedProjectBridge {
+    const profile = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+
+    const validatedMounts: AuthorizedMount[] = [];
+    for (const mount of profile.authorizedMounts) {
+      const checked = validateAuthorizedMount(
+        { hostPath: mount.hostPath, guestAlias: mount.guestAlias, readOnly: mount.readOnly },
+        validatedMounts,
+        { homeDir: this.homeDir, id: mount.id },
+      );
+      validatedMounts.push(checked);
+    }
+
+    const alignedTz =
+      profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone)
+        ? profile.geo.resolvedTimezone
+        : 'UTC';
+    const alignedLocale = /^en_[A-Z]{2}\.UTF-8$/.test(profile.geo.resolvedLocale)
+      ? profile.geo.resolvedLocale
+      : 'en_US.UTF-8';
+
+    return new JailedProjectBridge({
+      authorizedMounts: validatedMounts,
+      scratchToolDir: path.join(this.dataDir, 'scratch-tools', profile.id),
+      allowExec: false,
+      alignedTz,
+      alignedLocale,
+    });
+  }
+
+  private sanitizeImportedNodes(nodes: readonly ProxyNode[]): ProxyNode[] {
+    return nodes.map((node) => {
+      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(node.outboundConfig);
+      const secretRefId =
+        Object.keys(secretPayload).length > 0
+          ? this.vault.putSecret(JSON.stringify(secretPayload), node.secretRefId ?? undefined)
+          : null;
+      return {
+        ...node,
+        outboundConfig: sanitizedOutbound,
+        secretRefId,
+      };
+    });
+  }
+
+  private collectValidatedImportedChains(
+    rawChains: readonly ProxyChain[] | undefined,
+    importedNodes: readonly ProxyNode[],
+  ): ProxyChain[] {
+    if (!rawChains || rawChains.length === 0) {
+      return [];
+    }
+    const validNodeIds = new Set(importedNodes.map((n) => n.id));
+    const validated: ProxyChain[] = [];
+    for (const rawChain of rawChains) {
+      const parsed = ProxyChainSchema.safeParse(rawChain);
+      if (!parsed.success) {
+        continue;
+      }
+      const uniqueHops = new Set(parsed.data.hopNodeIds);
+      if (uniqueHops.size !== parsed.data.hopNodeIds.length) {
+        continue;
+      }
+      if (!parsed.data.hopNodeIds.every((hopId) => validNodeIds.has(hopId))) {
+        continue;
+      }
+      validated.push(parsed.data);
+    }
+    return validated;
   }
 
   private assertValidProxyTarget(
@@ -1486,10 +2148,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
+  private async handleMihomoUnexpectedExit(): Promise<void> {
+    this.lastEgressByProfile.clear();
+    await this.isolatedWindowManager?.closeAll().catch(() => undefined);
+  }
+
   private migratePlaintextNodeSecretsIfNeeded(): void {
     const current = this.store.getState();
-    const hasPlaintextSecrets = current.proxyNodes.some((n) =>
-      Object.keys(n.outboundConfig).some((k) => SENSITIVE_OUTBOUND_KEY_SET.has(k)),
+    const hasPlaintextSecrets = current.proxyNodes.some(
+      (n) => Object.keys(extractAndStripNodeSecrets(n.outboundConfig).secretPayload).length > 0,
     );
     if (!hasPlaintextSecrets) {
       return;
@@ -1513,8 +2180,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
           if (existingRaw) {
             try {
               const parsed = JSON.parse(existingRaw) as unknown;
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                mergedSecret = { ...(parsed as Record<string, unknown>), ...secretPayload };
+              if (isPlainRecord(parsed)) {
+                mergedSecret = deepMergeOutboundRecords(parsed, secretPayload);
               }
             } catch {
               // Replace malformed secret payload
@@ -1545,15 +2212,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     try {
       const parsed = JSON.parse(rawSecret) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const mergedOutbound: Record<string, unknown> = {
-          ...node.outboundConfig,
-        };
-        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-          if (value !== undefined && value !== null) {
-            mergedOutbound[key] = value;
-          }
-        }
+      if (isPlainRecord(parsed)) {
+        const mergedOutbound = deepMergeOutboundRecords(node.outboundConfig, parsed);
         return {
           ...node,
           outboundConfig: mergedOutbound,

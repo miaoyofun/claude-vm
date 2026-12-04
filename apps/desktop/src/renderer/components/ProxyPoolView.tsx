@@ -1,17 +1,26 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
   Download,
   Link2,
+  Lock,
   Plus,
+  Radar,
   Server,
   ShieldCheck,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
+  ImportProxyContentInput,
+  LocalProxyClientDiscovery,
+  MihomoInstallInfo,
   ProxiesStateSnapshot,
   ProxyProtocol,
 } from '@claudedeck/shared';
@@ -28,6 +37,12 @@ const SAMPLE_URI_TEMPLATE = [
   'socks5://user01:pass01@us-sjc.isp-egress.example.net:1080#US-SJC-Residential-Exit',
 ].join('\n');
 
+const SAMPLE_SURGE_TEMPLATE = [
+  '[Proxy]',
+  'US-SJC-Surge-Static = socks5, us-sjc.isp-egress.example.net, 1080, username=acct01, password=pass01',
+  'SG-Surge-Relay = trojan, sg-relay.edge-transit.example.net, 443, password=secret, sni=cdn.example.net',
+].join('\n');
+
 export function ProxyPoolView({
   proxiesState,
   api,
@@ -37,14 +52,24 @@ export function ProxyPoolView({
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [probing, setProbing] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
+  const [viewInfo, setViewInfo] = useState<string | null>(null);
   const [importModalError, setImportModalError] = useState<string | null>(null);
   const [manualModalError, setManualModalError] = useState<string | null>(null);
 
+  // Mihomo Install Guide state
+  const [mihomoInfo, setMihomoInfo] = useState<MihomoInstallInfo | null>(null);
+  const [copiedBrew, setCopiedBrew] = useState(false);
+
+  // Local Proxy Client Discovery state
+  const [discoveredClients, setDiscoveredClients] = useState<LocalProxyClientDiscovery[]>([]);
+  const [hasScannedLocal, setHasScannedLocal] = useState(false);
+  const [scanningLocal, setScanningLocal] = useState(false);
+  const [importingClientId, setImportingClientId] = useState<string | null>(null);
+
   // Import Modal state
   const [sourceName, setSourceName] = useState('Primary Pool');
-  const [importKind, setImportKind] = useState<'yaml-import' | 'uri-list' | 'subscription-url'>(
-    'uri-list',
-  );
+  const [importKind, setImportKind] =
+    useState<ImportProxyContentInput['kind']>('uri-list');
   const [contentOrUrl, setContentOrUrl] = useState('');
   const [importing, setImporting] = useState(false);
 
@@ -62,6 +87,98 @@ export function ProxyPoolView({
   // Chain Studio state (2–5 hops: Relay -> ... -> Exit)
   const [chainName, setChainName] = useState('');
   const [hopIds, setHopIds] = useState<string[]>(['', '']);
+
+  useEffect(() => {
+    let active = true;
+    if (api.getMihomoInstallInfo) {
+      void api
+        .getMihomoInstallInfo()
+        .then((info) => {
+          if (active) setMihomoInfo(info);
+        })
+        .catch(() => {
+          // Non-fatal
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  useEffect(() => {
+    const validNodeIds = new Set(proxiesState.nodes.map((n) => n.id));
+    setHopIds((prev) => {
+      let changed = false;
+      const next = prev.map((id) => {
+        if (id && !validNodeIds.has(id)) {
+          changed = true;
+          return '';
+        }
+        return id;
+      });
+      return changed ? next : prev;
+    });
+  }, [proxiesState.nodes]);
+
+  const handleCopyBrew = async (cmd: string) => {
+    setViewError(null);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setCopiedBrew(false);
+      setViewError(
+        '剪贴板写入不可用，请手动复制安装命令 (Clipboard API unavailable; please copy manually).',
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedBrew(true);
+    } catch (err) {
+      setCopiedBrew(false);
+      setViewError(
+        `复制安装命令到剪贴板失败 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  };
+
+  const handleScanLocalClients = async () => {
+    if (!api.discoverLocalProxyClients) {
+      setViewError('Current bridge does not expose discoverLocalProxyClients.');
+      return;
+    }
+    setScanningLocal(true);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const results = await api.discoverLocalProxyClients();
+      setDiscoveredClients(results);
+      setHasScannedLocal(true);
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningLocal(false);
+    }
+  };
+
+  const handleImportLocalClient = async (client: LocalProxyClientDiscovery) => {
+    if (!api.importLocalProxyClient) {
+      setViewError('Current bridge does not expose importLocalProxyClient.');
+      return;
+    }
+    setImportingClientId(client.id);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const next = await api.importLocalProxyClient(client.id);
+      onProxiesUpdated(next);
+      setViewInfo(
+        `已只读导入本机配置「${client.clientName} · ${client.profileName}」（共 ${next.nodes.length} 个可用节点，原客户端文件零修改）。`,
+      );
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingClientId(null);
+    }
+  };
 
   const handleProbeAll = async () => {
     setProbing(true);
@@ -184,7 +301,7 @@ export function ProxyPoolView({
             代理与链路 · Mihomo Proxy Pool &amp; Multi-Hop Chain Studio
           </h1>
           <p className="page-subtitle">
-            支持 Clash/Mihomo YAML、VLESS/VMess/Trojan/SS/Hysteria2 分享链接、HTTPS 订阅与 dialer-proxy 多跳住宅落地链
+            支持 Clash/Mihomo YAML、Surge (.conf)、VLESS/VMess/Trojan/SS/Hysteria2 分享链接、HTTPS 订阅与 dialer-proxy 多跳住宅落地链
           </p>
         </div>
         <div className="toolbar-group">
@@ -217,7 +334,7 @@ export function ProxyPoolView({
             }}
           >
             <Download size={14} aria-hidden="true" />
-            导入订阅 / YAML / URI
+            导入订阅 / YAML / Surge / URI
           </button>
         </div>
       </header>
@@ -226,6 +343,13 @@ export function ProxyPoolView({
         <div role="alert" className="alert alert--error">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>{viewError}</span>
+        </div>
+      ) : null}
+
+      {viewInfo ? (
+        <div role="status" className="alert alert--ok">
+          <CheckCircle2 size={16} aria-hidden="true" />
+          <span>{viewInfo}</span>
         </div>
       ) : null}
 
@@ -250,10 +374,196 @@ export function ProxyPoolView({
         <div className="kv-item">
           <span className="kv-item__key">Mihomo Binary Path</span>
           <span className="kv-item__val">
-            {proxiesState.mihomoBinaryPath ?? 'Pure-Node HTTP/SOCKS5 Fallback Ready'}
+            {mihomoInfo?.binaryPath ??
+              proxiesState.mihomoBinaryPath ??
+              'Pure-Node HTTP/SOCKS5 Fallback Ready'}
           </span>
         </div>
       </div>
+
+      {/* Mihomo Core Status & Installation Guide Bar */}
+      <div className="card card--inset" aria-label="Mihomo Core Status and Install Guide">
+        <div className="card__header">
+          <div className="badge-row">
+            <Terminal size={15} aria-hidden="true" />
+            <h2 className="card__title">Mihomo 核心状态与安装引导 (Mihomo Core &amp; Fallback Engine)</h2>
+            {mihomoInfo ? (
+              mihomoInfo.installed ? (
+                <span className="badge badge--ok">Mihomo Core Installed</span>
+              ) : (
+                <>
+                  <span className="badge badge--warn">
+                    Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)
+                  </span>
+                  <span className="badge badge--cyan">
+                    Pure-Node HTTP/SOCKS5 Bridge Fallback Active
+                  </span>
+                </>
+              )
+            ) : null}
+          </div>
+          {mihomoInfo ? (
+            <span className="badge mono">
+              {mihomoInfo.platform}/{mihomoInfo.arch}
+            </span>
+          ) : null}
+        </div>
+
+        {mihomoInfo ? (
+          mihomoInfo.installed && mihomoInfo.binaryPath ? (
+            <div className="badge-row">
+              <span className="field__hint">Binary Path:</span>
+              <code className="badge badge--ok mono">{mihomoInfo.binaryPath}</code>
+            </div>
+          ) : (
+            <div className="cell-stack" style={{ gap: '0.5rem' }}>
+              <div className="badge-row">
+                {mihomoInfo.brewCommand ? (
+                  <>
+                    <span className="field__hint">Homebrew 推荐安装命令:</span>
+                    <code className="badge badge--cyan mono">{mihomoInfo.brewCommand}</code>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => void handleCopyBrew(mihomoInfo.brewCommand!)}
+                    >
+                      {copiedBrew ? (
+                        <>
+                          <Check size={11} aria-hidden="true" /> 已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={11} aria-hidden="true" /> 复制命令
+                        </>
+                      )}
+                    </button>
+                  </>
+                ) : null}
+                <span className="field__hint">Release Asset:</span>
+                <code className="badge mono">{mihomoInfo.recommendedAssetName}</code>
+                <span className="field__hint">Target Path:</span>
+                <code className="badge mono">{mihomoInfo.targetInstallPath}</code>
+              </div>
+              {mihomoInfo.recommendedReleaseUrl ? (
+                <div className="badge-row">
+                  <span className="field__hint">Official Releases URL:</span>
+                  <code className="badge mono">{mihomoInfo.recommendedReleaseUrl}</code>
+                </div>
+              ) : null}
+              <span className="field__hint">
+                未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。
+              </span>
+            </div>
+          )
+        ) : (
+          <span className="field__hint">
+            正在检测本机 Mihomo 二进制状态与 Pure-Node HTTP/SOCKS5 回退引擎...
+          </span>
+        )}
+      </div>
+
+      {/* Auto-Discover Local Proxy Clients (Native <details> Disclosure) */}
+      <details className="card deck-disclosure" open>
+        <summary className="deck-disclosure__summary">
+          <span className="deck-disclosure__label">
+            <Radar size={15} aria-hidden="true" />
+            <span>本机代理软件只读发现 (Auto-Discover Local Clients)</span>
+          </span>
+          <span className="badge">
+            Clash Verge Rev · Mihomo Party · ClashX · Surge · FlClash
+          </span>
+        </summary>
+
+        <div className="deck-disclosure__body">
+          <div className="toolbar">
+            <span className="field__hint">
+              仅以只读模式扫描常见本地代理客户端配置文件，绝不修改原客户端配置或篡改系统代理设置。
+            </span>
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              disabled={scanningLocal}
+              onClick={() => void handleScanLocalClients()}
+            >
+              <Radar size={13} aria-hidden="true" />
+              {scanningLocal ? '扫描中...' : '扫描本机配置 (Scan Local Clients)'}
+            </button>
+          </div>
+
+          {hasScannedLocal ? (
+            discoveredClients.length === 0 ? (
+              <div role="status" className="alert alert--info">
+                <span>未在默认目录发现已知代理客户端配置文件，可直接使用上方「导入订阅 / YAML / Surge / URI」。</span>
+              </div>
+            ) : (
+              <div className="cell-stack">
+                {discoveredClients.map((client) => (
+                  <div key={client.id} className="check-row">
+                    <div className="cell-stack">
+                      <div className="badge-row">
+                        <strong>{client.clientName}</strong>
+                        <span className="badge badge--cyan">{client.profileName}</span>
+                        <span className="badge mono">{client.format}</span>
+                        {client.importable ? (
+                          <span className="badge badge--ok">
+                            ~{client.estimatedNodeCount} Nodes
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="field__hint mono">{client.configPath}</span>
+                      {client.reason ? (
+                        <span className="field__hint">{client.reason}</span>
+                      ) : null}
+                    </div>
+
+                    <div className="toolbar-group">
+                      {client.importable ? (
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--primary"
+                          disabled={importingClientId === client.id}
+                          onClick={() => void handleImportLocalClient(client)}
+                        >
+                          <Download size={12} aria-hidden="true" />
+                          {importingClientId === client.id ? '导入中...' : '导入 (Import)'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          disabled
+                          title={
+                            client.reason ??
+                            (client.format === 'encrypted-unsupported'
+                              ? 'Encrypted configuration cannot be read directly'
+                              : 'Configuration cannot be imported')
+                          }
+                        >
+                          {client.format === 'encrypted-unsupported' ? (
+                            <>
+                              <Lock size={12} aria-hidden="true" />
+                              加密配置 · 不支持直读
+                            </>
+                          ) : (
+                            <>
+                              <AlertTriangle size={12} aria-hidden="true" />
+                              {client.reason ?? '不可导入'}
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : (
+            <span className="field__hint">
+              点击「扫描本机配置 (Scan Local Clients)」立即发现本机 Clash Verge Rev、Mihomo Party、ClashX、Surge 与 FlClash 配置文件。
+            </span>
+          )}
+        </div>
+      </details>
 
       {/* Multi-Hop Chain Studio */}
       <div className="card">
@@ -459,7 +769,7 @@ export function ProxyPoolView({
             {proxiesState.nodes.length === 0 ? (
               <tr>
                 <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
-                  暂无代理节点，请点击右上角「导入订阅 / YAML / URI」或「手动节点」。
+                  暂无代理节点，请点击右上角「导入订阅 / YAML / Surge / URI」、「手动节点」或使用上方本机配置只读扫描。
                 </td>
               </tr>
             ) : (
@@ -509,10 +819,10 @@ export function ProxyPoolView({
         </table>
       </div>
 
-      {/* Import YAML / URI / Subscription Modal */}
+      {/* Import YAML / Surge / URI / Subscription Modal */}
       <ModalDialog
         open={importModalOpen}
-        title="导入代理池配置 · Import Clash YAML / Share URIs / Subscription"
+        title="导入代理池配置 · Import Clash YAML / Surge (.conf) / Share URIs / Subscription"
         subtitle="凭据与订阅链接将在落盘时通过 SecretVault (safeStorage / AES-256-GCM) 自动加密"
         onClose={() => {
           setImportModalError(null);
@@ -523,9 +833,13 @@ export function ProxyPoolView({
             <button
               type="button"
               className="btn"
-              onClick={() => setContentOrUrl(SAMPLE_URI_TEMPLATE)}
+              onClick={() =>
+                setContentOrUrl(
+                  importKind === 'surge-import' ? SAMPLE_SURGE_TEMPLATE : SAMPLE_URI_TEMPLATE,
+                )
+              }
             >
-              填入示例 URI 模板
+              {importKind === 'surge-import' ? '填入 Surge 示例模板' : '填入示例 URI 模板'}
             </button>
             <button
               type="button"
@@ -577,13 +891,12 @@ export function ProxyPoolView({
               className="select"
               value={importKind}
               onChange={(e) =>
-                setImportKind(
-                  e.target.value as 'yaml-import' | 'uri-list' | 'subscription-url',
-                )
+                setImportKind(e.target.value as ImportProxyContentInput['kind'])
               }
             >
               <option value="uri-list">Base64 / 分享链接列表 (vless/vmess/trojan/ss/hy2/socks5)</option>
               <option value="yaml-import">Clash / Mihomo YAML 粘贴</option>
+              <option value="surge-import">Surge (.conf) 配置粘贴</option>
               <option value="subscription-url">HTTPS 远程订阅 URL (Strict https://)</option>
             </select>
           </div>
@@ -593,7 +906,9 @@ export function ProxyPoolView({
           <label htmlFor="imp-content" className="field__label">
             {importKind === 'subscription-url'
               ? 'HTTPS 订阅地址 (Subscription URL)'
-              : '节点内容 (Paste YAML / Base64 / Share URIs)'}
+              : importKind === 'surge-import'
+                ? 'Surge (.conf) [Proxy] 配置内容'
+                : '节点内容 (Paste YAML / Base64 / Share URIs)'}
           </label>
           <textarea
             id="imp-content"
@@ -601,7 +916,9 @@ export function ProxyPoolView({
             placeholder={
               importKind === 'subscription-url'
                 ? 'https://sub.provider.example.com/api/v1/client/subscribe?token=...'
-                : SAMPLE_URI_TEMPLATE
+                : importKind === 'surge-import'
+                  ? SAMPLE_SURGE_TEMPLATE
+                  : SAMPLE_URI_TEMPLATE
             }
             value={contentOrUrl}
             onChange={(e) => setContentOrUrl(e.target.value)}
@@ -759,6 +1076,7 @@ export function ProxyPoolView({
             <label className="badge" style={{ cursor: 'pointer', padding: '0.4rem 0.65rem' }}>
               <input
                 type="checkbox"
+                className="deck-checkbox"
                 checked={manualTls}
                 onChange={(e) => setManualTls(e.target.checked)}
               />

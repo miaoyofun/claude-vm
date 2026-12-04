@@ -900,3 +900,388 @@ dialog::backdrop {
   color: var(--text-secondary);
   overflow-x: auto;
 }
+
+
+/* =========================================================================
+   Iteration 4 Power UI: Batch Actions, Disclosures, VNC Viewer,
+   Isolated Window Telemetry, Jailed File Explorer & Fleet Audit Dashboard
+   ========================================================================= */
+.deck-checkbox {
+  inline-size: 0.9375rem;
+  block-size: 0.9375rem;
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.table-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+
+.deck-table tbody tr.deck-table__row--selected th,
+.deck-table tbody tr.deck-table__row--selected td {
+  background: rgba(34, 211, 238, 0.06);
+}
+
+.batch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6875rem 0.875rem;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  border-radius: var(--radius-md);
+  background: rgba(8, 145, 178, 0.12);
+}
+
+/* Native <details> Disclosure Card (Modern Web Guidance Accordion) */
+.deck-disclosure {
+  padding: 0;
+  overflow: hidden;
+}
+
+.deck-disclosure__summary {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem;
+  cursor: pointer;
+  user-select: none;
+  background: var(--bg-surface);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.deck-disclosure__summary::-webkit-details-marker {
+  display: none;
+}
+
+.deck-disclosure__summary:hover {
+  background: var(--bg-elevated);
+}
+
+.deck-disclosure__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.deck-disclosure__label::before {
+  content: '▸';
+  display: inline-block;
+  color: var(--accent-cyan);
+  font-size: 0.75rem;
+  transition: transform 160ms ease;
+}
+
+.deck-disclosure[open] > .deck-disclosure__summary .deck-disclosure__label::before {
+  transform: rotate(90deg);
+}
+
+.deck-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.deck-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .deck-disclosure::details-content {
+    transition: block-size 200ms ease, content-visibility 200ms ease allow-discrete;
+  }
+}
+
+.deck-disclosure__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem 1rem;
+  border-block-start: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+/* Isolated Anti-Detect Window Control Bar & Telemetry Strip */
+.isolated-window-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.875rem;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: var(--radius-md);
+  background: rgba(14, 116, 144, 0.08);
+}
+
+.telemetry-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+/* RFB / VNC Remote Desktop Canvas Viewport */
+.vnc-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.vnc-viewer__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.vnc-viewer__heading {
+  font-size: 0.8125rem;
+}
+
+.vnc-viewer__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.vnc-viewer__stage {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: #070b12;
+  min-block-size: 240px;
+}
+
+.vnc-viewer__stage--fit {
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vnc-viewer__stage--native {
+  overflow: auto;
+  max-block-size: 420px;
+}
+
+.vnc-viewer__canvas {
+  display: block;
+  background: #070b12;
+}
+
+.vnc-viewer__canvas--fit {
+  inline-size: 100%;
+  max-block-size: 320px;
+  block-size: auto;
+  object-fit: contain;
+}
+
+.vnc-viewer__canvas--native {
+  inline-size: auto;
+  block-size: auto;
+}
+
+.vnc-viewer__overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 1.25rem;
+  text-align: center;
+  background: rgba(7, 11, 18, 0.82);
+}
+
+.vnc-viewer__overlay-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+
+.vnc-viewer__overlay-desc {
+  margin: 0;
+  max-inline-size: 540px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+/* Jailed Project File Explorer */
+.mount-row-btn {
+  inline-size: 100%;
+  color: inherit;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.mount-row-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.mount-row-btn--active {
+  border-color: var(--accent-cyan);
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.file-explorer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.file-explorer__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block-end: 0.625rem;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.breadcrumb-btn {
+  padding: 0.1875rem 0.4375rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--accent-cyan);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.breadcrumb-btn:hover {
+  border-color: var(--accent-cyan);
+  background: var(--bg-elevated);
+}
+
+.file-explorer__layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+  gap: 0.75rem;
+}
+
+@media (width < 840px) {
+  .file-explorer__layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.file-explorer__list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  max-block-size: 340px;
+  overflow-y: auto;
+}
+
+.explorer-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  inline-size: 100%;
+  padding: 0.4375rem 0.625rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+  text-align: start;
+}
+
+.explorer-entry:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.explorer-entry--active {
+  border-color: var(--accent-cyan);
+  background: rgba(34, 211, 238, 0.1);
+}
+
+.file-explorer__preview {
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  min-block-size: 180px;
+  min-inline-size: 0;
+}
+
+/* Fleet Isolation Audit Dashboard */
+.audit-score {
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.25rem 0.625rem;
+}
+
+.audit-finding {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--border-subtle);
+  border-inline-start-width: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.audit-finding--critical {
+  border-inline-start-color: var(--status-err);
+  border-color: rgba(244, 63, 94, 0.45);
+}
+
+.audit-finding--warning {
+  border-inline-start-color: var(--status-warn);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.audit-finding--info {
+  border-inline-start-color: var(--accent-cyan);
+  border-color: rgba(34, 211, 238, 0.45);
+}
+
+.audit-finding__summary {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+
+.audit-finding__remediation {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}

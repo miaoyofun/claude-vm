@@ -8,6 +8,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type {
+  IsolatedWindowTarget,
   Profile,
   ProxiesStateSnapshot,
   ResetIdentityMode,
@@ -245,6 +246,202 @@ export function App() {
     }
   };
 
+  const markManyBusy = (profileIds: readonly string[], busy: boolean) => {
+    setBusyProfileIds((prev) => {
+      const next = new Set(prev);
+      for (const id of profileIds) {
+        if (busy) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const handleBatchVerifyEgress = async (profileIds: string[]) => {
+    if (profileIds.length === 0) return;
+    markManyBusy(profileIds, true);
+    try {
+      let okCount = 0;
+      let failCount = 0;
+      for (const id of profileIds) {
+        try {
+          const res = await api.verifyProfileEgress(id);
+          if (res.ok) okCount += 1;
+          else failCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      await reloadAll();
+      setNotice({
+        tone: failCount > 0 && okCount === 0 ? 'error' : 'ok',
+        message: `批量核验出口完成：${okCount} 个通过，${failCount} 个未通过（Fail-Closed）。`,
+      });
+    } finally {
+      markManyBusy(profileIds, false);
+    }
+  };
+
+  const handleBatchLaunchProfiles = async (profileIds: string[]) => {
+    if (profileIds.length === 0) return;
+    const profileById = new Map(profiles.map((p) => [p.id, p]));
+    const toLaunch: string[] = [];
+    let skippedRunning = 0;
+
+    for (const id of profileIds) {
+      const prof = profileById.get(id);
+      if (!prof) continue;
+      if (prof.status === 'running') {
+        skippedRunning += 1;
+        continue;
+      }
+      toLaunch.push(id);
+    }
+
+    if (toLaunch.length === 0) {
+      setNotice({
+        tone: 'info',
+        message: `所选 ${skippedRunning} 个隔离环境已在运行中，无需重复启动。`,
+      });
+      return;
+    }
+
+    markManyBusy(toLaunch, true);
+    try {
+      let okCount = 0;
+      let failCount = 0;
+      for (const id of toLaunch) {
+        try {
+          await api.startProfileRuntime(id);
+          okCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      await reloadAll();
+      const skippedSuffix = skippedRunning > 0 ? `，已跳过 ${skippedRunning} 个运行中环境` : '';
+      setNotice({
+        tone: failCount > 0 && okCount === 0 ? 'error' : 'ok',
+        message: `批量启动完成：${okCount} 个隔离环境已运行，${failCount} 个被安全门禁拦截${skippedSuffix}。`,
+      });
+    } finally {
+      markManyBusy(toLaunch, false);
+    }
+  };
+
+  const handleBatchStopProfiles = async (profileIds: string[]) => {
+    if (profileIds.length === 0) return;
+    const profileById = new Map(profiles.map((p) => [p.id, p]));
+    const toStop: string[] = [];
+    let skippedStopped = 0;
+
+    for (const id of profileIds) {
+      const prof = profileById.get(id);
+      if (!prof) continue;
+      if (prof.status === 'stopped') {
+        skippedStopped += 1;
+        continue;
+      }
+      toStop.push(id);
+    }
+
+    if (toStop.length === 0) {
+      setNotice({
+        tone: 'info',
+        message: `所选 ${skippedStopped} 个隔离环境均已停止，无需重复停止。`,
+      });
+      return;
+    }
+
+    markManyBusy(toStop, true);
+    try {
+      let stoppedCount = 0;
+      let failCount = 0;
+      for (const id of toStop) {
+        try {
+          await api.stopProfileRuntime(id);
+          stoppedCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      await reloadAll();
+      const skippedSuffix = skippedStopped > 0 ? `，已跳过 ${skippedStopped} 个已停止环境` : '';
+      const failSuffix = failCount > 0 ? `，${failCount} 个停止失败` : '';
+      setNotice({
+        tone: failCount > 0 && stoppedCount === 0 ? 'error' : 'info',
+        message: `批量停止完成：已安全停止 ${stoppedCount} 个隔离环境实例${skippedSuffix}${failSuffix}。`,
+      });
+    } finally {
+      markManyBusy(toStop, false);
+    }
+  };
+
+  const handleTileTwoProfiles = async (profileIds: [string, string]) => {
+    if (!api.tileIsolatedWindows) {
+      setNotice({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose tileIsolatedWindows.',
+      });
+      return;
+    }
+    markManyBusy(profileIds, true);
+    try {
+      const windows = await api.tileIsolatedWindows(profileIds);
+      await reloadAll();
+      setNotice({
+        tone: 'ok',
+        message: `已并排双开 ${windows.length} 个独立反关联隔离窗口（${windows.map((w) => `:${w.proxyPort}`).join(' + ')}）。`,
+      });
+    } catch (err) {
+      await reloadAll();
+      setNotice({
+        tone: 'error',
+        message: `并排双开窗口失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      markManyBusy(profileIds, false);
+    }
+  };
+
+  const handleOpenIsolatedWindow = async (
+    profileId: string,
+    target: IsolatedWindowTarget,
+  ) => {
+    if (!api.openIsolatedWindow) {
+      setNotice({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose openIsolatedWindow.',
+      });
+      return;
+    }
+    markBusy(profileId, true);
+    try {
+      const info = await api.openIsolatedWindow({ profileId, target });
+      await reloadAll();
+      setNotice({
+        tone: 'ok',
+        message: `已打开独立反关联窗口 (${info.partition}) · TZ ${info.appliedTz} · Locale ${info.appliedLocale} · 端口 :${info.proxyPort}`,
+      });
+    } catch (err) {
+      await reloadAll();
+      setNotice({
+        tone: 'error',
+        message: `打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      markBusy(profileId, false);
+    }
+  };
+
+  const handleProfilesImported = async (imported: Profile[]) => {
+    await reloadAll();
+    setNotice({
+      tone: 'ok',
+      message: `已从加密 .cdeck 备份成功导入 ${imported.length} 个隔离环境（宿主机挂载路径与本地凭据引用已剥离）。`,
+    });
+  };
+
   return (
     <div className="app-shell">
       <aside className="nav-rail">
@@ -381,6 +578,7 @@ export function App() {
             proxyNodes={proxiesState.nodes}
             proxyChains={proxiesState.chains}
             busyProfileIds={busyProfileIds}
+            api={api}
             onOpenCreateModal={() => {
               setEditingProfile(null);
               setModalOpen(true);
@@ -400,6 +598,12 @@ export function App() {
             onResetIdentity={(id, mode) => void handleResetIdentity(id, mode)}
             onDeleteProfile={(id) => void handleDeleteProfile(id)}
             onSeedDemoSetup={() => void handleSeedDemoSetup()}
+            onBatchVerifyEgress={(ids) => void handleBatchVerifyEgress(ids)}
+            onBatchLaunchProfiles={(ids) => void handleBatchLaunchProfiles(ids)}
+            onBatchStopProfiles={(ids) => void handleBatchStopProfiles(ids)}
+            onTileTwoProfiles={(pair) => void handleTileTwoProfiles(pair)}
+            onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
+            onProfilesImported={(imported) => void handleProfilesImported(imported)}
           />
         ) : null}
 
@@ -418,6 +622,7 @@ export function App() {
           <ActiveWorkbenchView
             profiles={profiles}
             selectedProfileId={selectedWorkbenchProfileId}
+            busyProfileIds={busyProfileIds}
             api={api}
             onSelectProfileId={setSelectedWorkbenchProfileId}
             onLaunchProfile={(id) => void handleLaunchProfile(id)}
@@ -426,7 +631,11 @@ export function App() {
         ) : null}
 
         {activeSection === 'guardrails' ? (
-          <SecurityGuardrailsView profiles={profiles} proxiesState={proxiesState} />
+          <SecurityGuardrailsView
+            profiles={profiles}
+            proxiesState={proxiesState}
+            api={api}
+          />
         ) : null}
       </main>
 

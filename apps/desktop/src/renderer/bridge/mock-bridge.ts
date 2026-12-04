@@ -4,14 +4,27 @@ import type {
   ClaudeDeckBridgeApi,
   CreateProfileInput,
   EgressCheckResult,
+  ExportProfilesBackupInput,
   FingerprintIdentity,
+  FleetAuditFinding,
+  FleetAuditReport,
+  HostRuntimeCapabilities,
+  ImportProfilesBackupInput,
   ImportProxyContentInput,
+  IsolatedWindowInfo,
+  JailedMountDirEntry,
+  JailedMountFilePreview,
+  ListJailedMountDirInput,
+  LocalProxyClientDiscovery,
+  MihomoInstallInfo,
+  OpenIsolatedWindowInput,
   Profile,
   ProfileDiagnosticsReport,
   ProxiesStateSnapshot,
   ProxyChain,
   ProxyNode,
   ProxySource,
+  ReadJailedMountFileInput,
   ResetIdentityMode,
   RuntimeInstanceInfo,
   SaveProxyChainInput,
@@ -288,6 +301,186 @@ function inferMockGeoFromServer(server: string): {
   };
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function fnv1a32(data: Uint8Array, seed = 0x811c9dc5): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < data.length; i += 1) {
+    h ^= data[i]!;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+function deriveMockMaskBytes(
+  passphrase: string,
+  salt: Uint8Array,
+  iv: Uint8Array,
+  length: number,
+): Uint8Array {
+  const enc = new TextEncoder();
+  const keySeed = enc.encode(`${passphrase}|claudedeck-backup-v1`);
+  const combined = new Uint8Array(keySeed.length + salt.length + iv.length);
+  combined.set(keySeed, 0);
+  combined.set(salt, keySeed.length);
+  combined.set(iv, keySeed.length + salt.length);
+  let state = fnv1a32(combined);
+  const out = new Uint8Array(length);
+  for (let i = 0; i < length; i += 1) {
+    state = (Math.imul(state ^ (i + 1), 1664525) + 1013904223) >>> 0;
+    out[i] = (state >>> 16) & 0xff;
+  }
+  return out;
+}
+
+function computeMockAuthTag(
+  passphrase: string,
+  salt: Uint8Array,
+  iv: Uint8Array,
+  ciphertext: Uint8Array,
+): Uint8Array {
+  const enc = new TextEncoder();
+  const keyBytes = enc.encode(passphrase);
+  const material = new Uint8Array(keyBytes.length + salt.length + iv.length + ciphertext.length);
+  material.set(keyBytes, 0);
+  material.set(salt, keyBytes.length);
+  material.set(iv, keyBytes.length + salt.length);
+  material.set(ciphertext, keyBytes.length + salt.length + iv.length);
+  const tag = new Uint8Array(16);
+  for (let block = 0; block < 4; block += 1) {
+    const h = fnv1a32(material, (0x811c9dc5 + block * 0x9e3779b9) >>> 0);
+    tag[block * 4] = (h >>> 24) & 0xff;
+    tag[block * 4 + 1] = (h >>> 16) & 0xff;
+    tag[block * 4 + 2] = (h >>> 8) & 0xff;
+    tag[block * 4 + 3] = h & 0xff;
+  }
+  return tag;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+const MOCK_LOCAL_CLIENTS: readonly LocalProxyClientDiscovery[] = [
+  {
+    id: 'local-clash-verge-work',
+    clientName: 'Clash Verge Rev',
+    profileName: 'Work Residential & Transit',
+    configPath: '~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/profiles/work.yaml',
+    format: 'clash-yaml',
+    importable: true,
+    estimatedNodeCount: 3,
+    reason: null,
+  },
+  {
+    id: 'local-mihomo-party-main',
+    clientName: 'Mihomo Party',
+    profileName: 'JP & UK ISP Pool',
+    configPath: '~/Library/Application Support/mihomo-party/profiles/default.yaml',
+    format: 'clash-yaml',
+    importable: true,
+    estimatedNodeCount: 2,
+    reason: null,
+  },
+  {
+    id: 'local-surge-mac',
+    clientName: 'Surge 5',
+    profileName: 'Office-Surge.conf',
+    configPath: '~/Library/Application Support/Surge/Profiles/Office-Surge.conf',
+    format: 'surge-conf',
+    importable: true,
+    estimatedNodeCount: 2,
+    reason: null,
+  },
+  {
+    id: 'local-flclash-encrypted',
+    clientName: 'FlClash (Encrypted Vault)',
+    profileName: 'Locked-Enterprise-Profile',
+    configPath: '~/Library/Application Support/com.follow.clash/encrypted.vault',
+    format: 'encrypted-unsupported',
+    importable: false,
+    estimatedNodeCount: 0,
+    reason: 'Encrypted client vault; read-only plaintext import is not supported.',
+  },
+];
+
+interface MockVirtualFile {
+  kind: 'file' | 'dir';
+  size: number;
+  isBinary?: boolean;
+  truncated?: boolean;
+  textContent?: string;
+}
+
+function buildMockMountFiles(guestAlias: string): Record<string, MockVirtualFile> {
+  return {
+    src: { kind: 'dir', size: 0 },
+    'README.md': {
+      kind: 'file',
+      size: 286,
+      textContent: [
+        `# ${guestAlias}`,
+        '',
+        'Jailed workspace project mounted at /workspace/projects/' + guestAlias + '.',
+        'Host filesystem paths are strictly redacted from guest and explorer responses.',
+        '',
+        '## Scripts',
+        '- `pnpm dev`',
+        '- `pnpm test`',
+      ].join('\n'),
+    },
+    'package.json': {
+      kind: 'file',
+      size: 214,
+      textContent: JSON.stringify(
+        {
+          name: guestAlias,
+          version: '1.0.0',
+          private: true,
+          scripts: { dev: 'vite', test: 'vitest run' },
+        },
+        null,
+        2,
+      ),
+    },
+    'src/index.ts': {
+      kind: 'file',
+      size: 162,
+      textContent: [
+        `export function greetWorkspace(): string {`,
+        `  return 'Running inside jailed /workspace/projects/${guestAlias}';`,
+        `}`,
+      ].join('\n'),
+    },
+    'src/assets': { kind: 'dir', size: 0 },
+    'src/assets/banner.png': {
+      kind: 'file',
+      size: 18432,
+      isBinary: true,
+    },
+  };
+}
+
 function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let sources: ProxySource[] = [];
   let nodes: ProxyNode[] = [];
@@ -295,13 +488,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let profiles: Profile[] = [];
   const runtimes = new Map<string, RuntimeInstanceInfo>();
   const lastEgressMap = new Map<string, EgressCheckResult>();
+  const isolatedWindows = new Map<string, IsolatedWindowInfo>();
+  let nextWindowId = 1001;
 
   const snapshotProxies = (): ProxiesStateSnapshot => ({
     sources: structuredClone(sources),
     nodes: structuredClone(nodes),
     chains: structuredClone(chains),
     mihomoRunning: nodes.length > 0,
-    mihomoBinaryPath: '/opt/homebrew/bin/mihomo (Fallback Sandbox)',
+    mihomoBinaryPath: null,
   });
 
   return {
@@ -463,6 +658,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
     async deleteProfile(profileId: string) {
       runtimes.delete(profileId);
+      isolatedWindows.delete(profileId);
       profiles = profiles.filter((p) => p.id !== profileId);
     },
 
@@ -580,6 +776,36 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
       const parsedNodes: ProxyNode[] = [];
       for (const line of lines) {
+        if (input.kind === 'surge-import') {
+          const surgeMatch = /^([^=#\[]+?)\s*=\s*(socks5|http|https|trojan|ss|vmess|vless|snell)\s*,\s*([^,\s]+)\s*,\s*(\d+)/i.exec(
+            line,
+          );
+          if (surgeMatch) {
+            const name = surgeMatch[1]!.trim();
+            const rawProto = surgeMatch[2]!.toLowerCase();
+            const protocol = (
+              rawProto === 'https' ? 'http' : rawProto === 'snell' ? 'socks5' : rawProto
+            ) as ProxyNode['protocol'];
+            const server = surgeMatch[3]!.trim();
+            const port = Number.parseInt(surgeMatch[4]!, 10);
+            parsedNodes.push({
+              id: `node_${randomHex(8)}`,
+              name,
+              sourceId: srcId,
+              protocol,
+              server,
+              port,
+              tls: rawProto === 'https' || rawProto === 'trojan' || line.includes('tls=true'),
+              transport: 'tcp',
+              skipCertVerify: false,
+              outboundConfig: { type: protocol, server, port },
+              secretRefId: `sec_${randomHex(8)}`,
+              latencyMs: 34 + ((parsedNodes.length * 13) % 70),
+              lastError: null,
+            });
+            continue;
+          }
+        }
         const uriMatch = /^(vless|vmess|trojan|ss|hysteria2|hy2|socks5|http):\/\/(?:[^@]+@)?([^:/?#]+):(\d+)(?:[^#]*#(.+))?/i.exec(
           line,
         );
@@ -1009,6 +1235,646 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           },
         ],
       };
+    },
+
+    async discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]> {
+      return structuredClone(Array.from(MOCK_LOCAL_CLIENTS));
+    },
+
+    async importLocalProxyClient(clientId: string): Promise<ProxiesStateSnapshot> {
+      const client = MOCK_LOCAL_CLIENTS.find((c) => c.id === clientId);
+      if (!client) {
+        throw new Error(`Discovered local proxy client "${clientId}" not found.`);
+      }
+      if (!client.importable) {
+        throw new Error(
+          client.reason ?? `Client "${client.clientName}" is encrypted and cannot be imported.`,
+        );
+      }
+
+      const srcId = `src_${randomHex(8)}`;
+      const templateNodes: Array<{
+        name: string;
+        protocol: ProxyNode['protocol'];
+        server: string;
+        port: number;
+        tls: boolean;
+      }> =
+        client.id === 'local-clash-verge-work'
+          ? [
+              {
+                name: 'Verge · US-SJC Residential',
+                protocol: 'socks5',
+                server: 'us-sjc.verge-isp.example.net',
+                port: 1080,
+                tls: false,
+              },
+              {
+                name: 'Verge · SG Transit VLESS',
+                protocol: 'vless',
+                server: 'sg-relay.verge-edge.example.net',
+                port: 443,
+                tls: true,
+              },
+              {
+                name: 'Verge · JP Tokyo Trojan',
+                protocol: 'trojan',
+                server: 'jp-tokyo.verge-isp.example.net',
+                port: 443,
+                tls: true,
+              },
+            ]
+          : client.id === 'local-mihomo-party-main'
+            ? [
+                {
+                  name: 'Party · JP Tokyo Residential',
+                  protocol: 'vless',
+                  server: 'jp-tokyo.party-isp.example.net',
+                  port: 443,
+                  tls: true,
+                },
+                {
+                  name: 'Party · UK London Residential',
+                  protocol: 'trojan',
+                  server: 'uk-london.party-isp.example.net',
+                  port: 443,
+                  tls: true,
+                },
+              ]
+            : [
+                {
+                  name: 'Surge · US West Static',
+                  protocol: 'socks5',
+                  server: 'us-sjc.surge-static.example.net',
+                  port: 1080,
+                  tls: false,
+                },
+                {
+                  name: 'Surge · UK London HTTPS',
+                  protocol: 'http',
+                  server: 'uk-london.surge-static.example.net',
+                  port: 8443,
+                  tls: true,
+                },
+              ];
+
+      const importedNodes: ProxyNode[] = templateNodes.map((tpl, idx) => ({
+        id: `node_${randomHex(8)}`,
+        name: tpl.name,
+        sourceId: srcId,
+        protocol: tpl.protocol,
+        server: tpl.server,
+        port: tpl.port,
+        tls: tpl.tls,
+        sni: tpl.tls ? 'cdn.example.net' : undefined,
+        skipCertVerify: false,
+        transport: 'tcp',
+        outboundConfig: { type: tpl.protocol, server: tpl.server, port: tpl.port },
+        secretRefId: `sec_${randomHex(8)}`,
+        latencyMs: 28 + idx * 14,
+        lastError: null,
+      }));
+
+      sources = [
+        ...sources,
+        {
+          id: srcId,
+          name: `${client.clientName} · ${client.profileName}`,
+          kind: 'local-client',
+          nodeCount: importedNodes.length,
+          secretRefId: null,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      nodes = [...nodes, ...importedNodes];
+      return snapshotProxies();
+    },
+
+    async getMihomoInstallInfo(): Promise<MihomoInstallInfo> {
+      return {
+        installed: false,
+        binaryPath: null,
+        platform: 'darwin',
+        arch: 'arm64',
+        recommendedAssetName: 'mihomo-darwin-arm64-v1.19.2.gz',
+        recommendedReleaseUrl: 'https://github.com/MetaCubeX/mihomo/releases/latest',
+        targetInstallPath: '/usr/local/bin/mihomo',
+        brewCommand: 'brew install mihomo',
+      };
+    },
+
+    async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
+      return {
+        platform: 'darwin',
+        arch: 'arm64',
+        hasLimactl: true,
+        limactlPath: '/opt/homebrew/bin/limactl',
+        hasDocker: true,
+        dockerPath: '/usr/local/bin/docker',
+        hasMihomo: false,
+        mihomoPath: null,
+        hasNativeNetns: false,
+        hasWsl: false,
+        supportsNativeIsolatedWindow: true,
+        recommendedMode: 'local-vm',
+      };
+    },
+
+    async openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo> {
+      let profile = profiles.find((p) => p.id === input.profileId);
+      if (!profile) {
+        throw new Error('Profile not found.');
+      }
+      if (!profile.proxy.targetId) {
+        throw new Error('Fail-Closed Gate: Bind a proxy node or chain before opening an isolated window.');
+      }
+      if (!profile.geo.resolvedTimezone) {
+        const check = await this.verifyProfileEgress(profile.id);
+        if (!check.ok || !check.timezone) {
+          throw new Error(check.error ?? 'Fail-Closed Gate: Proxy egress verification failed.');
+        }
+        profile = profiles.find((p) => p.id === input.profileId)!;
+      }
+
+      const target = input.target ?? 'claude-web';
+      const currentUrl =
+        target === 'claude-web'
+          ? 'https://claude.ai'
+          : target === 'ip-check'
+            ? 'https://ip.sb'
+            : target === 'self-test'
+              ? 'data:text/html;charset=utf-8,#claudedeck-self-test'
+              : input.customUrl ?? 'https://claude.ai';
+
+      const existing = isolatedWindows.get(profile.id);
+      const info: IsolatedWindowInfo = {
+        profileId: profile.id,
+        windowId: existing?.windowId ?? nextWindowId++,
+        partition: `persist:claudedeck-${profile.id}`,
+        currentUrl,
+        appliedTz: profile.geo.resolvedTimezone ?? 'America/Los_Angeles',
+        appliedLocale: profile.geo.resolvedBrowserLang,
+        appliedAcceptLanguage: `${profile.geo.resolvedBrowserLang},en;q=0.9`,
+        proxyPort: profile.proxy.dedicatedMixedPort,
+        screenWidth: profile.fingerprint.display.screenWidth,
+        screenHeight: profile.fingerprint.display.screenHeight,
+        cdpOverridesApplied: true,
+        openedAt: new Date().toISOString(),
+      };
+      isolatedWindows.set(profile.id, info);
+      return structuredClone(info);
+    },
+
+    async closeIsolatedWindow(profileId: string): Promise<void> {
+      isolatedWindows.delete(profileId);
+    },
+
+    async tileIsolatedWindows(profileIds: [string, string]): Promise<IsolatedWindowInfo[]> {
+      if (profileIds[0] === profileIds[1]) {
+        throw new Error('Select two distinct profiles to tile side-by-side.');
+      }
+      const first = await this.openIsolatedWindow!({
+        profileId: profileIds[0],
+        target: 'claude-web',
+      });
+      const second = await this.openIsolatedWindow!({
+        profileId: profileIds[1],
+        target: 'claude-web',
+      });
+      return [first, second];
+    },
+
+    async listIsolatedWindows(): Promise<IsolatedWindowInfo[]> {
+      return Array.from(isolatedWindows.values()).map((w) => structuredClone(w));
+    },
+
+    async listJailedMountDir(input: ListJailedMountDirInput): Promise<JailedMountDirEntry[]> {
+      const profile = profiles.find((p) => p.id === input.profileId);
+      if (!profile) {
+        throw new Error('Profile not found.');
+      }
+      const mount = profile.authorizedMounts.find((m) => m.guestAlias === input.guestAlias);
+      if (!mount) {
+        throw new Error(`Authorized mount "${input.guestAlias}" not found in profile.`);
+      }
+      const rel = (input.relativePath ?? '').replace(/^\/+|\/+$/g, '');
+      if (rel.split('/').some((seg) => seg === '..')) {
+        throw new Error('Path traversal outside jailed mount is strictly forbidden.');
+      }
+
+      const vfs = buildMockMountFiles(mount.guestAlias);
+      const prefix = rel ? `${rel}/` : '';
+      const entries: JailedMountDirEntry[] = [];
+
+      for (const [key, meta] of Object.entries(vfs)) {
+        if (!key.startsWith(prefix)) continue;
+        const remainder = key.slice(prefix.length);
+        if (!remainder || remainder.includes('/')) continue;
+        entries.push({
+          name: remainder,
+          guestPath: `/workspace/projects/${mount.guestAlias}/${key}`,
+          kind: meta.kind,
+          size: meta.size,
+        });
+      }
+
+      entries.sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      return entries;
+    },
+
+    async readJailedMountFile(input: ReadJailedMountFileInput): Promise<JailedMountFilePreview> {
+      const profile = profiles.find((p) => p.id === input.profileId);
+      if (!profile) {
+        throw new Error('Profile not found.');
+      }
+      const mount = profile.authorizedMounts.find((m) => m.guestAlias === input.guestAlias);
+      if (!mount) {
+        throw new Error(`Authorized mount "${input.guestAlias}" not found in profile.`);
+      }
+      const rel = input.relativePath.replace(/^\/+|\/+$/g, '');
+      if (!rel || rel.split('/').some((seg) => seg === '..')) {
+        throw new Error('Invalid or forbidden relative file path.');
+      }
+
+      const vfs = buildMockMountFiles(mount.guestAlias);
+      const entry = vfs[rel];
+      if (!entry || entry.kind !== 'file') {
+        throw new Error(`File "${rel}" not found inside /workspace/projects/${mount.guestAlias}.`);
+      }
+
+      return {
+        guestAlias: mount.guestAlias,
+        guestPath: `/workspace/projects/${mount.guestAlias}/${rel}`,
+        size: entry.size,
+        isBinary: Boolean(entry.isBinary),
+        truncated: Boolean(entry.truncated),
+        textContent: entry.isBinary ? null : (entry.textContent ?? ''),
+      };
+    },
+
+    async runFleetIsolationAudit(): Promise<FleetAuditReport> {
+      const auditedAt = new Date().toISOString();
+      if (profiles.length === 0) {
+        return {
+          auditedAt,
+          totalProfiles: 0,
+          passedChecks: 0,
+          totalChecks: 0,
+          scorePercent: 100,
+          findings: [],
+        };
+      }
+
+      const findings: FleetAuditFinding[] = [];
+      let totalChecks = 0;
+      let passedChecks = 0;
+
+      const checkUnique = (
+        idPrefix: string,
+        category: FleetAuditFinding['category'],
+        label: string,
+        remediation: string,
+        extractor: (p: Profile) => string[],
+      ) => {
+        totalChecks += 1;
+        const map = new Map<string, Array<{ id: string; name: string }>>();
+        for (const p of profiles) {
+          for (const rawKey of extractor(p)) {
+            const key = rawKey.trim().toLowerCase();
+            const list = map.get(key) ?? [];
+            list.push({ id: p.id, name: p.name });
+            map.set(key, list);
+          }
+        }
+        let foundCollision = false;
+        let idx = 0;
+        for (const [key, list] of map.entries()) {
+          if (list.length > 1) {
+            foundCollision = true;
+            idx += 1;
+            const uniqueIds = Array.from(new Set(list.map((i) => i.id)));
+            findings.push({
+              id: `${idPrefix}-${idx}`,
+              severity: 'critical',
+              category,
+              profileIds: uniqueIds,
+              summary: `Duplicate ${label} "${key}" detected across: ${list.map((i) => i.name).join(', ')}.`,
+              remediation,
+            });
+          }
+        }
+        if (!foundCollision) {
+          passedChecks += 1;
+        }
+      };
+
+      checkUnique(
+        'collision-hostname',
+        'fingerprint-collision',
+        'hostname',
+        'Run Quick or Full Identity Reset on affected profiles to assign unique hostnames.',
+        (p) => [p.fingerprint.hostname],
+      );
+      checkUnique(
+        'collision-mac',
+        'fingerprint-collision',
+        'MAC address',
+        'Run Quick or Full Identity Reset so every profile has distinct guest and gateway MAC addresses.',
+        (p) => [p.fingerprint.macAddress, p.fingerprint.gatewayMacAddress],
+      );
+      checkUnique(
+        'collision-machine-id',
+        'fingerprint-collision',
+        'machineId',
+        'Rotate fingerprint identity on affected profiles to regenerate unique /etc/machine-id values.',
+        (p) => [p.fingerprint.machineId],
+      );
+      checkUnique(
+        'collision-hardware-uuid',
+        'fingerprint-collision',
+        'hardwareUuid',
+        'Rotate fingerprint identity on affected profiles to regenerate unique DMI hardware UUIDs.',
+        (p) => [p.fingerprint.hardwareUuid],
+      );
+      checkUnique(
+        'collision-smbios-serial',
+        'fingerprint-collision',
+        'SMBIOS serial',
+        'Rotate fingerprint identity so systemSerial and boardSerial are unique across the fleet.',
+        (p) => [p.fingerprint.smbios.systemSerial, p.fingerprint.smbios.boardSerial],
+      );
+      checkUnique(
+        'collision-guest-user',
+        'fingerprint-collision',
+        'guest username',
+        'Run Full Identity Reset on affected profiles to regenerate non-overlapping guest accounts.',
+        (p) => [p.fingerprint.guestUsers.workspaceUser, p.fingerprint.guestUsers.browserUser],
+      );
+      checkUnique(
+        'collision-mixed-port',
+        'network-collision',
+        'dedicated mixed proxy port',
+        'Re-allocate dedicated mixed proxy ports so no two profiles share the same listener.',
+        (p) => [String(p.proxy.dedicatedMixedPort)],
+      );
+      checkUnique(
+        'collision-dns-port',
+        'network-collision',
+        'dedicated DNS port',
+        'Re-allocate dedicated DNS ports so each profile isolates its DNS listener cleanly.',
+        (p) => [String(p.proxy.dedicatedDnsPort)],
+      );
+      checkUnique(
+        'collision-subnet-slot',
+        'network-collision',
+        '/30 virtual subnet slot',
+        'Re-assign dedicatedMixedPort values so virtual subnet slots are unique per profile.',
+        (p) => [`10.200.${Math.max(1, ((p.proxy.dedicatedMixedPort - 24100) % 250) + 1)}.0/30`],
+      );
+
+      for (const p of profiles) {
+        totalChecks += 1;
+        if (!p.proxy.targetId) {
+          findings.push({
+            id: `proxy-unbound-${p.id}`,
+            severity: 'warning',
+            category: 'proxy-binding',
+            profileIds: [p.id],
+            summary: `Profile "${p.name}" has no bound proxy node or proxy chain.`,
+            remediation: 'Bind a dedicated proxy node or multi-hop proxy chain before launching this profile.',
+          });
+        } else {
+          passedChecks += 1;
+        }
+
+        totalChecks += 1;
+        const hasValidTz = Boolean(p.geo.resolvedTimezone);
+        const hasValidLocale = /^en_[A-Z]{2}\.UTF-8$/.test(p.geo.resolvedLocale);
+        if (!hasValidTz || !hasValidLocale) {
+          findings.push({
+            id: `geo-alignment-${p.id}`,
+            severity: p.status === 'running' ? 'critical' : 'warning',
+            category: 'geo-alignment',
+            profileIds: [p.id],
+            summary: `Profile "${p.name}" failed geo/locale alignment: ${!hasValidTz ? 'missing verified IANA timezone' : 'invalid locale'}.`,
+            remediation:
+              'Verify profile egress through its bound proxy to align IANA timezone and en_XX.UTF-8 locale.',
+          });
+        } else {
+          passedChecks += 1;
+        }
+
+        if (p.authorizedMounts.length === 0) {
+          totalChecks += 1;
+          passedChecks += 1;
+        } else {
+          const checkedMounts: AuthorizedMount[] = [];
+          for (const mount of p.authorizedMounts) {
+            totalChecks += 1;
+            const err = validateMountPathClientPreview(
+              mount.hostPath,
+              mount.guestAlias,
+              checkedMounts,
+            );
+            if (err) {
+              findings.push({
+                id: `mount-invalid-${p.id}-${mount.id}`,
+                severity: 'critical',
+                category: 'mount-isolation',
+                profileIds: [p.id],
+                summary: `Profile "${p.name}" mount "${mount.guestAlias}" failed isolation guard: ${err}`,
+                remediation: 'Remove this mount and replace it with an explicit non-sensitive project directory.',
+              });
+            } else {
+              checkedMounts.push(mount);
+              passedChecks += 1;
+            }
+          }
+        }
+      }
+
+      const scorePercent =
+        totalChecks === 0 ? 100 : Math.round((passedChecks / totalChecks) * 100);
+      return {
+        auditedAt,
+        totalProfiles: profiles.length,
+        passedChecks,
+        totalChecks,
+        scorePercent,
+        findings,
+      };
+    },
+
+    async exportProfilesBackup(
+      input: ExportProfilesBackupInput,
+    ): Promise<{ payload: string; count: number }> {
+      if (!input.passphrase || input.passphrase.length < 8 || input.passphrase.length > 256) {
+        throw new Error('Backup passphrase must be between 8 and 256 characters.');
+      }
+      const idSet = new Set(input.profileIds);
+      const selected = profiles.filter((p) => idSet.has(p.id));
+      if (selected.length === 0) {
+        throw new Error('At least one existing profile is required to export a backup.');
+      }
+
+      const sanitized = selected.map((p) => ({
+        ...structuredClone(p),
+        authorizedMounts: [],
+        remoteVps: null,
+        status: 'stopped' as const,
+        lastError: null,
+      }));
+
+      const plaintext = JSON.stringify({
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        profiles: sanitized,
+      });
+      const plainBytes = new TextEncoder().encode(plaintext);
+      const salt = new Uint8Array(32);
+      const iv = new Uint8Array(12);
+      globalThis.crypto.getRandomValues(salt);
+      globalThis.crypto.getRandomValues(iv);
+      const mask = deriveMockMaskBytes(input.passphrase, salt, iv, plainBytes.length);
+      const cipherBytes = new Uint8Array(plainBytes.length);
+      for (let i = 0; i < plainBytes.length; i += 1) {
+        cipherBytes[i] = plainBytes[i]! ^ mask[i]!;
+      }
+      const tag = computeMockAuthTag(input.passphrase, salt, iv, cipherBytes);
+
+      const envelope = {
+        format: 'claudedeck-backup',
+        version: 1,
+        kdf: 'scrypt',
+        kdfParams: { N: 16384, r: 8, p: 1 },
+        cipher: 'aes-256-gcm',
+        salt: bytesToBase64(salt),
+        iv: bytesToBase64(iv),
+        tag: bytesToBase64(tag),
+        ciphertext: bytesToBase64(cipherBytes),
+      };
+
+      return {
+        payload: JSON.stringify(envelope),
+        count: sanitized.length,
+      };
+    },
+
+    async importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]> {
+      if (!input.passphrase || input.passphrase.length < 8 || input.passphrase.length > 256) {
+        throw new Error('Backup passphrase must be between 8 and 256 characters.');
+      }
+      if (!input.payload || input.payload.trim().length < 32) {
+        throw new Error('Invalid backup payload: expected encrypted .cdeck JSON envelope.');
+      }
+
+      let env: Record<string, unknown>;
+      try {
+        env = JSON.parse(input.payload) as Record<string, unknown>;
+      } catch {
+        throw new Error('Invalid backup payload: failed to parse JSON envelope.');
+      }
+
+      if (
+        !env ||
+        typeof env !== 'object' ||
+        env.format !== 'claudedeck-backup' ||
+        env.version !== 1 ||
+        env.cipher !== 'aes-256-gcm'
+      ) {
+        throw new Error('Unsupported or corrupted .cdeck backup envelope.');
+      }
+
+      let salt: Uint8Array;
+      let iv: Uint8Array;
+      let tag: Uint8Array;
+      let cipherBytes: Uint8Array;
+      try {
+        salt = base64ToBytes(String(env.salt));
+        iv = base64ToBytes(String(env.iv));
+        tag = base64ToBytes(String(env.tag));
+        cipherBytes = base64ToBytes(String(env.ciphertext));
+      } catch {
+        throw new Error('Invalid or tampered backup envelope: malformed base64 fields.');
+      }
+
+      const expectedTag = computeMockAuthTag(input.passphrase, salt, iv, cipherBytes);
+      if (!bytesEqual(tag, expectedTag)) {
+        throw new Error(
+          'Failed to decrypt backup: incorrect passphrase or tampered/corrupted backup payload.',
+        );
+      }
+
+      const mask = deriveMockMaskBytes(input.passphrase, salt, iv, cipherBytes.length);
+      const plainBytes = new Uint8Array(cipherBytes.length);
+      for (let i = 0; i < cipherBytes.length; i += 1) {
+        plainBytes[i] = cipherBytes[i]! ^ mask[i]!;
+      }
+
+      let parsed: { version?: number; profiles?: Profile[] };
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+          version?: number;
+          profiles?: Profile[];
+        };
+      } catch {
+        throw new Error('Decrypted backup payload contained invalid JSON.');
+      }
+
+      if (!Array.isArray(parsed.profiles) || parsed.profiles.length === 0) {
+        throw new Error('Backup payload contains zero profiles.');
+      }
+
+      const usedIds = new Set(profiles.map((p) => p.id));
+      const usedMixed = new Set(profiles.map((p) => p.proxy.dedicatedMixedPort));
+      const usedHostnames = new Set(profiles.map((p) => p.fingerprint.hostname.toLowerCase()));
+      const nowIso = new Date().toISOString();
+      const imported: Profile[] = [];
+
+      for (const raw of parsed.profiles) {
+        const nextId = usedIds.has(raw.id) ? globalThis.crypto.randomUUID() : raw.id;
+        usedIds.add(nextId);
+
+        let mixedPort = 24100;
+        while (usedMixed.has(mixedPort)) mixedPort++;
+        usedMixed.add(mixedPort);
+
+        const collides = usedHostnames.has(raw.fingerprint.hostname.toLowerCase());
+        const nextFp =
+          input.regenerateFingerprints || collides
+            ? synthesizeMockFingerprint({
+                webgl: raw.fingerprint.browserPolicy.webgl,
+                canvas: raw.fingerprint.browserPolicy.canvas,
+                graphicsBackend: raw.fingerprint.browserPolicy.graphicsBackend,
+                screenWidth: raw.fingerprint.display.screenWidth,
+                screenHeight: raw.fingerprint.display.screenHeight,
+              })
+            : structuredClone(raw.fingerprint);
+        usedHostnames.add(nextFp.hostname.toLowerCase());
+
+        const nextProfile: Profile = {
+          ...structuredClone(raw),
+          id: nextId,
+          fingerprint: nextFp,
+          proxy: {
+            ...raw.proxy,
+            dedicatedMixedPort: mixedPort,
+            dedicatedDnsPort: 34100 + (mixedPort - 24100),
+          },
+          authorizedMounts: [],
+          remoteVps: null,
+          status: 'stopped',
+          lastError: null,
+          updatedAt: nowIso,
+        };
+        imported.push(nextProfile);
+      }
+
+      profiles = [...profiles, ...imported];
+      return structuredClone(imported);
     },
   };
 }
