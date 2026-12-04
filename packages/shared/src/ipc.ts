@@ -49,6 +49,10 @@ export const IPC_CHANNELS = {
   PROXIES_DISCOVER_LOCAL: 'claudedeck:proxies:discover-local',
   PROXIES_IMPORT_LOCAL_CLIENT: 'claudedeck:proxies:import-local-client',
   PROXIES_MIHOMO_INSTALL_INFO: 'claudedeck:proxies:mihomo-install-info',
+  PROXIES_INSTALL_MIHOMO: 'claudedeck:proxies:install-mihomo',
+
+  ACCOUNTS_UPDATE_META: 'claudedeck:accounts:update-meta',
+  ACCOUNTS_DISPATCH_NEXT: 'claudedeck:accounts:dispatch-next',
 
   RUNTIME_START: 'claudedeck:runtime:start',
   RUNTIME_STOP: 'claudedeck:runtime:stop',
@@ -306,6 +310,76 @@ export const ReadJailedMountFileInputSchema = z.object({
 });
 export type ReadJailedMountFileInput = z.infer<typeof ReadJailedMountFileInputSchema>;
 
+export const UpdateClaudeAccountMetaInputSchema = z.object({
+  profileId: z.string().uuid(),
+  email: z.string().email().nullable().optional(),
+  plan: z.string().max(40).nullable().optional(),
+  desktopAuthorized: z.boolean().optional(),
+  codeAuthorized: z.boolean().optional(),
+  autoDispatch: z.boolean().optional(),
+  priority: z.number().int().min(1).max(999).optional(),
+  fiveHourUsagePercent: z.number().min(0).max(100).optional(),
+  sevenDayUsagePercent: z.number().min(0).max(100).optional(),
+  quotaResetAt: z.string().datetime().nullable().optional(),
+  activeSessionCount: z.number().int().nonnegative().optional(),
+});
+export type UpdateClaudeAccountMetaInput = z.infer<typeof UpdateClaudeAccountMetaInputSchema>;
+
+export const AccountDispatchStrategySchema = z.enum(['balanced', 'priority-order']);
+export type AccountDispatchStrategy = z.infer<typeof AccountDispatchStrategySchema>;
+
+export const DispatchAccountInputSchema = z.object({
+  strategy: AccountDispatchStrategySchema.default('balanced'),
+  requireVerifiedEgress: z.boolean().default(true),
+  maxFiveHourPercent: z.number().min(1).max(100).default(90),
+  maxSevenDayPercent: z.number().min(1).max(100).default(95),
+  excludeProfileIds: z.array(z.string().uuid()).default([]),
+});
+export type DispatchAccountInput = z.infer<typeof DispatchAccountInputSchema>;
+
+export const AccountDispatchDecisionSchema = z.object({
+  selectedProfileId: z.string().uuid().nullable(),
+  selectedProfileName: z.string().nullable(),
+  strategy: AccountDispatchStrategySchema,
+  reason: z.string(),
+  rankedCandidates: z.array(
+    z.object({
+      profileId: z.string().uuid(),
+      profileName: z.string(),
+      score: z.number(),
+      fiveHourUsagePercent: z.number(),
+      sevenDayUsagePercent: z.number(),
+      priority: z.number().int(),
+      exitIp: z.string().nullable(),
+      timezone: z.string().nullable(),
+    }),
+  ),
+  skippedProfiles: z.array(
+    z.object({
+      profileId: z.string().uuid(),
+      profileName: z.string(),
+      reason: z.string(),
+    }),
+  ),
+  decidedAt: z.string().datetime(),
+});
+export type AccountDispatchDecision = z.infer<typeof AccountDispatchDecisionSchema>;
+
+export const InstallMihomoInputSchema = z.object({
+  downloadUrl: z.string().url().optional(),
+  expectedSha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+});
+export type InstallMihomoInput = z.infer<typeof InstallMihomoInputSchema>;
+
+export const MihomoInstallResultSchema = z.object({
+  installed: z.boolean(),
+  binaryPath: z.string(),
+  sha256: z.string(),
+  bytesWritten: z.number().int().nonnegative(),
+  installedAt: z.string().datetime(),
+});
+export type MihomoInstallResult = z.infer<typeof MihomoInstallResultSchema>;
+
 export interface ProxiesStateSnapshot {
   sources: ProxySource[];
   nodes: ProxyNode[];
@@ -352,6 +426,10 @@ export interface ClaudeDeckBridgeApi {
   discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]>;
   importLocalProxyClient(clientId: string): Promise<ProxiesStateSnapshot>;
   getMihomoInstallInfo(): Promise<MihomoInstallInfo>;
+  installMihomoBinary(input?: InstallMihomoInput): Promise<MihomoInstallResult>;
+
+  updateClaudeAccountMeta(input: UpdateClaudeAccountMetaInput): Promise<Profile>;
+  dispatchNextClaudeAccount(input?: Partial<DispatchAccountInput>): Promise<AccountDispatchDecision>;
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;
   stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;

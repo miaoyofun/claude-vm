@@ -20,9 +20,17 @@ export {
 } from './local-discovery.js';
 
 export {
+  assertAllowedMihomoDownloadUrl,
   getMihomoInstallInfo,
+  installMihomoBinary,
+  isValidNativeExecutableMagic,
   MIHOMO_RELEASES_URL,
+  ALLOWED_MIHOMO_DOWNLOAD_HOSTS,
+  MAX_MIHOMO_DOWNLOAD_BYTES,
+  MAX_MIHOMO_DECOMPRESSED_BYTES,
+  MAX_MIHOMO_REDIRECTS,
   type GetMihomoInstallInfoOptions,
+  type InstallMihomoBinaryOptions,
 } from './mihomo-installer.js';
 
 export {
@@ -46,4 +54,5 @@ export {
 export type {
   LocalProxyClientDiscovery,
   MihomoInstallInfo,
+  MihomoInstallResult,
 } from '@claudedeck/shared';

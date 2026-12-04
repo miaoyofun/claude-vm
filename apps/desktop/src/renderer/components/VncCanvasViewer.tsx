@@ -1,12 +1,30 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type WheelEvent,
+} from 'react';
 import { Lock, Maximize2, Minimize2, Monitor, Plug, Unplug } from 'lucide-react';
 import type { RuntimeMode } from '@claudedeck/shared';
+import {
+  RfbClient,
+  encodeKeyEvent,
+  encodePointerEvent,
+  mapDomKeyToX11Keysym,
+} from '../rfb/rfb-client.js';
 
 export type VncConnectionStatus = 'Disconnected' | 'Connecting' | 'Connected' | 'Preview Ready';
 export type VncScaleMode = 'fit' | '1:1';
 
 export interface VncCanvasViewerProps {
   endpoint: string | null;
+  wsEndpoint?: string | null;
+  wsToken?: string | null;
   hostname: string;
   profileName?: string;
   runtimeMode: RuntimeMode;
@@ -34,8 +52,75 @@ function sanitizeVncDisplayUrl(rawUrl: string): string {
   }
 }
 
+function domButtonsToRfbMask(domButtons: number): number {
+  let mask = 0;
+  if (domButtons & 1) mask |= 1; // Left
+  if (domButtons & 4) mask |= 2; // Middle
+  if (domButtons & 2) mask |= 4; // Right
+  return mask;
+}
+
+function domButtonToRfbBit(domButton: number): number {
+  if (domButton === 0) return 1; // Left
+  if (domButton === 1) return 2; // Middle
+  if (domButton === 2) return 4; // Right
+  return 0;
+}
+
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  if (value instanceof ArrayBuffer) {
+    return true;
+  }
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.toString.call(value) === '[object ArrayBuffer]' &&
+    typeof (value as { byteLength?: unknown }).byteLength === 'number'
+  );
+}
+
+function extractBinaryChunk(payload: unknown): Uint8Array | null {
+  if (isArrayBufferLike(payload)) {
+    return new Uint8Array(payload);
+  }
+  if (ArrayBuffer.isView(payload)) {
+    return new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+  }
+  return null;
+}
+
+function getCanvasContextSafe(canvas: HTMLCanvasElement | null): CanvasRenderingContext2D | null {
+  if (!canvas) return null;
+  try {
+    return canvas.getContext('2d');
+  } catch {
+    return null;
+  }
+}
+
+const TELEMETRY_THROTTLE_MS = 200;
+
+function createImageDataSafe(
+  ctx: CanvasRenderingContext2D,
+  rgba: Uint8ClampedArray<ArrayBuffer>,
+  width: number,
+  height: number,
+): ImageData | null {
+  if (typeof ImageData !== 'undefined') {
+    return new ImageData(rgba, width, height);
+  }
+  if (typeof ctx.createImageData === 'function') {
+    const img = ctx.createImageData(width, height);
+    img.data.set(rgba);
+    return img;
+  }
+  return null;
+}
+
 export function VncCanvasViewer({
   endpoint,
+  wsEndpoint = null,
+  wsToken = null,
   hostname,
   profileName,
   runtimeMode,
@@ -43,26 +128,134 @@ export function VncCanvasViewer({
   screenHeight,
   isRunning,
 }: VncCanvasViewerProps) {
-  const defaultEndpoint = endpoint ?? 'ws://127.0.0.1:6080/websockify';
-  const [targetUrl, setTargetUrl] = useState(() => sanitizeVncDisplayUrl(defaultEndpoint));
-  const [bearerToken, setBearerToken] = useState('');
+  const effectiveEndpoint = wsEndpoint ?? endpoint ?? 'ws://127.0.0.1:6080/websockify';
+  const hasRuntimeEndpoint = Boolean(wsEndpoint || endpoint);
+
+  const [targetUrl, setTargetUrl] = useState(() => sanitizeVncDisplayUrl(effectiveEndpoint));
+  // Auto-wired wsToken stays strictly in memory (autoWsTokenRef); DOM <input> only binds optional manual override
+  const [overrideToken, setOverrideToken] = useState('');
   const [scaleMode, setScaleMode] = useState<VncScaleMode>('fit');
   const [status, setStatus] = useState<VncConnectionStatus>(() =>
-    isRunning && endpoint ? 'Preview Ready' : 'Disconnected',
+    isRunning && hasRuntimeEndpoint ? 'Preview Ready' : 'Disconnected',
   );
   const [statusDetail, setStatusDetail] = useState<string>(() =>
-    isRunning && endpoint
-      ? 'Hypervisor / Guest Xvnc bundle ready. Switch endpoint to ws://127.0.0.1:<port> for live RFB streaming.'
+    isRunning && hasRuntimeEndpoint
+      ? effectiveEndpoint.startsWith('vnc://')
+        ? 'Hypervisor / Guest Xvnc bundle ready. Switch endpoint to ws://127.0.0.1:<port> for live RFB streaming.'
+        : 'RFB 3.8 WebSocket bridge ready. Click Connect to stream live isolated Linux desktop.'
       : 'Runtime standby. Start this isolated profile or enter a local ws://127.0.0.1:<port> or remote wss:// RFB endpoint to connect.',
   );
   const [frameCount, setFrameCount] = useState(0);
+  const [rectCount, setRectCount] = useState(0);
+  const [rfbReady, setRfbReady] = useState(false);
+  const [fbSize, setFbSize] = useState<{ width: number; height: number } | null>(null);
+  const [desktopName, setDesktopName] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const rfbRef = useRef<RfbClient | null>(null);
+  const autoWsTokenRef = useRef<string | null>(wsToken);
+  autoWsTokenRef.current = wsToken;
+  const activeButtonsMaskRef = useRef(0);
+  const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const blobQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingBlobCountRef = useRef(0);
+  const rfbReadyRef = useRef(false);
+  const frameCountRef = useRef(0);
+  const flushedFrameCountRef = useRef(0);
+  const lastFrameFlushRef = useRef(0);
+  const frameFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rectCountRef = useRef(0);
+  const flushedRectCountRef = useRef(0);
+  const lastRectFlushRef = useRef(0);
+  const rectFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const endpointInputId = useId();
   const tokenInputId = useId();
 
-  const closeActiveSocket = () => {
+  const clearTelemetryTimers = useCallback(() => {
+    if (frameFlushTimerRef.current !== null) {
+      globalThis.clearTimeout(frameFlushTimerRef.current);
+      frameFlushTimerRef.current = null;
+    }
+    if (rectFlushTimerRef.current !== null) {
+      globalThis.clearTimeout(rectFlushTimerRef.current);
+      rectFlushTimerRef.current = null;
+    }
+  }, []);
+
+  const resetTelemetryCounters = useCallback(() => {
+    clearTelemetryTimers();
+    rfbReadyRef.current = false;
+    frameCountRef.current = 0;
+    flushedFrameCountRef.current = 0;
+    lastFrameFlushRef.current = 0;
+    rectCountRef.current = 0;
+    flushedRectCountRef.current = 0;
+    lastRectFlushRef.current = 0;
+    setFrameCount(0);
+    setRectCount(0);
+  }, [clearTelemetryTimers]);
+
+  const flushTelemetryThrottled = useCallback((activeWs: WebSocket) => {
+    const now = Date.now();
+
+    if (rectCountRef.current !== flushedRectCountRef.current) {
+      const elapsedRect = now - lastRectFlushRef.current;
+      if (lastRectFlushRef.current === 0 || elapsedRect >= TELEMETRY_THROTTLE_MS) {
+        if (rectFlushTimerRef.current !== null) {
+          globalThis.clearTimeout(rectFlushTimerRef.current);
+          rectFlushTimerRef.current = null;
+        }
+        lastRectFlushRef.current = now;
+        flushedRectCountRef.current = rectCountRef.current;
+        setRectCount(rectCountRef.current);
+      } else if (rectFlushTimerRef.current === null) {
+        rectFlushTimerRef.current = globalThis.setTimeout(() => {
+          rectFlushTimerRef.current = null;
+          if (wsRef.current !== activeWs) return;
+          lastRectFlushRef.current = Date.now();
+          flushedRectCountRef.current = rectCountRef.current;
+          setRectCount(rectCountRef.current);
+        }, TELEMETRY_THROTTLE_MS - elapsedRect);
+      }
+    }
+
+    if (!rfbReadyRef.current && frameCountRef.current !== flushedFrameCountRef.current) {
+      const elapsedFrame = now - lastFrameFlushRef.current;
+      if (lastFrameFlushRef.current === 0 || elapsedFrame >= TELEMETRY_THROTTLE_MS) {
+        if (frameFlushTimerRef.current !== null) {
+          globalThis.clearTimeout(frameFlushTimerRef.current);
+          frameFlushTimerRef.current = null;
+        }
+        lastFrameFlushRef.current = now;
+        flushedFrameCountRef.current = frameCountRef.current;
+        setFrameCount(frameCountRef.current);
+      } else if (frameFlushTimerRef.current === null) {
+        frameFlushTimerRef.current = globalThis.setTimeout(() => {
+          frameFlushTimerRef.current = null;
+          if (wsRef.current !== activeWs || rfbReadyRef.current) return;
+          lastFrameFlushRef.current = Date.now();
+          flushedFrameCountRef.current = frameCountRef.current;
+          setFrameCount(frameCountRef.current);
+        }, TELEMETRY_THROTTLE_MS - elapsedFrame);
+      }
+    }
+  }, []);
+
+  const closeActiveSocket = useCallback(() => {
+    clearTelemetryTimers();
+    rfbReadyRef.current = false;
+    pendingBlobCountRef.current = 0;
+    blobQueueRef.current = Promise.resolve();
+
+    const rfb = rfbRef.current;
+    rfbRef.current = null;
+    if (rfb) {
+      rfb.close();
+    }
+    activeButtonsMaskRef.current = 0;
+    lastPointerPosRef.current = { x: 0, y: 0 };
+
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
@@ -78,20 +271,23 @@ export function VncCanvasViewer({
         // Ignore teardown errors
       }
     }
-  };
+  }, [clearTelemetryTimers]);
 
-  // Sync default endpoint, clear bearer token & clean up previous socket when profile/runtime/endpoint changes
+  // Sync default endpoint, clear optional override token & clean up previous socket on prop changes
   useEffect(() => {
     closeActiveSocket();
-    setBearerToken('');
-    setTargetUrl(sanitizeVncDisplayUrl(defaultEndpoint));
-    setFrameCount(0);
-    if (isRunning && endpoint) {
+    resetTelemetryCounters();
+    setOverrideToken('');
+    setTargetUrl(sanitizeVncDisplayUrl(effectiveEndpoint));
+    setRfbReady(false);
+    setFbSize(null);
+    setDesktopName(null);
+    if (isRunning && hasRuntimeEndpoint) {
       setStatus('Preview Ready');
       setStatusDetail(
-        endpoint.startsWith('vnc://')
+        effectiveEndpoint.startsWith('vnc://')
           ? 'Hypervisor VM / Container Xvnc bundle-preview mode active. Point to local websockify ws://127.0.0.1:<port> for live browser RFB stream.'
-          : 'RFB WebSocket endpoint ready. Click Connect to stream isolated Linux desktop.',
+          : 'RFB 3.8 WebSocket endpoint ready. Click Connect to stream isolated Linux desktop.',
       );
     } else {
       setStatus('Disconnected');
@@ -99,28 +295,51 @@ export function VncCanvasViewer({
         'Isolated desktop stream disconnected. Launch the profile runtime or connect to a WebSocket RFB bridge.',
       );
     }
-  }, [defaultEndpoint, endpoint, hostname, profileName, isRunning]);
+  }, [
+    effectiveEndpoint,
+    hasRuntimeEndpoint,
+    wsToken,
+    hostname,
+    profileName,
+    isRunning,
+    closeActiveSocket,
+    resetTelemetryCounters,
+  ]);
 
-  // Guaranteed WebSocket cleanup on unmount
+  // Guaranteed WebSocket + RFB + timer cleanup on unmount
   useEffect(() => {
     return () => {
       closeActiveSocket();
     };
-  }, []);
+  }, [closeActiveSocket]);
 
-  // Draw crisp dark obsidian telemetry backdrop onto canvas when available (safe in jsdom)
+  const activeWidth = fbSize?.width ?? screenWidth;
+  const activeHeight = fbSize?.height ?? screenHeight;
+
+  // Keep canvas backing store synced to profile display dimensions only while RFB is inactive;
+  // when RFB is active, onFramebufferInit owns canvas.width/height imperatively so React re-renders
+  // never reset the canvas backing store and wipe decoded framebuffer pixels.
+  useLayoutEffect(() => {
+    if (rfbReady) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== screenWidth) {
+      canvas.width = screenWidth;
+    }
+    if (canvas.height !== screenHeight) {
+      canvas.height = screenHeight;
+    }
+  }, [screenWidth, screenHeight, rfbReady]);
+
+  // Draw crisp dark obsidian telemetry backdrop onto canvas when RFB framebuffer is not active (safe in jsdom)
   useEffect(() => {
+    if (rfbReady) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) {
       return;
     }
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = canvas.getContext('2d');
-    } catch {
-      return;
-    }
+    const ctx = getCanvasContextSafe(canvas);
     if (!ctx) return;
 
     ctx.fillStyle = '#070b12';
@@ -142,7 +361,7 @@ export function VncCanvasViewer({
       ctx.lineTo(canvas.width, y);
       ctx.stroke();
     }
-  }, [screenWidth, screenHeight, status]);
+  }, [screenWidth, screenHeight, status, rfbReady]);
 
   const handleConnect = () => {
     closeActiveSocket();
@@ -197,14 +416,36 @@ export function VncCanvasViewer({
 
     // Attach bearer token strictly in memory for local loopback WsVncBridge without mutating DOM/state URL
     const connectUrl = new URL(parsed.toString());
-    const trimmedToken = bearerToken.trim();
-    if (loopback && trimmedToken) {
-      connectUrl.searchParams.set('token', trimmedToken);
+    const trimmedOverride = overrideToken.trim();
+    const trimmedAutoToken = (autoWsTokenRef.current ?? '').trim();
+    let autoTokenMatchesTarget = false;
+    if (!trimmedOverride && trimmedAutoToken && loopback) {
+      try {
+        const expected = new URL(effectiveEndpoint);
+        autoTokenMatchesTarget =
+          parsed.origin === expected.origin && parsed.pathname === expected.pathname;
+      } catch {
+        autoTokenMatchesTarget = true;
+      }
     }
+    const tokenToAttach = loopback
+      ? trimmedOverride || (autoTokenMatchesTarget ? trimmedAutoToken : '')
+      : '';
+    if (tokenToAttach) {
+      connectUrl.searchParams.set('token', tokenToAttach);
+    }
+    const remoteOverrideIgnored = !loopback && Boolean(trimmedOverride);
 
+    resetTelemetryCounters();
     setStatus('Connecting');
-    setStatusDetail('Opening isolated RFB WebSocket session...');
-    setFrameCount(0);
+    setStatusDetail(
+      remoteOverrideIgnored
+        ? 'Opening remote wss:// RFB session (override token omitted from remote query string; authenticate via TLS/tunnel)...'
+        : 'Opening isolated RFB WebSocket session...',
+    );
+    setRfbReady(false);
+    setFbSize(null);
+    setDesktopName(null);
 
     try {
       const ws = new WebSocket(connectUrl.toString(), ['binary']);
@@ -212,29 +453,156 @@ export function VncCanvasViewer({
       wsRef.current = ws;
       let hadError = false;
 
+      const rfb = new RfbClient({
+        send: (data: Uint8Array) => {
+          if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          try {
+            ws.send(data);
+          } catch {
+            // Handled by socket error/close listeners
+          }
+        },
+        onFramebufferInit: ({ width, height, desktopName: name }) => {
+          if (wsRef.current !== ws) return;
+          const canvas = canvasRef.current;
+          if (canvas) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          rfbReadyRef.current = true;
+          setFbSize({ width, height });
+          setDesktopName(name || null);
+          setRfbReady(true);
+          setStatus('Connected');
+          setStatusDetail(
+            `RFB 3.8 handshake complete (${width}x${height}${name ? ` · ${name}` : ''}). Interactive pointer & keyboard forwarding active.`,
+          );
+        },
+        onRawRect: ({ x, y, width, height, rgba }) => {
+          if (wsRef.current !== ws) return;
+          const ctx = getCanvasContextSafe(canvasRef.current);
+          if (ctx && width > 0 && height > 0) {
+            const imgData = createImageDataSafe(ctx, rgba, width, height);
+            if (imgData) {
+              ctx.putImageData(imgData, x, y);
+            }
+          }
+          rectCountRef.current += 1;
+        },
+        onCopyRect: ({ srcX, srcY, dstX, dstY, width, height }) => {
+          if (wsRef.current !== ws) return;
+          const canvas = canvasRef.current;
+          const ctx = getCanvasContextSafe(canvas);
+          if (canvas && ctx && width > 0 && height > 0) {
+            ctx.drawImage(canvas, srcX, srcY, width, height, dstX, dstY, width, height);
+          }
+          rectCountRef.current += 1;
+        },
+        onError: (err) => {
+          if (wsRef.current !== ws) return;
+          hadError = true;
+          rfbReadyRef.current = false;
+          setRfbReady(false);
+          setStatus('Disconnected');
+          setStatusDetail(`RFB 3.8 protocol error: ${err.message}`);
+          closeActiveSocket();
+        },
+      });
+      rfbRef.current = rfb;
+
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
         setStatus('Connected');
         setStatusDetail(
-          'RFB WebSocket stream established (raw binary RFB stream · credentials kept out of DOM & logs).',
+          remoteOverrideIgnored
+            ? 'Remote wss:// RFB stream established (override token not appended to remote URL; authenticate via TLS/tunnel).'
+            : 'RFB WebSocket stream established (raw binary RFB 3.8 stream · credentials kept out of DOM & logs).',
         );
       };
 
-      ws.onmessage = () => {
-        if (wsRef.current !== ws) return;
-        setFrameCount((prev) => prev + 1);
+      ws.onmessage = (ev: MessageEvent) => {
+        if (wsRef.current !== ws || rfbRef.current !== rfb) return;
+        frameCountRef.current += 1;
+        const payload = ev.data as unknown;
+        const chunk = extractBinaryChunk(payload);
+        if (chunk) {
+          if (pendingBlobCountRef.current > 0) {
+            const queuedChunk = new Uint8Array(chunk);
+            blobQueueRef.current = blobQueueRef.current
+              .then(() => {
+                if (wsRef.current !== ws || rfbRef.current !== rfb) return;
+                rfb.feed(queuedChunk);
+                if (wsRef.current === ws && rfbRef.current === rfb) {
+                  flushTelemetryThrottled(ws);
+                }
+              })
+              .catch(() => {
+                // Handled by previous queue step or socket lifecycle
+              });
+          } else {
+            rfb.feed(chunk);
+            if (wsRef.current === ws && rfbRef.current === rfb) {
+              flushTelemetryThrottled(ws);
+            }
+          }
+        } else if (typeof Blob !== 'undefined' && payload instanceof Blob) {
+          const decodePromise = payload.arrayBuffer();
+          pendingBlobCountRef.current += 1;
+          blobQueueRef.current = blobQueueRef.current
+            .then(() => decodePromise)
+            .then((buf) => {
+              if (wsRef.current !== ws || rfbRef.current !== rfb) return;
+              rfb.feed(new Uint8Array(buf));
+              if (wsRef.current === ws && rfbRef.current === rfb) {
+                flushTelemetryThrottled(ws);
+              }
+            })
+            .catch((err) => {
+              if (wsRef.current !== ws || rfbRef.current !== rfb) return;
+              hadError = true;
+              rfbReadyRef.current = false;
+              setRfbReady(false);
+              setStatus('Disconnected');
+              setStatusDetail(
+                `RFB binary frame decode failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              closeActiveSocket();
+            })
+            .finally(() => {
+              if (wsRef.current === ws && rfbRef.current === rfb) {
+                pendingBlobCountRef.current = Math.max(0, pendingBlobCountRef.current - 1);
+              }
+            });
+        } else {
+          flushTelemetryThrottled(ws);
+        }
       };
 
       ws.onerror = () => {
         if (wsRef.current !== ws) return;
         hadError = true;
+        rfbReadyRef.current = false;
+        setRfbReady(false);
         setStatus('Disconnected');
         setStatusDetail('RFB WebSocket connection failed or was refused by target endpoint.');
       };
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        clearTelemetryTimers();
+        pendingBlobCountRef.current = 0;
+        blobQueueRef.current = Promise.resolve();
         wsRef.current = null;
+        if (rfbRef.current === rfb) {
+          rfb.close();
+          rfbRef.current = null;
+        }
+        activeButtonsMaskRef.current = 0;
+        lastPointerPosRef.current = { x: 0, y: 0 };
+        rfbReadyRef.current = false;
+        setRfbReady(false);
         setStatus((prev) => (prev === 'Connected' || prev === 'Connecting' ? 'Disconnected' : prev));
         if (!hadError) {
           const codeSuffix =
@@ -243,6 +611,8 @@ export function VncCanvasViewer({
         }
       };
     } catch {
+      closeActiveSocket();
+      setRfbReady(false);
       setStatus('Disconnected');
       setStatusDetail('Failed to initialize RFB WebSocket connection.');
     }
@@ -250,13 +620,128 @@ export function VncCanvasViewer({
 
   const handleDisconnect = () => {
     closeActiveSocket();
+    resetTelemetryCounters();
     setStatus('Disconnected');
     setStatusDetail('RFB session manually disconnected.');
-    setFrameCount(0);
+    setRfbReady(false);
+    setFbSize(null);
+    setDesktopName(null);
+  };
+
+  const getCanvasCoords = (
+    e: MouseEvent<HTMLCanvasElement> | WheelEvent<HTMLCanvasElement>,
+  ): { x: number; y: number } => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return {
+        x: Math.max(0, Math.min(canvas.width - 1, Math.round(e.clientX))),
+        y: Math.max(0, Math.min(canvas.height - 1, Math.round(e.clientY))),
+      };
+    }
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return {
+      x: Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - rect.left) * scaleX))),
+      y: Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - rect.top) * scaleY))),
+    };
+  };
+
+  const sendBinaryFrame = (frame: Uint8Array) => {
+    const ws = wsRef.current;
+    if (!rfbReady || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      ws.send(frame);
+    } catch {
+      // Ignore send errors during teardown
+    }
+  };
+
+  const handleCanvasMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
+    if (!rfbReady) return;
+    const { x, y } = getCanvasCoords(e);
+    const mask = domButtonsToRfbMask(e.buttons);
+    activeButtonsMaskRef.current = mask;
+    lastPointerPosRef.current = { x, y };
+    sendBinaryFrame(encodePointerEvent(mask, x, y));
+  };
+
+  const handleCanvasMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
+    if (!rfbReady) return;
+    canvasRef.current?.focus();
+    const { x, y } = getCanvasCoords(e);
+    const bit = domButtonToRfbBit(e.button);
+    const nextMask = domButtonsToRfbMask(e.buttons) | bit;
+    activeButtonsMaskRef.current = nextMask;
+    lastPointerPosRef.current = { x, y };
+    sendBinaryFrame(encodePointerEvent(nextMask, x, y));
+  };
+
+  const handleCanvasMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
+    if (!rfbReady) return;
+    const { x, y } = getCanvasCoords(e);
+    const bit = domButtonToRfbBit(e.button);
+    const nextMask = domButtonsToRfbMask(e.buttons) & ~bit;
+    activeButtonsMaskRef.current = nextMask;
+    lastPointerPosRef.current = { x, y };
+    sendBinaryFrame(encodePointerEvent(nextMask, x, y));
+  };
+
+  const handleCanvasBlur = () => {
+    if (!rfbReady || activeButtonsMaskRef.current === 0) return;
+    activeButtonsMaskRef.current = 0;
+    const { x, y } = lastPointerPosRef.current;
+    sendBinaryFrame(encodePointerEvent(0, x, y));
+  };
+
+  const handleCanvasWheel = (e: WheelEvent<HTMLCanvasElement>) => {
+    if (!rfbReady || e.deltaY === 0) return;
+    e.preventDefault();
+    const { x, y } = getCanvasCoords(e);
+    const wheelBit = e.deltaY < 0 ? 8 : 16;
+    const baseMask = domButtonsToRfbMask(e.buttons);
+    activeButtonsMaskRef.current = baseMask;
+    lastPointerPosRef.current = { x, y };
+    sendBinaryFrame(encodePointerEvent(baseMask | wheelBit, x, y));
+    sendBinaryFrame(encodePointerEvent(baseMask, x, y));
+  };
+
+  const handleCanvasContextMenu = (e: MouseEvent<HTMLCanvasElement>) => {
+    if (rfbReady) {
+      e.preventDefault();
+    }
+  };
+
+  const handleCanvasKeyDown = (e: KeyboardEvent<HTMLCanvasElement>) => {
+    if (!rfbReady) return;
+    const keysym = mapDomKeyToX11Keysym(e.key);
+    if (keysym === null) return;
+    e.preventDefault();
+    sendBinaryFrame(encodeKeyEvent(true, keysym));
+  };
+
+  const handleCanvasKeyUp = (e: KeyboardEvent<HTMLCanvasElement>) => {
+    if (!rfbReady) return;
+    const keysym = mapDomKeyToX11Keysym(e.key);
+    if (keysym === null) return;
+    e.preventDefault();
+    sendBinaryFrame(encodeKeyEvent(false, keysym));
   };
 
   const isActiveSocket = status === 'Connected' || status === 'Connecting';
   const displayTargetUrl = sanitizeVncDisplayUrl(targetUrl);
+  const isRemoteWssWithOverrideToken = (() => {
+    if (!overrideToken.trim()) return false;
+    try {
+      const parsed = new URL(targetUrl.trim());
+      return parsed.protocol === 'wss:' && !isLoopbackHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  })();
   const statusBadgeClass =
     status === 'Connected'
       ? 'badge badge--ok'
@@ -276,10 +761,18 @@ export function VncCanvasViewer({
             ● {status}
           </span>
           <span className="badge mono">
-            {screenWidth}×{screenHeight}
+            {activeWidth}×{activeHeight}
           </span>
           <span className="badge">{runtimeMode}</span>
-          {status === 'Connected' ? (
+          {rfbReady ? (
+            <span
+              className="badge badge--ok mono"
+              data-testid="vnc-rfb-telemetry"
+              title={desktopName ?? undefined}
+            >
+              RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
+            </span>
+          ) : status === 'Connected' ? (
             <span className="badge badge--ok mono">Frames: {frameCount}</span>
           ) : null}
         </div>
@@ -343,7 +836,7 @@ export function VncCanvasViewer({
 
         <div className="field" style={{ flex: 1, minInlineSize: '180px' }}>
           <label htmlFor={tokenInputId} className="field__label">
-            <Lock size={11} aria-hidden="true" /> Bearer Token (Optional · Redacted)
+            <Lock size={11} aria-hidden="true" /> Bearer Token (Optional Override · In-Memory Only)
           </label>
           <input
             id={tokenInputId}
@@ -351,13 +844,28 @@ export function VncCanvasViewer({
             autoComplete="off"
             spellCheck={false}
             className="input input--mono"
-            placeholder="Optional RFB gateway token"
-            value={bearerToken}
-            onChange={(e) => setBearerToken(e.target.value)}
+            placeholder={
+              wsToken
+                ? 'Auto-wired bridge token held in memory (enter to override)'
+                : 'Optional RFB gateway token'
+            }
+            value={overrideToken}
+            onChange={(e) => setOverrideToken(e.target.value)}
             disabled={isActiveSocket}
           />
         </div>
       </div>
+
+      {isRemoteWssWithOverrideToken ? (
+        <div role="status" className="alert alert--info" data-testid="vnc-remote-token-notice">
+          <span>
+            Override tokens are never appended to remote <code>wss://</code> URL query strings.
+            Tokens are attached only for local loopback bridges (<code>127.0.0.1</code>,{' '}
+            <code>localhost</code>, <code>[::1]</code>); authenticate remote endpoints via TLS
+            client cert or encrypted tunnel instead.
+          </span>
+        </div>
+      ) : null}
 
       <div
         className={
@@ -368,14 +876,23 @@ export function VncCanvasViewer({
       >
         <canvas
           ref={canvasRef}
-          width={screenWidth}
-          height={screenHeight}
+          tabIndex={rfbReady ? 0 : -1}
           aria-label={`Isolated desktop canvas for ${hostname}`}
-          className={
-            scaleMode === '1:1'
-              ? 'vnc-viewer__canvas vnc-viewer__canvas--native'
-              : 'vnc-viewer__canvas vnc-viewer__canvas--fit'
-          }
+          onMouseMove={handleCanvasMouseMove}
+          onMouseDown={handleCanvasMouseDown}
+          onMouseUp={handleCanvasMouseUp}
+          onBlur={handleCanvasBlur}
+          onWheel={handleCanvasWheel}
+          onContextMenu={handleCanvasContextMenu}
+          onKeyDown={handleCanvasKeyDown}
+          onKeyUp={handleCanvasKeyUp}
+          className={[
+            'vnc-viewer__canvas',
+            scaleMode === '1:1' ? 'vnc-viewer__canvas--native' : 'vnc-viewer__canvas--fit',
+            rfbReady ? 'vnc-viewer__canvas--interactive' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
         />
 
         {status !== 'Connected' ? (

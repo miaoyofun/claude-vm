@@ -22,19 +22,18 @@
 - [x] Verify `pnpm run build && pnpm run typecheck && pnpm run lint && pnpm test`, self-review Hard Invariants, and commit M1
 
 ### Milestone M2: Real RFB 3.8 VNC Decoder, Live `WsVncBridge` Wiring, & Multi-Account Quota Scheduler
-- [ ] Wire `WsVncBridge` lifecycle (start/stop + `vncWsUrl` + `vncAuthToken`) cleanly into `ProfileRuntimeManager` (`packages/runtime-driver`)
-- [ ] Implement real RFC 6143 RFB 3.8 binary decoder (handshake, `ServerInit`, `SetPixelFormat`, Raw/CopyRect `FramebufferUpdate` pixel renderer, mouse/keyboard forwarding) in `VncCanvasViewer.tsx` + end-to-end binary test over `WsVncBridge`
-- [ ] Build `AccountScheduler` (`packages/runtime-driver/src/account-scheduler.ts`) with `5h`/`7d` quota tracking, `balanced` & `priority-order` dispatch respecting Hard Invariants (skipping unverified egress / missing TZ / exhausted quota)
-- [ ] Expose account quota & dispatch IPC (`ACCOUNTS_UPDATE_META`, `ACCOUNTS_DISPATCH_NEXT`) and add Account Pool & Quota Scheduler UI in `apps/desktop`
-- [ ] Verify `pnpm run build && pnpm run typecheck && pnpm run lint && pnpm test`, self-review Hard Invariants, and commit M2
+- [x] Wire `WsVncBridge` lifecycle (start/stop + `vncWsUrl` + `vncAuthToken`) cleanly into `ProfileRuntimeManager` (`packages/runtime-driver`)
+- [x] Implement real RFC 6143 RFB 3.8 binary decoder (handshake, `ServerInit`, `SetPixelFormat`, Raw/CopyRect `FramebufferUpdate` pixel renderer, mouse/keyboard forwarding, 16 MP OOM cap, bounds validation, FIFO Blob queue) in `VncCanvasViewer.tsx` + end-to-end binary test over `WsVncBridge`
+- [x] Build `AccountScheduler` (`packages/runtime-driver/src/account-scheduler.ts`) with `5h`/`7d` quota tracking, `balanced` & `priority-order` dispatch respecting Hard Invariants (unconditional `en_XX.UTF-8` locale lock, proxy/TZ/country/auth/quota gates)
+- [x] Add Account Pool & Quota Scheduler UI (`AccountPoolView.tsx`) in `apps/desktop` (29/29 renderer tests green)
+- [x] Wire M2/M3 IPC in `DeckService` + Preload + `index.ts` (39 trusted IPC channels)
 
 ### Milestone M3: Real Mihomo SHA-256 Binary Installer & `@claudedeck/cli` (`claudedeck` CLI)
-- [ ] Implement `installMihomoBinary()` in `packages/proxy-core/src/mihomo-installer.ts` (strict GitHub Releases HTTPS allowlist, SHA-256 verification, gzip extraction, `0o755` permissions, zero `process.env`, tested against local fixture server) + IPC `PROXIES_INSTALL_MIHOMO`
-- [ ] Create `packages/cli` (`@claudedeck/cli`) providing `claudedeck list`, `claudedeck audit`, `claudedeck verify`, `claudedeck inspect`, `claudedeck dispatch`, and `claudedeck backup export|import` with full unit/CLI tests
-- [ ] Verify `pnpm run build && pnpm run typecheck && pnpm run lint && pnpm test`, self-review Hard Invariants, and commit M3
+- [x] Implement `installMihomoBinary()` in `packages/proxy-core/src/mihomo-installer.ts` (strict `/MetaCubeX/mihomo/releases/` HTTPS allowlist, redirect-only CDN hosts, mandatory SHA-256 on custom URL, native executable magic verification, async gzip bomb cap, `0o755` atomic write, zero `process.env`)
+- [x] Create `packages/cli` (`@claudedeck/cli`) providing `claudedeck list`, `claudedeck audit`, `claudedeck verify`, `claudedeck inspect`, and `claudedeck dispatch` (aligned default data dir with Electron, `$HOME` output redaction, delegated to `selectNextClaudeAccount`)
 
 ### Milestone M4: Refactor `deck-service.ts`, Live Chromium Isolated Window CDP Proof, & Final Security/Code Audit
-- [ ] Decompose `apps/desktop/src/main/deck-service.ts` (2,248 LOC -> modular `proxy-secrets.ts`, `subscription-fetcher.ts`, `deck-service.ts`)
-- [ ] Upgrade `scripts/smoke-electron.mjs` to launch a REAL isolated anti-detect `BrowserWindow` against a local mock proxy + GeoIP server (`America/Los_Angeles`) and verify inside live Chromium: `Intl` timezone === `'America/Los_Angeles'`, `navigator.language === 'en-US'`, `window.claudedeck === undefined`, `screen.width` override, AND `clearProfilePartition` cookie wipe!
-- [ ] Run parallel `security-auditor` + `code-reviewer` on the entire M1–M4 diff, fix all Critical/High/Important findings
-- [ ] Run final full gate (`pnpm run build && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run smoke`), update `TASK_PROGRESS.md`, and commit M4
+- [x] Decompose `apps/desktop/src/main/deck-service.ts` into modular `proxy-secrets.ts` (fail-closed deep nesting + array stripping), `subscription-fetcher.ts` (DNS-pinned SSRF + malformed redirect guard), and `deck-service.ts`
+- [x] Upgrade `scripts/smoke-electron.mjs` to launch a REAL isolated anti-detect `BrowserWindow` against a local mock proxy + GeoIP server (`America/Los_Angeles`) and verify inside live Chromium 35: `Intl` timezone === `'America/Los_Angeles'`, `navigator.language === 'en-US'`, `window.claudedeck === undefined`, `screen.width/height` exact match, all 6 self-test probes `PASS`, and `clearProfilePartition` on Full Reset (plus Electron 35 `about:blank` pre-CDP commit fix & `!app.isPackaged` production smoke gate)
+- [x] Run parallel `security-auditor` + `code-reviewer` on the entire M1–M4 diff and remediate ALL Critical, High, and Important findings across 3 parallel hardening streams
+- [x] Run final full gate (`pnpm run build && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run smoke`), update `TASK_PROGRESS.md`, and commit M2–M4

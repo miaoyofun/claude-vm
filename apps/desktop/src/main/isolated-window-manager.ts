@@ -91,6 +91,21 @@ export interface IsolatedWindowWebContentsLike {
     handler: (details: { url: string }) => { action: 'allow' | 'deny' },
   ): void;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+  isLoadingMainFrame?(): boolean;
+  executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
+  loadURL?(url: string): Promise<void>;
+}
+
+export interface IsolatedWindowSmokeInspection {
+  observedTimeZone: string;
+  observedLanguage: string;
+  hasClaudeDeckBridge: boolean;
+  hasNodeRequire: boolean;
+  observedScreenWidth: number;
+  observedScreenHeight: number;
+  selfTestStatuses: Record<string, string>;
 }
 
 export interface IsolatedBrowserWindowLike {
@@ -103,9 +118,14 @@ export interface IsolatedBrowserWindowLike {
   close(): void;
   destroy(): void;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface ElectronRuntimeLike {
+  app?: {
+    isPackaged?: boolean;
+  };
   BrowserWindow: new (options?: BrowserWindowConstructorOptions) => IsolatedBrowserWindowLike;
   session: {
     fromPartition(partition: string): IsolatedWindowSessionLike;
@@ -118,6 +138,8 @@ export interface ElectronRuntimeLike {
 export interface IsolatedWindowManagerOptions {
   preloadPath?: string;
   electronModule?: ElectronRuntimeLike;
+  /** Whether newly opened isolated windows are shown immediately (default true; false for headless smoke tests). */
+  show?: boolean;
 }
 
 function validateStrictHttpsUrl(rawUrl: string): string {
@@ -872,6 +894,7 @@ function detachDebuggerSafely(win: IsolatedBrowserWindowLike): void {
 export class IsolatedWindowManager {
   private readonly preloadPath: string;
   private readonly customElectron: ElectronRuntimeLike | null;
+  private readonly showWindows: boolean;
   private readonly windows = new Map<string, TrackedIsolatedWindow>();
   private readonly profileLocks = new Map<string, Promise<void>>();
 
@@ -879,6 +902,7 @@ export class IsolatedWindowManager {
     this.preloadPath =
       options.preloadPath ?? path.resolve(__dirname, '..', 'preload', 'isolated-window.cjs');
     this.customElectron = options.electronModule ?? null;
+    this.showWindows = options.show ?? true;
   }
 
   private async getElectron(): Promise<ElectronRuntimeLike> {
@@ -904,21 +928,85 @@ export class IsolatedWindowManager {
     return result;
   }
 
-  private closeWindowUnlocked(profileId: string): void {
+  private async closeWindowUnlocked(profileId: string): Promise<void> {
     const tracked = this.windows.get(profileId);
     if (!tracked) {
       return;
     }
     this.windows.delete(profileId);
 
-    if (!tracked.window.isDestroyed()) {
+    const win = tracked.window;
+    if (win.isDestroyed()) {
+      detachDebuggerSafely(win);
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let fallbackTimer: NodeJS.Timeout | null = null;
+
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        win.removeListener?.('closed', onClosed);
+        resolve();
+      };
+
+      const onClosed = (): void => {
+        detachDebuggerSafely(win);
+        finish();
+      };
+
+      if (typeof win.once === 'function') {
+        win.once('closed', onClosed);
+      } else {
+        win.on('closed', onClosed);
+      }
+
+      fallbackTimer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        try {
+          if (!win.isDestroyed()) {
+            win.destroy();
+          }
+        } catch {
+          // Ignore destroy cleanup errors
+        }
+        detachDebuggerSafely(win);
+        finish();
+      }, 500);
+      fallbackTimer.unref?.();
+
       // Never detach CDP before a potentially cancellable close().
       // CDP detaches in 'closed' (or after destroy()).
-      tracked.window.close();
-    }
-    if (tracked.window.isDestroyed()) {
-      detachDebuggerSafely(tracked.window);
-    }
+      try {
+        win.close();
+      } catch {
+        try {
+          if (!win.isDestroyed()) {
+            win.destroy();
+          }
+        } catch {
+          // Ignore destroy cleanup errors
+        }
+        detachDebuggerSafely(win);
+        finish();
+        return;
+      }
+
+      if (win.isDestroyed()) {
+        detachDebuggerSafely(win);
+        finish();
+      }
+    });
   }
 
   public async openWindow(
@@ -976,7 +1064,7 @@ export class IsolatedWindowManager {
     return this.runExclusiveForProfile(profile.id, async () => {
       // Close any prior isolated window for this profile so new proxy/CDP/fingerprint settings always apply cleanly.
       if (this.windows.has(profile.id)) {
-        this.closeWindowUnlocked(profile.id);
+        await this.closeWindowUnlocked(profile.id);
       }
 
       const electron = await this.getElectron();
@@ -1020,6 +1108,7 @@ export class IsolatedWindowManager {
       const win = new electron.BrowserWindow({
         width: display.windowWidth,
         height: display.windowHeight,
+        show: this.showWindows,
         backgroundColor: '#0b0f17',
         title: `${profile.name} — Isolated Window (${profile.fingerprint.hostname})`,
         webPreferences: {
@@ -1056,7 +1145,7 @@ export class IsolatedWindowManager {
       win.webContents.on('will-frame-navigate', guardNavigation);
       win.webContents.setWindowOpenHandler(({ url }) => {
         if (isAllowedIsolatedHttpsUrl(url) && !win.isDestroyed()) {
-          void win.loadURL(url);
+          void win.loadURL(url).catch(() => undefined);
         }
         return { action: 'deny' };
       });
@@ -1073,6 +1162,11 @@ export class IsolatedWindowManager {
 
       let cdpOverridesApplied = false;
       try {
+        // Electron 35+ requires an initialized Blink renderer frame before CDP Emulation commands
+        // resolve; loading strictly local about:blank commits the renderer with zero network I/O.
+        if (typeof win.webContents.loadURL === 'function') {
+          await win.webContents.loadURL('about:blank');
+        }
         if (!win.webContents.debugger.isAttached()) {
           win.webContents.debugger.attach('1.3');
         }
@@ -1181,13 +1275,13 @@ export class IsolatedWindowManager {
 
   public async closeWindow(profileId: string): Promise<void> {
     await this.runExclusiveForProfile(profileId, async () => {
-      this.closeWindowUnlocked(profileId);
+      await this.closeWindowUnlocked(profileId);
     });
   }
 
   public async clearProfilePartition(profileId: string): Promise<void> {
     await this.runExclusiveForProfile(profileId, async () => {
-      this.closeWindowUnlocked(profileId);
+      await this.closeWindowUnlocked(profileId);
       const electron = await this.getElectron();
       const partition = `persist:claudedeck-p-${profileId}`;
       const ses = electron.session.fromPartition(partition);
@@ -1229,6 +1323,12 @@ export class IsolatedWindowManager {
     const workArea = electron.screen.getPrimaryDisplay().workArea;
     const [leftBounds, rightBounds] = computeSideBySideBounds(workArea);
 
+    if (leftEntry.window.isDestroyed() || rightEntry.window.isDestroyed()) {
+      throw new Error(
+        'Cannot tile side-by-side: an isolated window was closed before tiling completed.',
+      );
+    }
+
     leftEntry.window.setBounds(leftBounds);
     rightEntry.window.setBounds(rightBounds);
 
@@ -1254,8 +1354,12 @@ export class IsolatedWindowManager {
       syncTiledDeviceMetrics(rightEntry, rightBounds),
     ]);
 
-    leftEntry.window.show();
-    rightEntry.window.show();
+    if (!leftEntry.window.isDestroyed()) {
+      leftEntry.window.show();
+    }
+    if (!rightEntry.window.isDestroyed()) {
+      rightEntry.window.show();
+    }
 
     return [{ ...leftEntry.info }, { ...rightEntry.info }];
   }
@@ -1270,6 +1374,117 @@ export class IsolatedWindowManager {
       results.push({ ...tracked.info });
     }
     return results;
+  }
+
+  /**
+   * Read-only diagnostic inspection for automated headless Electron smoke tests.
+   * Never exposed over IPC or renderer bridges.
+   */
+  public async inspectWindowForSmoke(
+    profileId: string,
+    timeoutMs = 5000,
+  ): Promise<IsolatedWindowSmokeInspection> {
+    const electron = await this.getElectron();
+    if (electron?.app?.isPackaged) {
+      throw new Error('inspectWindowForSmoke is strictly disabled in packaged builds.');
+    }
+
+    const entry = this.getLiveEntry(profileId);
+    if (!entry) {
+      throw new Error(`No live isolated window found for profile "${profileId}".`);
+    }
+
+    const wc = entry.window.webContents;
+    if (typeof wc.executeJavaScript !== 'function') {
+      throw new Error('Isolated window webContents does not support executeJavaScript.');
+    }
+
+    if (typeof wc.isLoadingMainFrame === 'function' && wc.isLoadingMainFrame()) {
+      await new Promise<void>((resolve, reject) => {
+        let done = false;
+        const cleanup = (): void => {
+          wc.removeListener?.('did-finish-load', onDone);
+          wc.removeListener?.('did-stop-loading', onDone);
+        };
+        const onDone = (): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          cleanup();
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(new Error(`Isolated window timed out waiting for page load (${timeoutMs}ms).`));
+        }, timeoutMs);
+
+        if (typeof wc.once === 'function') {
+          wc.once('did-finish-load', onDone);
+          wc.once('did-stop-loading', onDone);
+        } else {
+          wc.on('did-finish-load', onDone);
+          wc.on('did-stop-loading', onDone);
+        }
+      });
+    }
+
+    const inspectionScript = `(async () => {
+      if (document.readyState === 'loading') {
+        await new Promise((resolve) => {
+          window.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+        });
+      }
+      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'ipc'];
+      const selfTestStatuses = {};
+      for (const id of statusIds) {
+        const el = document.getElementById('status-' + id);
+        if (el && typeof el.textContent === 'string') {
+          selfTestStatuses[id] = el.textContent.trim();
+        }
+      }
+      return {
+        observedTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        observedLanguage: navigator.language || '',
+        hasClaudeDeckBridge: typeof window.claudedeck !== 'undefined',
+        hasNodeRequire: typeof window.require !== 'undefined',
+        observedScreenWidth: window.screen ? window.screen.width : 0,
+        observedScreenHeight: window.screen ? window.screen.height : 0,
+        selfTestStatuses,
+      };
+    })()`;
+
+    const raw = await wc.executeJavaScript(inspectionScript, false);
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('Smoke inspection script returned non-object payload.');
+    }
+
+    const record = raw as Record<string, unknown>;
+    const rawStatuses =
+      typeof record.selfTestStatuses === 'object' &&
+      record.selfTestStatuses !== null &&
+      !Array.isArray(record.selfTestStatuses)
+        ? (record.selfTestStatuses as Record<string, unknown>)
+        : {};
+    const selfTestStatuses: Record<string, string> = {};
+    for (const [key, val] of Object.entries(rawStatuses)) {
+      if (typeof val === 'string') {
+        selfTestStatuses[key] = val;
+      }
+    }
+
+    return {
+      observedTimeZone: typeof record.observedTimeZone === 'string' ? record.observedTimeZone : '',
+      observedLanguage: typeof record.observedLanguage === 'string' ? record.observedLanguage : '',
+      hasClaudeDeckBridge: Boolean(record.hasClaudeDeckBridge),
+      hasNodeRequire: Boolean(record.hasNodeRequire),
+      observedScreenWidth:
+        typeof record.observedScreenWidth === 'number' ? record.observedScreenWidth : 0,
+      observedScreenHeight:
+        typeof record.observedScreenHeight === 'number' ? record.observedScreenHeight : 0,
+      selfTestStatuses,
+    };
   }
 
   private getLiveEntry(profileId: string): TrackedIsolatedWindow | null {

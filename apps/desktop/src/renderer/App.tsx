@@ -6,6 +6,7 @@ import {
   MonitorPlay,
   Network,
   ShieldCheck,
+  Users,
 } from 'lucide-react';
 import type {
   IsolatedWindowTarget,
@@ -14,13 +15,14 @@ import type {
   ResetIdentityMode,
 } from '@claudedeck/shared';
 import { getBridgeApi, isMockBridgeActive } from './bridge/mock-bridge.js';
+import { AccountPoolView } from './components/AccountPoolView.js';
 import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 
-type ConsoleSection = 'profiles' | 'proxies' | 'workbenches' | 'guardrails';
+type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
 interface BannerNotice {
   tone: 'ok' | 'error' | 'info';
@@ -78,6 +80,11 @@ export function App() {
 
   const runningCount = useMemo(
     () => profiles.filter((p) => p.status === 'running').length,
+    [profiles],
+  );
+
+  const autoDispatchCount = useMemo(
+    () => profiles.filter((p) => p.claudeAccount.autoDispatch).length,
     [profiles],
   );
 
@@ -478,6 +485,24 @@ export function App() {
             <button
               type="button"
               className="nav-btn"
+              aria-current={activeSection === 'accounts' ? 'page' : undefined}
+              onClick={() => setActiveSection('accounts')}
+            >
+              <span className="nav-btn__left">
+                <Users size={16} aria-hidden="true" />
+                <span className="nav-btn__labels">
+                  <span className="nav-btn__zh">账号池与调度</span>
+                  <span className="nav-btn__en">Accounts &amp; Quota</span>
+                </span>
+              </span>
+              <span className={autoDispatchCount > 0 ? 'badge badge--cyan' : 'badge'}>
+                {autoDispatchCount}/{profiles.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="nav-btn"
               aria-current={activeSection === 'proxies' ? 'page' : undefined}
               onClick={() => setActiveSection('proxies')}
             >
@@ -604,6 +629,22 @@ export function App() {
             onTileTwoProfiles={(pair) => void handleTileTwoProfiles(pair)}
             onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
             onProfilesImported={(imported) => void handleProfilesImported(imported)}
+          />
+        ) : null}
+
+        {activeSection === 'accounts' ? (
+          <AccountPoolView
+            profiles={profiles}
+            busyProfileIds={busyProfileIds}
+            api={api}
+            onProfilesChanged={reloadAll}
+            onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
+            onOpenWorkbench={(id) => {
+              setSelectedWorkbenchProfileId(id);
+              setActiveSection('workbenches');
+            }}
+            onVerifyEgress={(id) => void handleVerifyEgress(id)}
+            onNotify={setNotice}
           />
         ) : null}
 

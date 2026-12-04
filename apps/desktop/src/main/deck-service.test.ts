@@ -1,14 +1,22 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import type http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
+import type { ProxyNode } from '@claudedeck/shared';
 import {
   DeckService,
+  SENSITIVE_OUTBOUND_KEYS,
   extractAndStripNodeSecrets,
   isForbiddenSubscriptionIp,
   isPrivateOrLoopbackHost,
   type MihomoManagerLike,
+  type RuntimeDriverLike,
 } from './deck-service.js';
 import {
   IsolatedWindowManager,
@@ -16,7 +24,17 @@ import {
   type ElectronRuntimeLike,
   type IsolatedBrowserWindowLike,
 } from './isolated-window-manager.js';
+import {
+  deepMergeOutboundRecords,
+  extractAndStripNodeSecrets as extractSecretsDirect,
+  rehydrateProxyNode,
+} from './proxy-secrets.js';
 import { DeckStateStore } from './state-store.js';
+import {
+  defaultFetchHttpsText,
+  isForbiddenSubscriptionIp as isForbiddenIpDirect,
+  isPrivateOrLoopbackHost as isPrivateHostDirect,
+} from './subscription-fetcher.js';
 
 const tempRoots: string[] = [];
 
@@ -30,6 +48,7 @@ function makeWorkspaceTemp(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempRoots.length > 0) {
     const dir = tempRoots.pop();
     if (dir) {
@@ -1617,5 +1636,975 @@ describe('DeckStateStore & DeckService', () => {
 
     await freshService.shutdown();
     await service.shutdown();
+  });
+
+  it('wires updateClaudeAccountMeta, dispatchNextClaudeAccount, and installMihomoBinary with strict Zod validation and Mihomo resync', async () => {
+    const dataDir = makeWorkspaceTemp('svc-m4-ipc39-');
+    let mihomoApplyCount = 0;
+    let installedBinaryPath: string | null = null;
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => installedBinaryPath,
+      isRunning: () => installedBinaryPath !== null,
+      async applyConfig() {
+        mihomoApplyCount += 1;
+        return {
+          running: installedBinaryPath !== null,
+          binaryPath: installedBinaryPath,
+          configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {},
+    };
+
+    const installCalls: Array<{
+      workDir: string;
+      downloadUrl?: string;
+      expectedSha256?: string;
+    }> = [];
+    const expectedSha = crypto.createHash('sha256').update('fake-mihomo-binary').digest('hex');
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.77',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Los Angeles',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 18,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+      installMihomoFn: async (opts) => {
+        installCalls.push({
+          workDir: opts.workDir,
+          downloadUrl: opts.downloadUrl,
+          expectedSha256: opts.expectedSha256,
+        });
+        installedBinaryPath = path.join(opts.workDir, 'bin', 'mihomo');
+        return {
+          installed: true,
+          binaryPath: installedBinaryPath,
+          sha256: expectedSha,
+          bytesWritten: 2048,
+          installedAt: new Date().toISOString(),
+        };
+      },
+    });
+
+    // 1. Add proxy node & create 3 profiles for dispatch pool tests
+    const proxies = await service.addManualProxy({
+      name: 'US-LA-Proxy',
+      protocol: 'http',
+      server: 'us-la.example.net',
+      port: 8080,
+      tls: false,
+    });
+    const nodeId = proxies.nodes[0]!.id;
+
+    const pAlpha = await service.createProfile({
+      name: 'Account-Alpha',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const pBeta = await service.createProfile({
+      name: 'Account-Beta',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const pUnverified = await service.createProfile({
+      name: 'Account-Unverified',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    // 2. Verify updateClaudeAccountMeta validation & persistence
+    await expect(
+      service.updateClaudeAccountMeta({
+        profileId: pAlpha.id,
+        email: 'not-an-email',
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      service.updateClaudeAccountMeta({
+        profileId: pAlpha.id,
+        fiveHourUsagePercent: 150,
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      service.updateClaudeAccountMeta({
+        profileId: crypto.randomUUID(),
+        autoDispatch: true,
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    const updatedAlpha = await service.updateClaudeAccountMeta({
+      profileId: pAlpha.id,
+      email: 'alpha@example.com',
+      plan: 'Max 20x',
+      desktopAuthorized: true,
+      codeAuthorized: true,
+      autoDispatch: true,
+      priority: 10,
+      fiveHourUsagePercent: 60,
+      sevenDayUsagePercent: 40,
+      activeSessionCount: 1,
+    });
+    expect(updatedAlpha.claudeAccount.email).toBe('alpha@example.com');
+    expect(updatedAlpha.claudeAccount.plan).toBe('Max 20x');
+    expect(updatedAlpha.claudeAccount.autoDispatch).toBe(true);
+    expect(updatedAlpha.claudeAccount.priority).toBe(10);
+    expect(updatedAlpha.claudeAccount.fiveHourUsagePercent).toBe(60);
+
+    await service.updateClaudeAccountMeta({
+      profileId: pBeta.id,
+      email: 'beta@example.com',
+      plan: 'Pro',
+      desktopAuthorized: true,
+      autoDispatch: true,
+      priority: 50,
+      fiveHourUsagePercent: 15,
+      sevenDayUsagePercent: 10,
+      activeSessionCount: 0,
+    });
+    await service.updateClaudeAccountMeta({
+      profileId: pUnverified.id,
+      email: 'unverified@example.com',
+      desktopAuthorized: true,
+      autoDispatch: true,
+      priority: 1,
+      fiveHourUsagePercent: 0,
+    });
+
+    // Verify egress ONLY on Alpha & Beta (leave pUnverified unverified)
+    await service.verifyProfileEgress(pAlpha.id);
+    await service.verifyProfileEgress(pBeta.id);
+
+    // 3. dispatchNextClaudeAccount: balanced picks Beta (lower usage score), skips Unverified
+    const balancedDecision = await service.dispatchNextClaudeAccount({ strategy: 'balanced' });
+    expect(balancedDecision.selectedProfileId).toBe(pBeta.id);
+    expect(balancedDecision.skippedProfiles.some((s) => s.profileId === pUnverified.id)).toBe(true);
+
+    // priority-order picks Alpha (priority 10 < 50)
+    const priorityDecision = await service.dispatchNextClaudeAccount({
+      strategy: 'priority-order',
+    });
+    expect(priorityDecision.selectedProfileId).toBe(pAlpha.id);
+
+    // excludeProfileIds excludes Alpha -> falls back to Beta
+    const excludedDecision = await service.dispatchNextClaudeAccount({
+      strategy: 'priority-order',
+      excludeProfileIds: [pAlpha.id],
+    });
+    expect(excludedDecision.selectedProfileId).toBe(pBeta.id);
+
+    // 4. installMihomoBinary validates input, installs into <dataDir>/mihomo, and triggers sidecar sync
+    await expect(
+      service.installMihomoBinary({ expectedSha256: 'not-a-sha256' }),
+    ).rejects.toThrow();
+
+    const applyCountBeforeInstall = mihomoApplyCount;
+    const installRes = await service.installMihomoBinary({
+      downloadUrl: 'https://github.com/MetaCubeX/mihomo/releases/latest/download/mihomo-darwin-arm64.gz',
+      expectedSha256: expectedSha,
+    });
+    expect(installRes.installed).toBe(true);
+    expect(installRes.binaryPath).toBe(path.join(dataDir, 'mihomo', 'bin', 'mihomo'));
+    expect(installRes.sha256).toBe(expectedSha);
+    expect(installCalls).toEqual([
+      {
+        workDir: path.join(dataDir, 'mihomo'),
+        downloadUrl: 'https://github.com/MetaCubeX/mihomo/releases/latest/download/mihomo-darwin-arm64.gz',
+        expectedSha256: expectedSha,
+      },
+    ]);
+    expect(mihomoApplyCount).toBe(applyCountBeforeInstall + 1);
+
+    // Verify default installer (without test override) strictly blocks untrusted hosts
+    const defaultService = new DeckService({
+      dataDir: makeWorkspaceTemp('svc-m4-default-mihomo-'),
+      mihomoManager: createStubMihomo(),
+    });
+    await expect(
+      defaultService.installMihomoBinary({
+        downloadUrl: 'https://evil.example.net/mihomo.gz',
+      }),
+    ).rejects.toThrow(/Blocked Mihomo download host/i);
+
+    await defaultService.shutdown();
+    await service.shutdown();
+  });
+
+  it('verifies extracted proxy-secrets and subscription-fetcher modules and hidden isolated-window smoke inspection', async () => {
+    // 1. Extracted proxy-secrets module & backward-compatible re-exports
+    expect(SENSITIVE_OUTBOUND_KEYS).toContain('password');
+    expect(extractSecretsDirect).toBe(extractAndStripNodeSecrets);
+    const merged = deepMergeOutboundRecords(
+      { type: 'vless', 'ws-opts': { path: '/ws', headers: { Host: 'a.example' } } },
+      { uuid: 'secret-uuid', 'ws-opts': { headers: { Authorization: 'Bearer tok' } } },
+    );
+    expect(merged).toEqual({
+      type: 'vless',
+      uuid: 'secret-uuid',
+      'ws-opts': { path: '/ws', headers: { Host: 'a.example', Authorization: 'Bearer tok' } },
+    });
+
+    const nodeWithSecretRef: ProxyNode = {
+      id: 'node-rehydrate-1',
+      name: 'Rehydrate-Test',
+      sourceId: 'src-1',
+      protocol: 'trojan',
+      server: 'edge.example.net',
+      port: 443,
+      tls: true,
+      skipCertVerify: false,
+      transport: 'tcp',
+      outboundConfig: { type: 'trojan', server: 'edge.example.net', port: 443 },
+      secretRefId: 'sec_abc',
+      latencyMs: null,
+      lastError: null,
+    };
+    const rehydrated = rehydrateProxyNode(nodeWithSecretRef, (id) =>
+      id === 'sec_abc' ? JSON.stringify({ password: 'rehydrated-pass-999' }) : null,
+    );
+    expect(rehydrated.outboundConfig.password).toBe('rehydrated-pass-999');
+
+    // 2. Extracted subscription-fetcher module & SSRF guards
+    expect(isForbiddenIpDirect).toBe(isForbiddenSubscriptionIp);
+    expect(isPrivateHostDirect).toBe(isPrivateOrLoopbackHost);
+    await expect(defaultFetchHttpsText('http://example.com/sub.yaml')).rejects.toThrow(/https:\/\//i);
+    await expect(defaultFetchHttpsText('https://127.0.0.1/sub.yaml')).rejects.toThrow(
+      /private or loopback/i,
+    );
+
+    // 3. IsolatedWindowManager show: false + about:blank renderer bootstrap + inspectWindowForSmoke
+    let capturedShowOption: unknown;
+    const bootstrapUrls: string[] = [];
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class FakeHiddenWindow implements IsolatedBrowserWindowLike {
+        public readonly id = 777;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+          async loadURL(url: string) {
+            bootstrapUrls.push(url);
+          },
+          isLoadingMainFrame() {
+            return false;
+          },
+          async executeJavaScript() {
+            return {
+              observedTimeZone: 'America/Los_Angeles',
+              observedLanguage: 'en-US',
+              hasClaudeDeckBridge: false,
+              hasNodeRequire: false,
+              observedScreenWidth: 1920,
+              observedScreenHeight: 1080,
+              selfTestStatuses: { tz: 'PASS', locale: 'PASS', ipc: 'PASS' },
+            };
+          },
+        };
+        constructor(options?: { show?: boolean }) {
+          capturedShowOption = options?.show;
+        }
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+
+    const hiddenMgr = new IsolatedWindowManager({
+      electronModule: mockElectron,
+      show: false,
+    });
+    const profileId = crypto.randomUUID();
+    const fp = generateFingerprint({ screenWidth: 1920, screenHeight: 1080 });
+    const nowIso = new Date().toISOString();
+    await hiddenMgr.openWindow(
+      {
+        id: profileId,
+        name: 'Hidden-Smoke-Profile',
+        group: 'Smoke',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        fingerprint: fp,
+        geo: {
+          timezoneMode: 'auto-from-proxy',
+          localeMode: 'en_US',
+          resolvedExitIp: '198.51.100.77',
+          resolvedCountryCode: 'US',
+          resolvedCity: 'Los Angeles',
+          resolvedAsn: 'AS15169',
+          resolvedTimezone: 'America/Los_Angeles',
+          resolvedLocale: 'en_US.UTF-8',
+          resolvedBrowserLang: 'en-US',
+          lastVerifiedAt: nowIso,
+        },
+        proxy: {
+          mode: 'node',
+          targetId: 'node-1',
+          expectedCountryCode: 'US',
+          dedicatedMixedPort: 24100,
+          dedicatedDnsPort: 34100,
+        },
+        authorizedMounts: [],
+        remoteVps: null,
+        claudeAccount: {
+          email: null,
+          plan: null,
+          desktopAuthorized: false,
+          codeAuthorized: false,
+          autoDispatch: false,
+          priority: 100,
+          fiveHourUsagePercent: 0,
+          sevenDayUsagePercent: 0,
+          quotaResetAt: null,
+          activeSessionCount: 0,
+        },
+        status: 'stopped',
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      {
+        tz: 'America/Los_Angeles',
+        posixLocale: 'en_US.UTF-8',
+        browserLang: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+      },
+      { profileId, target: 'self-test' },
+    );
+
+    expect(capturedShowOption).toBe(false);
+    expect(bootstrapUrls).toEqual(['about:blank']);
+    const inspection = await hiddenMgr.inspectWindowForSmoke(profileId);
+    expect(inspection.observedTimeZone).toBe('America/Los_Angeles');
+    expect(inspection.observedLanguage).toBe('en-US');
+    expect(inspection.hasClaudeDeckBridge).toBe(false);
+    expect(inspection.hasNodeRequire).toBe(false);
+    expect(inspection.observedScreenWidth).toBe(1920);
+    expect(inspection.selfTestStatuses.tz).toBe('PASS');
+    await hiddenMgr.closeAll();
+  });
+
+  it('fails closed on depth > 12, strips/rehydrates secrets in arrays & new sensitive keys, and filters proto keys on base in proxy-secrets', () => {
+    // 1. Depth > 12 fails closed: deep subtree moved to secretPayload, zero leak in sanitizedOutbound
+    let deepNode: Record<string, unknown> = { password: 'super-deep-password', host: 'deep.example' };
+    for (let level = 14; level >= 1; level -= 1) {
+      deepNode = { [`lvl_${level}`]: deepNode };
+    }
+    const deepOutbound: Record<string, unknown> = {
+      type: 'vless',
+      server: 'edge.example.net',
+      port: 443,
+      deepRoot: deepNode,
+    };
+    const deepExtracted = extractSecretsDirect(deepOutbound);
+    expect(JSON.stringify(deepExtracted.sanitizedOutbound)).not.toContain('super-deep-password');
+    expect(JSON.stringify(deepExtracted.sanitizedOutbound)).not.toContain('deep.example');
+    expect(JSON.stringify(deepExtracted.secretPayload)).toContain('super-deep-password');
+
+    // Rehydrating restores full deep subtree cleanly
+    const deepRehydrated = deepMergeOutboundRecords(
+      deepExtracted.sanitizedOutbound,
+      JSON.parse(JSON.stringify(deepExtracted.secretPayload)) as Record<string, unknown>,
+    );
+    expect(deepRehydrated).toEqual(deepOutbound);
+
+    // 2. Arrays containing plain objects & new sensitive keys (private_key, api-key, apikey, x-api-key)
+    const arrayOutbound: Record<string, unknown> = {
+      type: 'wireguard',
+      server: 'wg.example.net',
+      port: 51820,
+      private_key: 'wg-private-key-secret',
+      'api-key': 'top-api-key-1',
+      apikey: 'top-apikey-2',
+      headers: {
+        Host: 'wg.example.net',
+        'X-API-Key': 'header-x-api-key-3',
+      },
+      peers: [
+        {
+          server: 'peer1.example.net',
+          port: 51820,
+          private_key: 'peer1-priv-secret',
+          headers: { 'x-api-key': 'peer1-x-api-key', Host: 'peer1.example.net' },
+        },
+        {
+          server: 'peer2.example.net',
+          port: 51820,
+        },
+        {
+          server: 'peer3.example.net',
+          apikey: 'peer3-apikey',
+        },
+      ],
+      alpn: ['h2', 'http/1.1'],
+    };
+    const arrayExtracted = extractSecretsDirect(arrayOutbound);
+    const sanitizedJson = JSON.stringify(arrayExtracted.sanitizedOutbound);
+    expect(sanitizedJson).not.toContain('wg-private-key-secret');
+    expect(sanitizedJson).not.toContain('top-api-key-1');
+    expect(sanitizedJson).not.toContain('top-apikey-2');
+    expect(sanitizedJson).not.toContain('header-x-api-key-3');
+    expect(sanitizedJson).not.toContain('peer1-priv-secret');
+    expect(sanitizedJson).not.toContain('peer1-x-api-key');
+    expect(sanitizedJson).not.toContain('peer3-apikey');
+    expect(arrayExtracted.sanitizedOutbound.alpn).toEqual(['h2', 'http/1.1']);
+    expect(arrayExtracted.sanitizedOutbound.peers).toEqual([
+      { server: 'peer1.example.net', port: 51820, headers: { Host: 'peer1.example.net' } },
+      { server: 'peer2.example.net', port: 51820 },
+      { server: 'peer3.example.net' },
+    ]);
+
+    // Roundtrip rehydration via JSON serialization (matching SecretVault storage)
+    const rehydratedArr = deepMergeOutboundRecords(
+      arrayExtracted.sanitizedOutbound,
+      JSON.parse(JSON.stringify(arrayExtracted.secretPayload)) as Record<string, unknown>,
+    );
+    expect(rehydratedArr).toEqual(arrayOutbound);
+
+    // 3. FORBIDDEN_PROTO_KEYS filtered on BOTH base and patch in deepMergeOutboundRecords
+    const hostileBase = JSON.parse(
+      '{"__proto__":{"pollutedBase":true},"constructor":{"pollutedCtor":true},"prototype":{"x":1},"safe":"ok"}',
+    ) as Record<string, unknown>;
+    const hostilePatch = JSON.parse(
+      '{"__proto__":{"pollutedPatch":true},"password":"pw"}',
+    ) as Record<string, unknown>;
+    const safeMerged = deepMergeOutboundRecords(hostileBase, hostilePatch);
+    expect(Object.prototype.hasOwnProperty.call(safeMerged, '__proto__')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(safeMerged, 'constructor')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(safeMerged, 'prototype')).toBe(false);
+    expect(safeMerged).toEqual({ safe: 'ok', password: 'pw' });
+    expect(({} as Record<string, unknown>).pollutedBase).toBeUndefined();
+    expect(({} as Record<string, unknown>).pollutedPatch).toBeUndefined();
+  });
+
+  it('hardens subscription-fetcher against credentials in URL, malformed redirect Location, oversized Content-Length, aborted/incomplete streams, and enforces agent: false', async () => {
+    // 1. Rejects URLs with embedded credentials
+    await expect(
+      defaultFetchHttpsText('https://alice:secret@sub.example.com/profile.yaml'),
+    ).rejects.toThrow(/embedded credentials/i);
+
+    vi.spyOn(dns.promises, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as unknown as Awaited<ReturnType<typeof dns.promises.lookup>>);
+
+    let capturedOptions: https.RequestOptions | undefined;
+
+    const mockHttpsImmediate = (
+      init: {
+        statusCode: number;
+        headers?: http.IncomingHttpHeaders;
+        complete?: boolean;
+        afterCallback?: (
+          res: EventEmitter & {
+            statusCode: number;
+            headers: http.IncomingHttpHeaders;
+            complete: boolean;
+            resume: () => void;
+          },
+        ) => void;
+      },
+    ): void => {
+      vi.spyOn(https, 'get').mockImplementation(((
+        _url: unknown,
+        opts: https.RequestOptions,
+        cb: (res: http.IncomingMessage) => void,
+      ) => {
+        capturedOptions = opts;
+        const req = new EventEmitter() as http.ClientRequest;
+        req.destroy = ((err?: Error) => {
+          if (err) {
+            queueMicrotask(() => req.emit('error', err));
+          }
+          return req;
+        }) as http.ClientRequest['destroy'];
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: init.statusCode,
+          headers: init.headers ?? {},
+          complete: init.complete ?? true,
+          resume: () => undefined,
+        });
+        queueMicrotask(() => {
+          cb(res as unknown as http.IncomingMessage);
+          init.afterCallback?.(res);
+        });
+        return req;
+      }) as unknown as typeof https.get);
+    };
+
+    mockHttpsImmediate({
+      statusCode: 302,
+      headers: { location: 'http://[::1' },
+    });
+    await expect(defaultFetchHttpsText('https://sub.example.com/redirect')).rejects.toThrow(
+      /Invalid redirect Location/i,
+    );
+    expect(capturedOptions?.agent).toBe(false);
+
+    // 3. Oversized Content-Length pre-check rejects immediately
+    mockHttpsImmediate({
+      statusCode: 200,
+      headers: { 'content-length': String(9 * 1024 * 1024) },
+    });
+    await expect(defaultFetchHttpsText('https://sub.example.com/huge')).rejects.toThrow(
+      /8 MiB safety limit/i,
+    );
+
+    // 4. Truncated stream (res.complete === false on end) rejects
+    mockHttpsImmediate({
+      statusCode: 200,
+      complete: false,
+      afterCallback: (res) => {
+        res.emit('data', Buffer.from('proxies:\n'));
+        res.emit('end');
+      },
+    });
+    await expect(defaultFetchHttpsText('https://sub.example.com/truncated')).rejects.toThrow(
+      /ended prematurely/i,
+    );
+
+    // 5. Aborted response rejects cleanly
+    mockHttpsImmediate({
+      statusCode: 200,
+      complete: false,
+      afterCallback: (res) => {
+        res.emit('aborted');
+      },
+    });
+    await expect(defaultFetchHttpsText('https://sub.example.com/aborted')).rejects.toThrow(
+      /aborted/i,
+    );
+  });
+
+  it('hardens DeckService lifecycle: saveProxyChain stop+geo clear, failed verifyProfileEgress geo clear, stopped diagnostics guard, installMihomo stop-first, mount running guard, localeMode reset, scratch-tools cleanup, shutdown stopAll, and Mihomo crash stop', async () => {
+    const dataDir = makeWorkspaceTemp('svc-m4-hardening-');
+    const projectParent = fs.mkdtempSync('/var/tmp/claudedeck_m4_proj_');
+    tempRoots.push(projectParent);
+    const projectDir = path.join(projectParent, 'repo-one');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const callOrder: string[] = [];
+    let mihomoRunning = false;
+    let unexpectedExitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | null =
+      null;
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => mihomoRunning,
+      async applyConfig(params) {
+        callOrder.push('mihomo.applyConfig');
+        mihomoRunning = params.nodes.length > 0;
+        return {
+          running: mihomoRunning,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        callOrder.push('mihomo.stop');
+        mihomoRunning = false;
+      },
+      setOnUnexpectedExit(handler) {
+        unexpectedExitCb = handler;
+      },
+    };
+
+    const statuses = new Map<string, ReturnType<RuntimeDriverLike['getStatus']>>();
+    let stopAllCalls = 0;
+    const spyRuntime: RuntimeDriverLike = {
+      async start(profile) {
+        const info = {
+          profileId: profile.id,
+          status: 'running' as const,
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics' as const],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profile.id.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: {
+            TZ: profile.geo.resolvedTimezone ?? 'America/Los_Angeles',
+            LANG: profile.geo.resolvedLocale,
+            LC_ALL: profile.geo.resolvedLocale,
+            HOME: profile.fingerprint.guestUsers.workspaceHome,
+            USER: profile.fingerprint.guestUsers.workspaceUser,
+            LOGNAME: profile.fingerprint.guestUsers.workspaceUser,
+            PATH: '/usr/local/bin:/usr/bin:/bin',
+          },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        statuses.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        const prev = statuses.get(profileId);
+        const stopped = {
+          profileId,
+          status: 'stopped' as const,
+          runtimeMode: prev?.runtimeMode ?? ('preview-sandbox' as const),
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+        statuses.set(profileId, stopped);
+        return stopped;
+      },
+      async stopAll() {
+        stopAllCalls += 1;
+        for (const [id, info] of statuses.entries()) {
+          if (info?.status === 'running') {
+            await this.stop(id);
+          }
+        }
+      },
+      async openSurface(profileId) {
+        return statuses.get(profileId)!;
+      },
+      getStatus(profileId) {
+        return statuses.get(profileId) ?? null;
+      },
+    };
+
+    let clearPartitionCalls = 0;
+    let nextWinId = 1200;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class FakeWindow implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+            async clearStorageData() {
+              clearPartitionCalls += 1;
+            },
+            async clearCache() {},
+            async clearAuthCache() {},
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    let egressMode: 'uk' | 'fail' = 'uk';
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+      runtimeManager: spyRuntime,
+      isolatedWindowManager,
+      installMihomoFn: async (opts) => {
+        callOrder.push('installMihomoFn');
+        return {
+          installed: true,
+          binaryPath: path.join(opts.workDir, 'bin', 'mihomo'),
+          sha256: 'a'.repeat(64),
+          bytesWritten: 1024,
+          installedAt: new Date().toISOString(),
+        };
+      },
+      verifyExitFn: async () => {
+        if (egressMode === 'fail') {
+          return {
+            ok: false,
+            exitIp: null,
+            countryCode: null,
+            countryName: null,
+            city: null,
+            asn: null,
+            timezone: null,
+            alignedLocale: null,
+            alignedBrowserLang: null,
+            latencyMs: null,
+            checkedAt: new Date().toISOString(),
+            error: 'Upstream proxy unreachable',
+          };
+        }
+        return {
+          ok: true,
+          exitIp: '81.2.69.160',
+          countryCode: 'GB',
+          countryName: 'United Kingdom',
+          city: 'London',
+          asn: 'AS2856',
+          timezone: 'Europe/London',
+          alignedLocale: 'en_GB.UTF-8',
+          alignedBrowserLang: 'en-GB',
+          latencyMs: 25,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        };
+      },
+    });
+
+    const imported = await service.importProxyContent({
+      sourceName: 'Three Nodes',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u1:p1@n1.example.net:1080#Node-1',
+        'socks5://u2:p2@n2.example.net:1080#Node-2',
+        'socks5://u3:p3@n3.example.net:1080#Node-3',
+      ].join('\n'),
+    });
+    const [n1, n2, n3] = imported.nodes;
+    const withChain = await service.saveProxyChain({
+      name: 'Chain-12',
+      hopNodeIds: [n1!.id, n2!.id],
+    });
+    const chainId = withChain.chains[0]!.id;
+
+    const profile = await service.createProfile({
+      name: 'Chain-Profile',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'auto-english-by-country',
+      proxyMode: 'chain',
+      proxyTargetId: chainId,
+      expectedCountryCode: 'GB',
+      initialMounts: [],
+    });
+
+    // 1. Verify egress (UK -> en_GB.UTF-8 / en-GB), open isolated window, start runtime
+    await service.verifyProfileEgress(profile.id);
+    await service.openIsolatedWindow({ profileId: profile.id, target: 'self-test' });
+    await service.startProfileRuntime(profile.id);
+    expect(spyRuntime.getStatus(profile.id)?.status).toBe('running');
+    expect(await service.listIsolatedWindows()).toHaveLength(1);
+
+    // 2. addAuthorizedMount / removeAuthorizedMount blocked while running
+    await expect(
+      service.addAuthorizedMount(profile.id, {
+        hostPath: projectDir,
+        guestAlias: 'repo-one',
+        readOnly: true,
+      }),
+    ).rejects.toThrow(/while profile runtime is running/i);
+    await expect(service.removeAuthorizedMount(profile.id, 'nonexistent')).rejects.toThrow(
+      /while profile runtime is running/i,
+    );
+
+    // 3. saveProxyChain with changed hops stops running runtime, closes isolated window, and clears geo
+    await service.saveProxyChain({
+      id: chainId,
+      name: 'Chain-13',
+      hopNodeIds: [n1!.id, n3!.id],
+    });
+    expect(spyRuntime.getStatus(profile.id)?.status).toBe('stopped');
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+    const afterChainEdit = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+    expect(afterChainEdit.geo.resolvedExitIp).toBeNull();
+    expect(afterChainEdit.geo.resolvedCountryCode).toBeNull();
+    expect(afterChainEdit.geo.resolvedCity).toBeNull();
+    expect(afterChainEdit.geo.resolvedAsn).toBeNull();
+    expect(afterChainEdit.geo.resolvedTimezone).toBeNull();
+    expect(afterChainEdit.geo.lastVerifiedAt).toBeNull();
+
+    // 4. Stopped runtime with empty appliedEnv: {} must NOT fail diagnostics once egress is verified
+    await service.verifyProfileEgress(profile.id);
+    const diagStopped = await service.getProfileDiagnostics(profile.id);
+    expect(diagStopped.securityChecks.every((c) => c.passed)).toBe(true);
+
+    // 5. updateProfile resets resolvedLocale / resolvedBrowserLang when localeMode changes
+    const afterLocaleReset = await service.updateProfile({
+      id: profile.id,
+      localeMode: 'en_US',
+    });
+    expect(afterLocaleReset.geo.resolvedLocale).toBe('en_US.UTF-8');
+    expect(afterLocaleReset.geo.resolvedBrowserLang).toBe('en-US');
+
+    // 6. Failed verifyProfileEgress clears stale geo fields
+    egressMode = 'fail';
+    const failRes = await service.verifyProfileEgress(profile.id);
+    expect(failRes.ok).toBe(false);
+    const afterFailEgress = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+    expect(afterFailEgress.geo.resolvedExitIp).toBeNull();
+    expect(afterFailEgress.geo.resolvedCountryCode).toBeNull();
+    expect(afterFailEgress.geo.resolvedCity).toBeNull();
+    expect(afterFailEgress.geo.resolvedAsn).toBeNull();
+    expect(afterFailEgress.geo.resolvedTimezone).toBeNull();
+    expect(afterFailEgress.geo.lastVerifiedAt).toBeNull();
+    egressMode = 'uk';
+
+    // 7. installMihomoBinary stops running sidecar BEFORE writing new binary, then re-syncs
+    expect(mihomoRunning).toBe(true);
+    callOrder.length = 0;
+    await service.installMihomoBinary({ expectedSha256: 'a'.repeat(64) });
+    expect(callOrder).toEqual(['mihomo.stop', 'installMihomoFn', 'mihomo.applyConfig']);
+
+    // 8. handleMihomoUnexpectedExit stops running runtimes too
+    await service.verifyProfileEgress(profile.id);
+    await service.startProfileRuntime(profile.id);
+    expect(spyRuntime.getStatus(profile.id)?.status).toBe('running');
+    unexpectedExitCb!(1, null);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(spyRuntime.getStatus(profile.id)?.status).toBe('stopped');
+
+    // 9. resetProfileIdentity validates existence BEFORE clearProfilePartition & removes scratch-tools
+    const clearBeforeUnknown = clearPartitionCalls;
+    await expect(service.resetProfileIdentity(crypto.randomUUID(), 'full')).rejects.toThrow(
+      /not found/i,
+    );
+    expect(clearPartitionCalls).toBe(clearBeforeUnknown);
+
+    const scratchDir = path.join(dataDir, 'scratch-tools', profile.id);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    await service.resetProfileIdentity(profile.id, 'full');
+    expect(fs.existsSync(scratchDir)).toBe(false);
+
+    fs.mkdirSync(scratchDir, { recursive: true });
+    await service.deleteProfile(profile.id);
+    expect(fs.existsSync(scratchDir)).toBe(false);
+
+    // 10. shutdown() invokes runtimeManager.stopAll()
+    await service.shutdown();
+    expect(stopAllCalls).toBeGreaterThanOrEqual(1);
   });
 });

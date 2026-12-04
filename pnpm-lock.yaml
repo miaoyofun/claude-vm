@@ -107,6 +107,24 @@ importers:
         specifier: ^8.5.14
         version: 8.18.2
 
+  packages/cli:
+    dependencies:
+      '@claudedeck/fingerprint':
+        specifier: workspace:*
+        version: link:../fingerprint
+      '@claudedeck/proxy-core':
+        specifier: workspace:*
+        version: link:../proxy-core
+      '@claudedeck/runtime-driver':
+        specifier: workspace:*
+        version: link:../runtime-driver
+      '@claudedeck/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+
   packages/fingerprint:
     dependencies:
       '@claudedeck/shared':

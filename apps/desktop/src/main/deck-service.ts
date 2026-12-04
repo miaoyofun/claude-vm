@@ -1,8 +1,5 @@
 import crypto from 'node:crypto';
-import dns from 'node:dns';
 import fs from 'node:fs';
-import https from 'node:https';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -18,6 +15,7 @@ import {
   createManualProxyNode,
   discoverLocalProxyClients as discoverLocalProxyClientsCore,
   getMihomoInstallInfo as getMihomoInstallInfoCore,
+  installMihomoBinary as installMihomoBinaryCore,
   parseProxyContent,
   probeNodeTcpLatency,
   readDiscoveredProxyClientContent,
@@ -26,14 +24,17 @@ import {
 import {
   ProfileRuntimeManager,
   detectHostRuntimeCapabilities,
+  selectNextClaudeAccount,
 } from '@claudedeck/runtime-driver';
 import { JailedProjectBridge } from '@claudedeck/tunnel';
 import {
   AddManualProxyInputSchema,
   CreateProfileInputSchema,
+  DispatchAccountInputSchema,
   ExportProfilesBackupInputSchema,
   ImportProfilesBackupInputSchema,
   ImportProxyContentInputSchema,
+  InstallMihomoInputSchema,
   JailedMountDirEntrySchema,
   JailedMountFilePreviewSchema,
   ListJailedMountDirInputSchema,
@@ -45,20 +46,21 @@ import {
   RemoteVpsConfigSchema,
   ResetIdentityModeSchema,
   SaveProxyChainInputSchema,
+  UpdateClaudeAccountMetaInputSchema,
   UpdateProfileInputSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
-  isForbiddenPrivateIp,
-  isPrivateOrLocalHostname,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   toGuestMountPath,
   validateAuthorizedMount,
+  type AccountDispatchDecision,
   type AddManualProxyInput,
   type AuthorizedMount,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
+  type DispatchAccountInput,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
   type FingerprintIdentity,
@@ -66,12 +68,14 @@ import {
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallMihomoInput,
   type IsolatedWindowInfo,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
+  type MihomoInstallResult,
   type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
@@ -84,6 +88,7 @@ import {
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
+  type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
@@ -93,243 +98,35 @@ import {
   exportEncryptedProfilesBackup,
   importEncryptedProfilesBackup,
 } from './profile-backup.js';
+import {
+  SENSITIVE_OUTBOUND_KEYS,
+  deepMergeOutboundRecords,
+  extractAndStripNodeSecrets,
+  isPlainRecord,
+  rehydrateProxyNode,
+} from './proxy-secrets.js';
 import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
+import {
+  defaultFetchHttpsText,
+  isForbiddenSubscriptionIp,
+  isPrivateOrLoopbackHost,
+} from './subscription-fetcher.js';
 
-const MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024;
-const SUBSCRIPTION_TIMEOUT_MS = 15_000;
+export {
+  SENSITIVE_OUTBOUND_KEYS,
+  extractAndStripNodeSecrets,
+  isForbiddenSubscriptionIp,
+  isPrivateOrLoopbackHost,
+};
+
 const JAILED_PREVIEW_BINARY_SNIFF_BYTES = 4 * 1024;
 const JAILED_PREVIEW_MAX_UTF8_BYTES = 128 * 1024;
 const EGRESS_FRESHNESS_MAX_AGE_MS = 5 * 60 * 1000;
-const MAX_OUTBOUND_SECRET_DEPTH = 12;
 
 const ClientIdSchema = z.string().min(1).max(128);
 const ProfileIdUuidSchema = z.string().uuid();
 const TileProfileIdsSchema = z.tuple([z.string().uuid(), z.string().uuid()]);
-
-export const SENSITIVE_OUTBOUND_KEYS = [
-  'password',
-  'uuid',
-  'private-key',
-  'private-key-passphrase',
-  'privateKeyPem',
-  'obfs-password',
-  'auth',
-  'auth-str',
-  'token',
-  'plugin-raw',
-  'secret',
-  'passphrase',
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-] as const;
-
-const SENSITIVE_OUTBOUND_KEY_LOWER_SET = new Set<string>(
-  SENSITIVE_OUTBOUND_KEYS.map((key) => key.toLowerCase()),
-);
-
-const FORBIDDEN_PROTO_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function isSensitiveOutboundKey(key: string): boolean {
-  const lower = key.trim().toLowerCase();
-  if (SENSITIVE_OUTBOUND_KEY_LOWER_SET.has(lower)) {
-    return true;
-  }
-  return (
-    lower.includes('password') ||
-    lower.includes('passphrase') ||
-    lower.includes('private-key') ||
-    lower.includes('privatekey') ||
-    lower === 'auth' ||
-    lower.endsWith('-auth') ||
-    lower.endsWith('_auth') ||
-    lower === 'secret' ||
-    lower.endsWith('-secret') ||
-    lower.endsWith('_secret') ||
-    lower === 'token' ||
-    lower.endsWith('-token') ||
-    lower.endsWith('_token')
-  );
-}
-
-function hasNonEmptySecretValue(value: unknown): boolean {
-  if (value === undefined || value === null || value === '') {
-    return false;
-  }
-  if (Array.isArray(value)) {
-    return value.length > 0;
-  }
-  if (isPlainRecord(value)) {
-    return Object.keys(value).length > 0;
-  }
-  return true;
-}
-
-export function extractAndStripNodeSecrets(
-  outboundConfig: Record<string, unknown>,
-  depth = 0,
-): {
-  sanitizedOutbound: Record<string, unknown>;
-  secretPayload: Record<string, unknown>;
-} {
-  const sanitizedOutbound: Record<string, unknown> = {};
-  const secretPayload: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(outboundConfig)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key)) {
-      continue;
-    }
-
-    if (isSensitiveOutboundKey(key)) {
-      if (hasNonEmptySecretValue(value)) {
-        secretPayload[key] = structuredClone(value);
-      }
-      continue;
-    }
-
-    if (depth < MAX_OUTBOUND_SECRET_DEPTH && isPlainRecord(value)) {
-      const origKeys = Object.keys(value);
-      const child = extractAndStripNodeSecrets(value, depth + 1);
-      if (Object.keys(child.secretPayload).length > 0) {
-        secretPayload[key] = child.secretPayload;
-      }
-      if (origKeys.length === 0 || Object.keys(child.sanitizedOutbound).length > 0) {
-        sanitizedOutbound[key] = child.sanitizedOutbound;
-      }
-      continue;
-    }
-
-    sanitizedOutbound[key] = value;
-  }
-
-  return { sanitizedOutbound, secretPayload };
-}
-
-function deepMergeOutboundRecords(
-  base: Record<string, unknown>,
-  patch: Record<string, unknown>,
-  depth = 0,
-): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(patch)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key) || value === undefined || value === null) {
-      continue;
-    }
-    const existing = merged[key];
-    if (depth < MAX_OUTBOUND_SECRET_DEPTH && isPlainRecord(existing) && isPlainRecord(value)) {
-      merged[key] = deepMergeOutboundRecords(existing, value, depth + 1);
-    } else {
-      merged[key] = structuredClone(value);
-    }
-  }
-  return merged;
-}
-
-export function isForbiddenSubscriptionIp(rawIp: string): boolean {
-  return isForbiddenPrivateIp(rawIp);
-}
-
-export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  return isPrivateOrLocalHostname(hostname);
-}
-
-async function defaultFetchHttpsText(urlString: string, redirectsLeft = 3): Promise<string> {
-  const parsed = new URL(urlString);
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Subscription URLs must strictly use https:// transport.');
-  }
-  const rawHostname = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isPrivateOrLoopbackHost(rawHostname)) {
-    throw new Error(`Refusing subscription fetch to private or loopback host "${parsed.hostname}".`);
-  }
-
-  const resolvedRecords = await dns.promises.lookup(rawHostname, { all: true, verbatim: true });
-  if (resolvedRecords.length === 0) {
-    throw new Error(`Unable to resolve subscription host "${rawHostname}".`);
-  }
-  for (const rec of resolvedRecords) {
-    if (isForbiddenSubscriptionIp(rec.address)) {
-      throw new Error(
-        `Refusing subscription fetch to "${rawHostname}": resolved to forbidden private or local IP "${rec.address}".`,
-      );
-    }
-  }
-
-  const pinnedLookup: net.LookupFunction = (_hostname, opts, cb) => {
-    const wantAll =
-      typeof opts === 'object' && opts !== null && Boolean((opts as { all?: boolean }).all);
-    if (wantAll) {
-      (cb as unknown as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(
-        null,
-        resolvedRecords,
-      );
-      return;
-    }
-    const chosen = resolvedRecords[0]!;
-    cb(null, chosen.address, chosen.family);
-  };
-
-  return new Promise<string>((resolve, reject) => {
-    const req = https.get(
-      parsed,
-      {
-        timeout: SUBSCRIPTION_TIMEOUT_MS,
-        lookup: pinnedLookup,
-        headers: {
-          'User-Agent': 'ClashMetaForClaudeDeck/1.0',
-          Accept: 'text/plain, application/yaml, */*',
-        },
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400 && res.headers.location) {
-          res.resume();
-          if (redirectsLeft <= 0) {
-            reject(new Error('Subscription URL exceeded maximum redirect depth.'));
-            return;
-          }
-          const nextUrl = new URL(res.headers.location, parsed).toString();
-          defaultFetchHttpsText(nextUrl, redirectsLeft - 1).then(resolve, reject);
-          return;
-        }
-        if (status < 200 || status >= 300) {
-          res.resume();
-          reject(new Error(`Subscription fetch failed with HTTP ${status}.`));
-          return;
-        }
-
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        res.on('data', (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes > MAX_SUBSCRIPTION_BYTES) {
-            req.destroy(new Error('Subscription payload exceeds 8 MiB safety limit.'));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          resolve(Buffer.concat(chunks).toString('utf8'));
-        });
-        res.on('error', reject);
-      },
-    );
-
-    req.on('timeout', () => {
-      req.destroy(new Error('Subscription HTTPS fetch timed out.'));
-    });
-    req.on('error', reject);
-  });
-}
 
 export interface RuntimeDriverLike {
   start(
@@ -337,9 +134,10 @@ export interface RuntimeDriverLike {
     secretLookup?: (secretId: string) => string | null,
   ): Promise<RuntimeInstanceInfo>;
   stop(profileId: string): Promise<RuntimeInstanceInfo>;
+  stopAll?(): Promise<void>;
   openSurface(profileId: string, surface: WorkbenchSurface): Promise<RuntimeInstanceInfo>;
   getStatus(profileId: string): RuntimeInstanceInfo | null;
-  removeProfileArtifacts?(profileId: string): void;
+  removeProfileArtifacts?(profileId: string): Promise<void> | void;
 }
 
 export interface MihomoManagerLike {
@@ -372,6 +170,9 @@ export interface DeckServiceOptions {
   isolatedWindowManager?: IsolatedWindowManager;
   verifyExitFn?: typeof verifyExitThroughProxy;
   probeLatencyFn?: typeof probeNodeTcpLatency;
+  installMihomoFn?: typeof installMihomoBinaryCore;
+  /** Test/smoke-only GeoIP endpoint override; never set in normal desktop runtime. */
+  egressEndpointUrls?: readonly string[];
 }
 
 export class DeckService implements ClaudeDeckBridgeApi {
@@ -387,6 +188,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly isolatedWindowManager?: IsolatedWindowManager;
   private readonly verifyExitFn: typeof verifyExitThroughProxy;
   private readonly probeLatencyFn: typeof probeNodeTcpLatency;
+  private readonly installMihomoFn: typeof installMihomoBinaryCore;
+  private readonly egressEndpointUrls?: readonly string[];
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
   private readonly discoveredLocalClients = new Map<string, LocalProxyClientDiscovery>();
 
@@ -403,6 +206,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     this.isolatedWindowManager = options.isolatedWindowManager;
     this.verifyExitFn = options.verifyExitFn ?? verifyExitThroughProxy;
     this.probeLatencyFn = options.probeLatencyFn ?? probeNodeTcpLatency;
+    this.installMihomoFn = options.installMihomoFn ?? installMihomoBinaryCore;
+    this.egressEndpointUrls = options.egressEndpointUrls;
 
     const onMihomoUnexpectedExit = (): void => {
       void this.handleMihomoUnexpectedExit();
@@ -602,10 +407,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
       const proxyChanged =
         nextProxyMode !== existing.proxy.mode || nextProxyTargetId !== existing.proxy.targetId;
+      const localeModeChanged = nextLocaleMode !== existing.geo.localeMode;
       if (
         proxyChanged ||
         nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
-        nextLocaleMode !== existing.geo.localeMode
+        localeModeChanged
       ) {
         this.lastEgressByProfile.delete(existing.id);
       }
@@ -633,6 +439,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
         });
       }
 
+      const resetLocaleFields =
+        proxyChanged || localeModeChanged
+          ? {
+              resolvedLocale: 'en_US.UTF-8',
+              resolvedBrowserLang: 'en-US',
+            }
+          : {};
+
       const nextGeo = proxyChanged
         ? {
             ...existing.geo,
@@ -642,11 +456,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
             resolvedCity: null,
             resolvedAsn: null,
             resolvedTimezone: null,
+            ...resetLocaleFields,
             lastVerifiedAt: null,
           }
         : {
             ...existing.geo,
             localeMode: nextLocaleMode,
+            ...resetLocaleFields,
           };
 
       const candidate = ProfileSchema.parse({
@@ -704,7 +520,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.vault.deleteSecret(secretId);
     }
 
-    this.cleanupProfileRuntimeArtifacts(profileId);
+    await this.cleanupProfileRuntimeArtifacts(profileId);
     this.lastEgressByProfile.delete(profileId);
     await this.syncMihomoSidecarSafe();
   }
@@ -791,12 +607,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
   ): Promise<Profile> {
     const mode = ResetIdentityModeSchema.parse(rawMode);
 
+    const existingBeforeReset = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (!existingBeforeReset) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+
     const live = this.runtimeManager.getStatus(profileId);
     if (live && live.status === 'running') {
       await this.runtimeManager.stop(profileId);
     }
     if (mode === 'full') {
-      await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
+      await this.isolatedWindowManager?.clearProfilePartition(profileId);
     } else {
       await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
     }
@@ -832,7 +653,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
 
     if (mode === 'full') {
-      this.cleanupProfileRuntimeArtifacts(profileId);
+      await this.cleanupProfileRuntimeArtifacts(profileId);
     }
 
     return updatedProfile;
@@ -846,6 +667,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
       const idx = draft.profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) {
         throw new Error(`Profile "${profileId}" not found.`);
+      }
+      if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+        throw new Error(
+          'Cannot modify authorized project mounts while profile runtime is running. Stop the profile first.',
+        );
       }
       const existing = draft.profiles[idx]!;
       if (existing.authorizedMounts.length >= 16) {
@@ -869,6 +695,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
       const idx = draft.profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) {
         throw new Error(`Profile "${profileId}" not found.`);
+      }
+      if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+        throw new Error(
+          'Cannot modify authorized project mounts while profile runtime is running. Stop the profile first.',
+        );
       }
       const existing = draft.profiles[idx]!;
       const nextMounts = existing.authorizedMounts.filter((m) => m.id !== mountId);
@@ -1042,6 +873,84 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
+  public async installMihomoBinary(
+    rawInput?: InstallMihomoInput,
+  ): Promise<MihomoInstallResult> {
+    const input = InstallMihomoInputSchema.parse(rawInput ?? {});
+    const wasRunning = this.mihomo.isRunning();
+    if (wasRunning) {
+      await this.mihomo.stop();
+    }
+    try {
+      const result = await this.installMihomoFn({
+        workDir: path.join(this.dataDir, 'mihomo'),
+        downloadUrl: input.downloadUrl,
+        expectedSha256: input.expectedSha256,
+      });
+      if (result.installed) {
+        await this.syncMihomoSidecarSafe();
+      }
+      return result;
+    } catch (err) {
+      if (wasRunning) {
+        await this.syncMihomoSidecarSafe();
+      }
+      throw err;
+    }
+  }
+
+  public async updateClaudeAccountMeta(
+    rawInput: UpdateClaudeAccountMetaInput,
+  ): Promise<Profile> {
+    const input = UpdateClaudeAccountMetaInputSchema.parse(rawInput);
+
+    return this.store.mutate((draft) => {
+      const idx = draft.profiles.findIndex((p) => p.id === input.profileId);
+      if (idx === -1) {
+        throw new Error(`Profile "${input.profileId}" not found.`);
+      }
+      const existing = draft.profiles[idx]!;
+      const currentMeta = existing.claudeAccount;
+
+      const nextPlan =
+        input.plan !== undefined
+          ? input.plan === null
+            ? null
+            : input.plan.trim() || null
+          : currentMeta.plan;
+
+      const updated = ProfileSchema.parse({
+        ...existing,
+        claudeAccount: {
+          ...currentMeta,
+          email: input.email !== undefined ? input.email : currentMeta.email,
+          plan: nextPlan,
+          desktopAuthorized: input.desktopAuthorized ?? currentMeta.desktopAuthorized,
+          codeAuthorized: input.codeAuthorized ?? currentMeta.codeAuthorized,
+          autoDispatch: input.autoDispatch ?? currentMeta.autoDispatch,
+          priority: input.priority ?? currentMeta.priority,
+          fiveHourUsagePercent: input.fiveHourUsagePercent ?? currentMeta.fiveHourUsagePercent,
+          sevenDayUsagePercent: input.sevenDayUsagePercent ?? currentMeta.sevenDayUsagePercent,
+          quotaResetAt:
+            input.quotaResetAt !== undefined ? input.quotaResetAt : currentMeta.quotaResetAt,
+          activeSessionCount: input.activeSessionCount ?? currentMeta.activeSessionCount,
+        },
+        updatedAt: new Date().toISOString(),
+      });
+
+      draft.profiles[idx] = updated;
+      return updated;
+    });
+  }
+
+  public async dispatchNextClaudeAccount(
+    rawInput?: Partial<DispatchAccountInput>,
+  ): Promise<AccountDispatchDecision> {
+    const input = DispatchAccountInputSchema.parse(rawInput ?? {});
+    const profiles = await this.listProfiles();
+    return selectNextClaudeAccount(profiles, input);
+  }
+
   public async addManualProxy(rawInput: AddManualProxyInput): Promise<ProxiesStateSnapshot> {
     const input = AddManualProxyInputSchema.parse(rawInput);
 
@@ -1199,12 +1108,20 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error('Proxy chain cannot contain duplicate hop nodes (self-loop forbidden).');
     }
 
+    const initialState = this.store.getState();
+    const initialNodeIdSet = new Set(initialState.proxyNodes.map((n) => n.id));
+    for (const hopId of input.hopNodeIds) {
+      if (!initialNodeIdSet.has(hopId)) {
+        throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
+      }
+    }
+
     const trimmedChainId = input.id?.trim() || null;
+    let hopsChanged = false;
     let affectedProfileIds: string[] = [];
     if (trimmedChainId) {
-      const initialState = this.store.getState();
       const existingChain = initialState.proxyChains.find((c) => c.id === trimmedChainId);
-      const hopsChanged =
+      hopsChanged =
         existingChain !== undefined &&
         (existingChain.hopNodeIds.length !== input.hopNodeIds.length ||
           existingChain.hopNodeIds.some((hopId, idx) => hopId !== input.hopNodeIds[idx]));
@@ -1212,6 +1129,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
         affectedProfileIds = initialState.profiles
           .filter((p) => p.proxy.mode === 'chain' && p.proxy.targetId === trimmedChainId)
           .map((p) => p.id);
+      }
+    }
+
+    if (hopsChanged) {
+      for (const profileId of affectedProfileIds) {
+        if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+          await this.stopProfileRuntime(profileId);
+        } else {
+          await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
+        }
+        this.lastEgressByProfile.delete(profileId);
       }
     }
 
@@ -1235,12 +1163,23 @@ export class DeckService implements ClaudeDeckBridgeApi {
       } else {
         draft.proxyChains.push(chainRecord);
       }
-    });
 
-    for (const profileId of affectedProfileIds) {
-      await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
-      this.lastEgressByProfile.delete(profileId);
-    }
+      if (hopsChanged && trimmedChainId) {
+        const nowIso = new Date().toISOString();
+        for (const profile of draft.profiles) {
+          if (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) {
+            profile.geo.resolvedExitIp = null;
+            profile.geo.resolvedCountryCode = null;
+            profile.geo.resolvedCity = null;
+            profile.geo.resolvedAsn = null;
+            profile.geo.resolvedTimezone = null;
+            profile.geo.lastVerifiedAt = null;
+            profile.updatedAt = nowIso;
+            this.lastEgressByProfile.delete(profile.id);
+          }
+        }
+      }
+    });
 
     await this.syncMihomoSidecarSafe();
     return this.getProxiesState();
@@ -1348,6 +1287,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.store.mutate((draft) => {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (target) {
+          target.geo = {
+            ...target.geo,
+            resolvedExitIp: null,
+            resolvedCountryCode: null,
+            resolvedCity: null,
+            resolvedAsn: null,
+            resolvedTimezone: null,
+            lastVerifiedAt: null,
+          };
           target.lastError = failResult.error;
           target.updatedAt = new Date().toISOString();
         }
@@ -1361,6 +1309,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
       mixedPort: profile.proxy.dedicatedMixedPort,
       expectedCountryCode: profile.proxy.expectedCountryCode,
       localeMode: profile.geo.localeMode,
+      ...(this.egressEndpointUrls && this.egressEndpointUrls.length > 0
+        ? { endpointUrls: this.egressEndpointUrls }
+        : {}),
     });
 
     this.lastEgressByProfile.set(profileId, checkResult);
@@ -1385,6 +1336,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
         };
         target.lastError = null;
       } else {
+        target.geo = {
+          ...target.geo,
+          resolvedExitIp: null,
+          resolvedCountryCode: null,
+          resolvedCity: null,
+          resolvedAsn: null,
+          resolvedTimezone: null,
+          lastVerifiedAt: null,
+        };
         target.lastError = checkResult.error ?? 'Proxy egress verification failed.';
       }
 
@@ -1501,12 +1461,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
     );
 
     // 3. tz-locale-aligned
+    const isRuntimeRunning = runtime?.status === 'running';
     const hasValidTz = Boolean(
       profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone),
     );
     const hasValidEnglishLocale = /^en_[A-Z]{2}\.UTF-8$/.test(profile.geo.resolvedLocale);
     const runtimeTzMatches =
-      !runtime ||
+      !isRuntimeRunning ||
       (runtime.appliedEnv.TZ === profile.geo.resolvedTimezone &&
         runtime.appliedEnv.LANG === profile.geo.resolvedLocale);
     const tzLocalePassed = hasValidTz && hasValidEnglishLocale && runtimeTzMatches;
@@ -1546,16 +1507,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
         profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone)
           ? profile.geo.resolvedTimezone
           : 'UTC';
-      const envToCheck =
-        runtime?.appliedEnv ??
-        buildIsolatedGuestEnv({
-          tz: candidateTz,
-          posixLocale: profile.geo.resolvedLocale,
-          workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
-          workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
-          proxyHost: '127.0.0.1',
-          proxyPort: profile.proxy.dedicatedMixedPort,
-        });
+      const envToCheck = isRuntimeRunning
+        ? runtime.appliedEnv
+        : buildIsolatedGuestEnv({
+            tz: candidateTz,
+            posixLocale: profile.geo.resolvedLocale,
+            workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
+            workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
+            proxyHost: '127.0.0.1',
+            proxyPort: profile.proxy.dedicatedMixedPort,
+          });
 
       let hostUsername: string | undefined;
       try {
@@ -1914,6 +1875,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         await this.runtimeManager.stop(profile.id).catch(() => undefined);
       }
     }
+    await this.runtimeManager.stopAll?.().catch(() => undefined);
     await this.mihomo.stop().catch(() => undefined);
   }
 
@@ -2005,20 +1967,49 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
-  private cleanupProfileRuntimeArtifacts(profileId: string): void {
+  private async cleanupProfileRuntimeArtifacts(profileId: string): Promise<void> {
     if (typeof this.runtimeManager.removeProfileArtifacts === 'function') {
-      this.runtimeManager.removeProfileArtifacts(profileId);
+      await this.runtimeManager.removeProfileArtifacts(profileId);
     }
     const runtimesRoot = path.resolve(this.dataDir, 'runtimes');
     const runtimeDir = path.resolve(runtimesRoot, profileId);
     if (runtimeDir.startsWith(`${runtimesRoot}${path.sep}`)) {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }
+    const scratchToolsRoot = path.resolve(this.dataDir, 'scratch-tools');
+    const scratchToolDir = path.resolve(scratchToolsRoot, profileId);
+    if (scratchToolDir.startsWith(`${scratchToolsRoot}${path.sep}`)) {
+      fs.rmSync(scratchToolDir, { recursive: true, force: true });
+    }
   }
 
   private async handleMihomoUnexpectedExit(): Promise<void> {
     this.lastEgressByProfile.clear();
     await this.isolatedWindowManager?.closeAll().catch(() => undefined);
+    const state = this.store.getState();
+    const stoppedIds: string[] = [];
+    for (const profile of state.profiles) {
+      const live = this.runtimeManager.getStatus(profile.id);
+      if (live && live.status === 'running') {
+        await this.runtimeManager.stop(profile.id).catch(() => undefined);
+        stoppedIds.push(profile.id);
+      }
+    }
+    await this.runtimeManager.stopAll?.().catch(() => undefined);
+    if (stoppedIds.length > 0) {
+      const stoppedSet = new Set(stoppedIds);
+      const nowIso = new Date().toISOString();
+      this.store.mutate((draft) => {
+        for (const profile of draft.profiles) {
+          if (stoppedSet.has(profile.id)) {
+            profile.status = 'stopped';
+            profile.lastError =
+              'Mihomo proxy sidecar exited unexpectedly; runtime stopped (fail-closed).';
+            profile.updatedAt = nowIso;
+          }
+        }
+      });
+    }
   }
 
   private migratePlaintextNodeSecretsIfNeeded(): void {
@@ -2070,32 +2061,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
-  private rehydrateProxyNode(node: ProxyNode): ProxyNode {
-    if (!node.secretRefId) {
-      return node;
-    }
-    const rawSecret = this.vault.getSecret(node.secretRefId);
-    if (!rawSecret) {
-      return node;
-    }
-    try {
-      const parsed = JSON.parse(rawSecret) as unknown;
-      if (isPlainRecord(parsed)) {
-        const mergedOutbound = deepMergeOutboundRecords(node.outboundConfig, parsed);
-        return {
-          ...node,
-          outboundConfig: mergedOutbound,
-        };
-      }
-    } catch {
-      // Ignore malformed secret payload
-    }
-    return node;
-  }
-
   private async syncMihomoSidecar(): Promise<void> {
     const state = this.store.getState();
-    const rehydratedNodes = state.proxyNodes.map((node) => this.rehydrateProxyNode(node));
+    const rehydratedNodes = state.proxyNodes.map((node) =>
+      rehydrateProxyNode(node, (secretId) => this.vault.getSecret(secretId)),
+    );
     await this.mihomo.applyConfig({
       nodes: rehydratedNodes,
       chains: state.proxyChains,

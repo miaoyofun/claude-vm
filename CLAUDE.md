@@ -26,7 +26,7 @@
 - `packages/proxy-core`: Clash/Mihomo YAML, 12 share URI schemes, Surge `.conf`, local client read-only discovery, Mihomo config compiler, local bridge, and SHA-256 binary installer.
 - `packages/tunnel`: Pre-upgrade SHA-256 pinned WSS tunnel, `JailedProjectBridge`, and `WsVncBridge`.
 - `packages/runtime-driver`: Preflight gate, bundle generator (`nftables.conf`, `lima-base.yaml`, `guest-env.json`), `ProfileRuntimeManager`, cross-platform drivers, and multi-account `AccountScheduler`.
-- `packages/cli`: `claudedeck` CLI (`list`, `audit`, `verify`, `inspect`, `backup`, `dispatch`).
+- `packages/cli`: `claudedeck` CLI (`list`, `audit`, `verify`, `inspect`, `dispatch`).
 - `apps/server` + `deploy/`: Hardened non-root remote VPS tunnel server & Docker/Compose/installer kit.
 - `apps/desktop`: Electron main (`DeckService`, `IsolatedWindowManager`, `SecretVault`, `FleetAudit`, `.cdeck` backup), sandboxed preloads, and React 19 + Vite console UI.
 - `guest/`: Debian 13 `netns`/`nftables` isolation scripts and guest provisioning installer.

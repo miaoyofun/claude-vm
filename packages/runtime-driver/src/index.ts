@@ -2,6 +2,7 @@ export * from './preflight.js';
 export * from './bundle-generator.js';
 export * from './runtime-manager.js';
 export * from './platform-drivers.js';
+export * from './account-scheduler.js';
 export {
   WsVncBridge,
   type WsVncBridgeEndpoint,

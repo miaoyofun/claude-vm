@@ -1,0 +1,217 @@
+import {
+  AccountDispatchDecisionSchema,
+  DispatchAccountInputSchema,
+  isValidIanaTimezone,
+  type AccountDispatchDecision,
+  type DispatchAccountInput,
+  type Profile,
+} from '@claudedeck/shared';
+
+const ENGLISH_POSIX_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
+
+interface RankedAccountCandidateInternal {
+  profileId: string;
+  profileName: string;
+  score: number;
+  fiveHourUsagePercent: number;
+  sevenDayUsagePercent: number;
+  priority: number;
+  activeSessionCount: number;
+  exitIp: string | null;
+  timezone: string | null;
+}
+
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Computes the balanced composite load score for an eligible Claude account profile.
+ * Lower score = preferred candidate.
+ */
+export function computeBalancedAccountLoadScore(profile: Profile): number {
+  const {
+    fiveHourUsagePercent,
+    sevenDayUsagePercent,
+    activeSessionCount,
+    priority,
+  } = profile.claudeAccount;
+
+  const rawScore =
+    fiveHourUsagePercent * 1.0 +
+    sevenDayUsagePercent * 0.4 +
+    activeSessionCount * 12 +
+    (priority - 100) * 0.05;
+
+  return Math.round(rawScore * 10_000) / 10_000;
+}
+
+function getSkipReason(
+  profile: Profile,
+  input: DispatchAccountInput,
+  excludedIds: ReadonlySet<string>,
+): string | null {
+  // 1. Caller exclusion list
+  if (excludedIds.has(profile.id)) {
+    return 'Excluded via excludeProfileIds';
+  }
+
+  // 2. Hard fail-closed proxy binding invariant
+  if (!profile.proxy.targetId || profile.proxy.targetId.trim() === '') {
+    return 'No proxy bound (fail-closed)';
+  }
+
+  // 3. Verified egress, IANA timezone, English locale lock, and expected exit country invariant
+  const resolvedExitIp = profile.geo.resolvedExitIp?.trim() ?? '';
+  const resolvedTimezone = profile.geo.resolvedTimezone?.trim() ?? '';
+  const expectedCountry = profile.proxy.expectedCountryCode?.trim().toUpperCase() ?? '';
+  const resolvedCountry = profile.geo.resolvedCountryCode?.trim().toUpperCase() ?? '';
+
+  if (input.requireVerifiedEgress) {
+    if (!resolvedExitIp || !resolvedTimezone || !isValidIanaTimezone(resolvedTimezone)) {
+      return 'Proxy egress / IANA timezone not verified';
+    }
+  } else if (resolvedTimezone && !isValidIanaTimezone(resolvedTimezone)) {
+    return 'Invalid IANA timezone';
+  }
+
+  // English POSIX locale lock is enforced unconditionally regardless of requireVerifiedEgress
+  if (!ENGLISH_POSIX_LOCALE_REGEX.test(profile.geo.resolvedLocale)) {
+    return 'Locale is not locked to en_XX.UTF-8';
+  }
+
+  if (expectedCountry) {
+    if (input.requireVerifiedEgress) {
+      if (resolvedCountry !== expectedCountry) {
+        return 'Exit country mismatch';
+      }
+    } else if (resolvedCountry && resolvedCountry !== expectedCountry) {
+      return 'Exit country mismatch';
+    }
+  }
+
+  // 4. Auto-dispatch opt-in
+  if (!profile.claudeAccount.autoDispatch) {
+    return 'Auto-dispatch disabled on profile';
+  }
+
+  // 5. At least one Claude surface authorized
+  if (!(profile.claudeAccount.desktopAuthorized || profile.claudeAccount.codeAuthorized)) {
+    return 'Neither Claude Desktop nor Claude Code is authorized';
+  }
+
+  // 6. Rolling 5h and weekly 7d quota guardrails
+  if (profile.claudeAccount.fiveHourUsagePercent >= input.maxFiveHourPercent) {
+    return '5h rolling quota reached limit';
+  }
+  if (profile.claudeAccount.sevenDayUsagePercent >= input.maxSevenDayPercent) {
+    return '7d weekly quota reached limit';
+  }
+
+  // 7. Healthy profile status
+  if (profile.status === 'error') {
+    return 'Profile is currently in error state';
+  }
+  if (profile.status === 'stopping') {
+    return 'Profile is currently stopping';
+  }
+
+  return null;
+}
+
+/**
+ * Selects the next eligible Claude account profile while strictly enforcing
+ * fail-closed proxy, geo/timezone/locale, authorization, quota, and health invariants.
+ */
+export function selectNextClaudeAccount(
+  profiles: readonly Profile[],
+  input?: Partial<DispatchAccountInput>,
+  now: Date = new Date(),
+): AccountDispatchDecision {
+  const parsedInput = DispatchAccountInputSchema.parse(input ?? {});
+  const excludedIds = new Set(parsedInput.excludeProfileIds);
+
+  const candidates: RankedAccountCandidateInternal[] = [];
+  const skippedProfiles: Array<{
+    profileId: string;
+    profileName: string;
+    reason: string;
+  }> = [];
+
+  for (const profile of profiles) {
+    const skipReason = getSkipReason(profile, parsedInput, excludedIds);
+    if (skipReason !== null) {
+      skippedProfiles.push({
+        profileId: profile.id,
+        profileName: profile.name,
+        reason: skipReason,
+      });
+      continue;
+    }
+
+    candidates.push({
+      profileId: profile.id,
+      profileName: profile.name,
+      score: computeBalancedAccountLoadScore(profile),
+      fiveHourUsagePercent: profile.claudeAccount.fiveHourUsagePercent,
+      sevenDayUsagePercent: profile.claudeAccount.sevenDayUsagePercent,
+      priority: profile.claudeAccount.priority,
+      activeSessionCount: profile.claudeAccount.activeSessionCount,
+      exitIp: profile.geo.resolvedExitIp ?? null,
+      timezone: profile.geo.resolvedTimezone ?? null,
+    });
+  }
+
+  if (parsedInput.strategy === 'balanced') {
+    candidates.sort((a, b) => {
+      if (a.score !== b.score) {
+        return a.score - b.score;
+      }
+      return compareAscii(a.profileId, b.profileId);
+    });
+  } else {
+    candidates.sort((a, b) => {
+      if (a.priority !== b.priority) {
+        return a.priority - b.priority;
+      }
+      if (a.fiveHourUsagePercent !== b.fiveHourUsagePercent) {
+        return a.fiveHourUsagePercent - b.fiveHourUsagePercent;
+      }
+      if (a.activeSessionCount !== b.activeSessionCount) {
+        return a.activeSessionCount - b.activeSessionCount;
+      }
+      return compareAscii(a.profileId, b.profileId);
+    });
+  }
+
+  const winner = candidates[0] ?? null;
+
+  let reason: string;
+  if (winner) {
+    if (parsedInput.strategy === 'balanced') {
+      reason = `Selected "${winner.profileName}" via balanced load scoring (score=${winner.score}, 5h=${winner.fiveHourUsagePercent}%, 7d=${winner.sevenDayUsagePercent}%, sessions=${winner.activeSessionCount}, priority=${winner.priority}).`;
+    } else {
+      reason = `Selected "${winner.profileName}" via priority-order dispatch (priority=${winner.priority}, 5h=${winner.fiveHourUsagePercent}%, sessions=${winner.activeSessionCount}).`;
+    }
+  } else if (profiles.length === 0) {
+    reason = 'No Claude profiles available for dispatch.';
+  } else {
+    reason = `No eligible Claude accounts available (${skippedProfiles.length} of ${profiles.length} profiles skipped by hard-invariant or quota gates).`;
+  }
+
+  const rankedCandidates = candidates.map(
+    ({ activeSessionCount: _activeSessionCount, ...candidate }) => candidate,
+  );
+
+  return AccountDispatchDecisionSchema.parse({
+    selectedProfileId: winner?.profileId ?? null,
+    selectedProfileName: winner?.profileName ?? null,
+    strategy: parsedInput.strategy,
+    reason,
+    rankedCandidates,
+    skippedProfiles,
+    decidedAt: now.toISOString(),
+  });
+}

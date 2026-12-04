@@ -1,20 +1,22 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   MountSecurityError,
   ProfileSchema,
+  RuntimeInstanceInfoSchema,
   resolveAlignedGeoLocale,
   validateAuthorizedMount,
   type EgressCheckResult,
   type Profile,
 } from '@claudedeck/shared';
-import { TunnelServer, TunnelTlsPinError } from '@claudedeck/tunnel';
+import { TunnelClient, TunnelServer, TunnelTlsPinError } from '@claudedeck/tunnel';
 import { parse as parseYaml } from 'yaml';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PreflightGateError,
   ProfileRuntimeManager,
@@ -22,6 +24,141 @@ import {
 } from './index.js';
 
 const execFileAsync = promisify(execFile);
+
+interface MockRfbServer {
+  port: number;
+  connectionCount: () => number;
+  close: () => Promise<void>;
+}
+
+async function startMockRfbServer(): Promise<MockRfbServer> {
+  let connections = 0;
+  const activeSockets = new Set<net.Socket>();
+
+  const server = net.createServer((socket) => {
+    connections += 1;
+    activeSockets.add(socket);
+    socket.setNoDelay(true);
+    socket.on('close', () => activeSockets.delete(socket));
+    socket.on('error', () => socket.destroy());
+
+    socket.write(Buffer.from('RFB 003.008\n', 'ascii'));
+    socket.on('data', (chunk: Buffer) => {
+      socket.write(Buffer.concat([Buffer.from('ACK:', 'ascii'), chunk]));
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind mock RFB TCP server');
+  }
+
+  return {
+    port: addr.port,
+    connectionCount: () => connections,
+    close: async () => {
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function wsPayloadToBuffer(data: unknown): Promise<Buffer> {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof Blob) {
+    return Buffer.from(await data.arrayBuffer());
+  }
+  return Buffer.from(String(data), 'utf8');
+}
+
+function waitForNativeWsMessage(ws: WebSocket, timeoutMs = 5_000): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for WebSocket message after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onMessage = (event: MessageEvent) => {
+      cleanup();
+      void wsPayloadToBuffer(event.data).then(resolve, reject);
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('WebSocket error while waiting for message'));
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('WebSocket closed before message arrived'));
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('error', onError);
+      ws.removeEventListener('close', onClose);
+    };
+
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('error', onError);
+    ws.addEventListener('close', onClose);
+  });
+}
+
+function openNativeWs(url: string, timeoutMs = 5_000): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+
+    const timer = setTimeout(() => {
+      cleanup();
+      ws.close();
+      reject(new Error(`Timed out opening WebSocket to ${url}`));
+    }, timeoutMs);
+
+    const onOpen = () => {
+      cleanup();
+      resolve(ws);
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error(`WebSocket connection failed for ${url}`));
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error(`WebSocket closed before opening for ${url}`));
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('open', onOpen);
+      ws.removeEventListener('error', onError);
+      ws.removeEventListener('close', onClose);
+    };
+
+    ws.addEventListener('open', onOpen);
+    ws.addEventListener('error', onError);
+    ws.addEventListener('close', onClose);
+  });
+}
 
 function createValidTestProfile(overrides: Partial<Profile> = {}): Profile {
   const now = new Date().toISOString();
@@ -126,6 +263,8 @@ describe('@claudedeck/runtime-driver', () => {
   let projectDir: string;
   const activeServers: TunnelServer[] = [];
   const activeManagers: ProfileRuntimeManager[] = [];
+  const activeRfbServers: MockRfbServer[] = [];
+  const activeSockets: WebSocket[] = [];
 
   beforeEach(async () => {
     tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-rt-test-'));
@@ -149,13 +288,25 @@ describe('@claudedeck/runtime-driver', () => {
   });
 
   afterEach(async () => {
+    while (activeSockets.length > 0) {
+      const ws = activeSockets.pop()!;
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors during test teardown
+      }
+    }
     while (activeManagers.length > 0) {
       const mgr = activeManagers.pop()!;
-      void mgr;
+      await mgr.stopAll();
     }
     while (activeServers.length > 0) {
       const srv = activeServers.pop()!;
       await srv.stop();
+    }
+    while (activeRfbServers.length > 0) {
+      const rfb = activeRfbServers.pop()!;
+      await rfb.close();
     }
     await fs.promises.rm(tempRoot, { recursive: true, force: true });
   });
@@ -335,7 +486,10 @@ describe('@claudedeck/runtime-driver', () => {
     });
 
     const instance = await manager.start(jpProfile);
+    expect(RuntimeInstanceInfoSchema.parse(instance)).toEqual(instance);
     expect(instance.status).toBe('running');
+    expect(instance.vncWsEndpoint).toBeNull();
+    expect(instance.vncWsToken).toBeNull();
     expect(instance.appliedEnv.TZ).toBe('Asia/Tokyo');
     expect(instance.appliedEnv.LANG).toBe('en_US.UTF-8');
     expect(instance.appliedEnv.LC_ALL).toBe('en_US.UTF-8');
@@ -410,13 +564,19 @@ describe('@claudedeck/runtime-driver', () => {
     const diag = manager.inspectDiagnostics(jpProfile);
     expect(diag.securityChecks.every((c) => c.passed)).toBe(true);
 
+    // Verify removeProfileArtifacts rejects while running, then cleans after stop() and blocks traversal
+    expect(fs.existsSync(bundleDir)).toBe(true);
+    await expect(manager.removeProfileArtifacts(jpProfile.id)).rejects.toThrow(/still running/i);
+    expect(fs.existsSync(bundleDir)).toBe(true);
+
     const stopped = await manager.stop(jpProfile.id);
     expect(stopped.status).toBe('stopped');
+    expect(stopped.appliedEnv).toEqual({});
+    expect(stopped.mountedPaths).toEqual([]);
 
-    // Verify removeProfileArtifacts cleans <workRootDir>/runtimes/<profile.id> and blocks traversal
     expect(fs.existsSync(bundleDir)).toBe(true);
-    expect(() => manager.removeProfileArtifacts('../outside')).toThrow();
-    manager.removeProfileArtifacts(jpProfile.id);
+    await expect(manager.removeProfileArtifacts('../outside')).rejects.toThrow();
+    await manager.removeProfileArtifacts(jpProfile.id);
     expect(fs.existsSync(bundleDir)).toBe(false);
   });
 
@@ -574,6 +734,16 @@ describe('@claudedeck/runtime-driver', () => {
     const stopped = await manager.stop(remoteProfile.id);
     expect(stopped.status).toBe('stopped');
     expect(stopped.tunnelConnected).toBe(false);
+    expect(stopped.appliedEnv).toEqual({});
+    expect(stopped.mountedPaths).toEqual([]);
+
+    // Stopped remote-vps profile must still pass runtime-bundle-readiness diagnostics (guarded by status === 'running')
+    const stoppedDiag = manager.inspectDiagnostics(remoteProfile);
+    const readinessCheck = stoppedDiag.securityChecks.find(
+      (c) => c.id === 'runtime-bundle-readiness',
+    );
+    expect(readinessCheck?.passed).toBe(true);
+    expect(readinessCheck?.detail).toContain('tunnel currently stopped');
 
     const badPinProfile = createValidTestProfile({
       runtimeMode: 'remote-vps',
@@ -584,5 +754,216 @@ describe('@claudedeck/runtime-driver', () => {
       },
     });
     await expect(manager.start(badPinProfile)).rejects.toBeInstanceOf(TunnelTlsPinError);
+  });
+
+  it('auto-starts WsVncBridge for local runtimes with a VNC target port, relays binary RFB bytes, and tears down cleanly on stop() and stopAll()', async () => {
+    const rfb = await startMockRfbServer();
+    activeRfbServers.push(rfb);
+
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      vncTargetPortOverride: (_profile, _bundle) => rfb.port,
+    });
+    activeManagers.push(manager);
+
+    const localProfile = createValidTestProfile({
+      runtimeMode: 'local-container',
+    });
+
+    const running = await manager.start(localProfile);
+    expect(RuntimeInstanceInfoSchema.parse(running)).toEqual(running);
+    expect(running.status).toBe('running');
+    expect(running.vncEndpoint).toBe(`vnc://127.0.0.1:${rfb.port}`);
+    expect(running.vncWsEndpoint).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/vnc$/);
+    expect(running.vncWsToken).toBeTruthy();
+    expect(running.vncWsToken!.length).toBeGreaterThanOrEqual(43);
+
+    // Unauthenticated upgrade attempt must be rejected and never reach the RFB server
+    await expect(openNativeWs(running.vncWsEndpoint!)).rejects.toThrow();
+    expect(rfb.connectionCount()).toBe(0);
+
+    // Authenticated WebSocket client exchanges binary RFB frames end-to-end
+    const authedUrl = `${running.vncWsEndpoint!}?token=${encodeURIComponent(running.vncWsToken!)}`;
+    const ws = new WebSocket(authedUrl);
+    ws.binaryType = 'arraybuffer';
+    activeSockets.push(ws);
+
+    const greetingPromise = waitForNativeWsMessage(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener('open', () => resolve(), { once: true });
+      ws.addEventListener('error', () => reject(new Error('Failed to open authenticated VNC WS')), {
+        once: true,
+      });
+    });
+
+    const greeting = await greetingPromise;
+    expect(greeting.toString('ascii')).toBe('RFB 003.008\n');
+    expect(rfb.connectionCount()).toBe(1);
+
+    const clientFrame = Uint8Array.from([0x00, 0x01, 0xfe, 0xff, 0x42, 0x99]);
+    const echoPromise = waitForNativeWsMessage(ws);
+    ws.send(clientFrame);
+    const echoed = await echoPromise;
+    expect(echoed).toEqual(
+      Buffer.concat([Buffer.from('ACK:', 'ascii'), Buffer.from(clientFrame)]),
+    );
+
+    // stop() closes live client, stops WsVncBridge, and resets vncWsEndpoint/vncWsToken to null
+    const closedPromise = new Promise<void>((resolve) => {
+      ws.addEventListener('close', () => resolve(), { once: true });
+    });
+    const stopped = await manager.stop(localProfile.id);
+    await closedPromise;
+
+    expect(RuntimeInstanceInfoSchema.parse(stopped)).toEqual(stopped);
+    expect(stopped.status).toBe('stopped');
+    expect(stopped.vncEndpoint).toBeNull();
+    expect(stopped.vncWsEndpoint).toBeNull();
+    expect(stopped.vncWsToken).toBeNull();
+    await expect(openNativeWs(authedUrl)).rejects.toThrow();
+
+    // Respects enableWsVncBridge: false
+    const disabledBridgeManager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      enableWsVncBridge: false,
+      vncTargetPortOverride: () => rfb.port,
+    });
+    activeManagers.push(disabledBridgeManager);
+
+    const noBridgeProfile = createValidTestProfile({ runtimeMode: 'local-vm' });
+    const noBridgeInfo = await disabledBridgeManager.start(noBridgeProfile);
+    expect(RuntimeInstanceInfoSchema.parse(noBridgeInfo)).toEqual(noBridgeInfo);
+    expect(noBridgeInfo.vncEndpoint).toBe(`vnc://127.0.0.1:${rfb.port}`);
+    expect(noBridgeInfo.vncWsEndpoint).toBeNull();
+    expect(noBridgeInfo.vncWsToken).toBeNull();
+    await disabledBridgeManager.stop(noBridgeProfile.id);
+
+    // stopAll() cleanly tears down multiple concurrent WsVncBridge runtimes
+    const profileOne = createValidTestProfile({
+      runtimeMode: 'local-container',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-1',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: 24110,
+        dedicatedDnsPort: 25110,
+      },
+    });
+    const profileTwo = createValidTestProfile({
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-2',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: 24111,
+        dedicatedDnsPort: 25111,
+      },
+    });
+
+    const [infoOne, infoTwo] = await Promise.all([
+      manager.start(profileOne),
+      manager.start(profileTwo),
+    ]);
+    expect(infoOne.vncWsEndpoint).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/vnc$/);
+    expect(infoTwo.vncWsEndpoint).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/vnc$/);
+    expect(infoOne.vncWsEndpoint).not.toBe(infoTwo.vncWsEndpoint);
+    expect(infoOne.vncWsToken).not.toBe(infoTwo.vncWsToken);
+
+    await manager.stopAll();
+
+    const statusOne = manager.getStatus(profileOne.id);
+    const statusTwo = manager.getStatus(profileTwo.id);
+    expect(statusOne?.status).toBe('stopped');
+    expect(statusOne?.vncWsEndpoint).toBeNull();
+    expect(statusOne?.vncWsToken).toBeNull();
+    expect(statusTwo?.status).toBe('stopped');
+    expect(statusTwo?.vncWsEndpoint).toBeNull();
+    expect(statusTwo?.vncWsToken).toBeNull();
+
+    await expect(
+      openNativeWs(`${infoOne.vncWsEndpoint!}?token=${encodeURIComponent(infoOne.vncWsToken!)}`),
+    ).rejects.toThrow();
+    await expect(
+      openNativeWs(`${infoTwo.vncWsEndpoint!}?token=${encodeURIComponent(infoTwo.vncWsToken!)}`),
+    ).rejects.toThrow();
+  });
+
+  it('serializes start/stop/removeProfileArtifacts per profileId, avoids phantom stopped entries, and cleans up TunnelClient on ping failure', async () => {
+    // 1. Stopping an unknown profileId must NOT insert a phantom stopped entry into runtimes
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return createVerifiedEgress();
+      },
+    });
+    activeManagers.push(manager);
+
+    const unknownId = crypto.randomUUID();
+    const unknownStopped = await manager.stop(unknownId);
+    expect(unknownStopped.status).toBe('stopped');
+    expect(unknownStopped.appliedEnv).toEqual({});
+    expect(unknownStopped.mountedPaths).toEqual([]);
+    expect(manager.getStatus(unknownId)).toBeNull();
+
+    // 2. Concurrent start() -> stop() -> removeProfileArtifacts() on the same profileId serialize via per-profile mutex
+    const racingProfile = createValidTestProfile();
+    const startPromise = manager.start(racingProfile);
+    const stopPromise = manager.stop(racingProfile.id);
+    const removePromise = manager.removeProfileArtifacts(racingProfile.id);
+
+    const [startedInfo, stoppedInfo] = await Promise.all([
+      startPromise,
+      stopPromise,
+      removePromise,
+    ]);
+    expect(startedInfo.status).toBe('running');
+    expect(stoppedInfo.status).toBe('stopped');
+    expect(stoppedInfo.appliedEnv).toEqual({});
+    expect(stoppedInfo.mountedPaths).toEqual([]);
+    expect(manager.getStatus(racingProfile.id)).toBeNull();
+    expect(fs.existsSync(path.join(workRootDir, 'runtimes', racingProfile.id))).toBe(false);
+
+    // 3. If client.ping() fails after client.connect() succeeds, partially started TunnelClient is closed cleanly
+    const serverToken = 'ping-fail-cleanup-secret-token-999';
+    const tunnelServer = new TunnelServer({ token: serverToken });
+    activeServers.push(tunnelServer);
+    const endpoint = await tunnelServer.start();
+
+    const closeSpy = vi.spyOn(TunnelClient.prototype, 'close');
+    const pingSpy = vi
+      .spyOn(TunnelClient.prototype, 'ping')
+      .mockRejectedValueOnce(new Error('Simulated ping timeout after connect'));
+
+    try {
+      const remoteManager = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        verifyEgress: async () => createVerifiedEgress(),
+        secretLookup: () => serverToken,
+      });
+      activeManagers.push(remoteManager);
+
+      const remoteProfile = createValidTestProfile({
+        runtimeMode: 'remote-vps',
+        remoteVps: {
+          endpointUrl: endpoint.endpointUrl,
+          pinnedCertSha256: endpoint.fingerprintSha256,
+          credentialSecretId: 'sec-ping-fail',
+        },
+      });
+
+      await expect(remoteManager.start(remoteProfile)).rejects.toThrow(/Simulated ping timeout/i);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(remoteManager.getStatus(remoteProfile.id)).toBeNull();
+    } finally {
+      pingSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
   });
 });

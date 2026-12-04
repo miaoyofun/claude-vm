@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { App } from './App.js';
 import { getBridgeApi, resetMockBridgeForTesting } from './bridge/mock-bridge.js';
+import { AccountPoolView } from './components/AccountPoolView.js';
 import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
@@ -1091,5 +1092,686 @@ describe('ClaudeDeck Desktop Console UI', () => {
       );
       expect(screen.getByText('Duplicate hostname detected across profiles.')).toBeTruthy();
     });
+  });
+
+  it('manages multi-account metadata & quotas in AccountPoolView and runs balanced + priority-order Smart Dispatch while skipping unverified/saturated profiles', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxyState = await baseApi.importProxyContent({
+      sourceName: 'Account Pool Proxies',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Residential',
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Residential',
+        'socks5://u:p@jp-tokyo.isp.example.net:1080#JP-Residential',
+      ].join('\n'),
+    });
+
+    const alpha = await baseApi.createProfile({
+      name: 'Account-Alpha-Max20x',
+      group: 'Production',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const beta = await baseApi.createProfile({
+      name: 'Account-Beta-Pro',
+      group: 'Production',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+    const gammaUnverified = await baseApi.createProfile({
+      name: 'Account-Gamma-Unverified',
+      group: 'Staging',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[2]!.id,
+      expectedCountryCode: 'JP',
+      initialMounts: [],
+    });
+
+    // Verify egress only on alpha & beta; leave gammaUnverified strictly unverified
+    await baseApi.verifyProfileEgress(alpha.id);
+    await baseApi.verifyProfileEgress(beta.id);
+    window.claudedeck = baseApi;
+
+    render(<App />);
+
+    // Open Accounts & Quota left-rail tab
+    const accountsNavBtn = await screen.findByRole('button', { name: /账号池与调度/i });
+    fireEvent.click(accountsNavBtn);
+
+    const poolRegion = await screen.findByRole('region', { name: 'Claude Account Pool' });
+    expect(within(poolRegion).getByText('Account-Alpha-Max20x')).toBeTruthy();
+    expect(within(poolRegion).getByText('Account-Beta-Pro')).toBeTruthy();
+    expect(within(poolRegion).getByText('Account-Gamma-Unverified')).toBeTruthy();
+
+    // Edit Account-Alpha via native <dialog> modal
+    const editButtons = within(poolRegion).getAllByRole('button', {
+      name: /编辑额度\/账号 \(Edit Account\)/i,
+    });
+    fireEvent.click(editButtons[0]!);
+
+    const editDialog = screen.getByRole('dialog', { name: /编辑额度与账号 · Account-Alpha-Max20x/i });
+
+    // Validation check: invalid email triggers modal alert
+    fireEvent.change(within(editDialog).getByLabelText(/Claude 账号邮箱/i), {
+      target: { value: 'not-an-email' },
+    });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /保存账号配置/i }));
+    expect(within(editDialog).getByRole('alert').textContent).toMatch(/Invalid email/i);
+
+    // Save valid Alpha account: high priority #10, higher 5h usage (65%)
+    fireEvent.change(within(editDialog).getByLabelText(/Claude 账号邮箱/i), {
+      target: { value: 'alpha@claudedeck.test' },
+    });
+    fireEvent.change(within(editDialog).getByLabelText(/订阅方案/i), {
+      target: { value: 'Max 20x' },
+    });
+    fireEvent.change(within(editDialog).getByLabelText(/5h 滚动额度使用率/i), {
+      target: { value: '65' },
+    });
+    fireEvent.change(within(editDialog).getByLabelText(/7d 周额度使用率/i), {
+      target: { value: '40' },
+    });
+    fireEvent.change(within(editDialog).getByLabelText(/调度优先级/i), {
+      target: { value: '10' },
+    });
+    fireEvent.click(within(editDialog).getByLabelText(/Desktop 已授权/i));
+    fireEvent.click(within(editDialog).getByLabelText(/Code 已授权/i));
+    fireEvent.click(within(editDialog).getByLabelText(/启用自动调度/i));
+    fireEvent.click(within(editDialog).getByRole('button', { name: /保存账号配置/i }));
+
+    await waitFor(() => {
+      expect(within(poolRegion).getByText('alpha@claudedeck.test')).toBeTruthy();
+      expect(within(poolRegion).getByText('Max 20x')).toBeTruthy();
+      expect(within(poolRegion).getByText('Priority #10')).toBeTruthy();
+      expect(within(poolRegion).getByText('Desktop ✓')).toBeTruthy();
+      expect(within(poolRegion).getByText('Code ✓')).toBeTruthy();
+    });
+
+    // Edit Account-Beta: lower priority #50, much lower 5h usage (15%)
+    fireEvent.click(
+      within(poolRegion).getAllByRole('button', { name: /编辑额度\/账号 \(Edit Account\)/i })[1]!,
+    );
+    const betaDialog = screen.getByRole('dialog', { name: /编辑额度与账号 · Account-Beta-Pro/i });
+    fireEvent.change(within(betaDialog).getByLabelText(/Claude 账号邮箱/i), {
+      target: { value: 'beta@claudedeck.test' },
+    });
+    fireEvent.change(within(betaDialog).getByLabelText(/订阅方案/i), {
+      target: { value: 'Pro' },
+    });
+    fireEvent.change(within(betaDialog).getByLabelText(/5h 滚动额度使用率/i), {
+      target: { value: '15' },
+    });
+    fireEvent.change(within(betaDialog).getByLabelText(/7d 周额度使用率/i), {
+      target: { value: '12' },
+    });
+    fireEvent.change(within(betaDialog).getByLabelText(/调度优先级/i), {
+      target: { value: '50' },
+    });
+    fireEvent.click(within(betaDialog).getByLabelText(/Desktop 已授权/i));
+    fireEvent.click(within(betaDialog).getByLabelText(/启用自动调度/i));
+    fireEvent.click(within(betaDialog).getByRole('button', { name: /保存账号配置/i }));
+
+    await waitFor(() => {
+      expect(within(poolRegion).getByText('beta@claudedeck.test')).toBeTruthy();
+      expect(within(poolRegion).getByText('Priority #50')).toBeTruthy();
+    });
+
+    // Enable autoDispatch directly on Gamma (still unverified egress!) via inline toggle
+    fireEvent.click(screen.getByLabelText('Toggle auto-dispatch for Account-Gamma-Unverified'));
+    await waitFor(() => {
+      expect(screen.getByText('Auto-Dispatch: 3')).toBeTruthy();
+    });
+
+    // 1. Run Balanced strategy -> Beta (15% 5h) MUST beat Alpha (65% 5h), Gamma MUST be skipped as unverified!
+    const dispatcher = screen.getByRole('region', { name: 'Smart Account Dispatcher' });
+    fireEvent.click(
+      within(dispatcher).getByRole('button', { name: /智能分配下一可用账号/i }),
+    );
+
+    const winnerBalanced = await within(dispatcher).findByTestId('dispatch-winner-card');
+    expect(winnerBalanced.textContent).toContain('Account-Beta-Pro');
+
+    const skippedTable = within(dispatcher).getByRole('region', {
+      name: 'Skipped Ineligible Profiles',
+    });
+    expect(skippedTable.textContent).toContain('Account-Gamma-Unverified');
+    expect(skippedTable.textContent).toMatch(/Unverified egress/i);
+
+    // 2. Switch to Priority Order strategy -> Alpha (#10) MUST beat Beta (#50), Gamma STILL skipped!
+    fireEvent.change(within(dispatcher).getByLabelText(/调度策略/i), {
+      target: { value: 'priority-order' },
+    });
+    fireEvent.click(
+      within(dispatcher).getByRole('button', { name: /智能分配下一可用账号/i }),
+    );
+
+    await waitFor(() => {
+      const winnerPriority = within(dispatcher).getByTestId('dispatch-winner-card');
+      expect(winnerPriority.textContent).toContain('Account-Alpha-Max20x');
+    });
+
+    // 3. Push Alpha 5h usage to 92% (>= 90% red threshold) -> Priority Order safely skips Alpha & selects Beta!
+    await baseApi.updateClaudeAccountMeta!({
+      profileId: alpha.id,
+      fiveHourUsagePercent: 92,
+    });
+    // Ensure gamma stays unverified and reload via quick toggle or dispatch
+    expect(gammaUnverified.geo.resolvedExitIp).toBeNull();
+    fireEvent.click(
+      within(dispatcher).getByRole('button', { name: /智能分配下一可用账号/i }),
+    );
+
+    await waitFor(() => {
+      const winnerAfterCap = within(dispatcher).getByTestId('dispatch-winner-card');
+      expect(winnerAfterCap.textContent).toContain('Account-Beta-Pro');
+      const updatedSkipped = within(dispatcher).getByRole('region', {
+        name: 'Skipped Ineligible Profiles',
+      });
+      expect(updatedSkipped.textContent).toContain('Account-Alpha-Max20x');
+      expect(updatedSkipped.textContent).toMatch(/5h rolling quota/i);
+    });
+
+    // 4. Verify 1-click "进入工作台" button on winner card switches cleanly to Active Workbenches
+    fireEvent.click(
+      within(within(dispatcher).getByTestId('dispatch-winner-card')).getByRole('button', {
+        name: /进入工作台/i,
+      }),
+    );
+    expect(
+      await screen.findByRole('heading', { name: /隔离工作台 · Active Multi-Profile Workbench/i }),
+    ).toBeTruthy();
+  });
+
+  it('decodes RFB 3.8 Raw + CopyRect frames onto canvas and forwards mouse/keyboard events in VncCanvasViewer', () => {
+    const wsInstances: Array<{
+      url: string;
+      binaryType: string;
+      readyState: number;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      onerror: (() => void) | null;
+      onclose: ((ev: { code?: number }) => void) | null;
+    }> = [];
+
+    class MockBinaryWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = MockBinaryWs.CONNECTING;
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = MockBinaryWs.CLOSED;
+      });
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: { code?: number }) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        wsInstances.push(this);
+      }
+    }
+
+    const putImageDataMock = vi.fn();
+    const drawImageMock = vi.fn();
+    const createImageDataMock = vi.fn((width: number, height: number) => ({
+      width,
+      height,
+      data: new Uint8ClampedArray(width * height * 4),
+    }));
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () =>
+        ({
+          putImageData: putImageDataMock,
+          drawImage: drawImageMock,
+          createImageData: createImageDataMock,
+        }) as unknown as CanvasRenderingContext2D,
+    );
+
+    const originalWebSocket = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockBinaryWs;
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5901"
+          wsEndpoint="ws://127.0.0.1:41234/vnc"
+          wsToken="auto-bridge-secret-token-xyz"
+          hostname="LAT7440-RFB"
+          profileName="RFB-Profile"
+          runtimeMode="local-container"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      // Auto-populated token MUST never echo in DOM text
+      expect(document.body.textContent).not.toContain('auto-bridge-secret-token-xyz');
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(1);
+      const ws = wsInstances[0]!;
+      expect(ws.url).toBe('ws://127.0.0.1:41234/vnc?token=auto-bridge-secret-token-xyz');
+      expect(ws.binaryType).toBe('arraybuffer');
+
+      ws.readyState = MockBinaryWs.OPEN;
+      act(() => {
+        ws.onopen?.();
+      });
+
+      const emitBytes = (bytes: Uint8Array) => {
+        const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        act(() => {
+          ws.onmessage?.({ data: ab });
+        });
+      };
+
+      // RFB 3.8 handshake: Version -> SecurityTypes([1]) -> SecurityResult(0) -> ServerInit(640x480)
+      emitBytes(new TextEncoder().encode('RFB 003.008\n'));
+      emitBytes(new Uint8Array([1, 1]));
+      emitBytes(new Uint8Array([0, 0, 0, 0]));
+
+      const nameBytes = new TextEncoder().encode('Xvnc-Guest');
+      const serverInit = new Uint8Array(24 + nameBytes.byteLength);
+      const siView = new DataView(serverInit.buffer);
+      siView.setUint16(0, 640, false);
+      siView.setUint16(2, 480, false);
+      serverInit[4] = 32;
+      serverInit[5] = 24;
+      serverInit[7] = 1;
+      siView.setUint32(20, nameBytes.byteLength, false);
+      serverInit.set(nameBytes, 24);
+      emitBytes(serverInit);
+
+      const canvas = screen.getByLabelText('Isolated desktop canvas for LAT7440-RFB') as HTMLCanvasElement;
+      expect(canvas.width).toBe(640);
+      expect(canvas.height).toBe(480);
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 640x480 · 0 rects',
+      );
+
+      // FramebufferUpdate with 1 Raw 2x1 rect + 1 CopyRect
+      const fbu = new Uint8Array(4 + 12 + 8 + 16);
+      const fbuView = new DataView(fbu.buffer);
+      fbu[0] = 0; // FramebufferUpdate
+      fbuView.setUint16(2, 2, false); // 2 rects
+      // Rect 1: Raw (x=5, y=6, w=2, h=1)
+      fbuView.setUint16(4, 5, false);
+      fbuView.setUint16(6, 6, false);
+      fbuView.setUint16(8, 2, false);
+      fbuView.setUint16(10, 1, false);
+      fbuView.setInt32(12, 0, false);
+      fbu.set([10, 20, 30, 0, 40, 50, 60, 0], 16);
+      // Rect 2: CopyRect (dst=20,30 w=10,12 src=5,6)
+      fbuView.setUint16(24, 20, false);
+      fbuView.setUint16(26, 30, false);
+      fbuView.setUint16(28, 10, false);
+      fbuView.setUint16(30, 12, false);
+      fbuView.setInt32(32, 1, false);
+      fbuView.setUint16(36, 5, false);
+      fbuView.setUint16(38, 6, false);
+      emitBytes(fbu);
+
+      expect(putImageDataMock).toHaveBeenCalledTimes(1);
+      expect(drawImageMock).toHaveBeenCalledWith(canvas, 5, 6, 10, 12, 20, 30, 10, 12);
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 640x480 · 2 rects',
+      );
+
+      // Forward pointer & keyboard events over binary WS
+      ws.send.mockClear();
+      fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 100, clientY: 50 });
+      fireEvent.mouseMove(canvas, { buttons: 1, clientX: 120, clientY: 60 });
+      fireEvent.mouseUp(canvas, { button: 0, buttons: 0, clientX: 120, clientY: 60 });
+      fireEvent.keyDown(canvas, { key: 'Enter' });
+      fireEvent.keyUp(canvas, { key: 'Enter' });
+
+      expect(ws.send).toHaveBeenCalledTimes(5);
+      const ptrDown = ws.send.mock.calls[0]![0] as Uint8Array;
+      expect(ptrDown.byteLength).toBe(6);
+      expect(ptrDown[0]).toBe(5);
+      expect(ptrDown[1]).toBe(1);
+
+      const keyDown = ws.send.mock.calls[3]![0] as Uint8Array;
+      expect(keyDown.byteLength).toBe(8);
+      expect(keyDown[0]).toBe(4);
+      expect(keyDown[1]).toBe(1);
+      expect(new DataView(keyDown.buffer).getUint32(4, false)).toBe(0xff0d);
+    } finally {
+      getContextSpy.mockRestore();
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = originalWebSocket;
+    }
+  });
+
+  it('keeps auto-wired wsToken strictly out of DOM input, shows remote wss:// token notice, releases stuck mouse buttons, and serializes async Blob frames in FIFO order', async () => {
+    const wsInstances: Array<{
+      url: string;
+      binaryType: string;
+      readyState: number;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      onerror: (() => void) | null;
+      onclose: ((ev: { code?: number }) => void) | null;
+    }> = [];
+
+    class MockBlobWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = MockBlobWs.CONNECTING;
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = MockBlobWs.CLOSED;
+      });
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: { code?: number }) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        wsInstances.push(this);
+      }
+    }
+
+    const originalWebSocket = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockBlobWs;
+
+    try {
+      const secretToken = 'auto-256bit-ws-bridge-token-never-in-dom';
+      render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5901"
+          wsEndpoint="ws://127.0.0.1:41234/vnc"
+          wsToken={secretToken}
+          hostname="T14G4-HARDENED"
+          profileName="Hardened-VNC"
+          runtimeMode="local-container"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+        />,
+      );
+
+      // 1. Auto-wired wsToken must NEVER appear in the password <input> value or anywhere in the DOM
+      const tokenInput = screen.getByLabelText(/Bearer Token/i) as HTMLInputElement;
+      expect(tokenInput.value).toBe('');
+      expect(tokenInput.getAttribute('value')).toBe('');
+      expect(document.body.innerHTML).not.toContain(secretToken);
+      expect(document.body.textContent).not.toContain(secretToken);
+
+      // Connecting still attaches the in-memory auto-wired token to loopback ws:// URL
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(1);
+      expect(wsInstances[0]!.url).toBe(`ws://127.0.0.1:41234/vnc?token=${secretToken}`);
+
+      // Disconnect and test remote wss:// with manual override token -> notice shown & token omitted from URL
+      fireEvent.click(screen.getByRole('button', { name: /断开 \(Disconnect\)/i }));
+      const endpointInput = screen.getByLabelText(/RFB \/ WebSocket 端点/i) as HTMLInputElement;
+      fireEvent.change(endpointInput, { target: { value: 'wss://remote-vps.example.net/vnc' } });
+      fireEvent.change(tokenInput, { target: { value: 'remote-override-secret-xyz' } });
+
+      const notice = screen.getByTestId('vnc-remote-token-notice');
+      expect(notice.textContent).toMatch(/wss:\/\//i);
+      expect(notice.textContent).not.toContain('remote-override-secret-xyz');
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(2);
+      const ws = wsInstances[1]!;
+      expect(ws.url).toBe('wss://remote-vps.example.net/vnc');
+
+      ws.readyState = MockBlobWs.OPEN;
+      act(() => {
+        ws.onopen?.();
+      });
+
+      // 2. Async Blob frames resolving out of order MUST still feed RfbClient in strict FIFO order
+      let resolveFirst!: (ab: ArrayBuffer) => void;
+      let resolveSecond!: (ab: ArrayBuffer) => void;
+      const firstBlob = new Blob([]);
+      const secondBlob = new Blob([]);
+      Object.defineProperty(firstBlob, 'arrayBuffer', {
+        configurable: true,
+        value: () => new Promise<ArrayBuffer>((resolve) => { resolveFirst = resolve; }),
+      });
+      Object.defineProperty(secondBlob, 'arrayBuffer', {
+        configurable: true,
+        value: () => new Promise<ArrayBuffer>((resolve) => { resolveSecond = resolve; }),
+      });
+
+      act(() => {
+        ws.onmessage?.({ data: firstBlob });
+        ws.onmessage?.({ data: secondBlob });
+      });
+
+      const part1 = new TextEncoder().encode('RFB 003.008\n');
+      const nameBytes = new TextEncoder().encode('FIFO-Guest');
+      const serverInit = new Uint8Array(24 + nameBytes.byteLength);
+      const siView = new DataView(serverInit.buffer);
+      siView.setUint16(0, 320, false);
+      siView.setUint16(2, 240, false);
+      serverInit[4] = 32;
+      serverInit[5] = 24;
+      serverInit[7] = 1;
+      siView.setUint32(20, nameBytes.byteLength, false);
+      serverInit.set(nameBytes, 24);
+      const part2 = new Uint8Array(2 + 4 + serverInit.byteLength);
+      part2.set([1, 1], 0); // SecurityTypes([None])
+      part2.set([0, 0, 0, 0], 2); // SecurityResult OK
+      part2.set(serverInit, 6);
+
+      // Resolve SECOND blob BEFORE FIRST blob
+      await act(async () => {
+        resolveSecond(part2.buffer.slice(part2.byteOffset, part2.byteOffset + part2.byteLength));
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId('vnc-rfb-telemetry')).toBeNull();
+
+      await act(async () => {
+        resolveFirst(part1.buffer.slice(part1.byteOffset, part1.byteOffset + part1.byteLength));
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+          'RFB 3.8 · 320x240 · 0 rects',
+        );
+      });
+
+      // 3. Stuck mouse button fix: mouseMove with buttons=0 clears pressed button; onBlur releases held buttons
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-HARDENED',
+      ) as HTMLCanvasElement;
+      ws.send.mockClear();
+
+      fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 50, clientY: 40 });
+      fireEvent.mouseMove(canvas, { buttons: 0, clientX: 60, clientY: 45 });
+      fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 70, clientY: 50 });
+      fireEvent.blur(canvas);
+
+      expect(ws.send).toHaveBeenCalledTimes(4);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[1]).toBe(1); // down
+      expect((ws.send.mock.calls[1]![0] as Uint8Array)[1]).toBe(0); // move with buttons=0 unstuck!
+      expect((ws.send.mock.calls[2]![0] as Uint8Array)[1]).toBe(1); // down again
+      expect((ws.send.mock.calls[3]![0] as Uint8Array)[1]).toBe(0); // blur releases held button!
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = originalWebSocket;
+    }
+  });
+
+  it('rejects empty numeric inputs in AccountPoolView, clears stale dispatchDecision on profiles update, and enforces scheduler auth/status gates in mock-bridge', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxyState = await baseApi.importProxyContent({
+      sourceName: 'Hardening Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Exit',
+      ].join('\n'),
+    });
+
+    const authorizedProf = await baseApi.createProfile({
+      name: 'Authorized-Account',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const unauthProf = await baseApi.createProfile({
+      name: 'Unauthorized-Account',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+
+    await baseApi.verifyProfileEgress(authorizedProf.id);
+    await baseApi.verifyProfileEgress(unauthProf.id);
+    await baseApi.updateClaudeAccountMeta!({
+      profileId: authorizedProf.id,
+      desktopAuthorized: true,
+      autoDispatch: true,
+      fiveHourUsagePercent: 25,
+      sevenDayUsagePercent: 18,
+      priority: 20,
+    });
+    await baseApi.updateClaudeAccountMeta!({
+      profileId: unauthProf.id,
+      desktopAuthorized: false,
+      codeAuthorized: false,
+      autoDispatch: true,
+      fiveHourUsagePercent: 5,
+      sevenDayUsagePercent: 5,
+      priority: 1,
+    });
+
+    const loadedProfiles = await baseApi.listProfiles();
+    const updateMetaSpy = vi.fn(baseApi.updateClaudeAccountMeta!);
+    const spyApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      updateClaudeAccountMeta: updateMetaSpy,
+    };
+
+    const { rerender } = render(
+      <AccountPoolView
+        profiles={loadedProfiles}
+        busyProfileIds={new Set()}
+        api={spyApi}
+        onProfilesChanged={vi.fn()}
+        onOpenIsolatedWindow={vi.fn()}
+        onOpenWorkbench={vi.fn()}
+        onVerifyEgress={vi.fn()}
+      />,
+    );
+
+    // 1. Empty string numeric inputs MUST be rejected (not coerced via Number('') === 0)
+    const editBtns = screen.getAllByRole('button', { name: /编辑额度\/账号 \(Edit Account\)/i });
+    fireEvent.click(editBtns[0]!);
+    const editDialog = screen.getByRole('dialog', { name: /编辑额度与账号 · Authorized-Account/i });
+
+    const fiveHourInput = within(editDialog).getByLabelText(/5h 滚动额度使用率/i);
+    const sevenDayInput = within(editDialog).getByLabelText(/7d 周额度使用率/i);
+    const priorityInput = within(editDialog).getByLabelText(/调度优先级/i);
+    const sessionsInput = within(editDialog).getByLabelText(/当前活跃会话数/i);
+    const saveBtn = within(editDialog).getByRole('button', { name: /保存账号配置/i });
+
+    fireEvent.change(fiveHourInput, { target: { value: '' } });
+    fireEvent.click(saveBtn);
+    expect(within(editDialog).getByRole('alert').textContent).toMatch(/5h usage must be 0\.\.100/i);
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(fiveHourInput, { target: { value: '25' } });
+    fireEvent.change(sevenDayInput, { target: { value: '   ' } });
+    fireEvent.click(saveBtn);
+    expect(within(editDialog).getByRole('alert').textContent).toMatch(/7d usage must be 0\.\.100/i);
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(sevenDayInput, { target: { value: '18' } });
+    fireEvent.change(sessionsInput, { target: { value: '' } });
+    fireEvent.click(saveBtn);
+    expect(within(editDialog).getByRole('alert').textContent).toMatch(/Active sessions/i);
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(sessionsInput, { target: { value: '0' } });
+    fireEvent.change(priorityInput, { target: { value: '' } });
+    fireEvent.click(saveBtn);
+    expect(within(editDialog).getByRole('alert').textContent).toMatch(/Priority must be integer/i);
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(within(editDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+
+    // 2. Dispatch enforces desktopAuthorized || codeAuthorized in mock-bridge
+    const dispatcher = screen.getByRole('region', { name: 'Smart Account Dispatcher' });
+    fireEvent.click(
+      within(dispatcher).getByRole('button', { name: /智能分配下一可用账号/i }),
+    );
+
+    const winnerCard = await within(dispatcher).findByTestId('dispatch-winner-card');
+    expect(winnerCard.textContent).toContain('Authorized-Account');
+    const skipped = within(dispatcher).getByRole('region', { name: 'Skipped Ineligible Profiles' });
+    expect(skipped.textContent).toContain('Unauthorized-Account');
+    expect(skipped.textContent).toMatch(/Neither Claude Desktop nor Claude Code is authorized/i);
+
+    // 3. Updating `profiles` (e.g. winner deleted) MUST immediately clear stale dispatchDecision
+    const remainingProfiles = loadedProfiles.filter((p) => p.id !== authorizedProf.id);
+    rerender(
+      <AccountPoolView
+        profiles={remainingProfiles}
+        busyProfileIds={new Set()}
+        api={spyApi}
+        onProfilesChanged={vi.fn()}
+        onOpenIsolatedWindow={vi.fn()}
+        onOpenWorkbench={vi.fn()}
+        onVerifyEgress={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('dispatch-winner-card')).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Skipped Ineligible Profiles' })).toBeNull();
   });
 });

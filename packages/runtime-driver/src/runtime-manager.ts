@@ -16,7 +16,7 @@ import {
   type RuntimeInstanceInfo,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
-import { JailedProjectBridge, TunnelClient } from '@claudedeck/tunnel';
+import { JailedProjectBridge, TunnelClient, WsVncBridge } from '@claudedeck/tunnel';
 import {
   materializeProfileBundle,
   type BuildChromiumArgsFn,
@@ -30,6 +30,11 @@ export type SecretLookupFn = (
   secretId: string,
 ) => Promise<string | null | undefined> | string | null | undefined;
 
+export type VncTargetPortOverrideFn = (
+  profile: Profile,
+  bundle: MaterializedProfileBundle,
+) => number | null;
+
 export interface ProfileRuntimeManagerOptions {
   workRootDir: string;
   verifyEgress: (profile: Profile) => Promise<EgressCheckResult>;
@@ -37,6 +42,8 @@ export interface ProfileRuntimeManagerOptions {
   secretLookup?: SecretLookupFn;
   resolveSecret?: SecretLookupFn;
   autoExecLima?: boolean;
+  enableWsVncBridge?: boolean;
+  vncTargetPortOverride?: VncTargetPortOverrideFn;
   proxyGatewayIp?: string;
   hostHomeDir?: string;
   hostUsername?: string;
@@ -47,6 +54,7 @@ interface ActiveManagedRuntime {
   bundle: MaterializedProfileBundle | null;
   bridge: JailedProjectBridge | null;
   tunnelClient: TunnelClient | null;
+  vncBridge: WsVncBridge | null;
 }
 
 const LIMACTL_SEARCH_PATHS = [
@@ -95,12 +103,15 @@ export class ProfileRuntimeManager {
   private readonly buildChromiumArgs?: BuildChromiumArgsFn;
   private readonly secretLookup?: SecretLookupFn;
   private readonly autoExecLima: boolean;
+  private readonly enableWsVncBridge: boolean;
+  private readonly vncTargetPortOverride?: VncTargetPortOverrideFn;
   private readonly proxyGatewayIp?: string;
   private readonly hostHomeDir: string;
   private readonly hostUsername?: string;
 
   private readonly runtimes = new Map<string, ActiveManagedRuntime>();
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
+  private readonly profileMutexes = new Map<string, Promise<void>>();
 
   constructor(options: ProfileRuntimeManagerOptions) {
     if (!options.workRootDir || options.workRootDir.trim() === '') {
@@ -111,18 +122,52 @@ export class ProfileRuntimeManager {
     this.buildChromiumArgs = options.buildChromiumArgs;
     this.secretLookup = options.secretLookup ?? options.resolveSecret;
     this.autoExecLima = options.autoExecLima ?? false;
+    this.enableWsVncBridge = options.enableWsVncBridge ?? true;
+    this.vncTargetPortOverride = options.vncTargetPortOverride;
     this.proxyGatewayIp = options.proxyGatewayIp;
     this.hostHomeDir = options.hostHomeDir ?? os.homedir();
     this.hostUsername = options.hostUsername ?? getSafeHostUsername();
+  }
+
+  private async runExclusiveForProfile<T>(
+    profileId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.profileMutexes.get(profileId) ?? Promise.resolve();
+    let release!: () => void;
+    const currentDone = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => currentDone);
+    this.profileMutexes.set(profileId, tail);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.profileMutexes.get(profileId) === tail) {
+        this.profileMutexes.delete(profileId);
+      }
+    }
   }
 
   public async start(
     profile: Profile,
     secretLookup?: SecretLookupFn,
   ): Promise<RuntimeInstanceInfo> {
+    return this.runExclusiveForProfile(profile.id, () =>
+      this.startUnlocked(profile, secretLookup),
+    );
+  }
+
+  private async startUnlocked(
+    profile: Profile,
+    secretLookup?: SecretLookupFn,
+  ): Promise<RuntimeInstanceInfo> {
     // Cleanly tear down any prior active session for this profile before starting fresh
     if (this.runtimes.has(profile.id)) {
-      await this.stop(profile.id);
+      await this.stopUnlocked(profile.id);
     }
 
     // Check remote-vps config & secret availability upfront alongside preflight gate
@@ -199,126 +244,228 @@ export class ProfileRuntimeManager {
     let tunnelClient: TunnelClient | null = null;
     let tunnelConnected = false;
     let vncEndpoint: string | null = null;
+    let vncBridge: WsVncBridge | null = null;
+    let vncWsEndpoint: string | null = null;
+    let vncWsToken: string | null = null;
     let defaultSurface: WorkbenchSurface = 'claude-desktop';
 
-    if (profile.runtimeMode === 'remote-vps') {
-      const remoteCfg = profile.remoteVps!;
-      const client = new TunnelClient({
-        endpointUrl: remoteCfg.endpointUrl,
-        pinnedCertSha256: remoteCfg.pinnedCertSha256,
-        token: resolvedRemoteToken!,
-        sessionId: profile.id,
+    try {
+      if (profile.runtimeMode === 'remote-vps') {
+        const remoteCfg = profile.remoteVps!;
+        const client = new TunnelClient({
+          endpointUrl: remoteCfg.endpointUrl,
+          pinnedCertSha256: remoteCfg.pinnedCertSha256,
+          token: resolvedRemoteToken!,
+          sessionId: profile.id,
+          bridge,
+        });
+
+        tunnelClient = client;
+        await client.connect();
+        await client.ping();
+        tunnelConnected = true;
+        defaultSurface = 'claude-code';
+      } else if (
+        profile.runtimeMode === 'local-container' ||
+        profile.runtimeMode === 'local-vm'
+      ) {
+        let vncTargetPort: number | null = null;
+        const limactlBin = detectLimactlBinary();
+        if (limactlBin && this.autoExecLima) {
+          const limaScratch = path.join(bundle.bundleDir, 'lima-scratch-home');
+          await fs.promises.mkdir(path.join(limaScratch, 'tmp'), {
+            recursive: true,
+            mode: 0o700,
+          });
+          const limaEnv = buildIsolatedHostToolEnv({
+            scratchHomeDir: limaScratch,
+            tz: preflight.alignedGeo.tz,
+            posixLocale: preflight.alignedGeo.posixLocale,
+          });
+          assertZeroHostEnvLeak(limaEnv, {
+            hostHomeDir: this.hostHomeDir,
+            hostUsername: this.hostUsername,
+          });
+
+          await execFileAsync(limactlBin, ['validate', bundle.limaYamlPath], {
+            cwd: bundle.bundleDir,
+            env: limaEnv,
+            shell: false,
+            timeout: 15_000,
+            windowsHide: true,
+          });
+          vncEndpoint = `vnc://127.0.0.1:${bundle.vncPort}`;
+          vncTargetPort = bundle.vncPort;
+        }
+
+        if (this.vncTargetPortOverride) {
+          const overriddenPort = this.vncTargetPortOverride(canonicalProfile, bundle);
+          if (overriddenPort !== null) {
+            vncTargetPort = overriddenPort;
+            vncEndpoint = `vnc://127.0.0.1:${overriddenPort}`;
+          }
+        }
+
+        if (this.enableWsVncBridge && vncTargetPort !== null) {
+          const wsBridge = new WsVncBridge({
+            targetHost: '127.0.0.1',
+            targetPort: vncTargetPort,
+          });
+          vncBridge = wsBridge;
+          const wsEndpoint = await wsBridge.start();
+          vncWsEndpoint = wsEndpoint.wsUrl;
+          vncWsToken = wsEndpoint.token;
+        }
+
+        defaultSurface = 'claude-desktop';
+      } else {
+        // preview-sandbox
+        defaultSurface = 'diagnostics';
+      }
+
+      const nowIso = new Date().toISOString();
+      const info: RuntimeInstanceInfo = {
+        profileId: profile.id,
+        status: 'running',
+        runtimeMode: profile.runtimeMode,
+        activeSurfaces: [defaultSurface],
+        vncEndpoint,
+        vncWsEndpoint,
+        vncWsToken,
+        codeSessionId: `code-${profile.id.slice(0, 8)}`,
+        tunnelConnected,
+        appliedEnv: { ...preflight.guestEnv },
+        mountedPaths: bundle.mountedPaths,
+        bundleDir: bundle.bundleDir,
+        startedAt: nowIso,
+      };
+
+      this.runtimes.set(profile.id, {
+        info,
+        bundle,
         bridge,
+        tunnelClient,
+        vncBridge,
       });
 
-      await client.connect();
-      await client.ping();
-      tunnelClient = client;
-      tunnelConnected = true;
-      defaultSurface = 'claude-code';
-    } else if (
-      profile.runtimeMode === 'local-container' ||
-      profile.runtimeMode === 'local-vm'
-    ) {
-      const limactlBin = detectLimactlBinary();
-      if (limactlBin && this.autoExecLima) {
-        const limaScratch = path.join(bundle.bundleDir, 'lima-scratch-home');
-        await fs.promises.mkdir(path.join(limaScratch, 'tmp'), {
-          recursive: true,
-          mode: 0o700,
-        });
-        const limaEnv = buildIsolatedHostToolEnv({
-          scratchHomeDir: limaScratch,
-          tz: preflight.alignedGeo.tz,
-          posixLocale: preflight.alignedGeo.posixLocale,
-        });
-        assertZeroHostEnvLeak(limaEnv, {
-          hostHomeDir: this.hostHomeDir,
-          hostUsername: this.hostUsername,
-        });
-
-        await execFileAsync(limactlBin, ['validate', bundle.limaYamlPath], {
-          cwd: bundle.bundleDir,
-          env: limaEnv,
-          shell: false,
-          timeout: 15_000,
-          windowsHide: true,
-        });
-        vncEndpoint = `vnc://127.0.0.1:${bundle.vncPort}`;
+      return cloneRuntimeInfo(info);
+    } catch (err) {
+      if (tunnelClient) {
+        try {
+          await tunnelClient.close();
+        } catch {
+          // ignore cleanup failure so original startup error propagates
+        }
       }
-      defaultSurface = 'claude-desktop';
-    } else {
-      // preview-sandbox
-      defaultSurface = 'diagnostics';
+      if (vncBridge) {
+        try {
+          await vncBridge.stop();
+        } catch {
+          // ignore cleanup failure so original startup error propagates
+        }
+      }
+      throw err;
     }
-
-    const nowIso = new Date().toISOString();
-    const info: RuntimeInstanceInfo = {
-      profileId: profile.id,
-      status: 'running',
-      runtimeMode: profile.runtimeMode,
-      activeSurfaces: [defaultSurface],
-      vncEndpoint,
-      codeSessionId: `code-${profile.id.slice(0, 8)}`,
-      tunnelConnected,
-      appliedEnv: { ...preflight.guestEnv },
-      mountedPaths: bundle.mountedPaths,
-      bundleDir: bundle.bundleDir,
-      startedAt: nowIso,
-    };
-
-    this.runtimes.set(profile.id, {
-      info,
-      bundle,
-      bridge,
-      tunnelClient,
-    });
-
-    return cloneRuntimeInfo(info);
   }
 
   public async stop(profileId: string): Promise<RuntimeInstanceInfo> {
+    return this.runExclusiveForProfile(profileId, () => this.stopUnlocked(profileId));
+  }
+
+  private async stopUnlocked(profileId: string): Promise<RuntimeInstanceInfo> {
     const existing = this.runtimes.get(profileId);
+    let stopError: unknown = null;
+
     if (existing?.tunnelClient) {
       try {
         await existing.tunnelClient.close();
+      } catch (err) {
+        stopError = err;
       } finally {
         existing.tunnelClient = null;
       }
     }
 
-    const stoppedInfo: RuntimeInstanceInfo = existing
-      ? {
-          ...existing.info,
-          status: 'stopped',
-          activeSurfaces: [],
-          vncEndpoint: null,
-          codeSessionId: null,
-          tunnelConnected: false,
-          startedAt: null,
-        }
-      : {
-          profileId,
-          status: 'stopped',
-          runtimeMode: 'local-container',
-          activeSurfaces: [],
-          vncEndpoint: null,
-          codeSessionId: null,
-          tunnelConnected: false,
-          appliedEnv: {},
-          mountedPaths: [],
-          bundleDir: null,
-          startedAt: null,
-        };
+    if (existing?.vncBridge) {
+      try {
+        await existing.vncBridge.stop();
+      } catch (err) {
+        stopError ??= err;
+      } finally {
+        existing.vncBridge = null;
+      }
+    }
+
+    if (!existing) {
+      return {
+        profileId,
+        status: 'stopped',
+        runtimeMode: 'local-container',
+        activeSurfaces: [],
+        vncEndpoint: null,
+        vncWsEndpoint: null,
+        vncWsToken: null,
+        codeSessionId: null,
+        tunnelConnected: false,
+        appliedEnv: {},
+        mountedPaths: [],
+        bundleDir: null,
+        startedAt: null,
+      };
+    }
+
+    const stoppedInfo: RuntimeInstanceInfo = {
+      ...existing.info,
+      status: 'stopped',
+      activeSurfaces: [],
+      vncEndpoint: null,
+      vncWsEndpoint: null,
+      vncWsToken: null,
+      codeSessionId: null,
+      tunnelConnected: false,
+      appliedEnv: {},
+      mountedPaths: [],
+      startedAt: null,
+    };
 
     this.runtimes.set(profileId, {
       info: stoppedInfo,
-      bundle: existing?.bundle ?? null,
+      bundle: existing.bundle,
       bridge: null,
       tunnelClient: null,
+      vncBridge: null,
     });
 
+    if (stopError !== null) {
+      throw stopError;
+    }
+
     return cloneRuntimeInfo(stoppedInfo);
+  }
+
+  public async stopAll(): Promise<void> {
+    const profileIds = Array.from(
+      new Set([...this.runtimes.keys(), ...this.profileMutexes.keys()]),
+    );
+    const errors: unknown[] = [];
+
+    for (const profileId of profileIds) {
+      try {
+        await this.stop(profileId);
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+
+    if (errors.length === 1) {
+      throw errors[0];
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(
+        errors,
+        `Failed to stop ${errors.length} managed profile runtimes cleanly.`,
+      );
+    }
   }
 
   public async openSurface(
@@ -359,25 +506,29 @@ export class ProfileRuntimeManager {
     return this.lastEgressByProfile.get(profileId) ?? null;
   }
 
-  public removeProfileArtifacts(profileId: string): void {
+  public async removeProfileArtifacts(profileId: string): Promise<void> {
     if (!profileId || !/^[a-zA-Z0-9_-]{1,128}$/.test(profileId)) {
       throw new Error(`Invalid profileId "${profileId}" for runtime artifact cleanup.`);
     }
-    const runtimesRoot = path.resolve(this.workRootDir, 'runtimes');
-    const targetDir = path.resolve(runtimesRoot, profileId);
-    if (path.dirname(targetDir) !== runtimesRoot) {
-      throw new Error(`Refusing out-of-bounds artifact removal for "${profileId}".`);
-    }
+    return this.runExclusiveForProfile(profileId, async () => {
+      const existing = this.runtimes.get(profileId);
+      if (existing?.info.status === 'running') {
+        throw new Error(
+          `Refusing to remove runtime artifacts for profile "${profileId}" while runtime is still running; stop the runtime first.`,
+        );
+      }
 
-    fs.rmSync(targetDir, { recursive: true, force: true });
+      const runtimesRoot = path.resolve(this.workRootDir, 'runtimes');
+      const targetDir = path.resolve(runtimesRoot, profileId);
+      if (path.dirname(targetDir) !== runtimesRoot) {
+        throw new Error(`Refusing out-of-bounds artifact removal for "${profileId}".`);
+      }
 
-    const existing = this.runtimes.get(profileId);
-    if (existing && existing.info.status !== 'running') {
+      await fs.promises.rm(targetDir, { recursive: true, force: true });
+
       this.runtimes.delete(profileId);
-    }
-    if (!existing || existing.info.status !== 'running') {
       this.lastEgressByProfile.delete(profileId);
-    }
+    });
   }
 
   public inspectDiagnostics(
@@ -390,6 +541,7 @@ export class ProfileRuntimeManager {
         : (this.lastEgressByProfile.get(profile.id) ?? null);
     const managed = this.runtimes.get(profile.id);
     const runtimeInfo = managed ? cloneRuntimeInfo(managed.info) : null;
+    const isRuntimeRunning = runtimeInfo?.status === 'running';
 
     // Check 1: Fail-Closed Proxy Guard
     const hasProxyTarget = Boolean(profile.proxy.targetId && profile.proxy.targetId.trim());
@@ -409,12 +561,12 @@ export class ProfileRuntimeManager {
 
     // Check 2: Proxy Exit TZ & English Locale Alignment
     const resolvedTz =
-      runtimeInfo?.appliedEnv.TZ ??
+      (isRuntimeRunning ? runtimeInfo.appliedEnv.TZ : undefined) ??
       effectiveEgress?.timezone ??
       profile.geo.resolvedTimezone ??
       '';
     const resolvedLocale =
-      runtimeInfo?.appliedEnv.LANG ??
+      (isRuntimeRunning ? runtimeInfo.appliedEnv.LANG : undefined) ??
       effectiveEgress?.alignedLocale ??
       profile.geo.resolvedLocale;
     const tzValid = Boolean(resolvedTz && isValidIanaTimezone(resolvedTz));
@@ -455,7 +607,7 @@ export class ProfileRuntimeManager {
     // Check 4: Zero Host Environment Inheritance
     let envPassed = true;
     let envDetail = 'Clean-room scratch environment policy enforced (process.env never inherited).';
-    if (runtimeInfo && Object.keys(runtimeInfo.appliedEnv).length > 0) {
+    if (isRuntimeRunning && Object.keys(runtimeInfo.appliedEnv).length > 0) {
       try {
         assertZeroHostEnvLeak(runtimeInfo.appliedEnv, {
           hostHomeDir: this.hostHomeDir,
@@ -478,12 +630,14 @@ export class ProfileRuntimeManager {
     let runtimeReadyPassed = true;
     let runtimeReadyDetail: string;
     if (profile.runtimeMode === 'remote-vps') {
-      runtimeReadyPassed = Boolean(profile.remoteVps) && (runtimeInfo ? runtimeInfo.tunnelConnected : true);
-      runtimeReadyDetail = runtimeInfo?.tunnelConnected
-        ? `Connected to remote VPS ${profile.remoteVps?.endpointUrl ?? ''} with SHA-256 certificate pin verified.`
-        : profile.remoteVps
-          ? `Configured for remote VPS ${profile.remoteVps.endpointUrl} (tunnel currently stopped).`
-          : 'Remote VPS mode selected without endpoint/pin configuration.';
+      runtimeReadyPassed =
+        Boolean(profile.remoteVps) && (isRuntimeRunning ? runtimeInfo.tunnelConnected : true);
+      runtimeReadyDetail =
+        isRuntimeRunning && runtimeInfo.tunnelConnected
+          ? `Connected to remote VPS ${profile.remoteVps?.endpointUrl ?? ''} with SHA-256 certificate pin verified.`
+          : profile.remoteVps
+            ? `Configured for remote VPS ${profile.remoteVps.endpointUrl} (tunnel currently stopped).`
+            : 'Remote VPS mode selected without endpoint/pin configuration.';
     } else {
       const bundleSummary =
         hasNftables && hasLimaYaml

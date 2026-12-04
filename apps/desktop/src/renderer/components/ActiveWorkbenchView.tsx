@@ -609,7 +609,9 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
                 <span className="badge badge--ok">
-                  {runtimeInfo?.vncEndpoint ?? 'Isolated Xvnc / Wayland Compositor Ready'}
+                  {runtimeInfo?.vncWsEndpoint ??
+                    runtimeInfo?.vncEndpoint ??
+                    'Isolated Xvnc / Wayland Compositor Ready'}
                 </span>
               </div>
 
@@ -655,6 +657,8 @@ export function ActiveWorkbenchView({
               <VncCanvasViewer
                 key={activeProfile.id}
                 endpoint={runtimeInfo?.vncEndpoint ?? null}
+                wsEndpoint={runtimeInfo?.vncWsEndpoint ?? null}
+                wsToken={runtimeInfo?.vncWsToken ?? null}
                 hostname={activeProfile.fingerprint.hostname}
                 profileName={activeProfile.name}
                 runtimeMode={activeProfile.runtimeMode}

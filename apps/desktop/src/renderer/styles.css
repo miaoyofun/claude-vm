@@ -639,6 +639,37 @@ dialog::backdrop {
   .deck-table--profiles tbody td:nth-child(5)::before {
     content: var(--label-actions);
   }
+
+  .deck-table--accounts {
+    --label-auth: '授权状态 Auth';
+    --label-quota: '5h / 7d 额度水位 Quota';
+    --label-acct-egress: '出口 IP 与时区对齐 Egress & TZ';
+    --label-dispatch: '自动调度与优先级 Dispatch';
+    --label-acct-actions: '操作 Actions';
+  }
+
+  .deck-table--accounts tbody td:nth-child(2)::before {
+    content: var(--label-auth);
+  }
+  .deck-table--accounts tbody td:nth-child(3)::before {
+    content: var(--label-quota);
+  }
+  .deck-table--accounts tbody td:nth-child(4)::before {
+    content: var(--label-acct-egress);
+  }
+  .deck-table--accounts tbody td:nth-child(5)::before {
+    content: var(--label-dispatch);
+  }
+  .deck-table--accounts tbody td:nth-child(6)::before {
+    content: var(--label-acct-actions);
+  }
+
+  .deck-table--skipped {
+    --label-skip-reason: '安全跳过原因 Skip Reason';
+  }
+  .deck-table--skipped tbody td:nth-child(2)::before {
+    content: var(--label-skip-reason);
+  }
 }
 
 /* =========================================================================
@@ -1284,4 +1315,153 @@ dialog::backdrop {
   margin: 0;
   font-size: 0.75rem;
   color: var(--text-secondary);
+}
+
+/* =========================================================================
+   M2: RFB 3.8 Interactive Canvas & Multi-Account Pool / Quota Scheduler
+   ========================================================================= */
+.vnc-viewer__canvas--interactive {
+  cursor: crosshair;
+}
+
+.table-wrapper--compact {
+  min-block-size: 0;
+  max-block-size: 240px;
+}
+
+.dispatch-card {
+  border-color: rgba(34, 211, 238, 0.32);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.08) 0%, var(--bg-surface) 100%);
+}
+
+.dispatch-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.dispatch-controls__action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex: 2 1 320px;
+}
+
+.dispatch-winner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  border-inline-start: 3px solid var(--status-ok);
+  border-radius: var(--radius-md);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+/* Quota Meter Bars — Native <progress> per Modern Web Guidance */
+.quota-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.quota-bar-row__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.6875rem;
+}
+
+.quota-bar-row__label {
+  color: var(--text-muted);
+}
+
+.quota-bar-row__pct {
+  font-weight: 600;
+}
+
+.quota-bar-row__pct--ok {
+  color: #6ee7b7;
+}
+
+.quota-bar-row__pct--warn {
+  color: #fcd34d;
+}
+
+.quota-bar-row__pct--err {
+  color: #fda4af;
+}
+
+.quota-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  inline-size: 100%;
+  block-size: 0.4375rem;
+  --progress-bar-radius: 999px;
+  border-radius: var(--progress-bar-radius);
+  background: var(--bg-inset);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.quota-progress--ok {
+  --progress-bar-fill: var(--status-ok);
+}
+
+.quota-progress--warn {
+  --progress-bar-fill: var(--status-warn);
+}
+
+.quota-progress--err {
+  --progress-bar-fill: var(--status-err);
+}
+
+.quota-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.quota-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill, var(--accent-cyan));
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 220ms ease;
+}
+
+.quota-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill, var(--accent-cyan));
+  border-radius: var(--progress-bar-radius);
+}
+
+/* Subscription Plan Badges */
+.plan-badge--free {
+  background: var(--bg-inset);
+  border-color: var(--border-default);
+  color: var(--text-muted);
+}
+
+.plan-badge--pro {
+  background: rgba(14, 165, 233, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.plan-badge--max5x {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #6ee7b7;
+}
+
+.plan-badge--max20x {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.plan-badge--team {
+  background: var(--accent-cyan-bg);
+  border-color: rgba(34, 211, 238, 0.5);
+  color: var(--accent-cyan);
 }

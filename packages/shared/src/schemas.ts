@@ -295,6 +295,11 @@ export const ClaudeAccountMetaSchema = z.object({
   desktopAuthorized: z.boolean().default(false),
   codeAuthorized: z.boolean().default(false),
   autoDispatch: z.boolean().default(false),
+  priority: z.number().int().min(1).max(999).default(100),
+  fiveHourUsagePercent: z.number().min(0).max(100).default(0),
+  sevenDayUsagePercent: z.number().min(0).max(100).default(0),
+  quotaResetAt: z.string().datetime().nullable().default(null),
+  activeSessionCount: z.number().int().nonnegative().default(0),
 });
 export type ClaudeAccountMeta = z.infer<typeof ClaudeAccountMetaSchema>;
 
@@ -350,6 +355,8 @@ export const RuntimeInstanceInfoSchema = z.object({
   runtimeMode: RuntimeModeSchema,
   activeSurfaces: z.array(WorkbenchSurfaceSchema),
   vncEndpoint: z.string().nullable(),
+  vncWsEndpoint: z.string().nullable().optional().default(null),
+  vncWsToken: z.string().nullable().optional().default(null),
   codeSessionId: z.string().nullable(),
   tunnelConnected: z.boolean(),
   appliedEnv: z.record(z.string()),

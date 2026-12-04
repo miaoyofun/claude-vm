@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
   IPC_CHANNELS,
+  type AccountDispatchDecision,
   type AddManualProxyInput,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
+  type DispatchAccountInput,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
   type FingerprintIdentity,
@@ -11,12 +13,14 @@ import {
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallMihomoInput,
   type IsolatedWindowInfo,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
+  type MihomoInstallResult,
   type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
@@ -25,6 +29,7 @@ import {
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
+  type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
@@ -96,6 +101,18 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   },
   getMihomoInstallInfo(): Promise<MihomoInstallInfo> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_MIHOMO_INSTALL_INFO);
+  },
+  installMihomoBinary(input?: InstallMihomoInput): Promise<MihomoInstallResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_INSTALL_MIHOMO, input);
+  },
+
+  updateClaudeAccountMeta(input: UpdateClaudeAccountMetaInput): Promise<Profile> {
+    return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_UPDATE_META, input);
+  },
+  dispatchNextClaudeAccount(
+    input?: Partial<DispatchAccountInput>,
+  ): Promise<AccountDispatchDecision> {
+    return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_DISPATCH_NEXT, input);
   },
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {

@@ -1,0 +1,1132 @@
+import { useEffect, useId, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  AppWindow,
+  CheckCircle2,
+  Edit3,
+  Gauge,
+  Globe,
+  MonitorPlay,
+  PlayCircle,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  Users,
+} from 'lucide-react';
+import type {
+  AccountDispatchDecision,
+  AccountDispatchStrategy,
+  ClaudeDeckBridgeApi,
+  IsolatedWindowTarget,
+  Profile,
+} from '@claudedeck/shared';
+import { ModalDialog } from './ModalDialog.js';
+
+export interface AccountPoolViewProps {
+  profiles: readonly Profile[];
+  busyProfileIds: ReadonlySet<string>;
+  api: ClaudeDeckBridgeApi;
+  onProfilesChanged: () => Promise<void> | void;
+  onOpenIsolatedWindow: (profileId: string, target: IsolatedWindowTarget) => void;
+  onOpenWorkbench: (profileId: string) => void;
+  onVerifyEgress: (profileId: string) => void;
+  onNotify?: (notice: { tone: 'ok' | 'error' | 'info'; message: string }) => void;
+}
+
+const KNOWN_PLANS = ['Free', 'Pro', 'Max 5x', 'Max 20x', 'Team'] as const;
+
+function parseStrictNumber(raw: string): number {
+  if (raw.trim() === '') {
+    return Number.NaN;
+  }
+  return Number(raw);
+}
+
+type QuotaTone = 'ok' | 'warn' | 'err';
+
+function getQuotaTone(percent: number): QuotaTone {
+  if (percent >= 90) return 'err';
+  if (percent >= 70) return 'warn';
+  return 'ok';
+}
+
+function getPlanBadgeClass(plan: string | null): string {
+  if (!plan) return 'badge';
+  const lower = plan.trim().toLowerCase();
+  if (lower.includes('max 20x')) return 'badge plan-badge--max20x';
+  if (lower.includes('max 5x') || lower.includes('max')) return 'badge plan-badge--max5x';
+  if (lower.includes('team') || lower.includes('enterprise')) return 'badge plan-badge--team';
+  if (lower.includes('pro')) return 'badge plan-badge--pro';
+  if (lower.includes('free')) return 'badge plan-badge--free';
+  return 'badge badge--cyan';
+}
+
+interface QuotaBarProps {
+  windowLabel: '5h' | '7d';
+  percent: number;
+  profileName: string;
+}
+
+function QuotaBar({ windowLabel, percent, profileName }: QuotaBarProps) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent * 10) / 10));
+  const tone = getQuotaTone(clamped);
+  return (
+    <div className="quota-bar-row">
+      <div className="quota-bar-row__meta">
+        <span className="quota-bar-row__label mono">{windowLabel}</span>
+        <span
+          className={
+            tone === 'err'
+              ? 'quota-bar-row__pct quota-bar-row__pct--err mono'
+              : tone === 'warn'
+                ? 'quota-bar-row__pct quota-bar-row__pct--warn mono'
+                : 'quota-bar-row__pct quota-bar-row__pct--ok mono'
+          }
+        >
+          {clamped}%
+        </span>
+      </div>
+      <progress
+        className={`quota-progress quota-progress--${tone}`}
+        max={100}
+        value={clamped}
+        aria-label={`${profileName} ${windowLabel} quota usage ${clamped}%`}
+      />
+    </div>
+  );
+}
+
+interface AccountEditFormState {
+  email: string;
+  plan: string;
+  desktopAuthorized: boolean;
+  codeAuthorized: boolean;
+  autoDispatch: boolean;
+  priority: string;
+  fiveHourUsagePercent: string;
+  sevenDayUsagePercent: string;
+  activeSessionCount: string;
+}
+
+function profileToFormState(profile: Profile): AccountEditFormState {
+  return {
+    email: profile.claudeAccount.email ?? '',
+    plan: profile.claudeAccount.plan ?? '',
+    desktopAuthorized: profile.claudeAccount.desktopAuthorized,
+    codeAuthorized: profile.claudeAccount.codeAuthorized,
+    autoDispatch: profile.claudeAccount.autoDispatch,
+    priority: String(profile.claudeAccount.priority),
+    fiveHourUsagePercent: String(profile.claudeAccount.fiveHourUsagePercent),
+    sevenDayUsagePercent: String(profile.claudeAccount.sevenDayUsagePercent),
+    activeSessionCount: String(profile.claudeAccount.activeSessionCount),
+  };
+}
+
+export function AccountPoolView({
+  profiles,
+  busyProfileIds,
+  api,
+  onProfilesChanged,
+  onOpenIsolatedWindow,
+  onOpenWorkbench,
+  onVerifyEgress,
+  onNotify,
+}: AccountPoolViewProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlyAutoDispatch, setOnlyAutoDispatch] = useState(false);
+
+  // Smart Account Dispatcher state
+  const [strategy, setStrategy] = useState<AccountDispatchStrategy>('balanced');
+  const [maxFiveHourPercent, setMaxFiveHourPercent] = useState('90');
+  const [maxSevenDayPercent, setMaxSevenDayPercent] = useState('95');
+  const [requireVerifiedEgress, setRequireVerifiedEgress] = useState(true);
+  const [dispatching, setDispatching] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatchDecision, setDispatchDecision] = useState<AccountDispatchDecision | null>(null);
+
+  // Per-row quick toggle busy tracking
+  const [togglingProfileIds, setTogglingProfileIds] = useState<Set<string>>(() => new Set());
+
+  // Edit Account Modal state
+  const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
+  const [form, setForm] = useState<AccountEditFormState>({
+    email: '',
+    plan: '',
+    desktopAuthorized: false,
+    codeAuthorized: false,
+    autoDispatch: false,
+    priority: '100',
+    fiveHourUsagePercent: '0',
+    sevenDayUsagePercent: '0',
+    activeSessionCount: '0',
+  });
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const strategySelectId = useId();
+  const max5hInputId = useId();
+  const max7dInputId = useId();
+  const requireEgressId = useId();
+  const searchInputId = useId();
+  const emailInputId = useId();
+  const planSelectId = useId();
+  const priorityInputId = useId();
+  const fiveHourInputId = useId();
+  const sevenDayInputId = useId();
+  const activeSessionsInputId = useId();
+
+  const stats = useMemo(() => {
+    let autoDispatchCount = 0;
+    let verifiedCount = 0;
+    let highQuotaCount = 0;
+    for (const p of profiles) {
+      if (p.claudeAccount.autoDispatch) autoDispatchCount += 1;
+      if (p.geo.resolvedExitIp && p.geo.resolvedTimezone) verifiedCount += 1;
+      if (p.claudeAccount.fiveHourUsagePercent >= 90 || p.claudeAccount.sevenDayUsagePercent >= 90) {
+        highQuotaCount += 1;
+      }
+    }
+    return { autoDispatchCount, verifiedCount, highQuotaCount };
+  }, [profiles]);
+
+  const filteredProfiles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return profiles.filter((p) => {
+      if (onlyAutoDispatch && !p.claudeAccount.autoDispatch) {
+        return false;
+      }
+      if (!q) return true;
+      const haystack = [
+        p.name,
+        p.group,
+        p.claudeAccount.email ?? '',
+        p.claudeAccount.plan ?? '',
+        p.geo.resolvedExitIp ?? '',
+        p.geo.resolvedTimezone ?? '',
+        p.geo.resolvedCountryCode ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [profiles, searchQuery, onlyAutoDispatch]);
+
+  const winnerProfile = useMemo(() => {
+    if (!dispatchDecision?.selectedProfileId) return null;
+    return profiles.find((p) => p.id === dispatchDecision.selectedProfileId) ?? null;
+  }, [dispatchDecision, profiles]);
+
+  // Clear stale dispatch decisions whenever profiles change (edited, toggled, verified, or deleted)
+  useEffect(() => {
+    setDispatchDecision(null);
+  }, [profiles]);
+
+  const openEditModal = (profile: Profile) => {
+    setEditingProfile(profile);
+    setForm(profileToFormState(profile));
+    setEditError(null);
+  };
+
+  const closeEditModal = () => {
+    setEditingProfile(null);
+    setEditError(null);
+  };
+
+  const handleToggleAutoDispatch = async (profile: Profile, nextEnabled: boolean) => {
+    if (!api.updateClaudeAccountMeta) {
+      onNotify?.({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose updateClaudeAccountMeta.',
+      });
+      return;
+    }
+
+    setTogglingProfileIds((prev) => {
+      const next = new Set(prev);
+      next.add(profile.id);
+      return next;
+    });
+
+    try {
+      await api.updateClaudeAccountMeta({
+        profileId: profile.id,
+        autoDispatch: nextEnabled,
+      });
+      await onProfilesChanged();
+      onNotify?.({
+        tone: 'ok',
+        message: `已${nextEnabled ? '开启' : '关闭'}环境 "${profile.name}" 的智能自动调度 (autoDispatch=${String(nextEnabled)})。`,
+      });
+    } catch (err) {
+      onNotify?.({
+        tone: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTogglingProfileIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
+    }
+  };
+
+  const handleSaveAccountMeta = async () => {
+    if (!editingProfile) return;
+    if (!api.updateClaudeAccountMeta) {
+      setEditError('Current Electron bridge does not expose updateClaudeAccountMeta.');
+      return;
+    }
+
+    const trimmedEmail = form.email.trim();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setEditError('请输入有效的 Claude 账号邮箱地址 (Invalid email address).');
+      return;
+    }
+
+    const parsedPriority = parseStrictNumber(form.priority);
+    if (!Number.isInteger(parsedPriority) || parsedPriority < 1 || parsedPriority > 999) {
+      setEditError('优先级必须为 1 到 999 之间的整数 (Priority must be integer 1..999).');
+      return;
+    }
+
+    const parsed5h = parseStrictNumber(form.fiveHourUsagePercent);
+    if (!Number.isFinite(parsed5h) || parsed5h < 0 || parsed5h > 100) {
+      setEditError('5h 滚动使用率必须在 0 到 100 之间 (5h usage must be 0..100).');
+      return;
+    }
+
+    const parsed7d = parseStrictNumber(form.sevenDayUsagePercent);
+    if (!Number.isFinite(parsed7d) || parsed7d < 0 || parsed7d > 100) {
+      setEditError('7d 周额度使用率必须在 0 到 100 之间 (7d usage must be 0..100).');
+      return;
+    }
+
+    const parsedSessions = parseStrictNumber(form.activeSessionCount);
+    if (!Number.isInteger(parsedSessions) || parsedSessions < 0) {
+      setEditError('活跃会话数必须为非负整数 (Active sessions must be integer >= 0).');
+      return;
+    }
+
+    setSavingAccount(true);
+    setEditError(null);
+    try {
+      await api.updateClaudeAccountMeta({
+        profileId: editingProfile.id,
+        email: trimmedEmail || null,
+        plan: form.plan.trim() || null,
+        desktopAuthorized: form.desktopAuthorized,
+        codeAuthorized: form.codeAuthorized,
+        autoDispatch: form.autoDispatch,
+        priority: parsedPriority,
+        fiveHourUsagePercent: parsed5h,
+        sevenDayUsagePercent: parsed7d,
+        activeSessionCount: parsedSessions,
+      });
+      await onProfilesChanged();
+      const savedName = editingProfile.name;
+      closeEditModal();
+      onNotify?.({
+        tone: 'ok',
+        message: `已保存环境 "${savedName}" 的 Claude 账号与额度配置 (5h ${parsed5h}% · 7d ${parsed7d}% · Priority #${parsedPriority})。`,
+      });
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
+  const handleDispatchNext = async () => {
+    if (!api.dispatchNextClaudeAccount) {
+      setDispatchError('Current Electron bridge does not expose dispatchNextClaudeAccount.');
+      return;
+    }
+
+    const parsedMax5h = parseStrictNumber(maxFiveHourPercent);
+    if (!Number.isFinite(parsedMax5h) || parsedMax5h < 1 || parsedMax5h > 100) {
+      setDispatchError('5h 额度上限必须在 1 到 100 之间 (Max 5h threshold must be 1..100).');
+      return;
+    }
+    const parsedMax7d = parseStrictNumber(maxSevenDayPercent);
+    if (!Number.isFinite(parsedMax7d) || parsedMax7d < 1 || parsedMax7d > 100) {
+      setDispatchError('7d 周额度上限必须在 1 到 100 之间 (Max 7d threshold must be 1..100).');
+      return;
+    }
+
+    setDispatching(true);
+    setDispatchError(null);
+    try {
+      const decision = await api.dispatchNextClaudeAccount({
+        strategy,
+        requireVerifiedEgress,
+        maxFiveHourPercent: parsedMax5h,
+        maxSevenDayPercent: parsedMax7d,
+      });
+      setDispatchDecision(decision);
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDispatching(false);
+    }
+  };
+
+  const rawPreview5h = parseStrictNumber(form.fiveHourUsagePercent);
+  const editPreview5h = Number.isFinite(rawPreview5h)
+    ? Math.max(0, Math.min(100, rawPreview5h))
+    : 0;
+  const rawPreview7d = parseStrictNumber(form.sevenDayUsagePercent);
+  const editPreview7d = Number.isFinite(rawPreview7d)
+    ? Math.max(0, Math.min(100, rawPreview7d))
+    : 0;
+
+  return (
+    <section aria-labelledby="accounts-heading" className="cell-stack" style={{ gap: '1rem' }}>
+      <header className="page-header">
+        <div>
+          <h1 id="accounts-heading" className="page-title">
+            账号池与调度 · Multi-Account Pool &amp; Quota Scheduler
+          </h1>
+          <p className="page-subtitle">
+            集中监控多账号 Claude 5h 滚动窗口 / 7d 周额度水位、桌面与 CLI 授权状态，并在严格校验出口 IP 与时区对齐后智能调度下一可用账号
+          </p>
+        </div>
+        <div className="badge-row">
+          <span className="badge">Total Profiles: {profiles.length}</span>
+          <span className={stats.autoDispatchCount > 0 ? 'badge badge--cyan' : 'badge'}>
+            Auto-Dispatch: {stats.autoDispatchCount}
+          </span>
+          <span
+            className={
+              profiles.length > 0 && stats.verifiedCount === profiles.length
+                ? 'badge badge--ok'
+                : 'badge badge--warn'
+            }
+          >
+            Verified Egress: {stats.verifiedCount}/{profiles.length}
+          </span>
+          <span className={stats.highQuotaCount > 0 ? 'badge badge--err' : 'badge'}>
+            Quota ≥ 90%: {stats.highQuotaCount}
+          </span>
+        </div>
+      </header>
+
+      {/* Top Smart Account Dispatcher Card */}
+      <section className="card dispatch-card" aria-label="Smart Account Dispatcher">
+        <div className="card__header">
+          <div className="badge-row">
+            <Sparkles size={16} color="#22d3ee" aria-hidden="true" />
+            <h2 className="card__title">智能账号调度器 (Smart Account Dispatcher)</h2>
+            <span className="badge badge--cyan">
+              <ShieldCheck size={11} aria-hidden="true" /> Fail-Closed Egress &amp; TZ Gate
+            </span>
+          </div>
+          <span className="field__hint">
+            自动过滤未核验出口、缺少时区对齐、额度触顶或未启用自动调度的隔离环境
+          </span>
+        </div>
+
+        <div className="dispatch-controls">
+          <div className="field" style={{ flex: '1.4 1 220px' }}>
+            <label htmlFor={strategySelectId} className="field__label">
+              调度策略 (Dispatch Strategy)
+            </label>
+            <select
+              id={strategySelectId}
+              className="select"
+              value={strategy}
+              onChange={(e) => setStrategy(e.target.value as AccountDispatchStrategy)}
+            >
+              <option value="balanced">均衡分配 (Balanced)</option>
+              <option value="priority-order">按优先级顺序 (Priority Order)</option>
+            </select>
+          </div>
+
+          <div className="field" style={{ flex: '0.8 1 130px' }}>
+            <label htmlFor={max5hInputId} className="field__label">
+              5h 额度上限 (Max 5h %)
+            </label>
+            <input
+              id={max5hInputId}
+              type="number"
+              min={1}
+              max={100}
+              className="input input--mono"
+              value={maxFiveHourPercent}
+              onChange={(e) => setMaxFiveHourPercent(e.target.value)}
+            />
+          </div>
+
+          <div className="field" style={{ flex: '0.8 1 130px' }}>
+            <label htmlFor={max7dInputId} className="field__label">
+              7d 额度上限 (Max 7d %)
+            </label>
+            <input
+              id={max7dInputId}
+              type="number"
+              min={1}
+              max={100}
+              className="input input--mono"
+              value={maxSevenDayPercent}
+              onChange={(e) => setMaxSevenDayPercent(e.target.value)}
+            />
+          </div>
+
+          <div className="dispatch-controls__action">
+            <label htmlFor={requireEgressId} className="table-select-label field__label">
+              <input
+                id={requireEgressId}
+                type="checkbox"
+                className="deck-checkbox"
+                checked={requireVerifiedEgress}
+                onChange={(e) => setRequireVerifiedEgress(e.target.checked)}
+              />
+              <span>仅调度已核验出口 IP &amp; TZ (Verified Egress)</span>
+            </label>
+
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={dispatching}
+              onClick={() => void handleDispatchNext()}
+            >
+              <PlayCircle size={15} aria-hidden="true" />
+              {dispatching ? '调度计算中...' : '智能分配下一可用账号 (Dispatch Next Account)'}
+            </button>
+          </div>
+        </div>
+
+        {dispatchError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{dispatchError}</span>
+          </div>
+        ) : null}
+
+        {dispatchDecision ? (
+          <div className="cell-stack" style={{ gap: '0.75rem' }}>
+            {dispatchDecision.selectedProfileId ? (
+              <div
+                className="dispatch-winner"
+                role="status"
+                data-testid="dispatch-winner-card"
+              >
+                <div className="card__header">
+                  <div className="badge-row">
+                    <CheckCircle2 size={16} color="#10b981" aria-hidden="true" />
+                    <strong className="card__title">
+                      推荐调度目标：{dispatchDecision.selectedProfileName}
+                    </strong>
+                    <span className="badge badge--ok">
+                      {dispatchDecision.strategy === 'balanced'
+                        ? 'Balanced'
+                        : 'Priority Order'}
+                    </span>
+                    {winnerProfile?.claudeAccount.plan ? (
+                      <span className={getPlanBadgeClass(winnerProfile.claudeAccount.plan)}>
+                        {winnerProfile.claudeAccount.plan}
+                      </span>
+                    ) : null}
+                    {dispatchDecision.rankedCandidates[0] ? (
+                      <span className="badge badge--cyan mono">
+                        Priority #{dispatchDecision.rankedCandidates[0].priority} · Score{' '}
+                        {dispatchDecision.rankedCandidates[0].score}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="toolbar-group">
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--primary"
+                      disabled={busyProfileIds.has(dispatchDecision.selectedProfileId)}
+                      onClick={() =>
+                        onOpenIsolatedWindow(dispatchDecision.selectedProfileId!, 'claude-web')
+                      }
+                    >
+                      <AppWindow size={13} aria-hidden="true" />
+                      打开隔离窗口
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--success"
+                      onClick={() => onOpenWorkbench(dispatchDecision.selectedProfileId!)}
+                    >
+                      <MonitorPlay size={13} aria-hidden="true" />
+                      进入工作台
+                    </button>
+                  </div>
+                </div>
+
+                <p className="field__hint" style={{ margin: 0, color: 'var(--text-secondary)' }}>
+                  {dispatchDecision.reason}
+                </p>
+
+                {dispatchDecision.rankedCandidates[0] ? (
+                  <div className="badge-row">
+                    {winnerProfile?.claudeAccount.email ? (
+                      <span className="badge mono">{winnerProfile.claudeAccount.email}</span>
+                    ) : null}
+                    <span className="badge mono">
+                      5h: {dispatchDecision.rankedCandidates[0].fiveHourUsagePercent}%
+                    </span>
+                    <span className="badge mono">
+                      7d: {dispatchDecision.rankedCandidates[0].sevenDayUsagePercent}%
+                    </span>
+                    <span className="badge badge--ok mono">
+                      Exit: {dispatchDecision.rankedCandidates[0].exitIp ?? 'Unverified'}
+                    </span>
+                    <span className="badge badge--cyan mono">
+                      TZ: {dispatchDecision.rankedCandidates[0].timezone ?? 'Pending'}
+                    </span>
+                  </div>
+                ) : null}
+
+                {dispatchDecision.rankedCandidates.length > 1 ? (
+                  <div className="badge-row">
+                    <span className="field__hint">候选队列 (Ranked Queue):</span>
+                    {dispatchDecision.rankedCandidates.map((cand, index) => (
+                      <span
+                        key={cand.profileId}
+                        className={index === 0 ? 'badge badge--ok mono' : 'badge mono'}
+                      >
+                        #{index + 1} {cand.profileName} (5h {cand.fiveHourUsagePercent}% · P
+                        {cand.priority})
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div role="status" className="alert alert--error" data-testid="dispatch-empty-alert">
+                <ShieldAlert size={16} aria-hidden="true" />
+                <span>{dispatchDecision.reason}</span>
+              </div>
+            )}
+
+            {dispatchDecision.skippedProfiles.length > 0 ? (
+              <div className="card card--inset" style={{ gap: '0.5rem' }}>
+                <div className="card__header">
+                  <strong className="card__title">
+                    已安全跳过的不可用环境 ({dispatchDecision.skippedProfiles.length} Skipped
+                    Ineligible Profiles)
+                  </strong>
+                  <span className="badge badge--warn">Transparent Fail-Closed Audit</span>
+                </div>
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Skipped Ineligible Profiles"
+                  className="table-wrapper table-wrapper--compact"
+                >
+                  <table className="deck-table deck-table--skipped">
+                    <thead>
+                      <tr>
+                        <th scope="col">隔离环境 (Profile)</th>
+                        <th scope="col">安全跳过原因 (Skip Reason)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dispatchDecision.skippedProfiles.map((item) => (
+                        <tr key={item.profileId}>
+                          <th scope="row">{item.profileName}</th>
+                          <td>
+                            <span className="badge badge--warn">{item.reason}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+
+      {/* Filter Toolbar */}
+      <div className="toolbar">
+        <div className="toolbar-group">
+          <input
+            id={searchInputId}
+            type="search"
+            className="input input--search"
+            aria-label="Search account pool profiles"
+            placeholder="搜索环境名 / 邮箱 / 方案 / IP / 时区..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          <button
+            type="button"
+            className="pill-btn"
+            aria-pressed={!onlyAutoDispatch}
+            onClick={() => setOnlyAutoDispatch(false)}
+          >
+            全部环境 ({profiles.length})
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            aria-pressed={onlyAutoDispatch}
+            onClick={() => setOnlyAutoDispatch(true)}
+          >
+            仅看自动调度 ({stats.autoDispatchCount})
+          </button>
+        </div>
+
+        <div className="badge-row">
+          <span className="badge badge--ok">Quota &lt; 70%</span>
+          <span className="badge badge--warn">70–89%</span>
+          <span className="badge badge--err">≥ 90% Saturated</span>
+        </div>
+      </div>
+
+      {/* Account Pool Responsive Sticky Table */}
+      {profiles.length === 0 ? (
+        <div role="status" className="empty-state">
+          <Users size={28} color="#22d3ee" aria-hidden="true" />
+          <h2 className="empty-state__title">暂无隔离环境账号 (0 Profiles in Account Pool)</h2>
+          <p className="empty-state__desc">
+            请先前往「环境管理 (Profiles)」创建或导入示例隔离环境，即可在此配置 Claude 订阅账号、5h/7d 额度水位与自动调度优先级。
+          </p>
+        </div>
+      ) : filteredProfiles.length === 0 ? (
+        <div role="status" className="empty-state">
+          <Sliders size={24} color="#22d3ee" aria-hidden="true" />
+          <h2 className="empty-state__title">当前筛选条件下无匹配账号</h2>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => {
+              setSearchQuery('');
+              setOnlyAutoDispatch(false);
+            }}
+          >
+            重置筛选 (Reset Filters)
+          </button>
+        </div>
+      ) : (
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Claude Account Pool"
+          className="table-wrapper"
+        >
+          <table className="deck-table deck-table--accounts">
+            <thead>
+              <tr>
+                <th scope="col">环境与账号 Profile &amp; Claude Account</th>
+                <th scope="col">授权状态 Auth</th>
+                <th scope="col">5h / 7d 额度水位 Quota</th>
+                <th scope="col">出口 IP 与时区对齐 Egress &amp; TZ</th>
+                <th scope="col">自动调度与优先级 Dispatch</th>
+                <th scope="col">操作 Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredProfiles.map((prof) => {
+                const isBusy = busyProfileIds.has(prof.id);
+                const isToggling = togglingProfileIds.has(prof.id);
+                const egressVerified = Boolean(
+                  prof.geo.resolvedExitIp && prof.geo.resolvedTimezone,
+                );
+                const shortLocale = prof.geo.resolvedLocale.replace(/\.UTF-8$/i, '');
+
+                return (
+                  <tr
+                    key={prof.id}
+                    className={
+                      dispatchDecision?.selectedProfileId === prof.id
+                        ? 'deck-table__row--selected'
+                        : undefined
+                    }
+                  >
+                    <th scope="row">
+                      <div className="cell-stack">
+                        <div className="badge-row">
+                          <span
+                            className="accent-dot"
+                            style={{ backgroundColor: prof.accentColor }}
+                            aria-hidden="true"
+                          />
+                          <span>{prof.name}</span>
+                          <span
+                            className={
+                              prof.status === 'running'
+                                ? 'badge badge--ok'
+                                : prof.status === 'error'
+                                  ? 'badge badge--err'
+                                  : 'badge'
+                            }
+                          >
+                            {prof.status}
+                          </span>
+                        </div>
+                        <span className="field__hint mono">
+                          {prof.claudeAccount.email ?? '未绑定邮箱 (No Email Linked)'}
+                        </span>
+                        <div className="badge-row">
+                          <span className={getPlanBadgeClass(prof.claudeAccount.plan)}>
+                            {prof.claudeAccount.plan ?? 'Unspecified Plan'}
+                          </span>
+                          <span className="badge">{prof.group}</span>
+                        </div>
+                      </div>
+                    </th>
+
+                    <td>
+                      <div className="cell-stack">
+                        <div className="badge-row">
+                          <span
+                            className={
+                              prof.claudeAccount.desktopAuthorized
+                                ? 'badge badge--ok'
+                                : 'badge'
+                            }
+                          >
+                            Desktop {prof.claudeAccount.desktopAuthorized ? '✓' : '✗'}
+                          </span>
+                          <span
+                            className={
+                              prof.claudeAccount.codeAuthorized
+                                ? 'badge badge--ok'
+                                : 'badge'
+                            }
+                          >
+                            Code {prof.claudeAccount.codeAuthorized ? '✓' : '✗'}
+                          </span>
+                        </div>
+                        {prof.claudeAccount.activeSessionCount > 0 ? (
+                          <span className="badge badge--cyan mono">
+                            Sessions: {prof.claudeAccount.activeSessionCount}
+                          </span>
+                        ) : (
+                          <span className="field__hint">Idle (0 active sessions)</span>
+                        )}
+                      </div>
+                    </td>
+
+                    <td style={{ minInlineSize: '190px' }}>
+                      <div className="cell-stack">
+                        <QuotaBar
+                          windowLabel="5h"
+                          percent={prof.claudeAccount.fiveHourUsagePercent}
+                          profileName={prof.name}
+                        />
+                        <QuotaBar
+                          windowLabel="7d"
+                          percent={prof.claudeAccount.sevenDayUsagePercent}
+                          profileName={prof.name}
+                        />
+                      </div>
+                    </td>
+
+                    <td>
+                      <div className="cell-stack">
+                        <div className="badge-row">
+                          {egressVerified ? (
+                            <span className="badge badge--ok mono">
+                              <Globe size={11} aria-hidden="true" /> {prof.geo.resolvedExitIp} (
+                              {prof.geo.resolvedCountryCode ?? '--'})
+                            </span>
+                          ) : (
+                            <span className="badge badge--warn">
+                              <AlertTriangle size={11} aria-hidden="true" /> Unverified Egress
+                            </span>
+                          )}
+                        </div>
+                        <div className="badge-row">
+                          <span
+                            className={
+                              prof.geo.resolvedTimezone
+                                ? 'badge badge--cyan mono'
+                                : 'badge badge--warn mono'
+                            }
+                          >
+                            TZ: {prof.geo.resolvedTimezone ?? 'Pending'}
+                          </span>
+                          <span className="badge badge--cyan mono">{shortLocale}</span>
+                        </div>
+                        {!egressVerified ? (
+                          <div>
+                            <button
+                              type="button"
+                              className="btn btn--sm"
+                              disabled={isBusy}
+                              onClick={() => onVerifyEgress(prof.id)}
+                            >
+                              <Activity size={12} aria-hidden="true" />
+                              测出口 (Verify IP &amp; TZ)
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    </td>
+
+                    <td>
+                      <div className="cell-stack">
+                        <label className="table-select-label">
+                          <input
+                            type="checkbox"
+                            className="deck-checkbox"
+                            aria-label={`Toggle auto-dispatch for ${prof.name}`}
+                            checked={prof.claudeAccount.autoDispatch}
+                            disabled={isToggling}
+                            onChange={(e) =>
+                              void handleToggleAutoDispatch(prof, e.target.checked)
+                            }
+                          />
+                          <span
+                            className={
+                              prof.claudeAccount.autoDispatch
+                                ? 'badge badge--ok'
+                                : 'badge'
+                            }
+                          >
+                            {prof.claudeAccount.autoDispatch ? 'Auto ON' : 'Auto OFF'}
+                          </span>
+                        </label>
+                        <span className="badge mono">
+                          <Gauge size={11} aria-hidden="true" /> Priority #
+                          {prof.claudeAccount.priority}
+                        </span>
+                      </div>
+                    </td>
+
+                    <td>
+                      <div className="cell-stack">
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--primary"
+                          onClick={() => openEditModal(prof)}
+                        >
+                          <Edit3 size={12} aria-hidden="true" />
+                          编辑额度/账号 (Edit Account)
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          onClick={() => onOpenWorkbench(prof.id)}
+                        >
+                          <MonitorPlay size={12} aria-hidden="true" />
+                          进入工作台
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Native <dialog> Edit Account & Quota Modal */}
+      <ModalDialog
+        open={Boolean(editingProfile)}
+        title={
+          editingProfile
+            ? `编辑额度与账号 · ${editingProfile.name}`
+            : '编辑额度与账号 (Edit Account)'
+        }
+        subtitle="配置绑定 Claude 邮箱、订阅套餐、5h/7d 额度水位及智能调度优先级"
+        onClose={closeEditModal}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={savingAccount}
+              onClick={closeEditModal}
+            >
+              取消 (Cancel)
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={savingAccount}
+              onClick={() => void handleSaveAccountMeta()}
+            >
+              {savingAccount ? '保存中...' : '保存账号配置 (Save Account)'}
+            </button>
+          </>
+        }
+      >
+        {editError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{editError}</span>
+          </div>
+        ) : null}
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor={emailInputId} className="field__label">
+              Claude 账号邮箱 (Claude Email)
+            </label>
+            <input
+              id={emailInputId}
+              type="email"
+              className="input input--mono"
+              placeholder="account@example.com"
+              value={form.email}
+              onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor={planSelectId} className="field__label">
+              订阅方案 (Subscription Plan)
+            </label>
+            <select
+              id={planSelectId}
+              className="select"
+              value={form.plan}
+              onChange={(e) => setForm((prev) => ({ ...prev, plan: e.target.value }))}
+            >
+              <option value="">未设置 (Unspecified)</option>
+              {KNOWN_PLANS.map((planName) => (
+                <option key={planName} value={planName}>
+                  {planName}
+                </option>
+              ))}
+              {form.plan &&
+              !KNOWN_PLANS.includes(form.plan as (typeof KNOWN_PLANS)[number]) ? (
+                <option value={form.plan}>{form.plan}</option>
+              ) : null}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor={fiveHourInputId} className="field__label">
+              5h 滚动额度使用率 (5h Rolling Usage %)
+            </label>
+            <input
+              id={fiveHourInputId}
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              className="input input--mono"
+              value={form.fiveHourUsagePercent}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, fiveHourUsagePercent: e.target.value }))
+              }
+            />
+            <progress
+              className={`quota-progress quota-progress--${getQuotaTone(editPreview5h)}`}
+              max={100}
+              value={editPreview5h}
+              aria-label={`5h usage preview ${editPreview5h}%`}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor={sevenDayInputId} className="field__label">
+              7d 周额度使用率 (7d Weekly Usage %)
+            </label>
+            <input
+              id={sevenDayInputId}
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              className="input input--mono"
+              value={form.sevenDayUsagePercent}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, sevenDayUsagePercent: e.target.value }))
+              }
+            />
+            <progress
+              className={`quota-progress quota-progress--${getQuotaTone(editPreview7d)}`}
+              max={100}
+              value={editPreview7d}
+              aria-label={`7d usage preview ${editPreview7d}%`}
+            />
+          </div>
+        </div>
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor={priorityInputId} className="field__label">
+              调度优先级 (Priority 1..999)
+            </label>
+            <input
+              id={priorityInputId}
+              type="number"
+              min={1}
+              max={999}
+              step={1}
+              className="input input--mono"
+              value={form.priority}
+              onChange={(e) => setForm((prev) => ({ ...prev, priority: e.target.value }))}
+            />
+            <span className="field__hint">数值越小优先级越高（1 为最高优先级）</span>
+          </div>
+
+          <div className="field">
+            <label htmlFor={activeSessionsInputId} className="field__label">
+              当前活跃会话数 (Active Sessions)
+            </label>
+            <input
+              id={activeSessionsInputId}
+              type="number"
+              min={0}
+              step={1}
+              className="input input--mono"
+              value={form.activeSessionCount}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, activeSessionCount: e.target.value }))
+              }
+            />
+          </div>
+        </div>
+
+        <div className="card card--inset" style={{ gap: '0.5rem' }}>
+          <span className="field__label">授权与自动调度开关 (Authorizations &amp; Dispatch)</span>
+          <div className="toolbar-group" style={{ gap: '1rem' }}>
+            <label className="table-select-label">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={form.desktopAuthorized}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, desktopAuthorized: e.target.checked }))
+                }
+              />
+              <span>Desktop 已授权 (Desktop Authorized)</span>
+            </label>
+
+            <label className="table-select-label">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={form.codeAuthorized}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, codeAuthorized: e.target.checked }))
+                }
+              />
+              <span>Code 已授权 (Code Authorized)</span>
+            </label>
+
+            <label className="table-select-label">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={form.autoDispatch}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, autoDispatch: e.target.checked }))
+                }
+              />
+              <span>启用自动调度 (Auto-Dispatch)</span>
+            </label>
+          </div>
+        </div>
+      </ModalDialog>
+    </section>
+  );
+}

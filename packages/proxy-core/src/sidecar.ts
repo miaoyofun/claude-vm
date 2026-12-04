@@ -854,8 +854,17 @@ export class MihomoSidecarManager {
     const compiled = compileMihomoConfig(params);
     const binaryPath = this.findBinaryPath();
     const configPath = path.join(this.workDir, 'mihomo.yaml');
+    let binaryIdentity = 'fallback';
+    if (binaryPath !== null) {
+      try {
+        const stat = fs.statSync(binaryPath);
+        binaryIdentity = `${binaryPath}::size=${stat.size}::mtimeMs=${stat.mtimeMs}`;
+      } catch {
+        binaryIdentity = `${binaryPath}::stat-unavailable`;
+      }
+    }
     const configHash = createHash('sha256')
-      .update(`${binaryPath ?? 'fallback'}::${compiled.yaml}`)
+      .update(`${binaryIdentity}::${compiled.yaml}`)
       .digest('hex');
 
     if (

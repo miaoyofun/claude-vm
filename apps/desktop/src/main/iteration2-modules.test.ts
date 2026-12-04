@@ -668,20 +668,22 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(winA.destroyed).toBe(true);
     expect(mgr1.listOpen()).toHaveLength(0);
 
-    // 2. Never strip CDP before a cancellable close(); detach only on 'closed'
+    // 2. Never strip CDP before a cancellable close(); detach only on 'closed' (or after 500ms destroy fallback)
     const mock2 = createMockElectronRuntime(undefined, { cancellableClose: true });
     const mgr2 = new IsolatedWindowManager({ electronModule: mock2.runtime });
     await mgr2.openWindow(profileA, geoUs, { profileId: profileA.id, target: 'claude-web' });
     const winCancellable = mock2.createdWindows[0]!;
-    await mgr2.closeWindow(profileA.id);
+    const closePromise = mgr2.closeWindow(profileA.id);
+    await Promise.resolve();
     expect(winCancellable.closed).toBe(true);
     expect(winCancellable.destroyed).toBe(false);
     expect(winCancellable.cdpAttached).toBe(true);
     expect(winCancellable.cdpDetachCalls).toBe(0);
-    // Once Electron emits 'closed', CDP detaches cleanly
+    // Once Electron emits 'closed', closeWindow resolves and CDP detaches cleanly
     for (const listener of winCancellable.windowListeners.get('closed') ?? []) {
       listener();
     }
+    await closePromise;
     expect(winCancellable.cdpAttached).toBe(false);
     expect(winCancellable.cdpDetachCalls).toBe(1);
 
@@ -720,6 +722,153 @@ describe('Isolated Window Helpers & Manager', () => {
     });
     expect(script).not.toContain('alert(1)');
     expect(script).toContain('"en-GB"');
+  });
+
+  it('destroys stalled windows after 500ms fallback before clearProfilePartition, guards tileSideBySide show(), handles rejected windowOpen loadURL, and blocks inspectWindowForSmoke when packaged', async () => {
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/New_York',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    // 1. Stalled close() triggers 500ms fallback destroy() before clearing partition
+    vi.useFakeTimers();
+    try {
+      const mockStalled = createMockElectronRuntime(undefined, { cancellableClose: true });
+      const mgrStalled = new IsolatedWindowManager({ electronModule: mockStalled.runtime });
+      const pStalled = makeProfile({ name: 'Stalled-Close', mixedPort: 24120, dnsPort: 34120 });
+      await mgrStalled.openWindow(pStalled, geoUs, {
+        profileId: pStalled.id,
+        target: 'claude-web',
+      });
+      const stalledWin = mockStalled.createdWindows[0]!;
+      const clearPromise = mgrStalled.clearProfilePartition(pStalled.id);
+      await vi.advanceTimersByTimeAsync(520);
+      await clearPromise;
+      expect(stalledWin.closed).toBe(true);
+      expect(stalledWin.destroyed).toBe(true);
+      expect(stalledWin.cdpAttached).toBe(false);
+      const stalledPart = mockStalled.sessionsByPartition.get(`persist:claudedeck-p-${pStalled.id}`);
+      expect(stalledPart?.clearStorageDataCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. inspectWindowForSmoke rejects when app.isPackaged === true
+    const mockPackaged = createMockElectronRuntime();
+    const packagedRuntime: ElectronRuntimeLike = {
+      ...mockPackaged.runtime,
+      app: { isPackaged: true },
+    };
+    const mgrPackaged = new IsolatedWindowManager({ electronModule: packagedRuntime });
+    const pPackaged = makeProfile({ name: 'Packaged-Guard', mixedPort: 24121, dnsPort: 34121 });
+    await mgrPackaged.openWindow(pPackaged, geoUs, {
+      profileId: pPackaged.id,
+      target: 'self-test',
+    });
+    await expect(mgrPackaged.inspectWindowForSmoke(pPackaged.id)).rejects.toThrow(/packaged/i);
+    await mgrPackaged.closeAll();
+
+    // 3. tileSideBySide does not call show() if a window is destroyed during CDP metrics sync,
+    //    and setWindowOpenHandler catches loadURL rejections cleanly.
+    const showCalledByWinId = new Map<number, number>();
+    let nextId = 800;
+    let firstWindowId: number | null = null;
+    let openHandlerRef: ((details: { url: string }) => { action: 'allow' | 'deny' }) | null = null;
+    let rejectNextLoad = false;
+
+    const raceRuntime: ElectronRuntimeLike = {
+      app: { isPackaged: false },
+      session: mockPackaged.runtime.session,
+      screen: mockPackaged.runtime.screen,
+      BrowserWindow: class RaceBrowserWindow implements IsolatedBrowserWindowLike {
+        public readonly id = nextId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            sendCommand: async (method: string) => {
+              if (
+                method === 'Emulation.setDeviceMetricsOverride' &&
+                firstWindowId !== null &&
+                this.id === firstWindowId &&
+                showCalledByWinId.has(-1)
+              ) {
+                this.destroy();
+              }
+              return {};
+            },
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler(handler: (details: { url: string }) => { action: 'allow' | 'deny' }) {
+            openHandlerRef = handler;
+          },
+          on() {},
+        };
+
+        constructor() {
+          if (firstWindowId === null) {
+            firstWindowId = this.id;
+          }
+        }
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {
+          if (rejectNextLoad) {
+            rejectNextLoad = false;
+            throw new Error('Navigation aborted');
+          }
+        }
+        setBounds() {}
+        show() {
+          showCalledByWinId.set(this.id, (showCalledByWinId.get(this.id) ?? 0) + 1);
+        }
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.destroyed = true;
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+    };
+
+    const mgrRace = new IsolatedWindowManager({ electronModule: raceRuntime });
+    const p1 = makeProfile({ name: 'Race-1', mixedPort: 24122, dnsPort: 34122 });
+    const p2 = makeProfile({ name: 'Race-2', mixedPort: 24123, dnsPort: 34123 });
+    const info1 = await mgrRace.openWindow(p1, geoUs, { profileId: p1.id, target: 'claude-web' });
+    const info2 = await mgrRace.openWindow(p2, geoUs, { profileId: p2.id, target: 'claude-web' });
+
+    // Trigger setWindowOpenHandler with a failing loadURL -> must not cause unhandled rejection
+    rejectNextLoad = true;
+    expect(openHandlerRef?.({ url: 'https://claude.ai/chats' })).toEqual({ action: 'deny' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Arm mid-tiling destruction of win 1 -> show() MUST NOT be called on destroyed win 1
+    showCalledByWinId.set(-1, 1);
+    await mgrRace.tileSideBySide([p1.id, p2.id]);
+    expect(showCalledByWinId.get(info1.windowId) ?? 0).toBe(0);
+    expect(showCalledByWinId.get(info2.windowId)).toBe(1);
+    await mgrRace.closeAll();
   });
 
   it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {

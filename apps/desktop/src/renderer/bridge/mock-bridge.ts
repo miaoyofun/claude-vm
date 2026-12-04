@@ -1,8 +1,10 @@
 import type {
+  AccountDispatchDecision,
   AddManualProxyInput,
   AuthorizedMount,
   ClaudeDeckBridgeApi,
   CreateProfileInput,
+  DispatchAccountInput,
   EgressCheckResult,
   ExportProfilesBackupInput,
   FingerprintIdentity,
@@ -11,12 +13,14 @@ import type {
   HostRuntimeCapabilities,
   ImportProfilesBackupInput,
   ImportProxyContentInput,
+  InstallMihomoInput,
   IsolatedWindowInfo,
   JailedMountDirEntry,
   JailedMountFilePreview,
   ListJailedMountDirInput,
   LocalProxyClientDiscovery,
   MihomoInstallInfo,
+  MihomoInstallResult,
   OpenIsolatedWindowInput,
   Profile,
   ProfileDiagnosticsReport,
@@ -28,6 +32,7 @@ import type {
   ResetIdentityMode,
   RuntimeInstanceInfo,
   SaveProxyChainInput,
+  UpdateClaudeAccountMetaInput,
   UpdateProfileInput,
   WorkbenchSurface,
 } from '@claudedeck/shared';
@@ -481,6 +486,39 @@ function buildMockMountFiles(guestAlias: string): Record<string, MockVirtualFile
   };
 }
 
+const ENGLISH_POSIX_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
+
+function isValidMockIanaTimezone(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(trimmed)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function computeMockBalancedLoadScore(profile: Profile): number {
+  const { fiveHourUsagePercent, sevenDayUsagePercent, activeSessionCount, priority } =
+    profile.claudeAccount;
+  const rawScore =
+    fiveHourUsagePercent * 1.0 +
+    sevenDayUsagePercent * 0.4 +
+    activeSessionCount * 12 +
+    (priority - 100) * 0.05;
+  return Math.round(rawScore * 10_000) / 10_000;
+}
+
 function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let sources: ProxySource[] = [];
   let nodes: ProxyNode[] = [];
@@ -490,13 +528,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   const lastEgressMap = new Map<string, EgressCheckResult>();
   const isolatedWindows = new Map<string, IsolatedWindowInfo>();
   let nextWindowId = 1001;
+  let mockMihomoBinaryPath: string | null = null;
 
   const snapshotProxies = (): ProxiesStateSnapshot => ({
     sources: structuredClone(sources),
     nodes: structuredClone(nodes),
     chains: structuredClone(chains),
     mihomoRunning: nodes.length > 0,
-    mihomoBinaryPath: null,
+    mihomoBinaryPath: mockMihomoBinaryPath,
   });
 
   return {
@@ -571,6 +610,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           desktopAuthorized: false,
           codeAuthorized: false,
           autoDispatch: false,
+          priority: 100,
+          fiveHourUsagePercent: 0,
+          sevenDayUsagePercent: 0,
+          quotaResetAt: null,
+          activeSessionCount: 0,
         },
         status: 'stopped',
         lastError: null,
@@ -685,6 +729,18 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           ...src.proxy,
           dedicatedMixedPort: mixedPort,
           dedicatedDnsPort: 34100 + (mixedPort - 24100),
+        },
+        claudeAccount: {
+          email: null,
+          plan: null,
+          desktopAuthorized: false,
+          codeAuthorized: false,
+          autoDispatch: false,
+          priority: 100,
+          fiveHourUsagePercent: 0,
+          sevenDayUsagePercent: 0,
+          quotaResetAt: null,
+          activeSessionCount: 0,
         },
         status: 'stopped',
         lastError: null,
@@ -1113,6 +1169,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         runtimeMode: profile.runtimeMode,
         activeSurfaces: ['claude-desktop', 'claude-code'],
         vncEndpoint: `vnc://127.0.0.1:${5900 + (idx % 50)}`,
+        vncWsEndpoint: null,
+        vncWsToken: null,
         codeSessionId: `pty_${profileId.slice(0, 8)}`,
         tunnelConnected: profile.runtimeMode === 'remote-vps',
         appliedEnv: {
@@ -1153,6 +1211,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         runtimeMode: profile.runtimeMode,
         activeSurfaces: [],
         vncEndpoint: null,
+        vncWsEndpoint: null,
+        vncWsToken: null,
         codeSessionId: null,
         tunnelConnected: false,
         appliedEnv: {},
@@ -1352,14 +1412,40 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
     async getMihomoInstallInfo(): Promise<MihomoInstallInfo> {
       return {
-        installed: false,
-        binaryPath: null,
+        installed: mockMihomoBinaryPath !== null,
+        binaryPath: mockMihomoBinaryPath,
         platform: 'darwin',
         arch: 'arm64',
         recommendedAssetName: 'mihomo-darwin-arm64-v1.19.2.gz',
         recommendedReleaseUrl: 'https://github.com/MetaCubeX/mihomo/releases/latest',
         targetInstallPath: '/usr/local/bin/mihomo',
         brewCommand: 'brew install mihomo',
+      };
+    },
+
+    async installMihomoBinary(input?: InstallMihomoInput): Promise<MihomoInstallResult> {
+      if (input?.downloadUrl !== undefined) {
+        let parsed: URL;
+        try {
+          parsed = new URL(input.downloadUrl);
+        } catch {
+          throw new Error(`Invalid Mihomo download URL: "${input.downloadUrl}"`);
+        }
+        if (parsed.protocol !== 'https:') {
+          throw new Error('Blocked insecure Mihomo download protocol. Only HTTPS URLs are allowed.');
+        }
+      }
+      if (input?.expectedSha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(input.expectedSha256)) {
+        throw new Error('Invalid expectedSha256: must be 64 hexadecimal characters.');
+      }
+
+      mockMihomoBinaryPath = '/usr/local/bin/mihomo';
+      return {
+        installed: true,
+        binaryPath: mockMihomoBinaryPath,
+        sha256: input?.expectedSha256 ? input.expectedSha256.toLowerCase() : randomHex(64),
+        bytesWritten: 28_450_816,
+        installedAt: new Date().toISOString(),
       };
     },
 
@@ -1371,8 +1457,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         limactlPath: '/opt/homebrew/bin/limactl',
         hasDocker: true,
         dockerPath: '/usr/local/bin/docker',
-        hasMihomo: false,
-        mihomoPath: null,
+        hasMihomo: mockMihomoBinaryPath !== null,
+        mihomoPath: mockMihomoBinaryPath,
         hasNativeNetns: false,
         hasWsl: false,
         supportsNativeIsolatedWindow: true,
@@ -1864,6 +1950,28 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             dedicatedMixedPort: mixedPort,
             dedicatedDnsPort: 34100 + (mixedPort - 24100),
           },
+          claudeAccount: {
+            email: raw.claudeAccount?.email ?? null,
+            plan: raw.claudeAccount?.plan ?? null,
+            desktopAuthorized: Boolean(raw.claudeAccount?.desktopAuthorized),
+            codeAuthorized: Boolean(raw.claudeAccount?.codeAuthorized),
+            autoDispatch: Boolean(raw.claudeAccount?.autoDispatch),
+            priority:
+              typeof raw.claudeAccount?.priority === 'number' ? raw.claudeAccount.priority : 100,
+            fiveHourUsagePercent:
+              typeof raw.claudeAccount?.fiveHourUsagePercent === 'number'
+                ? raw.claudeAccount.fiveHourUsagePercent
+                : 0,
+            sevenDayUsagePercent:
+              typeof raw.claudeAccount?.sevenDayUsagePercent === 'number'
+                ? raw.claudeAccount.sevenDayUsagePercent
+                : 0,
+            quotaResetAt: raw.claudeAccount?.quotaResetAt ?? null,
+            activeSessionCount:
+              typeof raw.claudeAccount?.activeSessionCount === 'number'
+                ? raw.claudeAccount.activeSessionCount
+                : 0,
+          },
           authorizedMounts: [],
           remoteVps: null,
           status: 'stopped',
@@ -1875,6 +1983,320 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
       profiles = [...profiles, ...imported];
       return structuredClone(imported);
+    },
+
+    async updateClaudeAccountMeta(input: UpdateClaudeAccountMetaInput): Promise<Profile> {
+      const idx = profiles.findIndex((p) => p.id === input.profileId);
+      if (idx === -1) {
+        throw new Error(`Profile "${input.profileId}" not found.`);
+      }
+      const existing = profiles[idx]!;
+
+      let nextEmail = existing.claudeAccount.email;
+      if (input.email !== undefined) {
+        if (input.email === null) {
+          nextEmail = null;
+        } else {
+          const trimmed = input.email.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+            throw new Error(`Invalid Claude account email: "${input.email}"`);
+          }
+          nextEmail = trimmed;
+        }
+      }
+
+      let nextPlan = existing.claudeAccount.plan;
+      if (input.plan !== undefined) {
+        if (input.plan === null) {
+          nextPlan = null;
+        } else {
+          const trimmed = input.plan.trim();
+          if (trimmed.length > 40) {
+            throw new Error('Claude plan label must be 40 characters or fewer.');
+          }
+          nextPlan = trimmed || null;
+        }
+      }
+
+      const nextPriority = input.priority ?? existing.claudeAccount.priority;
+      if (!Number.isInteger(nextPriority) || nextPriority < 1 || nextPriority > 999) {
+        throw new Error('Account dispatch priority must be an integer between 1 and 999.');
+      }
+
+      const nextFiveHour = input.fiveHourUsagePercent ?? existing.claudeAccount.fiveHourUsagePercent;
+      if (!Number.isFinite(nextFiveHour) || nextFiveHour < 0 || nextFiveHour > 100) {
+        throw new Error('5h usage percent must be between 0 and 100.');
+      }
+
+      const nextSevenDay = input.sevenDayUsagePercent ?? existing.claudeAccount.sevenDayUsagePercent;
+      if (!Number.isFinite(nextSevenDay) || nextSevenDay < 0 || nextSevenDay > 100) {
+        throw new Error('7d usage percent must be between 0 and 100.');
+      }
+
+      const nextActiveSessions =
+        input.activeSessionCount ?? existing.claudeAccount.activeSessionCount;
+      if (!Number.isInteger(nextActiveSessions) || nextActiveSessions < 0) {
+        throw new Error('Active session count must be a non-negative integer.');
+      }
+
+      let nextQuotaResetAt = existing.claudeAccount.quotaResetAt;
+      if (input.quotaResetAt !== undefined) {
+        if (input.quotaResetAt === null) {
+          nextQuotaResetAt = null;
+        } else if (Number.isNaN(Date.parse(input.quotaResetAt))) {
+          throw new Error('quotaResetAt must be a valid ISO-8601 datetime string.');
+        } else {
+          nextQuotaResetAt = new Date(input.quotaResetAt).toISOString();
+        }
+      }
+
+      const updated: Profile = {
+        ...existing,
+        claudeAccount: {
+          email: nextEmail,
+          plan: nextPlan,
+          desktopAuthorized: input.desktopAuthorized ?? existing.claudeAccount.desktopAuthorized,
+          codeAuthorized: input.codeAuthorized ?? existing.claudeAccount.codeAuthorized,
+          autoDispatch: input.autoDispatch ?? existing.claudeAccount.autoDispatch,
+          priority: nextPriority,
+          fiveHourUsagePercent: Math.round(nextFiveHour * 10) / 10,
+          sevenDayUsagePercent: Math.round(nextSevenDay * 10) / 10,
+          quotaResetAt: nextQuotaResetAt,
+          activeSessionCount: nextActiveSessions,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      profiles[idx] = updated;
+      return structuredClone(updated);
+    },
+
+    async dispatchNextClaudeAccount(
+      rawInput?: Partial<DispatchAccountInput>,
+    ): Promise<AccountDispatchDecision> {
+      const strategy = rawInput?.strategy ?? 'balanced';
+      const requireVerifiedEgress = rawInput?.requireVerifiedEgress ?? true;
+      const maxFiveHourPercent = Math.min(100, Math.max(1, rawInput?.maxFiveHourPercent ?? 90));
+      const maxSevenDayPercent = Math.min(100, Math.max(1, rawInput?.maxSevenDayPercent ?? 95));
+      const excludeSet = new Set(rawInput?.excludeProfileIds ?? []);
+      const decidedAt = new Date().toISOString();
+
+      const skippedProfiles: AccountDispatchDecision['skippedProfiles'] = [];
+      const eligible: Array<{
+        profile: Profile;
+        score: number;
+      }> = [];
+
+      for (const p of profiles) {
+        // 1. Caller exclusion list
+        if (excludeSet.has(p.id)) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: 'Excluded via excludeProfileIds',
+          });
+          continue;
+        }
+
+        // 2. Hard fail-closed proxy binding invariant
+        if (!p.proxy.targetId || p.proxy.targetId.trim() === '') {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: 'No proxy bound (fail-closed)',
+          });
+          continue;
+        }
+
+        // 3. Unconditional English POSIX locale lock (en_XX.UTF-8)
+        if (!ENGLISH_POSIX_LOCALE_REGEX.test(p.geo.resolvedLocale)) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: `Guest locale "${p.geo.resolvedLocale}" is not locked to en_XX.UTF-8`,
+          });
+          continue;
+        }
+
+        // 4. Verified egress, IANA timezone, and expected exit country invariant
+        const resolvedExitIp = p.geo.resolvedExitIp?.trim() ?? '';
+        const resolvedTimezone = p.geo.resolvedTimezone?.trim() ?? '';
+        const expectedCountry = p.proxy.expectedCountryCode?.trim().toUpperCase() ?? '';
+        const resolvedCountry = p.geo.resolvedCountryCode?.trim().toUpperCase() ?? '';
+
+        if (requireVerifiedEgress) {
+          if (
+            !resolvedExitIp ||
+            !p.geo.lastVerifiedAt ||
+            !resolvedTimezone ||
+            !isValidMockIanaTimezone(resolvedTimezone)
+          ) {
+            skippedProfiles.push({
+              profileId: p.id,
+              profileName: p.name,
+              reason: 'Unverified egress / IANA timezone (verify proxy egress first)',
+            });
+            continue;
+          }
+          if (expectedCountry && resolvedCountry !== expectedCountry) {
+            skippedProfiles.push({
+              profileId: p.id,
+              profileName: p.name,
+              reason: 'Exit country mismatch',
+            });
+            continue;
+          }
+        } else {
+          if (resolvedTimezone && !isValidMockIanaTimezone(resolvedTimezone)) {
+            skippedProfiles.push({
+              profileId: p.id,
+              profileName: p.name,
+              reason: 'Invalid IANA timezone on profile',
+            });
+            continue;
+          }
+          if (expectedCountry && resolvedCountry && resolvedCountry !== expectedCountry) {
+            skippedProfiles.push({
+              profileId: p.id,
+              profileName: p.name,
+              reason: 'Exit country mismatch',
+            });
+            continue;
+          }
+        }
+
+        // 5. Auto-dispatch opt-in
+        if (!p.claudeAccount.autoDispatch) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: 'Auto-dispatch disabled on profile',
+          });
+          continue;
+        }
+
+        // 6. At least one Claude surface authorized
+        if (!(p.claudeAccount.desktopAuthorized || p.claudeAccount.codeAuthorized)) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: 'Neither Claude Desktop nor Claude Code is authorized',
+          });
+          continue;
+        }
+
+        // 7. Rolling 5h and weekly 7d quota guardrails
+        if (p.claudeAccount.fiveHourUsagePercent >= maxFiveHourPercent) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: `5h rolling quota reached limit (${p.claudeAccount.fiveHourUsagePercent}% >= ${maxFiveHourPercent}%)`,
+          });
+          continue;
+        }
+        if (p.claudeAccount.sevenDayUsagePercent >= maxSevenDayPercent) {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason: `7d weekly quota reached limit (${p.claudeAccount.sevenDayUsagePercent}% >= ${maxSevenDayPercent}%)`,
+          });
+          continue;
+        }
+
+        // 8. Healthy profile status (skip both 'error' and 'stopping')
+        if (p.status === 'error' || p.status === 'stopping') {
+          skippedProfiles.push({
+            profileId: p.id,
+            profileName: p.name,
+            reason:
+              p.status === 'stopping'
+                ? 'Profile is currently stopping'
+                : 'Profile is currently in error state',
+          });
+          continue;
+        }
+
+        eligible.push({
+          profile: p,
+          score: computeMockBalancedLoadScore(p),
+        });
+      }
+
+      if (strategy === 'balanced') {
+        eligible.sort((a, b) => {
+          if (a.score !== b.score) {
+            return a.score - b.score;
+          }
+          return compareAscii(a.profile.id, b.profile.id);
+        });
+      } else {
+        eligible.sort((a, b) => {
+          if (a.profile.claudeAccount.priority !== b.profile.claudeAccount.priority) {
+            return a.profile.claudeAccount.priority - b.profile.claudeAccount.priority;
+          }
+          if (
+            a.profile.claudeAccount.fiveHourUsagePercent !==
+            b.profile.claudeAccount.fiveHourUsagePercent
+          ) {
+            return (
+              a.profile.claudeAccount.fiveHourUsagePercent -
+              b.profile.claudeAccount.fiveHourUsagePercent
+            );
+          }
+          if (
+            a.profile.claudeAccount.activeSessionCount !==
+            b.profile.claudeAccount.activeSessionCount
+          ) {
+            return (
+              a.profile.claudeAccount.activeSessionCount -
+              b.profile.claudeAccount.activeSessionCount
+            );
+          }
+          return compareAscii(a.profile.id, b.profile.id);
+        });
+      }
+
+      const rankedCandidates: AccountDispatchDecision['rankedCandidates'] = eligible.map(
+        ({ profile, score }) => ({
+          profileId: profile.id,
+          profileName: profile.name,
+          score,
+          fiveHourUsagePercent: profile.claudeAccount.fiveHourUsagePercent,
+          sevenDayUsagePercent: profile.claudeAccount.sevenDayUsagePercent,
+          priority: profile.claudeAccount.priority,
+          exitIp: profile.geo.resolvedExitIp,
+          timezone: profile.geo.resolvedTimezone,
+        }),
+      );
+
+      const winner = rankedCandidates[0] ?? null;
+      if (!winner) {
+        return {
+          selectedProfileId: null,
+          selectedProfileName: null,
+          strategy,
+          reason:
+            profiles.length === 0
+              ? 'No Claude profiles available for dispatch.'
+              : `No eligible Claude accounts available (${skippedProfiles.length} of ${profiles.length} profiles skipped by hard-invariant or quota gates).`,
+          rankedCandidates: [],
+          skippedProfiles,
+          decidedAt,
+        };
+      }
+
+      const winnerSessions = eligible[0]!.profile.claudeAccount.activeSessionCount;
+      return {
+        selectedProfileId: winner.profileId,
+        selectedProfileName: winner.profileName,
+        strategy,
+        reason:
+          strategy === 'priority-order'
+            ? `Selected "${winner.profileName}" via priority-order dispatch (priority=${winner.priority}, 5h=${winner.fiveHourUsagePercent}%, sessions=${winnerSessions}).`
+            : `Selected "${winner.profileName}" via balanced load scoring (score=${winner.score}, 5h=${winner.fiveHourUsagePercent}%, 7d=${winner.sevenDayUsagePercent}%, sessions=${winnerSessions}, priority=${winner.priority}).`,
+        rankedCandidates,
+        skippedProfiles,
+        decidedAt,
+      };
     },
   };
 }

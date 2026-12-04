@@ -1207,5 +1207,62 @@ srv.listen(${steadyPort}, '127.0.0.1');
       await steadySidecar.stop();
       expect(unexpectedCalledOnStop).toBe(false);
     });
+
+    it('includes binary size and mtimeMs in configHash so upgrading mihomo in-place triggers a clean sidecar restart', async () => {
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-upgrade-bin-'));
+      tempDirs.push(workDir);
+      const binDir = path.join(workDir, 'bin');
+      await fsp.mkdir(binDir, { recursive: true });
+      const binPath = path.join(binDir, 'mihomo');
+      const versionMarkerPath = path.join(workDir, 'active-version.txt');
+      const mockMixedPort = await getUnusedHighPort();
+
+      const makeFakeMihomo = (versionLabel: string, padding = '') => `#!${process.execPath}
+const fs = require('node:fs');
+const net = require('node:net');
+fs.writeFileSync(${JSON.stringify(versionMarkerPath)}, ${JSON.stringify(versionLabel)}, 'utf8');
+const srv = net.createServer((s) => s.end());
+srv.listen(${mockMixedPort}, '127.0.0.1');
+// ${padding}
+`;
+
+      await fsp.writeFile(binPath, makeFakeMihomo('v1'), { mode: 0o755 });
+      await fsp.chmod(binPath, 0o755);
+
+      const sidecar = new MihomoSidecarManager({ workDir });
+      sidecarsToStop.push(sidecar);
+
+      const identicalCfg = {
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '12121212-1212-4121-8121-121212121212',
+            binding: {
+              mode: 'node' as const,
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: mockMixedPort,
+              dedicatedDnsPort: 34185,
+            },
+          },
+        ],
+      };
+
+      const resV1 = await sidecar.applyConfig(identicalCfg);
+      expect(resV1.running).toBe(true);
+      expect(await fsp.readFile(versionMarkerPath, 'utf8')).toBe('v1');
+
+      // Upgrade binary in-place (different size + mtime) and call applyConfig with identical YAML
+      await fsp.writeFile(binPath, makeFakeMihomo('v2', 'upgraded-mihomo-binary-payload'), {
+        mode: 0o755,
+      });
+      await fsp.chmod(binPath, 0o755);
+
+      const resV2 = await sidecar.applyConfig(identicalCfg);
+      expect(resV2.running).toBe(true);
+      expect(await fsp.readFile(versionMarkerPath, 'utf8')).toBe('v2');
+      await sidecar.stop();
+    });
   });
 });

@@ -1,17 +1,28 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SMOKE_TIMEOUT_MS = 25_000;
+const SMOKE_TIMEOUT_MS = 30_000;
 const SMOKE_OK_PREFIX = 'CLAUDEDECK_SMOKE_OK ';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const desktopDir = path.join(repoRoot, 'apps', 'desktop');
+
+const MOCK_GEOIP_PAYLOAD = {
+  ip: '198.51.100.77',
+  country_code: 'US',
+  country_name: 'United States',
+  city: 'Los Angeles',
+  timezone: { id: 'America/Los_Angeles' },
+  connection: { asn: 15169 },
+};
 
 function resolveElectronBinary() {
   try {
@@ -48,6 +59,161 @@ function assertArtifactExists(filePath, hint) {
   }
 }
 
+function listenServer(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed to bind ephemeral loopback server port.'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+}
+
+function closeServerWithSockets(server, sockets) {
+  return new Promise((resolve) => {
+    for (const sock of sockets) {
+      sock.destroy();
+    }
+    sockets.clear();
+    server.close(() => resolve());
+  });
+}
+
+async function startMockGeoIpServer() {
+  const sockets = new Set();
+  let requestsServed = 0;
+
+  const server = http.createServer((_req, res) => {
+    requestsServed += 1;
+    const body = JSON.stringify(MOCK_GEOIP_PAYLOAD);
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+      Connection: 'close',
+    });
+    res.end(body);
+  });
+
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+  });
+
+  const port = await listenServer(server);
+  return {
+    port,
+    url: `http://127.0.0.1:${port}/geoip`,
+    getRequestsServed: () => requestsServed,
+    close: () => closeServerWithSockets(server, sockets),
+  };
+}
+
+async function startMockHttpProxyServer(allowedTargetPort) {
+  const sockets = new Set();
+  let requestsForwarded = 0;
+
+  const server = http.createServer((req, res) => {
+    const rawUrl = req.url ?? '';
+    let targetUrl;
+    try {
+      targetUrl =
+        rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+          ? new URL(rawUrl)
+          : new URL(`http://${req.headers.host ?? ''}${rawUrl}`);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Bad Proxy Request');
+      return;
+    }
+
+    const targetPort = Number.parseInt(targetUrl.port || '80', 10);
+    if (
+      targetUrl.protocol !== 'http:' ||
+      targetUrl.hostname !== '127.0.0.1' ||
+      targetPort !== allowedTargetPort
+    ) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Smoke proxy strictly forwards only to local GeoIP fixture.');
+      return;
+    }
+
+    requestsForwarded += 1;
+    const upstreamReq = http.request(
+      {
+        host: '127.0.0.1',
+        port: allowedTargetPort,
+        method: req.method ?? 'GET',
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: {
+          Accept: 'application/json',
+          Connection: 'close',
+        },
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+      }
+      res.end(`Smoke proxy upstream error: ${err.message}`);
+    });
+    req.pipe(upstreamReq);
+  });
+
+  server.on('connect', (req, clientSocket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.once('close', () => sockets.delete(clientSocket));
+
+    const authority = (req.url ?? '').trim();
+    const expectedAuthority = `127.0.0.1:${allowedTargetPort}`;
+    if (authority !== expectedAuthority) {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
+    requestsForwarded += 1;
+    const upstreamSocket = net.connect(allowedTargetPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) {
+        upstreamSocket.write(head);
+      }
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+    });
+    sockets.add(upstreamSocket);
+    upstreamSocket.once('close', () => sockets.delete(upstreamSocket));
+    upstreamSocket.on('error', () => {
+      clientSocket.destroy();
+      upstreamSocket.destroy();
+    });
+    clientSocket.on('error', () => {
+      upstreamSocket.destroy();
+      clientSocket.destroy();
+    });
+  });
+
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+  });
+
+  const port = await listenServer(server);
+  return {
+    port,
+    getRequestsForwarded: () => requestsForwarded,
+    close: () => closeServerWithSockets(server, sockets),
+  };
+}
+
 async function main() {
   assertArtifactExists(electronBin, 'Install dependencies first.');
   assertArtifactExists(mainEntry, 'Run `pnpm --filter @claudedeck/desktop build:main` first.');
@@ -64,12 +230,20 @@ async function main() {
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudedeck-smoke-'));
   const startedAt = Date.now();
 
+  let geoIpServer = null;
+  let proxyServer = null;
+
   try {
+    geoIpServer = await startMockGeoIpServer();
+    proxyServer = await startMockHttpProxyServer(geoIpServer.port);
+
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.CLAUDEDECK_RENDERER_URL;
     env.CLAUDEDECK_SMOKE_TEST = '1';
     env.CLAUDEDECK_DATA_DIR = tempDataDir;
+    env.CLAUDEDECK_SMOKE_PROXY_PORT = String(proxyServer.port);
+    env.CLAUDEDECK_SMOKE_GEOIP_URL = geoIpServer.url;
 
     const result = await new Promise((resolve, reject) => {
       const useWinCmdFallback =
@@ -88,6 +262,15 @@ async function main() {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let killHandle = null;
+
+      const clearTimers = () => {
+        clearTimeout(timeoutHandle);
+        if (killHandle !== null) {
+          clearTimeout(killHandle);
+          killHandle = null;
+        }
+      };
 
       const timeoutHandle = setTimeout(() => {
         timedOut = true;
@@ -96,13 +279,14 @@ async function main() {
         } catch {
           // Ignore kill error
         }
-        setTimeout(() => {
+        killHandle = setTimeout(() => {
           try {
             child.kill('SIGKILL');
           } catch {
             // Ignore kill error
           }
-        }, 2_000).unref();
+        }, 2_000);
+        killHandle.unref();
       }, SMOKE_TIMEOUT_MS);
 
       child.stdout.on('data', (chunk) => {
@@ -113,12 +297,12 @@ async function main() {
       });
 
       child.on('error', (err) => {
-        clearTimeout(timeoutHandle);
+        clearTimers();
         reject(err);
       });
 
       child.on('close', (code, signal) => {
-        clearTimeout(timeoutHandle);
+        clearTimers();
         resolve({ code, signal, stdout, stderr, timedOut });
       });
     });
@@ -158,22 +342,60 @@ async function main() {
       );
     }
 
+    const proof = parsed?.isolatedWindowProof;
+    const selfTestStatusValues =
+      proof?.window?.selfTestStatuses && typeof proof.window.selfTestStatuses === 'object'
+        ? Object.values(proof.window.selfTestStatuses)
+        : [];
     if (
       !parsed ||
       parsed.ok !== true ||
       parsed.checks?.bridgeReady !== true ||
       parsed.checks?.sandboxIsolated !== true ||
       parsed.checks?.cspPresent !== true ||
-      parsed.checks?.rootRendered !== true
+      parsed.checks?.rootRendered !== true ||
+      parsed.bridgeMethodCount !== 39 ||
+      !proof ||
+      proof.egress?.ok !== true ||
+      proof.egress?.exitIp !== '198.51.100.77' ||
+      proof.egress?.timezone !== 'America/Los_Angeles' ||
+      proof.egress?.alignedLocale !== 'en_US.UTF-8' ||
+      proof.dispatch?.matchedProfile !== true ||
+      proof.window?.cdpOverridesApplied !== true ||
+      proof.window?.observedTimeZone !== 'America/Los_Angeles' ||
+      proof.window?.observedLanguage !== 'en-US' ||
+      proof.window?.hasClaudeDeckBridge !== false ||
+      proof.window?.hasNodeRequire !== false ||
+      proof.window?.observedScreenWidth !== proof.window?.expectedScreenWidth ||
+      proof.window?.observedScreenHeight !== proof.window?.expectedScreenHeight ||
+      selfTestStatusValues.length === 0 ||
+      !selfTestStatusValues.every((status) => status === 'PASS') ||
+      proof.fullResetPartitionCleared !== true
     ) {
       throw new Error(`Smoke-test assertions did not all pass: ${JSON.stringify(parsed)}`);
     }
 
+    if (proxyServer.getRequestsForwarded() < 1 || geoIpServer.getRequestsServed() < 1) {
+      throw new Error(
+        `Expected real proxy traversal (proxyForwarded=${proxyServer.getRequestsForwarded()}, geoIpServed=${geoIpServer.getRequestsServed()}).`,
+      );
+    }
+
     process.stdout.write(
-      `Electron smoke test PASSED in ${elapsedMs}ms\n${JSON.stringify(parsed, null, 2)}\n`,
+      `Electron smoke test PASSED in ${elapsedMs}ms (proxyForwarded=${proxyServer.getRequestsForwarded()}, geoIpServed=${geoIpServer.getRequestsServed()})\n${SMOKE_OK_PREFIX}${JSON.stringify(parsed)}\n`,
     );
   } finally {
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
+    if (proxyServer) {
+      await proxyServer.close().catch(() => undefined);
+    }
+    if (geoIpServer) {
+      await geoIpServer.close().catch(() => undefined);
+    }
+    try {
+      fs.rmSync(tempDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort temporary data dir cleanup errors
+    }
   }
 }
 
