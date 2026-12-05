@@ -248,10 +248,13 @@ export function SecurityGuardrailsView({
       <header className="page-header">
         <div>
           <h1 id="guardrails-heading" className="page-title">
-            安全基线说明 · Anti-Correlation &amp; Fail-Closed Security Guardrails
+            安全基线
+            <span className="sr-only">
+              说明 · Anti-Correlation &amp; Fail-Closed Security Guardrails
+            </span>
           </h1>
           <p className="page-subtitle">
-            ClaudeDeck 四层硬核隔离防线：网络防直连泄漏、出口时区与英文 Locale 强绑定、项目白名单沙箱、净室环境变量
+            网络防直连泄漏、出口时区与语言锁、白名单挂载与硬件指纹碰撞审计
           </p>
         </div>
         <span className={headerBadge.className} data-testid="guardrails-header-badge">
@@ -303,7 +306,8 @@ export function SecurityGuardrailsView({
           <div className="badge-row">
             <Cpu size={15} aria-hidden="true" />
             <h2 className="card__title">
-              宿主机隔离运行时能力矩阵 (Host Runtime Capabilities Matrix)
+              宿主机隔离运行时能力矩阵
+              <span className="sr-only"> (Host Runtime Capabilities Matrix)</span>
             </h2>
           </div>
           {hostCaps ? (
@@ -395,7 +399,8 @@ export function SecurityGuardrailsView({
         <div className="card__header">
           <div>
             <h2 className="card__title">
-              <ShieldAlert size={15} aria-hidden="true" /> 全队列跨 Profile 防关联碰撞审计看板 (Fleet Isolation Audit Dashboard)
+              <ShieldAlert size={15} aria-hidden="true" /> 全队列防关联碰撞审计
+              <span className="sr-only"> (Fleet Isolation Audit Dashboard)</span>
             </h2>
             <span className="field__hint">
               全量扫描主机名、MAC、machineId、hardwareUuid、SMBIOS 序列号、访客账号、代理端口、/30 虚拟子网槽位与出口对齐状态
@@ -427,7 +432,13 @@ export function SecurityGuardrailsView({
               onClick={() => void runFleetAudit()}
             >
               <RefreshCw size={13} aria-hidden="true" />
-              {auditing ? '审计执行中...' : '重新执行全队列审计 (Re-run Fleet Audit)'}
+              {auditing ? (
+                '审计执行中...'
+              ) : (
+                <>
+                  重新执行全队列审计<span className="sr-only"> (Re-run Fleet Audit)</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -457,11 +468,23 @@ export function SecurityGuardrailsView({
                   <div className="card__header">
                     <div className="badge-row">
                       {finding.severity === 'critical' ? (
-                        <AlertTriangle size={14} color="#f43f5e" aria-hidden="true" />
+                        <AlertTriangle
+                          size={14}
+                          style={{ color: 'var(--status-err)' }}
+                          aria-hidden="true"
+                        />
                       ) : finding.severity === 'warning' ? (
-                        <AlertTriangle size={14} color="#f59e0b" aria-hidden="true" />
+                        <AlertTriangle
+                          size={14}
+                          style={{ color: 'var(--status-warn)' }}
+                          aria-hidden="true"
+                        />
                       ) : (
-                        <Info size={14} color="#22d3ee" aria-hidden="true" />
+                        <Info
+                          size={14}
+                          style={{ color: 'var(--accent-cyan)' }}
+                          aria-hidden="true"
+                        />
                       )}
                       <span className={severityBadgeClass(finding.severity)}>
                         {finding.severity.toUpperCase()}
@@ -475,7 +498,9 @@ export function SecurityGuardrailsView({
 
                   {finding.profileIds.length > 0 ? (
                     <div className="badge-row">
-                      <span className="field__hint">受影响环境 (Affected):</span>
+                      <span className="field__hint">
+                        受影响环境<span className="sr-only"> (Affected)</span>:
+                      </span>
                       {finding.profileIds.map((pid) => (
                         <span key={pid} className="badge mono">
                           {resolveProfileLabel(pid)}
@@ -485,7 +510,10 @@ export function SecurityGuardrailsView({
                   ) : null}
 
                   <p className="audit-finding__remediation">
-                    <strong>修复建议 (Remediation):</strong> {finding.remediation}
+                    <strong>
+                      修复建议<span className="sr-only"> (Remediation)</span>:
+                    </strong>{' '}
+                    {finding.remediation}
                   </p>
                 </div>
               ))}
@@ -573,7 +601,9 @@ export function SecurityGuardrailsView({
 
       <div className="card">
         <div className="card__header">
-          <h2 className="card__title">各环境实时对齐快照 (Live Profile Guardrail Matrix)</h2>
+          <h2 className="card__title">
+            各环境实时对齐快照<span className="sr-only"> (Live Profile Guardrail Matrix)</span>
+          </h2>
         </div>
         {profiles.length === 0 ? (
           <p className="field__hint" style={{ margin: 0 }}>
@@ -595,11 +625,23 @@ export function SecurityGuardrailsView({
                 <div key={p.id} className="check-row">
                   <div className="badge-row">
                     {isGreen ? (
-                      <CheckCircle2 size={14} color="#10b981" aria-hidden="true" />
+                      <CheckCircle2
+                        size={14}
+                        style={{ color: 'var(--status-ok)' }}
+                        aria-hidden="true"
+                      />
                     ) : isRed ? (
-                      <AlertTriangle size={14} color="#f43f5e" aria-hidden="true" />
+                      <AlertTriangle
+                        size={14}
+                        style={{ color: 'var(--status-err)' }}
+                        aria-hidden="true"
+                      />
                     ) : (
-                      <AlertTriangle size={14} color="#f59e0b" aria-hidden="true" />
+                      <AlertTriangle
+                        size={14}
+                        style={{ color: 'var(--status-warn)' }}
+                        aria-hidden="true"
+                      />
                     )}
                     <strong>{p.name}</strong>
                     <span className="badge mono">{p.fingerprint.hostname}</span>

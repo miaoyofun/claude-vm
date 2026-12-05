@@ -66,6 +66,12 @@ function stubNavigatorClipboard(writeText?: (text: string) => Promise<void>) {
 beforeEach(() => {
   delete window.claudedeck;
   resetMockBridgeForTesting();
+  try {
+    window.localStorage.removeItem('claudedeck:color-scheme');
+  } catch {
+    // ignore
+  }
+  document.head.querySelector('meta[name="color-scheme"]')?.remove();
   if (originalClipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
   } else {
@@ -79,6 +85,12 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  try {
+    window.localStorage.removeItem('claudedeck:color-scheme');
+  } catch {
+    // ignore
+  }
+  document.head.querySelector('meta[name="color-scheme"]')?.remove();
   if (originalClipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
   } else {
@@ -3115,5 +3127,114 @@ describe('ClaudeDeck Desktop Console UI', () => {
     expect(batchSubset.verifiedCount).toBe(1);
     expect(batchSubset.failedCount).toBe(0);
     expect(batchSubset.skippedCount).toBe(1);
+  });
+
+  it('switches Apple appearance mode (浅色 / 自动 / 深色) via <meta name="color-scheme"> and localStorage, syncs across windows, and renders zero double "+ +" on Create Profile buttons', () => {
+    const getVisibleText = (el: HTMLElement): string => {
+      const clone = el.cloneNode(true) as HTMLElement;
+      for (const hidden of clone.querySelectorAll('.sr-only, [aria-hidden="true"]')) {
+        hidden.remove();
+      }
+      return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    };
+
+    const { unmount } = render(<App />);
+
+    // 1. Default state follows OS preference ('system' -> 'light dark') with no localStorage override
+    const switcher = screen.getByRole('group', { name: '外观模式' });
+    const lightBtn = within(switcher).getByRole('button', { name: '浅色' });
+    const autoBtn = within(switcher).getByRole('button', { name: '自动' });
+    const darkBtn = within(switcher).getByRole('button', { name: '深色' });
+
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(lightBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('light dark');
+    expect(window.localStorage.getItem('claudedeck:color-scheme')).toBeNull();
+
+    // 2. Switching to Light persists 'light' and pins <meta name="color-scheme"> to 'light'
+    fireEvent.click(lightBtn);
+    expect(lightBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('light');
+    expect(window.localStorage.getItem('claudedeck:color-scheme')).toBe('light');
+
+    // 3. Switching to Dark persists 'dark' and pins <meta name="color-scheme"> to 'dark'
+    fireEvent.click(darkBtn);
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(lightBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('dark');
+    expect(window.localStorage.getItem('claudedeck:color-scheme')).toBe('dark');
+
+    // 4. Returning to Auto clears localStorage override and restores 'light dark' per Modern Web Guidance
+    fireEvent.click(autoBtn);
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('light dark');
+    expect(window.localStorage.getItem('claudedeck:color-scheme')).toBeNull();
+
+    // 5. Cross-window storage event keeps switcher and <meta name="color-scheme"> synchronized
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'claudedeck:color-scheme',
+          newValue: 'dark',
+        }),
+      );
+    });
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('dark');
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'claudedeck:color-scheme',
+          newValue: null,
+        }),
+      );
+    });
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('light dark');
+
+    // 6. Both header & empty-state Create Profile buttons render zero visible "+" (no double "+ +" beside <Plus> icon)
+    const createButtons = screen.getAllByRole('button', { name: /\+ 新建隔离环境/i });
+    expect(createButtons).toHaveLength(2);
+    for (const btn of createButtons) {
+      expect(getVisibleText(btn)).toBe('新建隔离环境');
+      expect(getVisibleText(btn)).not.toContain('+');
+    }
+
+    // 7. Re-mounting hydrates persisted preference from localStorage
+    unmount();
+    window.localStorage.setItem('claudedeck:color-scheme', 'light');
+    render(<App />);
+    const hydratedSwitcher = screen.getByRole('group', { name: '外观模式' });
+    expect(
+      within(hydratedSwitcher).getByRole('button', { name: '浅色' }).getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('light');
+
+    // 8. Restricted localStorage errors still update <meta name="color-scheme"> cleanly
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Blocked', 'SecurityError');
+    });
+    fireEvent.click(within(hydratedSwitcher).getByRole('button', { name: '深色' }));
+    expect(
+      document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
+    ).toBe('dark');
   });
 });

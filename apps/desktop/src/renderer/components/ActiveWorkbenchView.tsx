@@ -411,7 +411,7 @@ function IsolatedWindowControlBar({
         <div className="badge-row">
           <AppWindow size={15} aria-hidden="true" />
           <strong className="card__title">
-            独立反关联隔离窗口控制栏 (Isolated Anti-Detect Window)
+            独立反关联隔离窗口<span className="sr-only"> (Isolated Anti-Detect Window)</span>
           </strong>
           {windowInfo ? (
             <span className="badge badge--ok">● Window Open (#{windowInfo.windowId})</span>
@@ -441,7 +441,7 @@ function IsolatedWindowControlBar({
           onClick={() => onOpen('ip-check')}
         >
           <Globe size={13} aria-hidden="true" />
-          出口 IP 核验 (ip.sb)
+          出口 IP 核验<span className="sr-only"> (ip.sb)</span>
         </button>
         <button
           type="button"
@@ -450,7 +450,7 @@ function IsolatedWindowControlBar({
           onClick={() => onOpen('self-test')}
         >
           <ShieldCheck size={13} aria-hidden="true" />
-          离线指纹 / TZ / WebRTC 自检页
+          离线指纹自检页<span className="sr-only"> / TZ / WebRTC 自检页</span>
         </button>
         <button
           type="button"
@@ -873,18 +873,22 @@ export function ActiveWorkbenchView({
         <header className="page-header">
           <div>
             <h1 id="wb-heading" className="page-title">
-              隔离工作台 · Multi-Profile Isolated Workbenches
+              隔离工作台<span className="sr-only"> · Multi-Profile Isolated Workbenches</span>
             </h1>
             <p className="page-subtitle">
-              同时并行运行多个完全隔离的 Claude Desktop、独立授权浏览器与 Claude Code 终端会话
+              并行运行多个完全隔离的 Claude Desktop、独立授权浏览器与终端会话
             </p>
           </div>
         </header>
         <div role="status" className="empty-state">
-          <Monitor size={28} color="#22d3ee" aria-hidden="true" />
-          <h2 className="empty-state__title">当前没有正在运行的隔离环境 (0 Running Workbenches)</h2>
+          <div className="empty-state__icon" aria-hidden="true">
+            <Monitor size={26} />
+          </div>
+          <h2 className="empty-state__title">
+            暂无运行中的隔离环境<span className="sr-only"> (0 Running Workbenches)</span>
+          </h2>
           <p className="empty-state__desc">
-            请在「环境管理」中点击任一环境的「启动 (Launch)」，通过出口 IP 与时区对齐预检后即可进入多实例隔离工作台。
+            前往「环境管理」启动任一环境，通过出口 IP 与时区安全预检后即可进入隔离工作台。
           </p>
         </div>
       </section>
@@ -944,10 +948,10 @@ export function ActiveWorkbenchView({
       <header className="page-header">
         <div>
           <h1 id="wb-heading" className="page-title">
-            隔离工作台 · Active Multi-Profile Workbench
+            隔离工作台<span className="sr-only"> · Active Multi-Profile Workbench</span>
           </h1>
           <p className="page-subtitle">
-            每个标签页对应一个独立 Linux NetNS / VM / 远程加密隧道实例，互不共享 Cookie、机器码与宿主机环境变量
+            每个标签页对应独立隔离实例，互不共享 Cookie、机器码与宿主机环境变量
           </p>
         </div>
         {activeProfile ? (
@@ -979,7 +983,7 @@ export function ActiveWorkbenchView({
               onClick={() => void refreshTelemetry(activeProfile.id)}
             >
               <RefreshCw size={13} aria-hidden="true" />
-              刷新自检 (Refresh Telemetry)
+              刷新自检<span className="sr-only"> (Refresh Telemetry)</span>
             </button>
             {activeProfile.status === 'running' ? (
               <button
@@ -989,7 +993,7 @@ export function ActiveWorkbenchView({
                 onClick={() => onStopProfile(activeProfile.id)}
               >
                 <Square size={12} aria-hidden="true" />
-                停止实例 (Stop Runtime)
+                停止实例<span className="sr-only"> (Stop Runtime)</span>
               </button>
             ) : (
               <button
@@ -999,7 +1003,7 @@ export function ActiveWorkbenchView({
                 onClick={() => onLaunchProfile(activeProfile.id)}
               >
                 <Play size={12} aria-hidden="true" />
-                启动实例 (Launch Runtime)
+                启动实例<span className="sr-only"> (Launch Runtime)</span>
               </button>
             )}
           </div>
@@ -1076,7 +1080,7 @@ export function ActiveWorkbenchView({
                   onClick={() => void handleActivateSurface(surf.id)}
                 >
                   <span>{surf.zh}</span>
-                  <span className="badge">{surf.en}</span>
+                  <span className="sr-only"> ({surf.en})</span>
                 </button>
               );
             })}
@@ -1184,7 +1188,8 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <Globe size={15} aria-hidden="true" /> 独立授权浏览器 · Isolated OAuth &amp; Web Session Browser
+                    <Globe size={15} aria-hidden="true" /> 独立授权浏览器
+                    <span className="sr-only"> · Isolated OAuth &amp; Web Session Browser</span>
                   </h2>
                   <span className="field__hint">
                     使用独立 Linux 用户 {activeProfile.fingerprint.guestUsers.browserUser} (
@@ -1236,7 +1241,8 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <Terminal size={15} aria-hidden="true" /> Claude Code 净室终端环境 (Clean-Room Guest Environment)
+                    <Terminal size={15} aria-hidden="true" /> Claude Code 净室终端环境
+                    <span className="sr-only"> (Clean-Room Guest Environment)</span>
                   </h2>
                   <span className="field__hint">
                     完全从空对象构造环境变量，零继承宿主机 process.env（ANTHROPIC_*、SSH_*、$HOME、zh_CN 全部剥离）
@@ -1277,7 +1283,8 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <FolderLock size={15} aria-hidden="true" /> 白名单项目隧道与沙箱文件浏览器 (Jailed Mounts &amp; Explorer)
+                    <FolderLock size={15} aria-hidden="true" /> 白名单项目隧道与沙箱文件浏览器
+                    <span className="sr-only"> (Jailed Mounts &amp; Explorer)</span>
                   </h2>
                   <span className="field__hint">
                     点击下方任一已授权挂载目录，即可通过只读沙箱通道浏览 /workspace/projects/&lt;alias&gt; 内文件
@@ -1410,9 +1417,17 @@ export function ActiveWorkbenchView({
                                 >
                                   <span className="badge-row">
                                     {entry.kind === 'dir' ? (
-                                      <Folder size={14} color="#22d3ee" aria-hidden="true" />
+                                      <Folder
+                                        size={14}
+                                        style={{ color: 'var(--accent-cyan)' }}
+                                        aria-hidden="true"
+                                      />
                                     ) : (
-                                      <FileCode2 size={14} color="#94a3b8" aria-hidden="true" />
+                                      <FileCode2
+                                        size={14}
+                                        style={{ color: 'var(--text-muted)' }}
+                                        aria-hidden="true"
+                                      />
                                     )}
                                     <span className="mono">{entry.name}</span>
                                   </span>
@@ -1497,7 +1512,10 @@ export function ActiveWorkbenchView({
           >
             <div className="tabpanel-body">
               <div className="card__header">
-                <h2 className="card__title">五项强制安全基线实时审计 (5-Point Security Diagnostics)</h2>
+                <h2 className="card__title">
+                  五项强制安全基线实时审计
+                  <span className="sr-only"> (5-Point Security Diagnostics)</span>
+                </h2>
                 <span className="badge badge--cyan">Preflight &amp; Live Invariants</span>
               </div>
 
@@ -1508,9 +1526,17 @@ export function ActiveWorkbenchView({
                       <div className="cell-stack">
                         <div className="badge-row">
                           {chk.passed ? (
-                            <CheckCircle2 size={15} color="#10b981" aria-hidden="true" />
+                            <CheckCircle2
+                              size={15}
+                              style={{ color: 'var(--status-ok)' }}
+                              aria-hidden="true"
+                            />
                           ) : (
-                            <ShieldAlert size={15} color="#f59e0b" aria-hidden="true" />
+                            <ShieldAlert
+                              size={15}
+                              style={{ color: 'var(--status-warn)' }}
+                              aria-hidden="true"
+                            />
                           )}
                           <strong>{chk.label}</strong>
                           <span className="badge mono">{chk.id}</span>

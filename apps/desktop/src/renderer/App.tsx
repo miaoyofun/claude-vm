@@ -24,6 +24,56 @@ import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
+export type ColorSchemePreference = 'light' | 'system' | 'dark';
+
+const COLOR_SCHEME_STORAGE_KEY = 'claudedeck:color-scheme';
+
+function parseStoredColorScheme(raw: string | null): ColorSchemePreference {
+  if (raw === 'light' || raw === 'dark') {
+    return raw;
+  }
+  return 'system';
+}
+
+function readStoredColorScheme(): ColorSchemePreference {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return 'system';
+    }
+    return parseStoredColorScheme(window.localStorage.getItem(COLOR_SCHEME_STORAGE_KEY));
+  } catch {
+    return 'system';
+  }
+}
+
+function writeStoredColorScheme(pref: ColorSchemePreference): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return;
+    }
+    if (pref === 'system') {
+      window.localStorage.removeItem(COLOR_SCHEME_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(COLOR_SCHEME_STORAGE_KEY, pref);
+    }
+  } catch {
+    // Restricted storage environment: apply in-page color-scheme anyway
+  }
+}
+
+function syncColorSchemeMeta(pref: ColorSchemePreference): void {
+  if (typeof document === 'undefined' || !document.head) {
+    return;
+  }
+  let meta = document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (!meta) {
+    meta = document.createElement('meta');
+    meta.name = 'color-scheme';
+    document.head.appendChild(meta);
+  }
+  meta.content = pref === 'light' ? 'light' : pref === 'dark' ? 'dark' : 'light dark';
+}
+
 interface BannerNotice {
   tone: 'ok' | 'warn' | 'error' | 'info';
   message: string;
@@ -50,10 +100,39 @@ export function App() {
   const [notice, setNotice] = useState<BannerNotice | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [batchVerifying, setBatchVerifying] = useState(false);
+  const [colorScheme, setColorScheme] = useState<ColorSchemePreference>(() =>
+    readStoredColorScheme(),
+  );
 
   const reloadReqSeqRef = useRef(0);
   const seedingRef = useRef(false);
   const batchVerifyingRef = useRef(false);
+
+  useEffect(() => {
+    syncColorSchemeMeta(colorScheme);
+  }, [colorScheme]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== COLOR_SCHEME_STORAGE_KEY) {
+        return;
+      }
+      const next =
+        event.key === null ? 'system' : parseStoredColorScheme(event.newValue);
+      setColorScheme(next);
+      syncColorSchemeMeta(next);
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
+  const handleSelectColorScheme = (next: ColorSchemePreference) => {
+    setColorScheme(next);
+    writeStoredColorScheme(next);
+    syncColorSchemeMeta(next);
+  };
 
   useEffect(() => {
     return () => {
@@ -527,13 +606,15 @@ export function App() {
           <div className="brand-box">
             <div className="brand-box__row">
               <span className="brand-mark" aria-hidden="true">
-                <ShieldCheck size={18} />
+                <ShieldCheck size={17} />
               </span>
               <div>
                 <p className="brand-title">ClaudeDeck</p>
+                <p className="brand-caption">
+                  隔离控制台<span className="sr-only"> · Anti-Detect Console</span>
+                </p>
               </div>
             </div>
-            <p className="brand-caption">Anti-Detect Claude Console</p>
           </div>
 
           <nav aria-label="Primary Console Navigation" className="nav-list">
@@ -623,24 +704,57 @@ export function App() {
         </div>
 
         <div className="rail-footer" aria-label="Security Engine Telemetry">
-          <div className="rail-status-row">
-            <span className="field__hint">Routing Policy</span>
-            <span className="badge badge--ok">MATCH,REJECT</span>
+          <div className="theme-switcher" role="group" aria-label="外观模式">
+            <button
+              type="button"
+              className="theme-switcher__btn"
+              aria-pressed={colorScheme === 'light'}
+              onClick={() => handleSelectColorScheme('light')}
+            >
+              浅色
+            </button>
+            <button
+              type="button"
+              className="theme-switcher__btn"
+              aria-pressed={colorScheme === 'system'}
+              onClick={() => handleSelectColorScheme('system')}
+            >
+              自动
+            </button>
+            <button
+              type="button"
+              className="theme-switcher__btn"
+              aria-pressed={colorScheme === 'dark'}
+              onClick={() => handleSelectColorScheme('dark')}
+            >
+              深色
+            </button>
           </div>
-          <div className="rail-status-row">
-            <span className="field__hint">Guest Locale</span>
-            <span className="badge badge--cyan">en_US.UTF-8</span>
-          </div>
-          <div className="rail-status-row">
-            <span className="field__hint">Bridge Mode</span>
-            <span className="badge">
-              {isMockBridgeActive() ? 'In-Memory Preview' : 'Electron IPC'}
-            </span>
+
+          <div className="rail-meta">
+            <div className="rail-status-row">
+              <span className="field__hint">路由</span>
+              <span className="rail-status-val mono">
+                <span className="status-dot status-dot--ok" aria-hidden="true" />
+                MATCH,REJECT
+              </span>
+            </div>
+            <div className="rail-status-row">
+              <span className="field__hint">语言</span>
+              <span className="rail-status-val mono">en_US.UTF-8</span>
+            </div>
+            <div className="rail-status-row">
+              <span className="field__hint">桥接</span>
+              <span className="rail-status-val mono">
+                {isMockBridgeActive() ? 'In-Memory Preview' : 'Electron IPC'}
+              </span>
+            </div>
           </div>
         </div>
       </aside>
 
       <main className="main-pane">
+        <div className="window-drag-strip" aria-hidden="true" />
         <div
           role={notice?.tone === 'error' ? 'alert' : 'status'}
           aria-live={notice?.tone === 'error' ? 'assertive' : 'polite'}

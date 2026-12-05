@@ -5,6 +5,7 @@ import {
   app,
   dialog,
   ipcMain,
+  nativeTheme,
   safeStorage,
   session,
   type IpcMainInvokeEvent,
@@ -842,14 +843,24 @@ function createMainWindow(options?: {
   const trustedDev = resolveTrustedDevRendererUrl();
   const allowedDevOrigin = trustedDev?.origin ?? null;
 
+  const isMac = process.platform === 'darwin';
+  const getAdaptiveWindowBg = (): string =>
+    nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#f5f5f7';
+
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 640,
     show: options?.show ?? true,
-    backgroundColor: '#0b0f17',
-    title: 'ClaudeDeck — Isolated Profile & Proxy Workbench',
+    backgroundColor: getAdaptiveWindowBg(),
+    title: 'ClaudeDeck',
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 18, y: 18 },
+        }
+      : {}),
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -859,6 +870,13 @@ function createMainWindow(options?: {
       spellcheck: false,
     },
   });
+
+  const handleNativeThemeUpdated = (): void => {
+    if (!win.isDestroyed()) {
+      win.setBackgroundColor(getAdaptiveWindowBg());
+    }
+  };
+  nativeTheme.on('updated', handleNativeThemeUpdated);
 
   // Block untrusted external window openings & top-level navigations
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -893,6 +911,7 @@ function createMainWindow(options?: {
   }
 
   win.on('closed', () => {
+    nativeTheme.removeListener('updated', handleNativeThemeUpdated);
     if (mainWindow === win) {
       mainWindow = null;
     }
