@@ -579,6 +579,9 @@ OAUTH_BROWSER_PATH="${PROFILE_BIN_DIR}/claude-oauth-browser"
 cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export XDG_CURRENT_DESKTOP="GNOME"
+export DESKTOP_SESSION="gnome"
+export XDG_SESSION_TYPE="x11"
 export GTK_IM_MODULE="fcitx"
 export QT_IM_MODULE="fcitx"
 export XMODIFIERS="@im=fcitx"
@@ -898,6 +901,50 @@ FCITX_UI_EOF
 fi
 
 if command -v claude-desktop >/dev/null 2>&1; then
+  # Write root-owned workspace session launcher that initializes & unlocks a persistent per-profile
+  # AES-encrypted GNOME Keyring (`login.keyring` as `default` collection, Locked=0) over D-Bus
+  # before launching Fcitx5 and official Linux Claude Desktop (so Electron safeStorage selects gnome_libsecret).
+  DESKTOP_LAUNCHER_PATH="${PROFILE_BIN_DIR}/claude-desktop-session"
+  cat > "${DESKTOP_LAUNCHER_PATH}" <<'LAUNCHER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${XDG_RUNTIME_DIR}"
+chmod 0700 "${XDG_RUNTIME_DIR}"
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+  KR_DIR="${HOME}/.local/share/keyrings"
+  KR_KEY_FILE="${KR_DIR}/.claudedeck-unlock"
+  mkdir -p "${KR_DIR}"
+  chmod 0700 "${KR_DIR}"
+  if [[ ! -s "${KR_KEY_FILE}" ]]; then
+    # Remove any legacy empty-password/unlinked login.keyring so --unlock creates a clean unlocked default collection
+    rm -f "${KR_DIR}/login.keyring" "${KR_DIR}/default"
+    (
+      umask 077
+      od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "${KR_KEY_FILE}"
+      printf '\n' >> "${KR_KEY_FILE}"
+    )
+    chmod 0600 "${KR_KEY_FILE}"
+  fi
+  KR_OUT="$(gnome-keyring-daemon --unlock --daemonize --components=secrets < "${KR_KEY_FILE}" 2>/dev/null || true)"
+  while IFS='=' read -r kr_k kr_v; do
+    case "${kr_k}" in
+      GNOME_KEYRING_CONTROL|SSH_AUTH_SOCK)
+        export "${kr_k}=${kr_v}"
+        ;;
+    esac
+  done <<< "${KR_OUT}"
+  sleep 0.2
+fi
+if command -v fcitx5 >/dev/null 2>&1; then
+  fcitx5 -d --disable=wayland >/dev/null 2>&1 || true
+  sleep 0.3
+fi
+cd /workspace/projects
+exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}"
+LAUNCHER_EOF
+  chown root:root "${DESKTOP_LAUNCHER_PATH}"
+  chmod 0755 "${DESKTOP_LAUNCHER_PATH}"
+
   # Official Linux claude-desktop rejects --proxy-server/--host-resolver-rules CLI overrides;
   # proxy routing is enforced via HTTP_PROXY/HTTPS_PROXY/ALL_PROXY + fail-closed nftables policy drop.
   if command -v dbus-run-session >/dev/null 2>&1; then
@@ -908,6 +955,9 @@ if command -v claude-desktop >/dev/null 2>&1; then
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
+      XDG_CURRENT_DESKTOP="GNOME" \
+      DESKTOP_SESSION="gnome" \
+      XDG_SESSION_TYPE="x11" \
       GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \
       GTK_IM_MODULE="fcitx" \
@@ -928,7 +978,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       all_proxy="${PROXY_SOCKS_URL}" \
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
-      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; if command -v fcitx5 >/dev/null 2>&1; then fcitx5 -d --disable=wayland >/dev/null 2>&1 || true; sleep 0.3; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=\"${SCREEN_SCALE}\""' \
+      dbus-run-session -- "${DESKTOP_LAUNCHER_PATH}" \
       > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
   else
     runuser -u "${WORKSPACE_USER}" -- env -i \
@@ -938,11 +988,16 @@ if command -v claude-desktop >/dev/null 2>&1; then
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
+      XDG_CURRENT_DESKTOP="GNOME" \
+      DESKTOP_SESSION="gnome" \
+      XDG_SESSION_TYPE="x11" \
       GDK_SCALE="${SCREEN_SCALE}" \
+      SCREEN_SCALE="${SCREEN_SCALE}" \
       GTK_IM_MODULE="fcitx" \
       QT_IM_MODULE="fcitx" \
       XMODIFIERS="@im=fcitx" \
       SDL_IM_MODULE="fcitx" \
+      XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
       PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \
@@ -955,7 +1010,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       all_proxy="${PROXY_SOCKS_URL}" \
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
-      claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" \
+      "${DESKTOP_LAUNCHER_PATH}" \
       > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
   fi
 fi
