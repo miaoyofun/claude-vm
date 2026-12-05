@@ -1091,9 +1091,9 @@ export function VncCanvasViewer({
         pasteDispatchTimersRef.current.delete(settleTimer);
         pasteDrainingRef.current = false;
         drainPasteQueue();
-      }, 45);
+      }, 55);
       pasteDispatchTimersRef.current.add(settleTimer);
-    }, 20);
+    }, 40);
     pasteDispatchTimersRef.current.add(sendPasteTimer);
   }, [sendCtrlComboToGuest]);
 
@@ -1162,28 +1162,40 @@ export function VncCanvasViewer({
     announceClipboardFeedback(t('已发送组合键 Ctrl+Alt+Del', 'Sent Ctrl+Alt+Del'), false);
   };
 
+  const syncHostClipboardIfChanged = useCallback(() => {
+    if (
+      !rfbReadyRef.current ||
+      !rfbRef.current ||
+      !autoClipboardSyncRef.current ||
+      pasteDrainingRef.current ||
+      !hasHostClipboardReadSupport()
+    ) {
+      return;
+    }
+    const activeRfb = rfbRef.current;
+    void readHostClipboardText().then((hostText) => {
+      if (
+        !rfbReadyRef.current ||
+        rfbRef.current !== activeRfb ||
+        pasteDrainingRef.current ||
+        !hostText
+      ) {
+        return;
+      }
+      const normalized = normalizeClipboardLineEndings(hostText);
+      if (normalized !== lastHostClipboardRef.current) {
+        lastHostClipboardRef.current = normalized;
+        activeRfb.sendCutText(normalized);
+      }
+    });
+  }, []);
+
   // Sync macOS host clipboard into VM whenever the VNC window regains focus
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onWindowFocus = () => {
-      if (!rfbReadyRef.current || !rfbRef.current || !autoClipboardSyncRef.current) {
-        return;
-      }
-      const activeRfb = rfbRef.current;
-      void readHostClipboardText().then((hostText) => {
-        if (!rfbReadyRef.current || rfbRef.current !== activeRfb || !hostText) {
-          return;
-        }
-        const normalized = normalizeClipboardLineEndings(hostText);
-        if (normalized !== lastHostClipboardRef.current) {
-          lastHostClipboardRef.current = normalized;
-          activeRfb.sendCutText(normalized);
-        }
-      });
-    };
-    window.addEventListener('focus', onWindowFocus);
-    return () => window.removeEventListener('focus', onWindowFocus);
-  }, []);
+    window.addEventListener('focus', syncHostClipboardIfChanged);
+    return () => window.removeEventListener('focus', syncHostClipboardIfChanged);
+  }, [syncHostClipboardIfChanged]);
 
   // Handle macOS native Edit menu commands (Cmd+C/V/X/A/Z/Shift+Z) when VNC surface is focused
   useEffect(() => {
@@ -1306,6 +1318,8 @@ export function VncCanvasViewer({
     } else {
       canvasRef.current?.focus();
     }
+    // Proactively sync changed host clipboard on click/right-click so right-click -> Paste in Chromium works immediately
+    syncHostClipboardIfChanged();
     const { x, y } = getCanvasCoords(e);
     const bit = domButtonToRfbBit(e.button);
     const nextMask = domButtonsToRfbMask(e.buttons) | bit;

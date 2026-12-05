@@ -692,6 +692,8 @@ if command -v Xvnc >/dev/null 2>&1; then
       -depth 24 \
       -dpi "${XVNC_DPI}" \
       -AlwaysShared \
+      -SendPrimary=0 \
+      -SetPrimary=0 \
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
@@ -712,6 +714,8 @@ if command -v Xvnc >/dev/null 2>&1; then
       -depth 24 \
       -dpi "${XVNC_DPI}" \
       -AlwaysShared \
+      -SendPrimary=0 \
+      -SetPrimary=0 \
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${BR_VNC_PASS}" \

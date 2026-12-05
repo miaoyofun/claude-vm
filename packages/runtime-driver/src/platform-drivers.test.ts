@@ -583,6 +583,8 @@ describe('platform-drivers & guest provisioning', () => {
     expect(netnsInitContent).toContain('bindfs --force-user="${WORKSPACE_USER}"');
     expect(netnsInitContent).toContain('workspace.vncsecret');
     expect(netnsInitContent).toContain('-AlwaysShared');
+    expect(netnsInitContent).toContain('-SendPrimary=0');
+    expect(netnsInitContent).toContain('-SetPrimary=0');
     expect(netnsInitContent).toContain('--force-device-scale-factor="${SCREEN_SCALE}"');
     expect(netnsInitContent).not.toContain('claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --proxy-server=');
     const { stderr: netnsStderr } = await execFileAsync('bash', ['-n', netnsInitPath]);
