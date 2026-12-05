@@ -1,4 +1,135 @@
-import { isPrivateOrLocalHostname, type Profile } from '@claudedeck/shared';
+import crypto from 'node:crypto';
+import {
+  isPrivateOrLocalHostname,
+  type Profile,
+  type RuntimeInstanceInfo,
+} from '@claudedeck/shared';
+
+export const GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS = 120_000;
+
+export interface GuestClipboardWriteRecord {
+  sha256: string;
+  senderId?: number;
+  originKey?: string;
+  at: number;
+}
+
+export function hashClipboardTextSha256(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * Enforces focus gating and cross-profile auto-relay protection for `CLIPBOARD_READ_TEXT`.
+ * - Denies reads (`''`) when no trusted Claude-VM window is focused (unless `isSmokeTest`).
+ * - Blocks automatic background/focus clipboard reads (`!userInitiated`) when the current host
+ *   clipboard still matches text written by a DIFFERENT `originKey` (or fallback `webContents.id`)
+ *   within the last 120s, preventing Guest A's clipboard write from auto-syncing into Guest B.
+ */
+export function evaluateHostClipboardReadGuard(params: {
+  boundedText: string;
+  senderId?: number;
+  originKey?: string;
+  hasFocusedWindow: boolean;
+  isSmokeTest: boolean;
+  lastGuestClipWrite: GuestClipboardWriteRecord | null;
+  rawOptions?: unknown;
+  nowMs?: number;
+}): string {
+  if (!params.isSmokeTest && !params.hasFocusedWindow) {
+    return '';
+  }
+  if (!params.boundedText) {
+    return '';
+  }
+
+  const userInitiated =
+    typeof params.rawOptions === 'object' &&
+    params.rawOptions !== null &&
+    !Array.isArray(params.rawOptions) &&
+    (params.rawOptions as { userInitiated?: unknown }).userInitiated === true;
+
+  if (!userInitiated && params.lastGuestClipWrite !== null) {
+    const lastWrite = params.lastGuestClipWrite;
+    const effectiveWriterOrigin =
+      lastWrite.originKey ?? `wc:${String(lastWrite.senderId ?? '')}`;
+    const effectiveReaderOrigin =
+      params.originKey ?? `wc:${String(params.senderId ?? '')}`;
+    if (effectiveWriterOrigin !== effectiveReaderOrigin) {
+      const now = params.nowMs ?? Date.now();
+      if (now - lastWrite.at <= GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS) {
+        const currentSha256 = hashClipboardTextSha256(params.boundedText);
+        if (currentSha256 === lastWrite.sha256) {
+          return '';
+        }
+      }
+    }
+  }
+
+  return params.boundedText;
+}
+
+/**
+ * Strips sensitive host/account metadata before returning a profile DTO to a single-profile VNC popout frame.
+ */
+export function redactProfileForPopout(profile: Profile): Profile {
+  return {
+    ...profile,
+    notes: '',
+    authorizedMounts: [],
+    claudeAccount: {
+      ...profile.claudeAccount,
+      email: null,
+    },
+  };
+}
+
+/**
+ * Strips host filesystem paths, launch commands, and guest environment variables before returning
+ * runtime status to a single-profile VNC popout frame while preserving VNC connection fields.
+ */
+export function redactRuntimeStatusForPopout(
+  status: RuntimeInstanceInfo | null,
+): RuntimeInstanceInfo | null {
+  if (!status) {
+    return null;
+  }
+  return {
+    ...status,
+    bundleDir: '',
+    claudeCodeLaunchCmd: null,
+    mountedPaths: [],
+    appliedEnv: {},
+  };
+}
+
+/**
+ * Pins VNC popout window top-level navigations strictly to the exact `?view=vnc-popout&profileId=<id>` URL.
+ */
+export function isAllowedPopoutNavigationUrl(
+  targetUrl: string,
+  profileId: string,
+  allowedIndexFilePathname: string,
+  allowedDevOrigin: string | null,
+): boolean {
+  if (!targetUrl || !profileId) {
+    return false;
+  }
+  try {
+    const parsed = new URL(targetUrl);
+    if (
+      parsed.searchParams.get('view') !== 'vnc-popout' ||
+      parsed.searchParams.get('profileId') !== profileId
+    ) {
+      return false;
+    }
+    if (allowedDevOrigin) {
+      return parsed.origin === allowedDevOrigin;
+    }
+    return parsed.protocol === 'file:' && parsed.pathname === allowedIndexFilePathname;
+  } catch {
+    return false;
+  }
+}
 
 const BASE_CONNECT_SOURCES = [
   "'self'",

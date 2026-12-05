@@ -113,7 +113,14 @@ function AppContent() {
   const [activeSection, setActiveSection] = useState<ConsoleSection>('profiles');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [proxiesState, setProxiesState] = useState<ProxiesStateSnapshot>(EMPTY_PROXIES_STATE);
-  const [busyProfileIds, setBusyProfileIds] = useState<Set<string>>(new Set());
+  const [busyCountsByProfileId, setBusyCountsByProfileId] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
+
+  const busyProfileIds = useMemo<ReadonlySet<string>>(
+    () => new Set(busyCountsByProfileId.keys()),
+    [busyCountsByProfileId],
+  );
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
@@ -128,6 +135,10 @@ function AppContent() {
   const reloadReqSeqRef = useRef(0);
   const seedingRef = useRef(false);
   const batchVerifyingRef = useRef(false);
+  const inFlightProfileIdsRef = useRef<Set<string>>(new Set());
+  const busyCountsRef = useRef<Map<string, number>>(new Map());
+  const profilesRef = useRef<Profile[]>([]);
+  profilesRef.current = profiles;
 
   useEffect(() => {
     syncColorSchemeMeta(colorScheme);
@@ -161,7 +172,7 @@ function AppContent() {
     };
   }, []);
 
-  const reloadAll = useCallback(async () => {
+  const loadInitialState = useCallback(async () => {
     const reqId = ++reloadReqSeqRef.current;
     try {
       const [loadedProfiles, loadedProxies] = await Promise.all([
@@ -180,17 +191,97 @@ function AppContent() {
     }
   }, [api]);
 
-  useEffect(() => {
-    void reloadAll();
-  }, [reloadAll]);
+  const reloadAll = loadInitialState;
 
-  const markBusy = (profileId: string, busy: boolean) => {
-    setBusyProfileIds((prev) => {
-      const next = new Set(prev);
-      if (busy) next.add(profileId);
-      else next.delete(profileId);
-      return next;
+  useEffect(() => {
+    void loadInitialState();
+  }, [loadInitialState]);
+
+  useEffect(() => {
+    const subscribe = (
+      api as { onStateChanged?: (listener: () => void) => (() => void) | void }
+    ).onStateChanged;
+    if (typeof subscribe !== 'function') {
+      return;
+    }
+
+    let unmounted = false;
+    let scheduled = false;
+    let inFlight = false;
+    let rerunNeeded = false;
+
+    const flushStateReload = async () => {
+      scheduled = false;
+      if (unmounted) return;
+      if (inFlight) {
+        rerunNeeded = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        do {
+          rerunNeeded = false;
+          await loadInitialState();
+        } while (rerunNeeded && !unmounted);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const unsubscribe = subscribe(() => {
+      if (unmounted) return;
+      if (inFlight) {
+        rerunNeeded = true;
+        return;
+      }
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        void flushStateReload();
+      });
     });
+
+    return () => {
+      unmounted = true;
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [api, loadInitialState]);
+
+  const incrementBusyCounts = (profileIds: readonly string[]) => {
+    if (profileIds.length === 0) return;
+    for (const id of profileIds) {
+      busyCountsRef.current.set(id, (busyCountsRef.current.get(id) ?? 0) + 1);
+    }
+    setBusyCountsByProfileId(new Map(busyCountsRef.current));
+  };
+
+  const decrementBusyCounts = (profileIds: readonly string[]) => {
+    if (profileIds.length === 0) return;
+    for (const id of profileIds) {
+      const nextCount = (busyCountsRef.current.get(id) ?? 0) - 1;
+      if (nextCount > 0) {
+        busyCountsRef.current.set(id, nextCount);
+      } else {
+        busyCountsRef.current.delete(id);
+      }
+    }
+    setBusyCountsByProfileId(new Map(busyCountsRef.current));
+  };
+
+  const tryAcquireProfileOp = (profileId: string): boolean => {
+    if (inFlightProfileIdsRef.current.has(profileId)) {
+      return false;
+    }
+    inFlightProfileIdsRef.current.add(profileId);
+    incrementBusyCounts([profileId]);
+    return true;
+  };
+
+  const releaseProfileOp = (profileId: string) => {
+    inFlightProfileIdsRef.current.delete(profileId);
+    decrementBusyCounts([profileId]);
   };
 
   const runningCount = useMemo(
@@ -255,7 +346,7 @@ function AppContent() {
   };
 
   const handleVerifyEgress = async (profileId: string) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       const res = await api.verifyProfileEgress(profileId);
       await reloadAll();
@@ -282,12 +373,12 @@ function AppContent() {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
   const handleLaunchProfile = async (profileId: string) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       await api.startProfileRuntime(profileId);
       await reloadAll();
@@ -310,12 +401,12 @@ function AppContent() {
         ),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
   const handleStopProfile = async (profileId: string) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       await api.stopProfileRuntime(profileId);
       await reloadAll();
@@ -329,12 +420,12 @@ function AppContent() {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
   const handleCloneProfile = async (profileId: string) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       const cloned = await api.cloneProfile(profileId);
       await reloadAll();
@@ -351,12 +442,12 @@ function AppContent() {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
   const handleResetIdentity = async (profileId: string, mode: ResetIdentityMode) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       const rotated = await api.resetProfileIdentity(profileId, mode);
       await reloadAll();
@@ -373,12 +464,12 @@ function AppContent() {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
   const handleDeleteProfile = async (profileId: string) => {
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       await api.deleteProfile(profileId);
       await reloadAll();
@@ -395,20 +486,19 @@ function AppContent() {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 
-  const markManyBusy = (profileIds: readonly string[], busy: boolean) => {
-    setBusyProfileIds((prev) => {
-      const next = new Set(prev);
-      for (const id of profileIds) {
-        if (busy) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  };
+  const acquireManyBusy = useCallback((profileIds: readonly string[]): string[] => {
+    const uniqueIds = Array.from(new Set(profileIds));
+    incrementBusyCounts(uniqueIds);
+    return uniqueIds;
+  }, []);
+
+  const releaseManyBusy = useCallback((acquiredIds: readonly string[]) => {
+    decrementBusyCounts(acquiredIds);
+  }, []);
 
   const handleVerifyAllProfilesEgress = useCallback(async () => {
     if (batchVerifyingRef.current) return;
@@ -421,6 +511,7 @@ function AppContent() {
     }
     batchVerifyingRef.current = true;
     setBatchVerifying(true);
+    const acquiredIds = acquireManyBusy(profilesRef.current.map((p) => p.id));
     try {
       const res = await api.verifyAllProfilesEgress();
       await reloadAll();
@@ -441,16 +532,17 @@ function AppContent() {
         ),
       });
     } finally {
+      releaseManyBusy(acquiredIds);
       batchVerifyingRef.current = false;
       setBatchVerifying(false);
     }
-  }, [api, reloadAll, t]);
+  }, [acquireManyBusy, api, releaseManyBusy, reloadAll, t]);
 
   const handleBatchVerifyEgress = async (profileIds: string[]) => {
     if (profileIds.length === 0 || batchVerifyingRef.current) return;
     batchVerifyingRef.current = true;
     setBatchVerifying(true);
-    markManyBusy(profileIds, true);
+    const acquiredIds = acquireManyBusy(profileIds);
     try {
       if (typeof api.verifyAllProfilesEgress === 'function') {
         const res = await api.verifyAllProfilesEgress({ profileIds });
@@ -493,7 +585,7 @@ function AppContent() {
         ),
       });
     } finally {
-      markManyBusy(profileIds, false);
+      releaseManyBusy(acquiredIds);
       batchVerifyingRef.current = false;
       setBatchVerifying(false);
     }
@@ -505,28 +597,36 @@ function AppContent() {
     const toLaunch: string[] = [];
     let skippedRunning = 0;
 
-    for (const id of profileIds) {
+    for (const id of Array.from(new Set(profileIds))) {
       const prof = profileById.get(id);
       if (!prof) continue;
       if (prof.status === 'running') {
         skippedRunning += 1;
         continue;
       }
+      if (inFlightProfileIdsRef.current.has(id)) {
+        continue;
+      }
       toLaunch.push(id);
     }
 
     if (toLaunch.length === 0) {
-      setNotice({
-        tone: 'info',
-        message: t(
-          `所选 ${skippedRunning} 个隔离环境已在运行中，无需重复启动。`,
-          `All ${skippedRunning} selected profile(s) are already running.`,
-        ),
-      });
+      if (skippedRunning > 0) {
+        setNotice({
+          tone: 'info',
+          message: t(
+            `所选 ${skippedRunning} 个隔离环境已在运行中，无需重复启动。`,
+            `All ${skippedRunning} selected profile(s) are already running.`,
+          ),
+        });
+      }
       return;
     }
 
-    markManyBusy(toLaunch, true);
+    for (const id of toLaunch) {
+      inFlightProfileIdsRef.current.add(id);
+    }
+    const acquiredIds = acquireManyBusy(toLaunch);
     try {
       let okCount = 0;
       let failCount = 0;
@@ -549,7 +649,10 @@ function AppContent() {
         ),
       });
     } finally {
-      markManyBusy(toLaunch, false);
+      for (const id of toLaunch) {
+        inFlightProfileIdsRef.current.delete(id);
+      }
+      releaseManyBusy(acquiredIds);
     }
   };
 
@@ -559,28 +662,36 @@ function AppContent() {
     const toStop: string[] = [];
     let skippedStopped = 0;
 
-    for (const id of profileIds) {
+    for (const id of Array.from(new Set(profileIds))) {
       const prof = profileById.get(id);
       if (!prof) continue;
       if (prof.status === 'stopped') {
         skippedStopped += 1;
         continue;
       }
+      if (inFlightProfileIdsRef.current.has(id)) {
+        continue;
+      }
       toStop.push(id);
     }
 
     if (toStop.length === 0) {
-      setNotice({
-        tone: 'info',
-        message: t(
-          `所选 ${skippedStopped} 个隔离环境均已停止，无需重复停止。`,
-          `All ${skippedStopped} selected profile(s) are already stopped.`,
-        ),
-      });
+      if (skippedStopped > 0) {
+        setNotice({
+          tone: 'info',
+          message: t(
+            `所选 ${skippedStopped} 个隔离环境均已停止，无需重复停止。`,
+            `All ${skippedStopped} selected profile(s) are already stopped.`,
+          ),
+        });
+      }
       return;
     }
 
-    markManyBusy(toStop, true);
+    for (const id of toStop) {
+      inFlightProfileIdsRef.current.add(id);
+    }
+    const acquiredIds = acquireManyBusy(toStop);
     try {
       let stoppedCount = 0;
       let failCount = 0;
@@ -605,7 +716,10 @@ function AppContent() {
         ),
       });
     } finally {
-      markManyBusy(toStop, false);
+      for (const id of toStop) {
+        inFlightProfileIdsRef.current.delete(id);
+      }
+      releaseManyBusy(acquiredIds);
     }
   };
 
@@ -617,7 +731,15 @@ function AppContent() {
       });
       return;
     }
-    markManyBusy(profileIds, true);
+    if (
+      inFlightProfileIdsRef.current.has(profileIds[0]) ||
+      inFlightProfileIdsRef.current.has(profileIds[1])
+    ) {
+      return;
+    }
+    inFlightProfileIdsRef.current.add(profileIds[0]);
+    inFlightProfileIdsRef.current.add(profileIds[1]);
+    const acquiredIds = acquireManyBusy(profileIds);
     try {
       const windows = await api.tileIsolatedWindows(profileIds);
       await reloadAll();
@@ -638,7 +760,9 @@ function AppContent() {
         ),
       });
     } finally {
-      markManyBusy(profileIds, false);
+      inFlightProfileIdsRef.current.delete(profileIds[0]);
+      inFlightProfileIdsRef.current.delete(profileIds[1]);
+      releaseManyBusy(acquiredIds);
     }
   };
 
@@ -653,7 +777,7 @@ function AppContent() {
       });
       return;
     }
-    markBusy(profileId, true);
+    if (!tryAcquireProfileOp(profileId)) return;
     try {
       const info = await api.openIsolatedWindow({ profileId, target });
       await reloadAll();
@@ -674,7 +798,7 @@ function AppContent() {
         ),
       });
     } finally {
-      markBusy(profileId, false);
+      releaseProfileOp(profileId);
     }
   };
 

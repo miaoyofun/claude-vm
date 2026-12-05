@@ -72,6 +72,7 @@ export interface RfbClientCallbacks {
   onCopyRect?: (rect: RfbCopyRect) => void;
   onBell?: () => void;
   onServerCutText?: (text: string) => void;
+  onClipboardProvided?: () => void;
   onExtendedClipboardReady?: (supported: boolean) => void;
   onError?: (error: Error) => void;
   onStateChange?: (state: RfbClientState) => void;
@@ -101,9 +102,32 @@ const MAX_REASON_BYTES = 64 * 1024;
 const MAX_DESKTOP_NAME_BYTES = 64 * 1024;
 const MAX_FRAMEBUFFER_DIM = 16384;
 const INITIAL_BUFFER_CAPACITY = 8192;
-const SHRINK_BUFFER_THRESHOLD = 512 * 1024;
+const RETAINED_HIGH_WATER_BYTES = 16 * 1024 * 1024; // 16 MiB (full QHD/HiDPI 2560x1600x4 frame)
+const SHRINK_TARGET_CAPACITY = 1024 * 1024; // 1 MiB
 const SHRINK_REMAINING_MAX = 128 * 1024;
 const EMPTY_UPDATE_RETRY_DELAY_MS = 50;
+const ZLIB_STREAM_PUMP_CHUNK_BYTES = 8192;
+
+const IS_LITTLE_ENDIAN = (() => {
+  const probe = new Uint16Array([0x00ff]);
+  return new Uint8Array(probe.buffer)[0] === 0xff;
+})();
+
+export function fillOpaqueRgbaAlpha(rgba: Uint8ClampedArray): void {
+  const byteLen = rgba.byteLength;
+  if (byteLen === 0) return;
+  if ((rgba.byteOffset & 3) === 0 && (byteLen & 3) === 0) {
+    const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, byteLen >>> 2);
+    const alphaMask = IS_LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
+    for (let i = 0; i < u32.length; i += 1) {
+      u32[i] = u32[i]! | alphaMask;
+    }
+    return;
+  }
+  for (let i = 3; i < byteLen; i += 4) {
+    rgba[i] = 255;
+  }
+}
 
 const utf8Decoder = new TextDecoder('utf-8');
 const utf8Encoder = new TextEncoder();
@@ -157,51 +181,6 @@ export function zlibWrapStored(input: Uint8Array): Uint8Array {
   return out;
 }
 
-async function runBoundedDecompression(
-  format: 'deflate' | 'deflate-raw',
-  payload: Uint8Array,
-  maxOutputBytes: number,
-): Promise<Uint8Array> {
-  const ds = new DecompressionStream(format);
-  const writer = ds.writable.getWriter();
-  const payloadCopy = new Uint8Array(payload.byteLength);
-  payloadCopy.set(payload);
-  const writePromise = writer
-    .write(payloadCopy)
-    .then(() => writer.close())
-    .catch(() => {
-      // Errors surface on the reader side cleanly
-    });
-
-  const reader = ds.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        total += value.byteLength;
-        if (total > maxOutputBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error(`Inflated clipboard data exceeded ${maxOutputBytes} bytes.`);
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    await writePromise;
-  }
-
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
 function hasValidZlibHeaderNoDict(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 2) return false;
   const cmf = bytes[0]!;
@@ -220,10 +199,129 @@ function endsWithZSyncFlushMarker(bytes: Uint8Array): boolean {
   );
 }
 
+function extractRawDeflateSlice(
+  compressed: Uint8Array,
+  forceZSyncFlush: boolean,
+): { rawBody: Uint8Array; appendFinalEmptyBlock: boolean } {
+  if (forceZSyncFlush || endsWithZSyncFlushMarker(compressed)) {
+    return {
+      rawBody: compressed.subarray(2),
+      appendFinalEmptyBlock: true,
+    };
+  }
+  if (compressed.byteLength >= 6) {
+    return {
+      rawBody: compressed.subarray(2, compressed.byteLength - 4),
+      appendFinalEmptyBlock: false,
+    };
+  }
+  return {
+    rawBody: compressed.subarray(2),
+    appendFinalEmptyBlock: true,
+  };
+}
+
+async function inflateRawDeflatePrefix(
+  rawBody: Uint8Array,
+  appendFinalEmptyBlock: boolean,
+  maxOutputBytes: number,
+  readLengthPrefixedFirstChunkOnly: boolean,
+): Promise<Uint8Array> {
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  let cancelled = false;
+
+  const writePromise = (async () => {
+    for (
+      let offset = 0;
+      offset < rawBody.byteLength && !cancelled;
+      offset += ZLIB_STREAM_PUMP_CHUNK_BYTES
+    ) {
+      const end = Math.min(offset + ZLIB_STREAM_PUMP_CHUNK_BYTES, rawBody.byteLength);
+      const sliceCopy = new Uint8Array(end - offset);
+      sliceCopy.set(rawBody.subarray(offset, end));
+      await writer.write(sliceCopy);
+    }
+    if (appendFinalEmptyBlock && !cancelled) {
+      await writer.write(new Uint8Array([0x01, 0x00, 0x00, 0xff, 0xff]));
+    }
+    if (!cancelled) {
+      await writer.close();
+    }
+  })().catch(() => {
+    // Errors surface on reader or are expected upon early reader.cancel()
+  });
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let targetTotalBytes: number | null = null;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+
+        if (readLengthPrefixedFirstChunkOnly) {
+          if (targetTotalBytes === null && total >= 4) {
+            const headerBytes = new Uint8Array(4);
+            let copied = 0;
+            for (const chunk of chunks) {
+              const take = Math.min(4 - copied, chunk.byteLength);
+              headerBytes.set(chunk.subarray(0, take), copied);
+              copied += take;
+              if (copied === 4) break;
+            }
+            const utf8ByteLen = new DataView(headerBytes.buffer).getUint32(0, false);
+            if (utf8ByteLen > maxOutputBytes) {
+              cancelled = true;
+              await reader.cancel().catch(() => undefined);
+              await writer.abort().catch(() => undefined);
+              throw new Error(
+                `Inflated clipboard UTF-8 data (${utf8ByteLen} bytes) exceeded ${maxOutputBytes} bytes.`,
+              );
+            }
+            targetTotalBytes = 4 + utf8ByteLen;
+          }
+          if (targetTotalBytes !== null && total >= targetTotalBytes) {
+            cancelled = true;
+            await reader.cancel().catch(() => undefined);
+            await writer.abort().catch(() => undefined);
+            break;
+          }
+        } else if (total > maxOutputBytes) {
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          await writer.abort().catch(() => undefined);
+          throw new Error(`Inflated clipboard data exceeded ${maxOutputBytes} bytes.`);
+        }
+      }
+    }
+  } finally {
+    await writePromise;
+  }
+
+  const outputLength =
+    targetTotalBytes !== null ? Math.min(total, targetTotalBytes) : total;
+  const out = new Uint8Array(outputLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const remaining = outputLength - offset;
+    if (remaining <= 0) break;
+    const slice = chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
+    out.set(slice, offset);
+    offset += slice.byteLength;
+  }
+  return out;
+}
+
 /**
  * Inflates an RFC 1950 zlib stream (including TigerVNC's `Z_SYNC_FLUSH` Extended
  * Clipboard streams that end in `00 00 ff ff` without `BFINAL=1` or Adler-32)
- * using the standard Web Streams API with a strict output size ceiling.
+ * using incremental `DecompressionStream('deflate-raw')` chunks with a strict output ceiling.
  */
 export async function inflateZlibBounded(
   compressed: Uint8Array,
@@ -232,35 +330,30 @@ export async function inflateZlibBounded(
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('DecompressionStream is unavailable in this runtime.');
   }
-
-  const inflateZSyncFlushRaw = async (): Promise<Uint8Array> => {
-    const rawLen = compressed.byteLength - 2;
-    const rawWithFinal = new Uint8Array(rawLen + 5);
-    rawWithFinal.set(compressed.subarray(2), 0);
-    // Append empty final stored DEFLATE block (BFINAL=1, BTYPE=00, LEN=0, NLEN=0xffff)
-    rawWithFinal[rawLen] = 0x01;
-    rawWithFinal[rawLen + 1] = 0x00;
-    rawWithFinal[rawLen + 2] = 0x00;
-    rawWithFinal[rawLen + 3] = 0xff;
-    rawWithFinal[rawLen + 4] = 0xff;
-    return runBoundedDecompression('deflate-raw', rawWithFinal, maxOutputBytes);
-  };
-
-  if (hasValidZlibHeaderNoDict(compressed) && endsWithZSyncFlushMarker(compressed)) {
-    return inflateZSyncFlushRaw();
+  if (!hasValidZlibHeaderNoDict(compressed)) {
+    throw new Error('Invalid RFC 1950 zlib header in compressed clipboard stream.');
   }
 
+  const primary = extractRawDeflateSlice(compressed, false);
   try {
-    return await runBoundedDecompression('deflate', compressed, maxOutputBytes);
+    return await inflateRawDeflatePrefix(
+      primary.rawBody,
+      primary.appendFinalEmptyBlock,
+      maxOutputBytes,
+      false,
+    );
   } catch (err) {
-    if (
-      err instanceof Error &&
-      /exceeded \d+ bytes/i.test(err.message)
-    ) {
+    if (err instanceof Error && /exceeded \d+ bytes/i.test(err.message)) {
       throw err;
     }
-    if (hasValidZlibHeaderNoDict(compressed)) {
-      return inflateZSyncFlushRaw();
+    if (!primary.appendFinalEmptyBlock) {
+      const fallback = extractRawDeflateSlice(compressed, true);
+      return inflateRawDeflatePrefix(
+        fallback.rawBody,
+        fallback.appendFinalEmptyBlock,
+        maxOutputBytes,
+        false,
+      );
     }
     throw err;
   }
@@ -282,9 +375,7 @@ export function encodeExtendedClipboardMessage(flags: number, body?: Uint8Array)
   return out;
 }
 
-export function encodeExtendedClipboardCaps(
-  maxUtf8UnsolicitedBytes = MAX_CUT_TEXT_BYTES,
-): Uint8Array {
+export function encodeExtendedClipboardCaps(maxUtf8UnsolicitedBytes = 0): Uint8Array {
   const body = new Uint8Array(4);
   new DataView(body.buffer).setUint32(0, maxUtf8UnsolicitedBytes >>> 0, false);
   const flags =
@@ -326,7 +417,11 @@ export function encodeExtendedClipboardUtf8Provide(text: string): Uint8Array {
 }
 
 /**
- * Decodes the compressed body of an RFB Extended Clipboard PROVIDE (UTF-8) payload.
+ * Decodes the UTF-8 chunk at offset 0 of an RFB Extended Clipboard PROVIDE payload.
+ * Per rfbproto, multi-format PROVIDE streams concatenate `[uint32be len, bytes]` in ascending
+ * bit order (`FORMAT_UTF8` = bit 0 is always first), so we stop reading and cancel
+ * `DecompressionStream('deflate-raw')` as soon as `4 + utf8ByteLen` bytes are inflated —
+ * never inflating trailing RTF/HTML/DIB megabytes.
  */
 export async function decodeExtendedClipboardUtf8Provide(
   compressedPayload: Uint8Array,
@@ -335,20 +430,45 @@ export async function decodeExtendedClipboardUtf8Provide(
   if (compressedPayload.byteLength === 0) {
     return null;
   }
-  const uncompressed = await inflateZlibBounded(compressedPayload, maxBytes + 8);
-  if (uncompressed.byteLength < 4) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is unavailable in this runtime.');
+  }
+  if (!hasValidZlibHeaderNoDict(compressedPayload)) {
     return null;
   }
-  const view = new DataView(
-    uncompressed.buffer,
-    uncompressed.byteOffset,
-    uncompressed.byteLength,
-  );
+
+  const decodePrefix = async (forceZSyncFlush: boolean): Promise<Uint8Array> => {
+    const { rawBody, appendFinalEmptyBlock } = extractRawDeflateSlice(
+      compressedPayload,
+      forceZSyncFlush,
+    );
+    return inflateRawDeflatePrefix(rawBody, appendFinalEmptyBlock, maxBytes, true);
+  };
+
+  let prefix: Uint8Array;
+  const initialFlush = endsWithZSyncFlushMarker(compressedPayload);
+  try {
+    prefix = await decodePrefix(initialFlush);
+  } catch (err) {
+    if (err instanceof Error && /exceeded \d+ bytes/i.test(err.message)) {
+      throw err;
+    }
+    if (!initialFlush) {
+      prefix = await decodePrefix(true);
+    } else {
+      throw err;
+    }
+  }
+
+  if (prefix.byteLength < 4) {
+    return null;
+  }
+  const view = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
   const strLen = view.getUint32(0, false);
-  if (strLen > maxBytes || 4 + strLen > uncompressed.byteLength) {
+  if (strLen > maxBytes || 4 + strLen > prefix.byteLength) {
     return null;
   }
-  let utf8Bytes = uncompressed.subarray(4, 4 + strLen);
+  let utf8Bytes = prefix.subarray(4, 4 + strLen);
   if (utf8Bytes.byteLength > 0 && utf8Bytes[utf8Bytes.byteLength - 1] === 0) {
     utf8Bytes = utf8Bytes.subarray(0, utf8Bytes.byteLength - 1);
   }
@@ -577,6 +697,10 @@ class CompactingByteBuffer {
     return this.writeOffset - this.readOffset;
   }
 
+  public get available(): number {
+    return this.writeOffset - this.readOffset;
+  }
+
   public append(chunk: Uint8Array): void {
     if (chunk.byteLength === 0) return;
     const avail = this.length;
@@ -656,15 +780,15 @@ class CompactingByteBuffer {
     if (this.readOffset >= this.writeOffset) {
       this.readOffset = 0;
       this.writeOffset = 0;
-      if (this.buf.byteLength > SHRINK_BUFFER_THRESHOLD) {
-        this.buf = new Uint8Array(INITIAL_BUFFER_CAPACITY);
+      if (this.buf.byteLength > RETAINED_HIGH_WATER_BYTES) {
+        this.buf = new Uint8Array(SHRINK_TARGET_CAPACITY);
       }
       return;
     }
 
     const remaining = this.writeOffset - this.readOffset;
-    if (this.buf.byteLength > SHRINK_BUFFER_THRESHOLD && remaining <= SHRINK_REMAINING_MAX) {
-      const nextCap = Math.max(INITIAL_BUFFER_CAPACITY, remaining * 2);
+    if (this.buf.byteLength > RETAINED_HIGH_WATER_BYTES && remaining <= SHRINK_REMAINING_MAX) {
+      const nextCap = Math.max(SHRINK_TARGET_CAPACITY, remaining * 2);
       const nextBuf = new Uint8Array(nextCap);
       nextBuf.set(this.buf.subarray(this.readOffset, this.writeOffset), 0);
       this.buf = nextBuf;
@@ -697,6 +821,8 @@ export class RfbClient {
   private serverExtClipboardFlags = 0;
   private serverExtClipboardMaxUtf8 = 0;
   private localClipboardText: string | null = null;
+  private skipIncomingBytes = 0;
+  private serverCutTextSeq = 0;
   private sessionGeneration = 0;
 
   constructor(callbacks: RfbClientCallbacks) {
@@ -729,21 +855,30 @@ export class RfbClient {
   }
 
   public feed(chunk: Uint8Array): void {
-    if (this.isTerminal()) {
+    if (this.isTerminal() || chunk.byteLength === 0) {
       return;
     }
 
-    try {
-      this.buffer.append(chunk);
-    } catch (err) {
-      this.fail(err instanceof Error ? err : new Error(String(err)));
-      return;
-    }
+    for (
+      let offset = 0;
+      offset < chunk.byteLength && !this.isTerminal();
+      offset += RETAINED_HIGH_WATER_BYTES
+    ) {
+      const end = Math.min(offset + RETAINED_HIGH_WATER_BYTES, chunk.byteLength);
+      const slice =
+        offset === 0 && end === chunk.byteLength ? chunk : chunk.subarray(offset, end);
+      try {
+        this.buffer.append(slice);
+      } catch (err) {
+        this.fail(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
 
-    while (!this.isTerminal()) {
-      const progressed = this.step();
-      if (!progressed) {
-        break;
+      while (!this.isTerminal()) {
+        const progressed = this.step();
+        if (!progressed) {
+          break;
+        }
       }
     }
   }
@@ -799,11 +934,21 @@ export class RfbClient {
           );
         }
       });
+      if (canProvideUnsolicited && this.state === 'connected') {
+        this.invokeCallback(() => {
+          this.callbacks.onClipboardProvided?.();
+        });
+      }
       return;
     }
     this.invokeCallback(() => {
       this.callbacks.send(encodeClientCutText(normalized));
     });
+    if (this.state === 'connected') {
+      this.invokeCallback(() => {
+        this.callbacks.onClipboardProvided?.();
+      });
+    }
   }
 
   public close(): void {
@@ -817,6 +962,8 @@ export class RfbClient {
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
     this.localClipboardText = null;
+    this.skipIncomingBytes = 0;
+    this.serverCutTextSeq = 0;
     this.buffer.clear();
     this.setState('closed');
   }
@@ -871,6 +1018,8 @@ export class RfbClient {
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
     this.localClipboardText = null;
+    this.skipIncomingBytes = 0;
+    this.serverCutTextSeq = 0;
     this.buffer.clear();
     this.setState('error');
     try {
@@ -1151,6 +1300,18 @@ export class RfbClient {
   }
 
   private stepConnected(): boolean {
+    while (this.skipIncomingBytes > 0) {
+      if (this.buffer.available === 0) {
+        return false;
+      }
+      const n = Math.min(this.buffer.available, this.skipIncomingBytes);
+      this.buffer.consume(n);
+      this.skipIncomingBytes -= n;
+      if (this.skipIncomingBytes === 0) {
+        return true;
+      }
+    }
+
     if (this.pendingUpdateRects > 0) {
       return this.stepUpdateRect();
     }
@@ -1212,11 +1373,17 @@ export class RfbClient {
             return false;
           }
           const extLen = -signedLength;
-          if (extLen < 4 || extLen > MAX_CUT_TEXT_BYTES + 1024) {
+          if (extLen < 4) {
             this.fail(
               new Error(`RFB Extended Clipboard payload length out of bounds (${extLen} bytes).`),
             );
             return false;
+          }
+          if (extLen > MAX_CUT_TEXT_BYTES + 65536) {
+            this.serverCutTextSeq += 1;
+            this.buffer.consume(8);
+            this.skipIncomingBytes = extLen;
+            return true;
           }
           if (this.buffer.length < 8 + extLen) {
             return false;
@@ -1228,14 +1395,17 @@ export class RfbClient {
         }
         const length = signedLength;
         if (length > MAX_CUT_TEXT_BYTES) {
-          this.fail(new Error(`RFB ServerCutText payload exceeds safety cap (${length} bytes).`));
-          return false;
+          this.serverCutTextSeq += 1;
+          this.buffer.consume(8);
+          this.skipIncomingBytes = length;
+          return true;
         }
         if (this.buffer.length < 8 + length) {
           return false;
         }
         const text = decodeLatin1(this.buffer.peekSlice(8, length));
         this.buffer.consume(8 + length);
+        this.serverCutTextSeq += 1;
         this.invokeCallback(() => {
           this.callbacks.onServerCutText?.(text);
         });
@@ -1263,7 +1433,7 @@ export class RfbClient {
         supportsUtf8 && payload.byteLength >= 8 ? view.getUint32(4, false) : 0;
 
       this.invokeCallback(() => {
-        this.callbacks.send(encodeExtendedClipboardCaps(MAX_CUT_TEXT_BYTES));
+        this.callbacks.send(encodeExtendedClipboardCaps(0));
       });
       this.invokeCallback(() => {
         this.callbacks.onExtendedClipboardReady?.(supportsUtf8);
@@ -1294,6 +1464,11 @@ export class RfbClient {
         this.invokeCallback(() => {
           this.callbacks.send(encodeExtendedClipboardUtf8Provide(text));
         });
+        if (this.state === 'connected') {
+          this.invokeCallback(() => {
+            this.callbacks.onClipboardProvided?.();
+          });
+        }
       }
       return;
     }
@@ -1315,9 +1490,15 @@ export class RfbClient {
       }
       const compressed = payload.subarray(4);
       const gen = this.sessionGeneration;
+      const seq = ++this.serverCutTextSeq;
       void decodeExtendedClipboardUtf8Provide(compressed, MAX_CUT_TEXT_BYTES)
         .then((decoded) => {
-          if (decoded === null || this.sessionGeneration !== gen || this.state !== 'connected') {
+          if (
+            decoded === null ||
+            this.sessionGeneration !== gen ||
+            this.serverCutTextSeq !== seq ||
+            this.state !== 'connected'
+          ) {
             return;
           }
           this.invokeCallback(() => {
@@ -1362,10 +1543,7 @@ export class RfbClient {
       const rgba = new Uint8ClampedArray(pixelBytes);
       if (pixelBytes > 0) {
         rgba.set(this.buffer.peekSlice(12, pixelBytes));
-        // Force opaque alpha channel (byte 3 of each 32bpp RGBA pixel)
-        for (let i = 3; i < pixelBytes; i += 4) {
-          rgba[i] = 255;
-        }
+        fillOpaqueRgbaAlpha(rgba);
       }
       this.buffer.consume(12 + pixelBytes);
       this.pendingUpdateRects -= 1;

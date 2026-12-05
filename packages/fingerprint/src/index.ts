@@ -23,6 +23,8 @@ export {
   generateMachineId,
   generateSmbiosIdentity,
   rotateFingerprintIdentity,
+  type FingerprintConfig,
+  type FingerprintOverrides,
   type GenerateFingerprintOptions,
 } from './generators.js';
 

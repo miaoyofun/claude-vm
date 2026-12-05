@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AuthorizedMount,
   CanvasPolicy,
   ClaudeDeckBridgeApi,
   CreateProfileInput,
@@ -49,6 +50,17 @@ interface DraftMount {
   hostPath: string;
   guestAlias: string;
   readOnly: boolean;
+}
+
+function inferGuestAliasFromPath(rawPath: string): string {
+  const lastSeg = rawPath
+    .trim()
+    .replace(/[\\/]+$/, '')
+    .split(/[\\/]+/)
+    .pop();
+  const sanitized =
+    lastSeg?.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '') ?? '';
+  return (sanitized || 'project').slice(0, 48);
 }
 
 export function ProfileFormModal({
@@ -93,6 +105,8 @@ export function ProfileFormModal({
   const [saving, setSaving] = useState(false);
   const fpReqSeqRef = useRef(0);
   const savingRef = useRef(false);
+  const persistedMountsRef = useRef<AuthorizedMount[]>([]);
+  const isEditingRunning = editingProfile?.status === 'running';
 
   useEffect(() => {
     return () => {
@@ -147,6 +161,7 @@ export function ProfileFormModal({
           readOnly: m.readOnly,
         })),
       );
+      persistedMountsRef.current = [...editingProfile.authorizedMounts];
       if (editingProfile.remoteVps) {
         setVpsEndpoint(editingProfile.remoteVps.endpointUrl);
         setVpsCertPin(editingProfile.remoteVps.pinnedCertSha256);
@@ -170,6 +185,7 @@ export function ProfileFormModal({
       setCanvasPolicy('block-readback');
       setGraphicsBackend('auto');
       setMounts([]);
+      persistedMountsRef.current = [];
       setVpsEndpoint('wss://vps-edge.example.com:8443');
       setVpsCertPin('');
       setVpsToken('');
@@ -186,15 +202,7 @@ export function ProfileFormModal({
       setMountError(null);
       return;
     }
-    const inferredAlias =
-      mountAlias.trim() ||
-      nextPath
-        .trim()
-        .replace(/[\\/]+$/, '')
-        .split(/[\\/]+/)
-        .pop()
-        ?.replace(/[^a-zA-Z0-9._-]/g, '-') ||
-      'project';
+    const inferredAlias = mountAlias.trim() || inferGuestAliasFromPath(nextPath);
     if (!mountAlias.trim() && /^[a-zA-Z0-9]/.test(inferredAlias)) {
       setMountAlias(inferredAlias.slice(0, 48));
     }
@@ -213,44 +221,29 @@ export function ProfileFormModal({
     }
   };
 
-  const handleAddMount = async () => {
-    const aliasToUse = mountAlias.trim();
+  const handleAddMount = () => {
+    if (mounts.length >= 16) {
+      setMountError(
+        t(
+          '单个环境最多允许挂载 16 个项目目录。',
+          'At most 16 project mounts are allowed per profile.',
+        ),
+      );
+      return;
+    }
+    const trimmedPath = mountHostPath.trim();
+    const aliasToUse =
+      mountAlias.trim() || (trimmedPath ? inferGuestAliasFromPath(trimmedPath) : '');
     const previewErr = validateMountPathClientPreview(mountHostPath, aliasToUse, mounts);
     if (previewErr) {
       setMountError(previewErr);
       return;
     }
 
-    if (editingProfile) {
-      try {
-        const updated = await api.addAuthorizedMount(editingProfile.id, {
-          hostPath: mountHostPath.trim(),
-          guestAlias: aliasToUse,
-          readOnly: mountReadOnly,
-        });
-        setMounts(
-          updated.authorizedMounts.map((m) => ({
-            id: m.id,
-            hostPath: m.hostPath,
-            guestAlias: m.guestAlias,
-            readOnly: m.readOnly,
-          })),
-        );
-        setMountHostPath('');
-        setMountAlias('');
-        setMountReadOnly(false);
-        setMountError(null);
-        onSaved(updated);
-      } catch (err) {
-        setMountError(err instanceof Error ? err.message : String(err));
-      }
-      return;
-    }
-
     setMounts((prev) => [
       ...prev,
       {
-        hostPath: mountHostPath.trim(),
+        hostPath: trimmedPath,
         guestAlias: aliasToUse,
         readOnly: mountReadOnly,
       },
@@ -261,25 +254,9 @@ export function ProfileFormModal({
     setMountError(null);
   };
 
-  const handleRemoveMount = async (index: number, mountItem: DraftMount) => {
-    if (editingProfile && mountItem.id) {
-      try {
-        const updated = await api.removeAuthorizedMount(editingProfile.id, mountItem.id);
-        setMounts(
-          updated.authorizedMounts.map((m) => ({
-            id: m.id,
-            hostPath: m.hostPath,
-            guestAlias: m.guestAlias,
-            readOnly: m.readOnly,
-          })),
-        );
-        onSaved(updated);
-      } catch (err) {
-        setMountError(err instanceof Error ? err.message : String(err));
-      }
-      return;
-    }
+  const handleRemoveMount = (index: number) => {
     setMounts((prev) => prev.filter((_, idx) => idx !== index));
+    setMountError(null);
   };
 
   const handleRandomizeFingerprint = async () => {
@@ -303,17 +280,47 @@ export function ProfileFormModal({
       return;
     }
 
+    // Validate & auto-include pending mount input if user typed/picked a path without clicking "+ Add Mount"
+    let effectiveMounts = mounts;
+    const pendingPath = mountHostPath.trim();
+    if (pendingPath) {
+      if (mounts.length >= 16) {
+        setMountError(
+          t(
+            '单个环境最多允许挂载 16 个项目目录。',
+            'At most 16 project mounts are allowed per profile.',
+          ),
+        );
+        return;
+      }
+      const pendingAlias = mountAlias.trim() || inferGuestAliasFromPath(pendingPath);
+      const pendingErr = validateMountPathClientPreview(pendingPath, pendingAlias, mounts);
+      if (pendingErr) {
+        setMountError(pendingErr);
+        return;
+      }
+      effectiveMounts = [
+        ...mounts,
+        {
+          hostPath: pendingPath,
+          guestAlias: pendingAlias,
+          readOnly: mountReadOnly,
+        },
+      ];
+    }
+
     savingRef.current = true;
     setSaving(true);
     setSubmitError(null);
+    setMountError(null);
     try {
       const tags = tagsInput
         .split(',')
-        .map((t) => t.trim())
+        .map((tag) => tag.trim())
         .filter(Boolean);
 
       if (editingProfile) {
-        const updated = await api.updateProfile({
+        let latestProfile = await api.updateProfile({
           id: editingProfile.id,
           name: name.trim(),
           group: group.trim() || 'Default',
@@ -333,7 +340,82 @@ export function ProfileFormModal({
                 }
               : null,
         });
-        onSaved(updated);
+
+        const syncDraftMountIds = (persisted: readonly AuthorizedMount[]) => {
+          setMounts((prev) =>
+            prev.map((dm) => {
+              const byId = dm.id ? persisted.find((pm) => pm.id === dm.id) : undefined;
+              if (byId) {
+                return { ...dm, id: byId.id };
+              }
+              const byIdentity = persisted.find(
+                (pm) =>
+                  pm.guestAlias.toLowerCase() === dm.guestAlias.trim().toLowerCase() &&
+                  pm.hostPath.trim() === dm.hostPath.trim() &&
+                  pm.readOnly === dm.readOnly,
+              );
+              return { ...dm, id: byIdentity?.id };
+            }),
+          );
+        };
+
+        const keptIds = new Set(
+          effectiveMounts.map((m) => m.id).filter((id): id is string => Boolean(id)),
+        );
+        const mountsToRemove = persistedMountsRef.current.filter((m) => !keptIds.has(m.id));
+        const mountsToAdd = effectiveMounts.filter((m) => !m.id);
+
+        if (mountsToRemove.length > 0 || mountsToAdd.length > 0) {
+          const removedOriginals: AuthorizedMount[] = [];
+          const addedMountIds: string[] = [];
+          try {
+            for (const rem of mountsToRemove) {
+              latestProfile = await api.removeAuthorizedMount(editingProfile.id, rem.id);
+              persistedMountsRef.current = latestProfile.authorizedMounts;
+              removedOriginals.push(rem);
+            }
+            for (const add of mountsToAdd) {
+              const prevIds = new Set(latestProfile.authorizedMounts.map((m) => m.id));
+              latestProfile = await api.addAuthorizedMount(editingProfile.id, {
+                hostPath: add.hostPath,
+                guestAlias: add.guestAlias,
+                readOnly: add.readOnly,
+              });
+              persistedMountsRef.current = latestProfile.authorizedMounts;
+              for (const m of latestProfile.authorizedMounts) {
+                if (!prevIds.has(m.id)) {
+                  addedMountIds.push(m.id);
+                }
+              }
+            }
+            syncDraftMountIds(persistedMountsRef.current);
+          } catch (mountTxErr) {
+            for (const addedId of addedMountIds) {
+              try {
+                latestProfile = await api.removeAuthorizedMount(editingProfile.id, addedId);
+                persistedMountsRef.current = latestProfile.authorizedMounts;
+              } catch {
+                // Best-effort rollback
+              }
+            }
+            for (const orig of removedOriginals) {
+              try {
+                latestProfile = await api.addAuthorizedMount(editingProfile.id, {
+                  hostPath: orig.hostPath,
+                  guestAlias: orig.guestAlias,
+                  readOnly: orig.readOnly,
+                });
+                persistedMountsRef.current = latestProfile.authorizedMounts;
+              } catch {
+                // Best-effort rollback
+              }
+            }
+            syncDraftMountIds(persistedMountsRef.current);
+            throw mountTxErr;
+          }
+        }
+
+        onSaved(latestProfile);
       } else {
         const createPayload: CreateProfileInput = {
           name: name.trim(),
@@ -362,7 +444,7 @@ export function ProfileFormModal({
                   credentialToken: vpsToken.trim(),
                 }
               : null,
-          initialMounts: mounts.map((m) => ({
+          initialMounts: effectiveMounts.map((m) => ({
             hostPath: m.hostPath,
             guestAlias: m.guestAlias,
             readOnly: m.readOnly,
@@ -423,6 +505,22 @@ export function ProfileFormModal({
         </div>
       ) : null}
 
+      {isEditingRunning ? (
+        <div
+          role="status"
+          className="alert alert--warn"
+          data-testid="running-profile-lock-hint"
+        >
+          <Lock size={15} aria-hidden="true" />
+          <span>
+            {t(
+              '运行中的隔离环境已锁定代理与语言配置，请先停止实例再修改',
+              'Stop the running profile before changing runtime, proxy, or locale bindings',
+            )}
+          </span>
+        </div>
+      ) : null}
+
       {/* Basic Identity & Runtime Mode */}
       <div className="grid-3">
         <div className="field">
@@ -459,6 +557,7 @@ export function ProfileFormModal({
             id="pf-runtime"
             className="select"
             value={runtimeMode}
+            disabled={isEditingRunning}
             onChange={(e) => setRuntimeMode(e.target.value as RuntimeMode)}
           >
             <option value="local-container">
@@ -531,6 +630,7 @@ export function ProfileFormModal({
                 className="input input--mono"
                 placeholder="wss://198.51.100.12:8443"
                 value={vpsEndpoint}
+                disabled={isEditingRunning}
                 onChange={(e) => setVpsEndpoint(e.target.value)}
               />
             </div>
@@ -543,6 +643,7 @@ export function ProfileFormModal({
                 className="input input--mono"
                 placeholder={t('64 位十六进制或 AA:BB:... 指纹', '64-hex or AA:BB:... SHA-256')}
                 value={vpsCertPin}
+                disabled={isEditingRunning}
                 onChange={(e) => setVpsCertPin(e.target.value)}
               />
             </div>
@@ -560,6 +661,7 @@ export function ProfileFormModal({
                     : t('至少 8 位字符', 'Min 8 chars')
                 }
                 value={vpsToken}
+                disabled={isEditingRunning}
                 onChange={(e) => setVpsToken(e.target.value)}
               />
             </div>
@@ -700,6 +802,7 @@ export function ProfileFormModal({
               id="pf-proxy-mode"
               className="select"
               value={proxyMode}
+              disabled={isEditingRunning}
               onChange={(e) => {
                 const next = e.target.value as 'node' | 'chain';
                 setProxyMode(next);
@@ -721,6 +824,7 @@ export function ProfileFormModal({
               id="pf-proxy-target"
               className="select"
               value={proxyTargetId}
+              disabled={isEditingRunning}
               onChange={(e) => setProxyTargetId(e.target.value)}
             >
               <option value="">
@@ -750,6 +854,7 @@ export function ProfileFormModal({
               maxLength={2}
               placeholder={t('可选 2 位国家码，如 US', 'Optional ISO-2, e.g. US')}
               value={expectedCountryCode}
+              disabled={isEditingRunning}
               onChange={(e) => setExpectedCountryCode(e.target.value.toUpperCase())}
             />
           </div>
@@ -789,6 +894,7 @@ export function ProfileFormModal({
               id="pf-locale-mode"
               className="select"
               value={localeMode}
+              disabled={isEditingRunning}
               onChange={(e) => setLocaleMode(e.target.value as LocaleMode)}
             >
               <option value="en_US">
@@ -874,11 +980,13 @@ export function ProfileFormModal({
                 className="input input--mono"
                 placeholder="/Users/dev/work/my-app"
                 value={mountHostPath}
+                disabled={isEditingRunning}
                 onChange={(e) => handleMountPathChange(e.target.value)}
               />
               <button
                 type="button"
                 className="btn"
+                disabled={isEditingRunning}
                 onClick={() => void handlePickFolder()}
                 aria-label="Browse host project folder"
               >
@@ -897,6 +1005,7 @@ export function ProfileFormModal({
               className="input input--mono"
               placeholder="my-app"
               value={mountAlias}
+              disabled={isEditingRunning}
               onChange={(e) => {
                 setMountAlias(e.target.value);
                 if (mountHostPath.trim()) {
@@ -915,6 +1024,7 @@ export function ProfileFormModal({
                 <input
                   type="checkbox"
                   checked={mountReadOnly}
+                  disabled={isEditingRunning}
                   onChange={(e) => setMountReadOnly(e.target.checked)}
                 />
                 {t('只读', 'Read-Only')}
@@ -922,7 +1032,8 @@ export function ProfileFormModal({
               <button
                 type="button"
                 className="btn"
-                onClick={() => void handleAddMount()}
+                disabled={isEditingRunning}
+                onClick={handleAddMount}
               >
                 <Plus size={14} aria-hidden="true" />
                 {t('添加挂载', 'Add Mount')}
@@ -952,8 +1063,9 @@ export function ProfileFormModal({
                 <button
                   type="button"
                   className="btn btn--sm btn--danger"
+                  disabled={isEditingRunning}
                   aria-label={`Remove mount ${m.guestAlias}`}
-                  onClick={() => void handleRemoveMount(idx, m)}
+                  onClick={() => handleRemoveMount(idx)}
                 >
                   <Trash2 size={13} aria-hidden="true" />
                   {t('移除', 'Remove')}

@@ -43,6 +43,8 @@ import {
   randomUuidV4,
 } from './random.js';
 
+export type FingerprintConfig = FingerprintIdentity;
+
 export interface GenerateFingerprintOptions {
   hostname?: string;
   webgl?: WebGLPolicy;
@@ -51,6 +53,63 @@ export interface GenerateFingerprintOptions {
   screenWidth?: number;
   screenHeight?: number;
   now?: Date;
+  existingFingerprints?: ReadonlyArray<FingerprintIdentity>;
+}
+
+export type FingerprintOverrides = GenerateFingerprintOptions;
+
+interface FingerprintExclusionSets {
+  hostnamesLower: Set<string>;
+  macsLower: Set<string>;
+  machineIdsLower: Set<string>;
+  hardwareUuidsLower: Set<string>;
+  smbiosSerialsUpper: Set<string>;
+  guestUsersLower: Set<string>;
+  audioSinkNamesLower: Set<string>;
+  audioSerialSuffixesLower: Set<string>;
+  extensionIdsLower: Set<string>;
+}
+
+function extractAudioSerialSuffix(sinkName: string): string {
+  const idx = sinkName.lastIndexOf('_');
+  return (idx >= 0 ? sinkName.slice(idx + 1) : sinkName).trim().toLowerCase();
+}
+
+function buildExclusionSets(
+  fingerprints: ReadonlyArray<FingerprintIdentity>,
+): FingerprintExclusionSets {
+  const sets: FingerprintExclusionSets = {
+    hostnamesLower: new Set<string>(),
+    macsLower: new Set<string>(),
+    machineIdsLower: new Set<string>(),
+    hardwareUuidsLower: new Set<string>(),
+    smbiosSerialsUpper: new Set<string>(),
+    guestUsersLower: new Set<string>(),
+    audioSinkNamesLower: new Set<string>(),
+    audioSerialSuffixesLower: new Set<string>(),
+    extensionIdsLower: new Set<string>(),
+  };
+
+  for (const fp of fingerprints) {
+    sets.hostnamesLower.add(fp.hostname.trim().toLowerCase());
+    sets.macsLower.add(fp.macAddress.trim().toLowerCase());
+    sets.macsLower.add(fp.gatewayMacAddress.trim().toLowerCase());
+    sets.machineIdsLower.add(fp.machineId.trim().toLowerCase());
+    sets.hardwareUuidsLower.add(fp.hardwareUuid.trim().toLowerCase());
+    sets.smbiosSerialsUpper.add(fp.smbios.systemSerial.trim().toUpperCase());
+    sets.smbiosSerialsUpper.add(fp.smbios.boardSerial.trim().toUpperCase());
+    sets.smbiosSerialsUpper.add(fp.smbios.chassisSerial.trim().toUpperCase());
+    sets.guestUsersLower.add(fp.guestUsers.workspaceUser.trim().toLowerCase());
+    sets.guestUsersLower.add(fp.guestUsers.browserUser.trim().toLowerCase());
+    sets.audioSinkNamesLower.add(fp.audioDevice.sinkName.trim().toLowerCase());
+    const suffix = extractAudioSerialSuffix(fp.audioDevice.sinkName);
+    if (suffix) {
+      sets.audioSerialSuffixesLower.add(suffix);
+    }
+    sets.extensionIdsLower.add(fp.browserPolicy.extensionId.trim().toLowerCase());
+  }
+
+  return sets;
 }
 
 const LAPTOP_HARDWARE = HARDWARE_CATALOG.filter((entry) => entry.category === 'laptop');
@@ -68,8 +127,15 @@ interface CoherentHostSample {
   hardware: HardwareCatalogEntry;
 }
 
-function sampleCoherentHostnameAndHardware(excludeHostname?: string): CoherentHostSample {
-  for (let attempt = 0; attempt < 64; attempt += 1) {
+function sampleCoherentHostnameAndHardware(
+  excludeHostname?: string | ReadonlySet<string>,
+): CoherentHostSample {
+  const excludedLower =
+    typeof excludeHostname === 'string'
+      ? new Set([excludeHostname.trim().toLowerCase()])
+      : excludeHostname;
+
+  for (let attempt = 0; attempt < 512; attempt += 1) {
     const slot = randomIntUniform(0, 5);
     let candidateHostname: string;
     let hardware: HardwareCatalogEntry;
@@ -94,7 +160,7 @@ function sampleCoherentHostnameAndHardware(excludeHostname?: string): CoherentHo
       candidateHostname = randomBoolean() ? combined.toUpperCase() : combined.toLowerCase();
     }
 
-    if (excludeHostname !== undefined && candidateHostname === excludeHostname) {
+    if (excludedLower?.has(candidateHostname.toLowerCase())) {
       continue;
     }
 
@@ -114,8 +180,8 @@ function sampleCoherentHostnameAndHardware(excludeHostname?: string): CoherentHo
  * - Slot 2 & 3: laptop/desktop/workstation `shortCode` + `-` + 6 or 7 `[A-Z0-9]` (all-upper or all-lower)
  * - Slot 4: motherboard `shortCode` + `-` + 6 or 7 `[A-Z0-9]` (all-upper or all-lower)
  */
-export function generateHostname(): string {
-  return sampleCoherentHostnameAndHardware().hostname;
+export function generateHostname(excludeHostnames?: ReadonlySet<string>): string {
+  return sampleCoherentHostnameAndHardware(excludeHostnames).hostname;
 }
 
 /**
@@ -123,7 +189,7 @@ export function generateHostname(): string {
  * 6 random bytes with `byte0 = (byte0 & 0xfc) | 0x02`, formatted lowercase `xx:xx:xx:xx:xx:xx`.
  */
 export function generateLocallyAdministeredMac(excludeMacs?: ReadonlySet<string>): string {
-  for (let attempt = 0; attempt < 64; attempt += 1) {
+  for (let attempt = 0; attempt < 512; attempt += 1) {
     const bytes = randomRawBytes(6);
     const first = bytes[0];
     if (first === undefined) {
@@ -140,20 +206,29 @@ export function generateLocallyAdministeredMac(excludeMacs?: ReadonlySet<string>
   throw new Error('Failed to sample distinct locally-administered unicast MAC address');
 }
 
-export function generateMachineId(excludeMachineId?: string): string {
-  for (let attempt = 0; attempt < 16; attempt += 1) {
+export function generateMachineId(excludeMachineId?: string | ReadonlySet<string>): string {
+  for (let attempt = 0; attempt < 256; attempt += 1) {
     const id = randomHexLower(16);
-    if (id !== excludeMachineId) {
+    const collides =
+      typeof excludeMachineId === 'string'
+        ? id === excludeMachineId.trim().toLowerCase()
+        : Boolean(excludeMachineId?.has(id));
+    if (!collides) {
       return id;
     }
   }
   throw new Error('Failed to sample distinct machine-id');
 }
 
-export function generateHardwareUuid(excludeUuid?: string): string {
-  for (let attempt = 0; attempt < 16; attempt += 1) {
+export function generateHardwareUuid(excludeUuid?: string | ReadonlySet<string>): string {
+  for (let attempt = 0; attempt < 256; attempt += 1) {
     const uuid = randomUuidV4();
-    if (uuid !== excludeUuid) {
+    const lower = uuid.toLowerCase();
+    const collides =
+      typeof excludeUuid === 'string'
+        ? lower === excludeUuid.trim().toLowerCase()
+        : Boolean(excludeUuid?.has(lower));
+    if (!collides) {
       return uuid;
     }
   }
@@ -166,9 +241,14 @@ export function generateSmbiosIdentity(
 ): SmbiosIdentity {
   const hw = entry ?? pickRandom(HARDWARE_CATALOG);
   const serials: string[] = [];
-  const used = new Set<string>(excludeSerials);
+  const used = new Set<string>();
+  if (excludeSerials) {
+    for (const s of excludeSerials) {
+      used.add(s.trim().toUpperCase());
+    }
+  }
 
-  while (serials.length < 3) {
+  for (let attempt = 0; attempt < 1024 && serials.length < 3; attempt += 1) {
     const candidate = randomStringFromAlphabet(12, UPPER_ALPHANUM);
     if (!used.has(candidate)) {
       used.add(candidate);
@@ -195,7 +275,7 @@ export function generateSmbiosIdentity(
 }
 
 export function generateGuestUsers(excludeUsers?: ReadonlySet<string>): GuestUsers {
-  for (let attempt = 0; attempt < 64; attempt += 1) {
+  for (let attempt = 0; attempt < 512; attempt += 1) {
     const [firstA, firstB] = pickTwoDistinct(GUEST_FIRST_NAMES);
     const digitsA = String(randomIntUniform(0, 100)).padStart(2, '0');
     const digitsB = String(randomIntUniform(0, 100)).padStart(2, '0');
@@ -226,12 +306,17 @@ export function generateGuestUsers(excludeUsers?: ReadonlySet<string>): GuestUse
 
 export function generateAudioDeviceIdentity(
   excludeSinkNames?: ReadonlySet<string>,
+  excludeSerialSuffixes?: ReadonlySet<string>,
 ): AudioDeviceIdentity {
-  for (let attempt = 0; attempt < 64; attempt += 1) {
+  for (let attempt = 0; attempt < 512; attempt += 1) {
     const entry = pickRandom(AUDIO_MODELS_CATALOG);
     const suffix = randomStringFromAlphabet(4, LOWER_ALPHANUM);
     const sinkName = `${entry.sinkPrefix}_${suffix}`;
-    if (excludeSinkNames?.has(sinkName)) {
+    if (
+      excludeSinkNames?.has(sinkName) ||
+      excludeSinkNames?.has(sinkName.toLowerCase()) ||
+      excludeSerialSuffixes?.has(suffix.toLowerCase())
+    ) {
       continue;
     }
 
@@ -327,6 +412,7 @@ interface GenerateBrowserPolicyOptions {
   canvas?: CanvasPolicy;
   graphicsBackend?: GraphicsBackend;
   excludeExtensionId?: string;
+  excludeExtensionIds?: ReadonlySet<string>;
   excludeExtensionName?: string;
 }
 
@@ -342,9 +428,19 @@ export function generateBrowserPolicy(
     availableNames.length > 0 ? availableNames : BROWSER_EXTENSION_NAMES,
   );
 
-  let extensionId = randomStringFromAlphabet(32, CHROMIUM_EXTENSION_ID_ALPHABET);
-  while (options?.excludeExtensionId !== undefined && extensionId === options.excludeExtensionId) {
-    extensionId = randomStringFromAlphabet(32, CHROMIUM_EXTENSION_ID_ALPHABET);
+  let extensionId: string | undefined;
+  for (let attempt = 0; attempt < 256; attempt += 1) {
+    const candidate = randomStringFromAlphabet(32, CHROMIUM_EXTENSION_ID_ALPHABET);
+    if (
+      (options?.excludeExtensionId === undefined || candidate !== options.excludeExtensionId) &&
+      !options?.excludeExtensionIds?.has(candidate.toLowerCase())
+    ) {
+      extensionId = candidate;
+      break;
+    }
+  }
+  if (extensionId === undefined) {
+    throw new Error('Failed to sample distinct browser policy extensionId');
   }
 
   return BrowserFingerprintPolicySchema.parse({
@@ -356,26 +452,47 @@ export function generateBrowserPolicy(
   });
 }
 
-export function generateFingerprint(options?: GenerateFingerprintOptions): FingerprintIdentity {
+export function generateFingerprint(
+  options?: GenerateFingerprintOptions,
+  existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
+): FingerprintIdentity {
   const timestamp = (options?.now ?? new Date()).toISOString();
+  const mergedExisting: FingerprintIdentity[] = [];
+  if (options?.existingFingerprints) {
+    mergedExisting.push(...options.existingFingerprints);
+  }
+  if (existingFingerprints) {
+    mergedExisting.push(...existingFingerprints);
+  }
+  const exclusions = buildExclusionSets(mergedExisting);
 
   let hostname: string;
   let hardware: HardwareCatalogEntry;
 
   if (options?.hostname !== undefined) {
     hostname = HostnameSchema.parse(options.hostname);
+    if (exclusions.hostnamesLower.has(hostname.toLowerCase())) {
+      throw new Error(
+        `Explicit hostname "${hostname}" collides with an existing profile fingerprint`,
+      );
+    }
     hardware = pickRandom(HARDWARE_CATALOG);
   } else {
-    const coherent = sampleCoherentHostnameAndHardware();
+    const coherent = sampleCoherentHostnameAndHardware(exclusions.hostnamesLower);
     hostname = coherent.hostname;
     hardware = coherent.hardware;
   }
 
-  const macAddress = generateLocallyAdministeredMac();
-  const gatewayMacAddress = generateLocallyAdministeredMac(new Set([macAddress]));
-  const smbios = generateSmbiosIdentity(hardware);
-  const guestUsers = generateGuestUsers();
-  const audioDevice = generateAudioDeviceIdentity();
+  const macAddress = generateLocallyAdministeredMac(exclusions.macsLower);
+  const gatewayMacAddress = generateLocallyAdministeredMac(
+    new Set([...exclusions.macsLower, macAddress]),
+  );
+  const smbios = generateSmbiosIdentity(hardware, exclusions.smbiosSerialsUpper);
+  const guestUsers = generateGuestUsers(exclusions.guestUsersLower);
+  const audioDevice = generateAudioDeviceIdentity(
+    exclusions.audioSinkNamesLower,
+    exclusions.audioSerialSuffixesLower,
+  );
   const display = generateDisplayIdentity({
     screenWidth: options?.screenWidth,
     screenHeight: options?.screenHeight,
@@ -384,12 +501,13 @@ export function generateFingerprint(options?: GenerateFingerprintOptions): Finge
     webgl: options?.webgl,
     canvas: options?.canvas,
     graphicsBackend: options?.graphicsBackend,
+    excludeExtensionIds: exclusions.extensionIdsLower,
   });
 
   return FingerprintIdentitySchema.parse({
     hostname,
-    machineId: generateMachineId(),
-    hardwareUuid: generateHardwareUuid(),
+    machineId: generateMachineId(exclusions.machineIdsLower),
+    hardwareUuid: generateHardwareUuid(exclusions.hardwareUuidsLower),
     macAddress,
     gatewayMacAddress,
     smbios,
@@ -406,28 +524,26 @@ export function rotateFingerprintIdentity(
   existing: FingerprintIdentity,
   mode: ResetIdentityMode,
   now?: Date,
+  existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
 ): FingerprintIdentity {
   const validatedExisting = FingerprintIdentitySchema.parse(existing);
   const validatedMode = ResetIdentityModeSchema.parse(mode);
   const rotatedAt = (now ?? new Date()).toISOString();
 
-  const existingMacs = new Set([
-    validatedExisting.macAddress,
-    validatedExisting.gatewayMacAddress,
-  ]);
-  const existingSerials = new Set([
-    validatedExisting.smbios.systemSerial,
-    validatedExisting.smbios.boardSerial,
-    validatedExisting.smbios.chassisSerial,
-  ]);
+  const exclusions = buildExclusionSets([validatedExisting, ...(existingFingerprints ?? [])]);
 
-  const { hostname, hardware } = sampleCoherentHostnameAndHardware(validatedExisting.hostname);
-  const macAddress = generateLocallyAdministeredMac(existingMacs);
-  const gatewayMacAddress = generateLocallyAdministeredMac(new Set([...existingMacs, macAddress]));
-  const machineId = generateMachineId(validatedExisting.machineId);
-  const hardwareUuid = generateHardwareUuid(validatedExisting.hardwareUuid);
-  const smbios = generateSmbiosIdentity(hardware, existingSerials);
-  const audioDevice = generateAudioDeviceIdentity(new Set([validatedExisting.audioDevice.sinkName]));
+  const { hostname, hardware } = sampleCoherentHostnameAndHardware(exclusions.hostnamesLower);
+  const macAddress = generateLocallyAdministeredMac(exclusions.macsLower);
+  const gatewayMacAddress = generateLocallyAdministeredMac(
+    new Set([...exclusions.macsLower, macAddress]),
+  );
+  const machineId = generateMachineId(exclusions.machineIdsLower);
+  const hardwareUuid = generateHardwareUuid(exclusions.hardwareUuidsLower);
+  const smbios = generateSmbiosIdentity(hardware, exclusions.smbiosSerialsUpper);
+  const audioDevice = generateAudioDeviceIdentity(
+    exclusions.audioSinkNamesLower,
+    exclusions.audioSerialSuffixesLower,
+  );
   const display = generateDisplayIdentity({
     excludeResolution: {
       screenWidth: validatedExisting.display.screenWidth,
@@ -439,6 +555,7 @@ export function rotateFingerprintIdentity(
     canvas: validatedExisting.browserPolicy.canvas,
     graphicsBackend: validatedExisting.browserPolicy.graphicsBackend,
     excludeExtensionId: validatedExisting.browserPolicy.extensionId,
+    excludeExtensionIds: exclusions.extensionIdsLower,
     excludeExtensionName: validatedExisting.browserPolicy.extensionName,
   });
 
@@ -459,12 +576,7 @@ export function rotateFingerprintIdentity(
     });
   }
 
-  const freshGuestUsers = generateGuestUsers(
-    new Set([
-      validatedExisting.guestUsers.workspaceUser,
-      validatedExisting.guestUsers.browserUser,
-    ]),
-  );
+  const freshGuestUsers = generateGuestUsers(exclusions.guestUsersLower);
 
   return FingerprintIdentitySchema.parse({
     hostname,
@@ -485,27 +597,26 @@ export function rotateFingerprintIdentity(
 export function cloneFingerprintIdentity(
   source: FingerprintIdentity,
   now?: Date,
+  existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
 ): FingerprintIdentity {
   const validatedSource = FingerprintIdentitySchema.parse(source);
   const timestamp = (now ?? new Date()).toISOString();
 
-  const sourceMacs = new Set([validatedSource.macAddress, validatedSource.gatewayMacAddress]);
-  const sourceSerials = new Set([
-    validatedSource.smbios.systemSerial,
-    validatedSource.smbios.boardSerial,
-    validatedSource.smbios.chassisSerial,
-  ]);
+  const exclusions = buildExclusionSets([validatedSource, ...(existingFingerprints ?? [])]);
 
-  const { hostname, hardware } = sampleCoherentHostnameAndHardware(validatedSource.hostname);
-  const macAddress = generateLocallyAdministeredMac(sourceMacs);
-  const gatewayMacAddress = generateLocallyAdministeredMac(new Set([...sourceMacs, macAddress]));
-  const machineId = generateMachineId(validatedSource.machineId);
-  const hardwareUuid = generateHardwareUuid(validatedSource.hardwareUuid);
-  const smbios = generateSmbiosIdentity(hardware, sourceSerials);
-  const guestUsers = generateGuestUsers(
-    new Set([validatedSource.guestUsers.workspaceUser, validatedSource.guestUsers.browserUser]),
+  const { hostname, hardware } = sampleCoherentHostnameAndHardware(exclusions.hostnamesLower);
+  const macAddress = generateLocallyAdministeredMac(exclusions.macsLower);
+  const gatewayMacAddress = generateLocallyAdministeredMac(
+    new Set([...exclusions.macsLower, macAddress]),
   );
-  const audioDevice = generateAudioDeviceIdentity(new Set([validatedSource.audioDevice.sinkName]));
+  const machineId = generateMachineId(exclusions.machineIdsLower);
+  const hardwareUuid = generateHardwareUuid(exclusions.hardwareUuidsLower);
+  const smbios = generateSmbiosIdentity(hardware, exclusions.smbiosSerialsUpper);
+  const guestUsers = generateGuestUsers(exclusions.guestUsersLower);
+  const audioDevice = generateAudioDeviceIdentity(
+    exclusions.audioSinkNamesLower,
+    exclusions.audioSerialSuffixesLower,
+  );
   const display = generateDisplayIdentity({
     screenWidth: validatedSource.display.screenWidth,
     screenHeight: validatedSource.display.screenHeight,
@@ -516,6 +627,7 @@ export function cloneFingerprintIdentity(
     canvas: validatedSource.browserPolicy.canvas,
     graphicsBackend: validatedSource.browserPolicy.graphicsBackend,
     excludeExtensionId: validatedSource.browserPolicy.extensionId,
+    excludeExtensionIds: exclusions.extensionIdsLower,
     excludeExtensionName: validatedSource.browserPolicy.extensionName,
   });
 

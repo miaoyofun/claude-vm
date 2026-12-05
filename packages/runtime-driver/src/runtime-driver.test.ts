@@ -690,7 +690,7 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('runuser -u "${BROWSER_USER}" -- env -i');
     expect(initScriptContent).toContain('peer name eth0 netns "${NETNS_NAME}"');
     expect(initScriptContent).toContain('CHROMIUM_FLAGS_PATH');
-    expect(initScriptContent).toContain('install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"');
+    expect(initScriptContent).toContain('install -d -m 0700 -o root -g root "${PROFILE_BIN_DIR}"');
     expect(initScriptContent).toContain('-SecurityTypes VncAuth');
     expect(initScriptContent).toContain('-interface "${GUEST_IP}"');
     expect(initScriptContent.match(/-interface "\$\{GUEST_IP\}"/g)?.length).toBe(2);
@@ -702,8 +702,8 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('printf \'%s\' "${raw:0:8}"');
     expect(initScriptContent).toContain('--mount-proc --kill-child=SIGKILL');
     expect(initScriptContent).toContain('wait_for_x11_socket');
-    expect(initScriptContent).toContain('chown "root:${WORKSPACE_USER}" /workspace/projects');
-    expect(initScriptContent).toContain('chmod 0750 /workspace/projects');
+    expect(initScriptContent).not.toContain('chown "root:${WORKSPACE_USER}" /workspace/projects');
+    expect(initScriptContent).toContain('mount -t tmpfs -o "mode=0750,uid=0,gid=${WS_GID}" tmpfs /workspace/projects');
     expect(initScriptContent).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime');
     expect(initScriptContent).toContain('--state-dir');
 
@@ -1503,5 +1503,318 @@ describe('@claudedeck/runtime-driver', () => {
     expect(leakedGeoCheck?.passed).toBe(false);
 
     await manager.stop(zhProfile.id);
+  });
+
+  it('prevents multi-profile limactl stop murder, stages mounts.manifest, guards VNC port conflicts & RFB banners, and purges Lima guest state on removal', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'isolated-lima-root');
+    const projA = path.join(tempRoot, 'proj-alpha');
+    const projB = path.join(tempRoot, 'proj-beta');
+    const projHotSmall = path.join(tempRoot, 'proj-hot-small');
+    const projHotHuge = path.join(tempRoot, 'proj-hot-huge');
+    await Promise.all([
+      fs.promises.mkdir(projA, { recursive: true }),
+      fs.promises.mkdir(projB, { recursive: true }),
+      fs.promises.mkdir(projHotSmall, { recursive: true }),
+      fs.promises.mkdir(projHotHuge, { recursive: true }),
+    ]);
+    await fs.promises.writeFile(path.join(projA, 'a.txt'), 'alpha\n', 'utf8');
+    await fs.promises.writeFile(path.join(projB, 'b.txt'), 'beta\n', 'utf8');
+    await fs.promises.writeFile(path.join(projHotSmall, 'small.txt'), 'small\n', 'utf8');
+    await fs.promises.writeFile(path.join(projHotHuge, 'huge.bin'), Buffer.alloc(16 * 1024, 0x55));
+
+    const mountA = validateAuthorizedMount(
+      { hostPath: projA, guestAlias: 'alpha-svc', readOnly: false },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountB = validateAuthorizedMount(
+      { hostPath: projB, guestAlias: 'beta-docs', readOnly: true },
+      [mountA],
+      { homeDir: fakeHomeDir },
+    );
+    const mountHotSmall = validateAuthorizedMount(
+      { hostPath: projHotSmall, guestAlias: 'hot-small', readOnly: false },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountHotHuge = validateAuthorizedMount(
+      { hostPath: projHotHuge, guestAlias: 'hot-huge', readOnly: false },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+
+    // Pick unused high dedicatedMixedPorts whose derived VNC ports are free on 127.0.0.1
+    const findFreeMixedPort = async (startOffset: number): Promise<number> => {
+      for (let offset = startOffset; offset < startOffset + 60; offset += 1) {
+        const candidateMixed = 24150 + offset;
+        const alloc = deriveProfileNetworkAllocation(candidateMixed);
+        const canBind = await new Promise<boolean>((resolve) => {
+          const srv = net.createServer();
+          srv.once('error', () => resolve(false));
+          srv.listen(alloc.workspaceVncPort, '127.0.0.1', () => {
+            srv.close(() => resolve(true));
+          });
+        });
+        if (canBind) {
+          return candidateMixed;
+        }
+      }
+      throw new Error('Could not find free test VNC port');
+    };
+
+    const mixedPort1 = await findFreeMixedPort(0);
+    const mixedPort2 = await findFreeMixedPort((mixedPort1 - 24150) + 1);
+    const mixedPort3 = await findFreeMixedPort((mixedPort2 - 24150) + 1);
+    const mixedPort4 = await findFreeMixedPort((mixedPort3 - 24150) + 1);
+
+    const vmProfile1 = createValidTestProfile({
+      name: 'VM Profile 1',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountA],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-1',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort1,
+        dedicatedDnsPort: mixedPort1 + 1000,
+      },
+    });
+    const vmProfile2 = createValidTestProfile({
+      name: 'VM Profile 2 (Pre-configured Shared Mount)',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountB],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-2',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort2,
+        dedicatedDnsPort: mixedPort2 + 1000,
+      },
+    });
+    const vmProfile3 = createValidTestProfile({
+      name: 'VM Profile 3 (Hot-Staged Mount)',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountHotSmall],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-3',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort3,
+        dedicatedDnsPort: mixedPort3 + 1000,
+      },
+    });
+    const vmProfile4 = createValidTestProfile({
+      name: 'VM Profile 4 (Oversized Mount)',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountHotHuge],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-4',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort4,
+        dedicatedDnsPort: mixedPort4 + 1000,
+      },
+    });
+
+    // Simulated Lima VM state + on-demand mock VNC servers bound when profile-netns-init.sh runs
+    let vmCreated = false;
+    let vmRunning = false;
+    const limaCalls: Array<{ args: string[] }> = [];
+    const perPortVncServers = new Map<number, net.Server>();
+    let nextBannerMode: 'rfb' | 'http' = 'rfb';
+    const orphanId = '99999999-9999-4999-8999-999999999999';
+
+    const bindSimVncPort = async (port: number, mode: 'rfb' | 'http'): Promise<void> => {
+      if (perPortVncServers.has(port)) return;
+      const srv = net.createServer((sock) => {
+        sock.setNoDelay(true);
+        sock.on('error', () => sock.destroy());
+        if (mode === 'rfb') {
+          sock.write(Buffer.from('RFB 003.008\n', 'ascii'));
+        } else {
+          sock.write(Buffer.from('HTTP/1.1 200 OK\r\n\r\n', 'ascii'));
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(port, '127.0.0.1', () => resolve());
+      });
+      perPortVncServers.set(port, srv);
+    };
+
+    const closeSimVncPort = async (port: number): Promise<void> => {
+      const srv = perPortVncServers.get(port);
+      if (!srv) return;
+      perPortVncServers.delete(port);
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    };
+
+    try {
+      const manager = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: fakeLimaRoot,
+        autoExecLima: true,
+        enableWsVncBridge: false,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        maxHotStageMountBytes: 8 * 1024, // 8 KiB ceiling so 16 KiB projHotHuge triggers fail-safe error
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async (_bin, args) => {
+          const argv = [...args];
+          limaCalls.push({ args: argv });
+
+          if (argv[0] === 'list' && argv[1] === '--json') {
+            if (!vmCreated) return { stdout: '', stderr: '' };
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmRunning ? 'Running' : 'Stopped' })}\n`,
+              stderr: '',
+            };
+          }
+
+          if (argv[0] === 'start') {
+            const templateArg = argv.find((a) => a.endsWith('base-template.yaml'));
+            const instanceDir = path.join(fakeLimaRoot, 'lima', 'claudedeck-base');
+            await fs.promises.mkdir(instanceDir, { recursive: true });
+            if (templateArg && fs.existsSync(templateArg)) {
+              await fs.promises.copyFile(templateArg, path.join(instanceDir, 'lima.yaml'));
+            }
+            vmCreated = true;
+            vmRunning = true;
+            return { stdout: 'started', stderr: '' };
+          }
+
+          if (argv[0] === 'stop') {
+            vmRunning = false;
+            return { stdout: 'stopped', stderr: '' };
+          }
+
+          if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+            const envArg = argv[argv.indexOf('--env-file') + 1] ?? '';
+            const matchId = /\/var\/lib\/claudedeck\/([^/]+)\/bootstrap\.env$/.exec(envArg);
+            const profId = matchId?.[1] ?? '';
+            const matchingProf = [vmProfile1, vmProfile2, vmProfile3, vmProfile4].find(
+              (p) => p.id === profId,
+            );
+            if (matchingProf) {
+              const vncPort = deriveProfileNetworkAllocation(
+                matchingProf.proxy.dedicatedMixedPort,
+              ).workspaceVncPort;
+              await bindSimVncPort(vncPort, nextBannerMode);
+            }
+            return { stdout: 'namespace started', stderr: '' };
+          }
+
+          if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+            return { stdout: 'VncSec88\n', stderr: '' };
+          }
+
+          if (argv.some((a) => a.includes('echo READY'))) {
+            return { stdout: 'READY\n', stderr: '' };
+          }
+
+          if (argv.some((a) => a.includes('ls -1 /run/claudedeck'))) {
+            return { stdout: `${vmProfile1.id}\n${orphanId}\n`, stderr: '' };
+          }
+
+          // Stop profile namespace script -> close simulated VNC port for that profile
+          if (argv.some((a) => a.includes('socat-dns-udp.pid'))) {
+            const profId = argv[argv.length - 3] ?? '';
+            const matchingProf = [vmProfile1, vmProfile2, vmProfile3, vmProfile4].find(
+              (p) => p.id === profId,
+            );
+            if (matchingProf) {
+              const vncPort = deriveProfileNetworkAllocation(
+                matchingProf.proxy.dedicatedMixedPort,
+              ).workspaceVncPort;
+              await closeSimVncPort(vncPort);
+            }
+          }
+
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(manager);
+
+      // 1. Start vmProfile1 passing allConfiguredMounts across vmProfile1 + vmProfile2
+      const info1 = await manager.start(vmProfile1, {
+        allConfiguredMounts: [mountA, mountB],
+      });
+      expect(info1.status).toBe('running');
+      expect(info1.vncAuthPassword).toBe('VncSec88');
+      const manifest1 = await fs.promises.readFile(
+        path.join(info1.bundleDir!, 'mounts.manifest'),
+        'utf8',
+      );
+      expect(manifest1).toBe('alpha-svc\trw\n');
+
+      // 2. Start vmProfile2 (with readOnly mountB) while vmProfile1 is RUNNING:
+      //    Must reuse shared VirtioFS mount in lima.yaml and NEVER invoke `limactl stop`!
+      const info2 = await manager.start(vmProfile2);
+      expect(info2.status).toBe('running');
+      const manifest2 = await fs.promises.readFile(
+        path.join(info2.bundleDir!, 'mounts.manifest'),
+        'utf8',
+      );
+      expect(manifest2).toBe('beta-docs\tro\n');
+      expect(limaCalls.filter((c) => c.args[0] === 'stop')).toHaveLength(0);
+
+      // 3. Start vmProfile3 (brand-new small host mount NOT in lima.yaml) while siblings run:
+      //    Hot-stages via `limactl copy -r` and NEVER invokes `limactl stop`!
+      const info3 = await manager.start(vmProfile3);
+      expect(info3.status).toBe('running');
+      expect(limaCalls.filter((c) => c.args[0] === 'stop')).toHaveLength(0);
+      expect(
+        limaCalls.some(
+          (c) => c.args[0] === 'copy' && c.args[1] === '-r' && c.args[2] === mountHotSmall.hostPath,
+        ),
+      ).toBe(true);
+
+      // 4. Oversized brand-new host mount (> maxHotStageMountBytes) while siblings run fails safe WITHOUT killing sibling VMs!
+      await expect(manager.start(vmProfile4)).rejects.toThrow(
+        /Cannot hot-attach new host mount "hot-huge" while another local VM profile is running/i,
+      );
+      expect(limaCalls.filter((c) => c.args[0] === 'stop')).toHaveLength(0);
+
+      // 5. cleanupColdStartOrphans sweeps orphanId in /run/claudedeck while preserving running vmProfile1
+      const swept = await manager.cleanupColdStartOrphans();
+      expect(swept).toEqual([orphanId]);
+
+      // 6. Foreign host process occupying VNC port BEFORE start fails fast with port-conflict error
+      await manager.stop(vmProfile3.id);
+      const conflictPort = deriveProfileNetworkAllocation(
+        vmProfile3.proxy.dedicatedMixedPort,
+      ).workspaceVncPort;
+      const foreignServer = net.createServer();
+      await new Promise<void>((resolve) =>
+        foreignServer.listen(conflictPort, '127.0.0.1', () => resolve()),
+      );
+      try {
+        await expect(manager.start(vmProfile3)).rejects.toThrow(/already in use/i);
+      } finally {
+        await new Promise<void>((resolve) => foreignServer.close(() => resolve()));
+      }
+
+      // 7. Non-RFB protocol banner on VNC port fails closed
+      nextBannerMode = 'http';
+      await expect(manager.start(vmProfile3)).rejects.toThrow(/RFB 003\./i);
+      nextBannerMode = 'rfb';
+
+      // 8. removeProfileArtifacts purges guest state inside running claudedeck-base
+      await manager.stop(vmProfile2.id);
+      const callsBeforeRemove = limaCalls.length;
+      await manager.removeProfileArtifacts(vmProfile2.id);
+      const purgeCalls = limaCalls.slice(callsBeforeRemove);
+      expect(
+        purgeCalls.some((c) =>
+          c.args.some((a) => a.includes('rm -rf --one-file-system -- "/var/lib/claudedeck/${PROFILE_ID}"')),
+        ),
+      ).toBe(true);
+
+      await manager.stopAll();
+    } finally {
+      for (const port of Array.from(perPortVncServers.keys())) {
+        await closeSimVncPort(port);
+      }
+    }
   });
 });

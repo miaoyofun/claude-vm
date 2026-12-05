@@ -4,8 +4,23 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
-import { ProfileSchema, type Profile } from '@claudedeck/shared';
-import { buildMainConsoleCsp, isAllowedMainConsoleRequestUrl } from './csp.js';
+import {
+  IPC_CHANNELS,
+  ProfileSchema,
+  RuntimeInstanceInfoSchema,
+  type Profile,
+  type RuntimeInstanceInfo,
+} from '@claudedeck/shared';
+import {
+  GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS,
+  buildMainConsoleCsp,
+  evaluateHostClipboardReadGuard,
+  hashClipboardTextSha256,
+  isAllowedMainConsoleRequestUrl,
+  isAllowedPopoutNavigationUrl,
+  redactProfileForPopout,
+  redactRuntimeStatusForPopout,
+} from './csp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -138,18 +153,44 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, case-variant CSP stripping, and live onBeforeRequest filtering in main/index.ts with no wildcard wss: in index.html', () => {
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 44 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(44);
+
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
+    expect(indexSource).toContain("app.setName('claudedeck-desktop')");
     expect(indexSource).toContain('buildMainConsoleCsp');
     expect(indexSource).toContain('isAllowedMainConsoleRequestUrl');
     expect(indexSource).toContain('onBeforeRequest');
     expect(indexSource).toContain("key.toLowerCase() !== 'content-security-policy'");
-    expect(indexSource).not.toContain("connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:;");
+    expect(indexSource).toContain('evaluateHostClipboardReadGuard');
+    expect(indexSource).toContain('resolveClipboardOriginKey');
+    expect(indexSource).toContain('getPopoutProfileIdForWebContentsId');
+    expect(indexSource).toContain('redactProfileForPopout');
+    expect(indexSource).toContain('redactRuntimeStatusForPopout');
+    expect(indexSource).toContain('isAllowedPopoutNavigationUrl');
+    expect(indexSource).toContain('broadcastStateChanged');
+    expect(indexSource).toContain('vncPopoutCloser');
+    expect(indexSource).toContain('onStateBroadcast');
+    expect(indexSource).toContain('onWindowClosed');
+
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 44)
+    const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
+    const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
+    // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(44);
+
+    const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
+    expect(preloadSource).toContain('claudedeck:event:state-changed');
+    expect(preloadSource).toContain('onStateChanged');
+    expect(preloadSource).toContain('removeListener');
+
+    expect(indexSource).toContain("protocol.handle('file'");
 
     const htmlSource = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8');
     expect(htmlSource).toContain(
       "connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:*;",
     );
+    expect(htmlSource).not.toMatch(/(?:^|\s)ws:(?:\s|;|$)/);
     expect(htmlSource).not.toMatch(/(?:^|\s)wss:(?:\s|;|$)/);
     expect(htmlSource).not.toContain('[::1]');
   });
@@ -270,5 +311,258 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(isAllowedMainConsoleRequestUrl('', configuredProfiles)).toBe(false);
     expect(isAllowedMainConsoleRequestUrl('not-a-url', configuredProfiles)).toBe(false);
     expect(isAllowedMainConsoleRequestUrl('javascript:alert(1)', configuredProfiles)).toBe(false);
+  });
+
+  it('enforces clipboard focus check and blocks cross-profile guest clipboard auto-relay within 120s unless userInitiated', () => {
+    const baseNow = 1_700_000_000_000;
+    const secretFromGuestA = 'sk-ant-api03-guest-a-token';
+    const guestAWrite = {
+      sha256: hashClipboardTextSha256(secretFromGuestA),
+      senderId: 101,
+      at: baseNow,
+    };
+
+    // 1. Background unfocused app cannot scrape macOS clipboard (unless smoke test)
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: 'host-password',
+        senderId: 101,
+        hasFocusedWindow: false,
+        isSmokeTest: false,
+        lastGuestClipWrite: null,
+        nowMs: baseNow,
+      }),
+    ).toBe('');
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: 'smoke-clipboard',
+        senderId: 101,
+        hasFocusedWindow: false,
+        isSmokeTest: true,
+        lastGuestClipWrite: null,
+        nowMs: baseNow,
+      }),
+    ).toBe('smoke-clipboard');
+
+    // 2. Guest B (senderId 202 !== 101) auto-sync on focus switch within 120s is blocked
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        nowMs: baseNow + 30_000,
+      }),
+    ).toBe('');
+
+    // 3. Explicit userInitiated paste in Guest B is allowed
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        rawOptions: { userInitiated: true },
+        nowMs: baseNow + 30_000,
+      }),
+    ).toBe(secretFromGuestA);
+
+    // 4. Same-sender read (senderId 101) is allowed
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        senderId: 101,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        nowMs: baseNow + 5_000,
+      }),
+    ).toBe(secretFromGuestA);
+
+    // 5. Different host clipboard text (copied on macOS host) is allowed immediately
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: 'user-copied-on-macos-host',
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        nowMs: baseNow + 5_000,
+      }),
+    ).toBe('user-copied-on-macos-host');
+
+    // 6. After 120s TTL expires, auto-read is no longer blocked by stale write record
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        nowMs: baseNow + GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS + 1,
+      }),
+    ).toBe(secretFromGuestA);
+
+    // 7. Profile-scoped originKey blocks Guest A -> Guest B auto-relay even inside the SAME mainWindow senderId
+    const profileAWrite = {
+      sha256: hashClipboardTextSha256(secretFromGuestA),
+      originKey: 'profile:prof-a',
+      senderId: 101,
+      at: baseNow,
+    };
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        originKey: 'profile:prof-b',
+        senderId: 101,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: profileAWrite,
+        rawOptions: { userInitiated: false, profileId: 'prof-b' },
+        nowMs: baseNow + 10_000,
+      }),
+    ).toBe('');
+    // Explicit userInitiated paste into Profile B inside mainWindow succeeds
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        originKey: 'profile:prof-b',
+        senderId: 101,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: profileAWrite,
+        rawOptions: { userInitiated: true, profileId: 'prof-b' },
+        nowMs: baseNow + 10_000,
+      }),
+    ).toBe(secretFromGuestA);
+    // Same profile originKey auto-sync succeeds
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        originKey: 'profile:prof-a',
+        senderId: 303,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: profileAWrite,
+        rawOptions: { userInitiated: false, profileId: 'prof-a' },
+        nowMs: baseNow + 10_000,
+      }),
+    ).toBe(secretFromGuestA);
+  });
+
+  it('redacts sensitive host fields for popout PROFILES_LIST & RUNTIME_STATUS and pins popout will-navigate query params', () => {
+    const rawProfile = makeRemoteVpsProfile('wss://vps-us.example.com:8443/tunnel');
+    const sensitiveProfile: Profile = {
+      ...rawProfile,
+      notes: 'Private internal operator notes & recovery phrase',
+      authorizedMounts: [
+        {
+          id: 'm1',
+          hostPath: '/Users/alice/work/confidential-repo',
+          guestAlias: 'repo',
+          readOnly: false,
+        },
+      ],
+      claudeAccount: {
+        ...rawProfile.claudeAccount,
+        email: 'operator@private.example.com',
+        plan: 'Max 20x',
+      },
+    };
+
+    const redactedProfile = redactProfileForPopout(sensitiveProfile);
+    expect(() => ProfileSchema.parse(redactedProfile)).not.toThrow();
+    expect(redactedProfile.id).toBe(sensitiveProfile.id);
+    expect(redactedProfile.name).toBe(sensitiveProfile.name);
+    expect(redactedProfile.authorizedMounts).toEqual([]);
+    expect(redactedProfile.notes).toBe('');
+    expect(redactedProfile.claudeAccount.email).toBeNull();
+    expect(redactedProfile.claudeAccount.plan).toBe('Max 20x');
+
+    const fullStatus: RuntimeInstanceInfo = RuntimeInstanceInfoSchema.parse({
+      profileId: sensitiveProfile.id,
+      status: 'running',
+      runtimeMode: 'local-container',
+      activeSurfaces: ['claude-desktop'],
+      vncEndpoint: 'vnc://127.0.0.1:5901',
+      vncWsEndpoint: 'ws://127.0.0.1:6081/websockify',
+      vncWsToken: 'ephemeral-ws-token-123',
+      vncAuthPassword: 'vnc-pass-8ch',
+      claudeCodeLaunchCmd: 'limactl shell claudedeck-1 -- claude',
+      codeSessionId: 'sess-1',
+      tunnelConnected: true,
+      appliedEnv: { HTTPS_PROXY: 'http://127.0.0.1:24100', SECRET_ENV: 'should-not-leak' },
+      mountedPaths: [
+        { guestPath: '/workspace/projects/repo', guestAlias: 'repo', readOnly: false },
+      ],
+      bundleDir: '/Users/alice/Library/Application Support/claudedeck-desktop/bundles/p1',
+      startedAt: new Date().toISOString(),
+    });
+
+    expect(redactRuntimeStatusForPopout(null)).toBeNull();
+    const redactedStatus = redactRuntimeStatusForPopout(fullStatus)!;
+    expect(redactedStatus.bundleDir).toBe('');
+    expect(redactedStatus.claudeCodeLaunchCmd).toBeNull();
+    expect(redactedStatus.mountedPaths).toEqual([]);
+    expect(redactedStatus.appliedEnv).toEqual({});
+    expect(redactedStatus.vncEndpoint).toBe('vnc://127.0.0.1:5901');
+    expect(redactedStatus.vncWsEndpoint).toBe('ws://127.0.0.1:6081/websockify');
+    expect(redactedStatus.vncWsToken).toBe('ephemeral-ws-token-123');
+    expect(redactedStatus.vncAuthPassword).toBe('vnc-pass-8ch');
+    expect(redactedStatus.status).toBe('running');
+    expect(redactedStatus.runtimeMode).toBe('local-container');
+    expect(redactedStatus.profileId).toBe(sensitiveProfile.id);
+
+    // Popout will-navigate query pinning (both file:// and dev http://127.0.0.1)
+    const pid = sensitiveProfile.id;
+    const indexPathname = '/Applications/Claude-VM.app/Contents/Resources/dist-renderer/index.html';
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `file://${indexPathname}?view=vnc-popout&profileId=${pid}`,
+        pid,
+        indexPathname,
+        null,
+      ),
+    ).toBe(true);
+    // Reject stripping query params to escape into main console view
+    expect(
+      isAllowedPopoutNavigationUrl(`file://${indexPathname}`, pid, indexPathname, null),
+    ).toBe(false);
+    // Reject switching to a different profileId
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `file://${indexPathname}?view=vnc-popout&profileId=${crypto.randomUUID()}`,
+        pid,
+        indexPathname,
+        null,
+      ),
+    ).toBe(false);
+    // Dev origin query pinning
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `http://127.0.0.1:5179/?view=vnc-popout&profileId=${pid}`,
+        pid,
+        indexPathname,
+        'http://127.0.0.1:5179',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedPopoutNavigationUrl(
+        'http://127.0.0.1:5179/',
+        pid,
+        indexPathname,
+        'http://127.0.0.1:5179',
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `https://evil.example/?view=vnc-popout&profileId=${pid}`,
+        pid,
+        indexPathname,
+        'http://127.0.0.1:5179',
+      ),
+    ).toBe(false);
   });
 });

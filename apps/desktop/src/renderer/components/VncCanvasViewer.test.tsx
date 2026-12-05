@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // Ensure classic JSX transform fallback works even if invoked via root vitest config without plugin-react
 (globalThis as Record<string, unknown>).React = React;
 
+import { LocaleProvider, UI_LANG_STORAGE_KEY } from '../i18n/LocaleContext.js';
 import {
   RFB_ENCODING_DESKTOP_SIZE,
   RFB_EXT_CLIP_ACTION_CAPS,
@@ -14,6 +15,7 @@ import {
   RFB_EXT_CLIP_ACTION_REQUEST,
   RFB_EXT_CLIP_FORMAT_UTF8,
   RFB_SECURITY_TYPE_VNC_AUTH,
+  decodeExtendedClipboardUtf8Provide,
   encodeClientCutText,
   encryptVncAuthChallenge,
   mapDomKeyToX11Keysym,
@@ -997,20 +999,28 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         (RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
       );
 
-      // Wait for all 3 FIFO items ('你好', '世界', '，') to each send Ctrl+V (3 * 4 = 12 key frames) cleanly!
+      // Wait for all 3 FIFO items ('你好', '世界', '，') to each send Ctrl+V AND restore the prior host clipboard!
       await waitFor(
         () => {
-          const vKeyDownCount = ws.send.mock.calls
-            .map(([buf]) => buf as Uint8Array)
-            .filter(
-              (f) =>
-                f[0] === 4 &&
-                f[1] === 1 &&
-                new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false) === 0x0076,
-            ).length;
+          const sentFrames = ws.send.mock.calls.map(([buf]) => buf as Uint8Array);
+          const vKeyDownCount = sentFrames.filter(
+            (f) =>
+              f[0] === 4 &&
+              f[1] === 1 &&
+              new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false) === 0x0076,
+          ).length;
+          // Notify frames after ws.send.mockClear(): '世界' + '，' + restored host clipboard = 3 NOTIFY frames
+          const notifyCount = sentFrames.filter(
+            (f) =>
+              f[0] === 6 &&
+              new DataView(f.buffer, f.byteOffset, f.byteLength).getInt32(4, false) === -4 &&
+              new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(8, false) ===
+                (RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+          ).length;
           expect(vKeyDownCount).toBe(3);
+          expect(notifyCount).toBe(3);
         },
-        { timeout: 1000 },
+        { timeout: 1500 },
       );
 
       // 4. Guest copies UTF-8 Chinese text -> auto-sync writes directly to macOS host clipboard!
@@ -1032,6 +1042,688 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).toBe(
           '虚拟机复制中文OK',
         );
+      });
+    } finally {
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('serializes Cmd+V and IME commits ahead of immediate Enter/ASCII keystrokes via unified FIFO queue and onClipboardProvided', async () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+    let hostClipboardValue = 'claude --dangerously-skip-permissions';
+    const readClipboardText = vi.fn(async () => hostClipboardValue);
+    const writeClipboardText = vi.fn(async (text: string) => {
+      hostClipboardValue = text;
+    });
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      readClipboardText,
+      writeClipboardText,
+    };
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-FIFO-INPUT"
+          runtimeMode="local-vm"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'FIFO-Queue-Desktop');
+
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            new Uint8Array(4),
+          ),
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      ws.send.mockClear();
+
+      // 1. User presses Cmd+V and IMMEDIATELY (0ms) presses Enter!
+      fireEvent.keyDown(imeProxy, { key: 'v', code: 'KeyV', metaKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Enter', code: 'Enter' });
+      fireEvent.keyUp(imeProxy, { key: 'Enter', code: 'Enter' });
+
+      // At 0ms (even before readClipboardText resolves!), Enter MUST NOT have fired!
+      expect(ws.send).toHaveBeenCalledTimes(0);
+
+      // Flush async readClipboardText -> sends NOTIFY for host clipboard
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[0]).toBe(6); // Extended Clipboard NOTIFY
+
+      // Advance 40ms lead delay -> sends Ctrl+V (4 KeyEvents), Enter STILL queued behind paste!
+      act(() => {
+        vi.advanceTimersByTime(40);
+      });
+      expect(ws.send).toHaveBeenCalledTimes(5); // 1 NOTIFY + 4 Ctrl+V KeyEvents
+
+      // Suppose guest X11 takes 90ms (> old 55ms bug!) before sending ACTION_REQUEST:
+      // Enter MUST STILL NOT fire at +60ms!
+      act(() => {
+        vi.advanceTimersByTime(60);
+      });
+      expect(ws.send).toHaveBeenCalledTimes(5);
+
+      // Guest X11 sends ACTION_REQUEST at +60ms -> client sends PROVIDE + triggers 25ms settle
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      expect(ws.send).toHaveBeenCalledTimes(6); // +1 PROVIDE frame
+
+      // Advance 25ms post-provide settle -> queued Enter down & Enter up now flush in exact FIFO order!
+      act(() => {
+        vi.advanceTimersByTime(25);
+      });
+      expect(ws.send).toHaveBeenCalledTimes(8);
+      const enterDown = ws.send.mock.calls[6]![0] as Uint8Array;
+      const enterUp = ws.send.mock.calls[7]![0] as Uint8Array;
+      expect(enterDown[0]).toBe(4);
+      expect(enterDown[1]).toBe(1);
+      expect(new DataView(enterDown.buffer).getUint32(4, false)).toBe(0xff0d);
+      expect(enterUp[0]).toBe(4);
+      expect(enterUp[1]).toBe(0);
+      expect(new DataView(enterUp.buffer).getUint32(4, false)).toBe(0xff0d);
+
+      // 2. Rapid multi-phrase IME commits ("你好" -> "Claude") + 1-char ASCII commit ("!") + Enter
+      //    never overwrite localClipboardText before ACTION_REQUEST arrives!
+      ws.send.mockClear();
+      fireEvent.compositionEnd(imeProxy, { data: '你好' });
+      fireEvent.compositionEnd(imeProxy, { data: 'Claude' });
+      fireEvent.compositionEnd(imeProxy, { data: '!' });
+      fireEvent.keyDown(imeProxy, { key: 'Enter', code: 'Enter' });
+      fireEvent.keyUp(imeProxy, { key: 'Enter', code: 'Enter' });
+
+      // Wait 40ms (Ctrl+V #1) + 80ms (still waiting for ACTION_REQUEST #1!)
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+      // Request #1 MUST still receive '你好' (NOT overwritten by 'Claude' at 55ms!)
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const firstProvide = ws.send.mock.calls.at(-1)![0] as Uint8Array;
+      await expect(decodeExtendedClipboardUtf8Provide(firstProvide.subarray(12))).resolves.toBe(
+        '你好',
+      );
+
+      // Settle 25ms -> 'Claude' NOTIFY sent -> 40ms Ctrl+V #2 -> ACTION_REQUEST #2 receives 'Claude'
+      act(() => {
+        vi.advanceTimersByTime(65);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const secondProvide = ws.send.mock.calls.at(-1)![0] as Uint8Array;
+      await expect(decodeExtendedClipboardUtf8Provide(secondProvide.subarray(12))).resolves.toBe(
+        'Claude',
+      );
+
+      // Settle 25ms -> '!' (0x21 down/up) and Enter (0xff0d down/up) flush immediately in order!
+      ws.send.mockClear();
+      act(() => {
+        vi.advanceTimersByTime(25);
+      });
+      const flushedKeysyms = ws.send.mock.calls.map(([buf]) => {
+        const f = buf as Uint8Array;
+        return {
+          down: f[1] === 1,
+          keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+        };
+      });
+      expect(flushedKeysyms).toEqual([
+        { down: true, keysym: 0x0021 },
+        { down: false, keysym: 0x0021 },
+        { down: true, keysym: 0xff0d },
+        { down: false, keysym: 0xff0d },
+      ]);
+
+      // When queue is idle again, direct keyDown sends immediately at 0ms latency!
+      ws.send.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'a', code: 'KeyA' });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('suppresses -AlwaysShared transient IME clipboard echoes, restores empty "" clipboard, auto-disconnects inline viewer on pop-out, and fixes autoConnect stale URL race', async () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+    let hostClipboardValue = ''; // Empty host clipboard!
+    const readClipboardText = vi.fn(async () => hostClipboardValue);
+    const writeClipboardText = vi.fn(async (text: string) => {
+      hostClipboardValue = text;
+    });
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      readClipboardText,
+      writeClipboardText,
+    };
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    const buildServerProvideUtf8 = (text: string): ArrayBuffer => {
+      const utf8 = new TextEncoder().encode(`${text}\0`);
+      const raw = new Uint8Array(4 + utf8.byteLength);
+      new DataView(raw.buffer).setUint32(0, utf8.byteLength, false);
+      raw.set(utf8, 4);
+      return buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+        zlibWrapStored(raw),
+      );
+    };
+
+    try {
+      const onOpenPopout = vi.fn();
+      const { unmount, rerender } = render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5905"
+          wsEndpoint="ws://127.0.0.1:51111/vnc"
+          wsToken="tok-inline"
+          hostname="T14G4-ECHO"
+          runtimeMode="local-vm"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+          onOpenPopout={onOpenPopout}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'Echo-Guard-Desktop');
+
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            new Uint8Array(4),
+          ),
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      fireEvent.compositionEnd(imeProxy, { data: '临时输入不回写剪贴板' });
+
+      // Echo #1 arrives while pasteDrainingRef === true -> MUST be ignored!
+      act(() => {
+        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(writeClipboardText).not.toHaveBeenCalled();
+
+      // Complete paste (40ms Ctrl+V + ACTION_REQUEST + 25ms settle) -> enters 160ms restoreClipboardTimerRef
+      act(() => {
+        vi.advanceTimersByTime(40);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+        vi.advanceTimersByTime(25);
+      });
+
+      // Echo #2 arrives while restoreClipboardTimerRef !== null -> MUST be ignored!
+      act(() => {
+        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(writeClipboardText).not.toHaveBeenCalled();
+
+      // Advance 160ms -> empty "" host clipboard MUST be restored to guest!
+      ws.send.mockClear();
+      act(() => {
+        vi.advanceTimersByTime(160);
+      });
+      expect(ws.send).toHaveBeenCalledTimes(1); // NOTIFY for restored ""
+      ws.send.mockClear();
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const restoredProvide = ws.send.mock.calls[0]![0] as Uint8Array;
+      await expect(decodeExtendedClipboardUtf8Provide(restoredProvide.subarray(12))).resolves.toBe(
+        '',
+      );
+
+      // Echo #3 arrives 800ms later (from second -AlwaysShared viewer within 2500ms TTL) -> STILL ignored!
+      act(() => {
+        vi.advanceTimersByTime(800);
+        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(writeClipboardText).not.toHaveBeenCalled();
+      expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).not.toContain(
+        '临时输入不回写剪贴板',
+      );
+
+      // Clicking "Pop-out Window" while Connected MUST disconnect inline WebSocket first!
+      expect(ws.close).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /独立窗口放大/i }));
+      expect(ws.close).toHaveBeenCalledTimes(1);
+      expect(onOpenPopout).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('vnc-status-badge').textContent).toMatch(/Disconnected/);
+      unmount();
+
+      // Verify autoConnect stale targetUrl race fix: mount with wsEndpoint=null, then supply wsEndpoint
+      mockWs.instances.length = 0;
+      const { rerender: rerenderPopout } = render(
+        <VncCanvasViewer
+          endpoint={null}
+          wsEndpoint={null}
+          wsToken={null}
+          hostname="T14G4-POPOUT-RACE"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          isRunning={true}
+          autoConnect={true}
+          popoutMode={true}
+        />,
+      );
+      expect(mockWs.instances).toHaveLength(0);
+
+      rerenderPopout(
+        <VncCanvasViewer
+          endpoint={null}
+          wsEndpoint="ws://127.0.0.1:58888/live-bridge"
+          wsToken="fresh-popout-token"
+          hostname="T14G4-POPOUT-RACE"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          isRunning={true}
+          autoConnect={true}
+          popoutMode={true}
+        />,
+      );
+      expect(mockWs.instances).toHaveLength(1);
+      expect(mockWs.instances[0]!.url).toBe(
+        'ws://127.0.0.1:58888/live-bridge?token=fresh-popout-token',
+      );
+      void rerender;
+    } finally {
+      vi.useRealTimers();
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('releases macOS Meta-held keys, suppresses IME cancel orphan KeyRelease, releases off-canvas drag mouseup, anchors 1:1 scrollport IME, maps horizontal wheel, optimizes canvas blit, and supports zh/en i18n', () => {
+    const mockWs = installMockWebSocket();
+    const putImageDataMock = vi.fn();
+    const getContextCalls: Array<[string, unknown]> = [];
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(((contextId: string, options?: unknown) => {
+        getContextCalls.push([contextId, options]);
+        return {
+          putImageData: putImageDataMock,
+          drawImage: vi.fn(),
+          fillRect: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          stroke: vi.fn(),
+          createImageData: (w: number, h: number) => ({
+            width: w,
+            height: h,
+            data: new Uint8ClampedArray(w * h * 4),
+          }),
+        } as unknown as CanvasRenderingContext2D;
+      }) as typeof HTMLCanvasElement.prototype.getContext);
+
+    try {
+      window.localStorage.setItem(UI_LANG_STORAGE_KEY, 'en');
+      const { unmount } = render(
+        <LocaleProvider>
+          <VncCanvasViewer
+            endpoint="ws://127.0.0.1:6080/vnc"
+            hostname="T14G4-MAC-HARDEN"
+            runtimeMode="local-vm"
+            screenWidth={2560}
+            screenHeight={1600}
+            isRunning={true}
+          />
+        </LocaleProvider>,
+      );
+
+      // Verify English localization via LocaleProvider
+      expect(screen.getByText('Linux Guest RFB / VNC Viewport')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Connect VNC' })).toBeTruthy();
+      expect(screen.getByText('Zero Secret Echo')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Connect VNC' }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 2560, 1600, 'Mac-Hardened');
+
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-MAC-HARDEN',
+      ) as HTMLCanvasElement;
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+
+      // 1. Verify { alpha: false } requested on 2D canvas + fast Uint32Array opaque alpha fill
+      const fbuRaw = new Uint8Array(4 + 12 + 8);
+      const fbuView = new DataView(fbuRaw.buffer);
+      fbuRaw[0] = 0;
+      fbuView.setUint16(2, 1, false);
+      fbuView.setUint16(8, 2, false);
+      fbuView.setUint16(10, 1, false);
+      fbuView.setInt32(12, 0, false);
+      fbuRaw.set([11, 22, 33, 0, 44, 55, 66, 0], 16);
+      act(() => {
+        ws.onmessage?.({ data: fbuRaw.buffer });
+      });
+      expect(
+        getContextCalls.some(
+          ([id, opts]) =>
+            id === '2d' &&
+            typeof opts === 'object' &&
+            opts !== null &&
+            (opts as { alpha?: boolean }).alpha === false,
+        ),
+      ).toBe(true);
+      expect(putImageDataMock).toHaveBeenCalledTimes(1);
+      const blittedImg = putImageDataMock.mock.calls[0]![0] as { data: Uint8ClampedArray };
+      expect(Array.from(blittedImg.data)).toEqual([11, 22, 33, 255, 44, 55, 66, 255]);
+
+      // Verify unchanged DesktopSize (2560x1600 -> 2560x1600) does NOT reassign canvas.width/height
+      const widthSetterSpy = vi.spyOn(canvas, 'width', 'set');
+      const heightSetterSpy = vi.spyOn(canvas, 'height', 'set');
+      const sameResize = new Uint8Array(16);
+      const srView = new DataView(sameResize.buffer);
+      sameResize[0] = 0;
+      srView.setUint16(2, 1, false);
+      srView.setUint16(8, 2560, false);
+      srView.setUint16(10, 1600, false);
+      srView.setInt32(12, RFB_ENCODING_DESKTOP_SIZE, false);
+      act(() => {
+        ws.onmessage?.({ data: sameResize.buffer });
+      });
+      expect(widthSetterSpy).not.toHaveBeenCalled();
+      expect(heightSetterSpy).not.toHaveBeenCalled();
+      widthSetterSpy.mockRestore();
+      heightSetterSpy.mockRestore();
+
+      // 2. macOS Command (Meta) stuck-key release: Cmd+Enter & Cmd+Backspace without keyup for Enter/Backspace
+      ws.send.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'Shift', code: 'ShiftLeft' });
+      fireEvent.keyDown(imeProxy, { key: 'Meta', code: 'MetaLeft', metaKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Enter', code: 'Enter', metaKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Backspace', code: 'Backspace', metaKey: true });
+      ws.send.mockClear();
+
+      // Releasing MetaLeft MUST release Meta (0xffe7) + non-modifiers Enter (0xff0d) & Backspace (0xff08),
+      // while keeping held modifier ShiftLeft (0xffe1) pressed!
+      fireEvent.keyUp(imeProxy, { key: 'Meta', code: 'MetaLeft' });
+      const metaReleaseFrames = ws.send.mock.calls.map(([buf]) => {
+        const f = buf as Uint8Array;
+        return {
+          down: f[1] === 1,
+          keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+        };
+      });
+      expect(metaReleaseFrames).toEqual([
+        { down: false, keysym: 0xffe7 },
+        { down: false, keysym: 0xff0d },
+        { down: false, keysym: 0xff08 },
+      ]);
+      // Releasing ShiftLeft afterwards sends Shift up cleanly
+      ws.send.mockClear();
+      fireEvent.keyUp(imeProxy, { key: 'Shift', code: 'ShiftLeft' });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+
+      // 3. IME cancel orphan KeyRelease fix: Escape / Backspace canceling preedit (empty compositionEnd)
+      //    MUST NOT leak unpaired KeyRelease to X11!
+      ws.send.mockClear();
+      fireEvent.compositionStart(imeProxy);
+      fireEvent.compositionEnd(imeProxy, { data: '' });
+      fireEvent.keyUp(imeProxy, { key: 'Escape', code: 'Escape' });
+      fireEvent.keyUp(imeProxy, { key: 'Backspace', code: 'Backspace' });
+      expect(ws.send).toHaveBeenCalledTimes(0);
+
+      // 4. Off-canvas pointer drag release: mousedown inside canvas -> mousemove & mouseup on window outside canvas
+      vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 1280,
+        height: 800,
+        right: 1280,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      ws.send.mockClear();
+      fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 100, clientY: 100 });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[1]).toBe(1);
+
+      act(() => {
+        window.dispatchEvent(
+          new MouseEvent('mousemove', { buttons: 1, clientX: 2000, clientY: 1500, bubbles: true }),
+        );
+        window.dispatchEvent(
+          new MouseEvent('mouseup', {
+            button: 0,
+            buttons: 0,
+            clientX: 5000,
+            clientY: 5000,
+            bubbles: true,
+          }),
+        );
+      });
+      expect(ws.send).toHaveBeenCalledTimes(3);
+      const offCanvasUp = ws.send.mock.calls[2]![0] as Uint8Array;
+      const upView = new DataView(offCanvasUp.buffer, offCanvasUp.byteOffset, offCanvasUp.byteLength);
+      expect(offCanvasUp[0]).toBe(5);
+      expect(offCanvasUp[1]).toBe(0); // button released!
+      expect(upView.getUint16(2, false)).toBe(2559); // clamped to fbWidth - 1
+      expect(upView.getUint16(4, false)).toBe(1599); // clamped to fbHeight - 1
+
+      // 5. 1:1 scrollport imeAnchor fix: includes scrollLeft/scrollTop so scrolled 1:1 mode never jumps to (0,0)
+      fireEvent.click(screen.getByRole('button', { name: /1:1/i }));
+      const stageEl = imeProxy.parentElement as HTMLDivElement;
+      Object.defineProperty(stageEl, 'scrollLeft', { configurable: true, value: 900 });
+      Object.defineProperty(stageEl, 'scrollTop', { configurable: true, value: 500 });
+      Object.defineProperty(stageEl, 'clientWidth', { configurable: true, value: 800 });
+      Object.defineProperty(stageEl, 'clientHeight', { configurable: true, value: 600 });
+      vi.spyOn(stageEl, 'getBoundingClientRect').mockReturnValue({
+        left: 100,
+        top: 60,
+        width: 800,
+        height: 600,
+        right: 900,
+        bottom: 660,
+        x: 100,
+        y: 60,
+        toJSON: () => ({}),
+      });
+      fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 350, clientY: 260 });
+      fireEvent.mouseUp(canvas, { button: 0, buttons: 0, clientX: 350, clientY: 260 });
+      expect(imeProxy.style.left).toBe('1150px'); // 350 - 100 + 900
+      expect(imeProxy.style.top).toBe('700px'); // 260 - 60 + 500
+
+      // 6. Horizontal trackpad scroll -> X11 button 6 (mask 32, left) & button 7 (mask 64, right)
+      ws.send.mockClear();
+      const wheelLeft = new WheelEvent('wheel', {
+        deltaX: -90,
+        deltaY: 0,
+        clientX: 300,
+        clientY: 200,
+        bubbles: true,
+        cancelable: true,
+      });
+      const wheelRight = new WheelEvent('wheel', {
+        deltaX: 110,
+        deltaY: 15,
+        clientX: 300,
+        clientY: 200,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        canvas.dispatchEvent(wheelLeft);
+        canvas.dispatchEvent(wheelRight);
+      });
+      expect(wheelLeft.defaultPrevented).toBe(true);
+      expect(wheelRight.defaultPrevented).toBe(true);
+      expect(ws.send).toHaveBeenCalledTimes(4);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[1]).toBe(32); // button 6 left press
+      expect((ws.send.mock.calls[1]![0] as Uint8Array)[1]).toBe(0); // release
+      expect((ws.send.mock.calls[2]![0] as Uint8Array)[1]).toBe(64); // button 7 right press
+      expect((ws.send.mock.calls[3]![0] as Uint8Array)[1]).toBe(0); // release
+
+      unmount();
+    } finally {
+      window.localStorage.removeItem(UI_LANG_STORAGE_KEY);
+      getContextSpy.mockRestore();
+      mockWs.restore();
+    }
+  });
+
+  it('threads profileId and explicit { userInitiated: true } paste options through readClipboardText and writeClipboardText', async () => {
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+    const readClipboardText = vi.fn(async () => 'explicit-paste-payload');
+    const writeClipboardText = vi.fn(async () => undefined);
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      readClipboardText,
+      writeClipboardText,
+    };
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-CLIP-GUARD"
+          runtimeMode="local-vm"
+          profileId="prof-clip-1"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'Clip-Guard-Desktop');
+
+      // 1. Extended clipboard CAPS negotiation triggers passive auto-sync ({ userInitiated: false, profileId })
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            new Uint8Array(4),
+          ),
+        });
+      });
+      await waitFor(() => {
+        expect(readClipboardText).toHaveBeenCalledWith({
+          userInitiated: false,
+          profileId: 'prof-clip-1',
+        });
+      });
+
+      // 2. Guest ServerCutText passes { profileId: 'prof-clip-1' } as 2nd argument to writeClipboardText
+      const cutLatin1 = new TextEncoder().encode('guest-secret-clip');
+      const serverCutFrame = new Uint8Array(8 + cutLatin1.byteLength);
+      serverCutFrame[0] = 3;
+      new DataView(serverCutFrame.buffer).setUint32(4, cutLatin1.byteLength, false);
+      serverCutFrame.set(cutLatin1, 8);
+      act(() => {
+        ws.onmessage?.({ data: serverCutFrame.buffer });
+      });
+      await waitFor(() => {
+        expect(writeClipboardText).toHaveBeenCalledWith('guest-secret-clip', {
+          profileId: 'prof-clip-1',
+        });
+      });
+
+      // 3. Explicit Cmd+V invokes readClipboardText with { userInitiated: true, profileId: 'prof-clip-1' }
+      readClipboardText.mockClear();
+      const imeProxy = screen.getByTestId('vnc-ime-proxy');
+      fireEvent.keyDown(imeProxy, { key: 'v', code: 'KeyV', metaKey: true });
+      await waitFor(() => {
+        expect(readClipboardText).toHaveBeenCalledWith({
+          userInitiated: true,
+          profileId: 'prof-clip-1',
+        });
       });
     } finally {
       mockWs.restore();

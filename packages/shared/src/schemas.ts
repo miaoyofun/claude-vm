@@ -271,6 +271,7 @@ export const ProxyNodeSchema = z.object({
   skipCertVerify: z.boolean().default(false),
   transport: ProxyTransportSchema.default('tcp'),
   outboundConfig: z.record(z.unknown()),
+  dedupKey: z.string().min(1).max(256).optional(),
   secretRefId: z.string().nullable().default(null),
   latencyMs: z.number().nullable().default(null),
   lastError: z.string().nullable().default(null),

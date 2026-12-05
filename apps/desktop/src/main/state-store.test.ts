@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import { ProfileSchema, type Profile } from '@claudedeck/shared';
 import { DeckStateStore } from './state-store.js';
@@ -62,6 +62,7 @@ function makeProfile(overrides: { name?: string; status?: Profile['status']; mix
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -194,5 +195,69 @@ describe('DeckStateStore', () => {
     fs.writeFileSync(statePath, badSchemaContent, { mode: 0o600 });
     expect(() => new DeckStateStore({ dataDir })).toThrow();
     expect(fs.readFileSync(statePath, 'utf8')).toBe(badSchemaContent);
+  });
+
+  it('uses fsyncSync, writes 0o600 state.json.bak, auto-recovers from state.json.bak on corrupt state.json, and resets activeSessionCount on cold start', () => {
+    const dataDir = path.join(makeTempParent(), 'resilient-bak-data');
+    const fsyncSpy = vi.spyOn(fs, 'fsyncSync');
+
+    const store1 = new DeckStateStore({ dataDir });
+    const pStoppedWithStaleSession = makeProfile({
+      name: 'Stopped-Stale-Session',
+      status: 'stopped',
+      mixedPort: 24100,
+      dnsPort: 34100,
+    });
+    pStoppedWithStaleSession.claudeAccount.activeSessionCount = 2;
+
+    const pErrorWithStaleSession = makeProfile({
+      name: 'Error-Stale-Session',
+      status: 'error',
+      mixedPort: 24101,
+      dnsPort: 34101,
+    });
+    pErrorWithStaleSession.claudeAccount.activeSessionCount = 1;
+
+    store1.mutate((draft) => {
+      draft.profiles.push(pStoppedWithStaleSession, pErrorWithStaleSession);
+    });
+
+    expect(fsyncSpy).toHaveBeenCalled();
+    const statePath = path.join(dataDir, 'state.json');
+    const bakPath = path.join(dataDir, 'state.json.bak');
+    expect(fs.existsSync(bakPath)).toBe(true);
+    expect(fs.statSync(bakPath).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(dataDir).some((f) => f.endsWith('.tmp'))).toBe(false);
+
+    // 1. Corrupt state.json with truncated JSON -> automatically recovers from state.json.bak AND resets activeSessionCount to 0
+    fs.writeFileSync(statePath, '{"version":1,"profiles":[{truncated-crash', { mode: 0o600 });
+    const recoveredFromSyntaxCrash = new DeckStateStore({ dataDir });
+    const recoveredProfiles1 = recoveredFromSyntaxCrash.getState().profiles;
+    expect(recoveredProfiles1).toHaveLength(2);
+    expect(recoveredProfiles1.find((p) => p.name === 'Stopped-Stale-Session')?.status).toBe('stopped');
+    expect(recoveredProfiles1.find((p) => p.name === 'Error-Stale-Session')?.status).toBe('error');
+    expect(recoveredProfiles1.every((p) => p.claudeAccount.activeSessionCount === 0)).toBe(true);
+
+    // Repaired state.json on disk must now be valid 0o600 JSON with activeSessionCount === 0
+    expect(fs.statSync(statePath).mode & 0o777).toBe(0o600);
+    const repairedDisk = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { profiles: Profile[] };
+    expect(repairedDisk.profiles).toHaveLength(2);
+    expect(repairedDisk.profiles.every((p) => p.claudeAccount.activeSessionCount === 0)).toBe(true);
+
+    // 2. Corrupt state.json with schema-invalid profile -> also recovers from state.json.bak
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({ version: 1, profiles: [{ id: 'bad', name: '' }] }),
+      { mode: 0o600 },
+    );
+    const recoveredFromSchemaCorruption = new DeckStateStore({ dataDir });
+    expect(recoveredFromSchemaCorruption.getState().profiles).toHaveLength(2);
+
+    // 3. If BOTH state.json and state.json.bak are corrupt -> fails closed without overwriting state.json
+    const unrecoverableRaw = '{unrecoverable-primary';
+    fs.writeFileSync(statePath, unrecoverableRaw, { mode: 0o600 });
+    fs.writeFileSync(bakPath, '{unrecoverable-backup', { mode: 0o600 });
+    expect(() => new DeckStateStore({ dataDir })).toThrow();
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(unrecoverableRaw);
   });
 });

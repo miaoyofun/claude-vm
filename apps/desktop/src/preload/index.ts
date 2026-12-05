@@ -37,7 +37,13 @@ import {
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 
-const bridgeApi: ClaudeDeckBridgeApi = {
+const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
+
+type PreloadClaudeDeckBridgeApi = ClaudeDeckBridgeApi & {
+  onStateChanged: (listener: () => void) => () => void;
+};
+
+const bridgeApi: PreloadClaudeDeckBridgeApi = {
   listProfiles(): Promise<Profile[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_LIST);
   },
@@ -183,11 +189,23 @@ const bridgeApi: ClaudeDeckBridgeApi = {
     return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, input);
   },
 
-  readClipboardText(): Promise<string> {
-    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_TEXT);
+  readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string> {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_TEXT, options);
   },
-  writeClipboardText(text: string): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_WRITE_TEXT, text);
+  writeClipboardText(text: string, options?: { profileId?: string }): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_WRITE_TEXT, text, options);
+  },
+  onStateChanged(listener: () => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => undefined;
+    }
+    const wrapped = (): void => {
+      listener();
+    };
+    ipcRenderer.on(STATE_CHANGED_EVENT_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(STATE_CHANGED_EVENT_CHANNEL, wrapped);
+    };
   },
 };
 

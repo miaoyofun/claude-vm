@@ -85,6 +85,18 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Redacts host OS home directory prefixes (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`)
+ * to `~` for safe UI display so screenshots never leak the host OS username.
+ */
+export function redactHostHomeForDisplay(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/[\\/]+$/, '');
+  return normalized
+    .replace(/^\/Users\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/i, '~');
+}
+
 function deriveSensitivePathPrefixes(rawPath: string): string[] {
   const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
   if (trimmed.length < 2) {
@@ -397,6 +409,7 @@ interface IsolatedWindowControlBarProps {
   profile: Profile;
   windowInfo: IsolatedWindowInfo | null;
   busy: boolean;
+  isBusy?: boolean;
   error: string | null;
   onOpen: (target: IsolatedWindowTarget) => void;
   onClose: () => void;
@@ -406,11 +419,13 @@ function IsolatedWindowControlBar({
   profile,
   windowInfo,
   busy,
+  isBusy = false,
   error,
   onOpen,
   onClose,
 }: IsolatedWindowControlBarProps) {
   const { isEn, t } = useUiLanguage();
+  const controlsDisabled = busy || isBusy;
   return (
     <div className="isolated-window-bar" aria-label="Isolated Anti-Detect Window Controls">
       <div className="card__header">
@@ -426,13 +441,18 @@ function IsolatedWindowControlBar({
             )}
           </strong>
           {windowInfo ? (
-            <span className="badge badge--ok">● Window Open (#{windowInfo.windowId})</span>
+            <span className="badge badge--ok">
+              {t(`● 窗口已打开 (#${windowInfo.windowId})`, `● Window Open (#${windowInfo.windowId})`)}
+            </span>
           ) : (
-            <span className="badge">Standby</span>
+            <span className="badge">{t('待命', 'Standby')}</span>
           )}
         </div>
         <span className="badge mono">
-          Proxy: 127.0.0.1:{profile.proxy.dedicatedMixedPort}
+          {t(
+            `代理: 127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
+            `Proxy: 127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
+          )}
         </span>
       </div>
 
@@ -440,7 +460,7 @@ function IsolatedWindowControlBar({
         <button
           type="button"
           className="btn btn--sm btn--primary"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => onOpen('claude-web')}
         >
           <AppWindow size={13} aria-hidden="true" />
@@ -449,7 +469,7 @@ function IsolatedWindowControlBar({
         <button
           type="button"
           className="btn btn--sm"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => onOpen('ip-check')}
         >
           <Globe size={13} aria-hidden="true" />
@@ -464,7 +484,7 @@ function IsolatedWindowControlBar({
         <button
           type="button"
           className="btn btn--sm"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => onOpen('self-test')}
         >
           <ShieldCheck size={13} aria-hidden="true" />
@@ -479,7 +499,7 @@ function IsolatedWindowControlBar({
         <button
           type="button"
           className="btn btn--sm btn--danger"
-          disabled={busy || !windowInfo}
+          disabled={controlsDisabled || !windowInfo}
           onClick={onClose}
         >
           <XCircle size={13} aria-hidden="true" />
@@ -533,9 +553,9 @@ export function ActiveWorkbenchView({
   const { isEn, t } = useUiLanguage();
   const runningProfiles = profiles.filter((p) => p.status === 'running');
   const activeProfile =
-    runningProfiles.find((p) => p.id === selectedProfileId) ??
-    runningProfiles[0] ??
     profiles.find((p) => p.id === selectedProfileId) ??
+    runningProfiles[0] ??
+    profiles[0] ??
     null;
 
   const [activeSurface, setActiveSurface] = useState<WorkbenchSurface>('claude-desktop');
@@ -680,6 +700,36 @@ export function ActiveWorkbenchView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProfile?.id, activeProfile?.status]);
 
+  useEffect(() => {
+    const subscribe = (
+      api as { onStateChanged?: (listener: () => void) => (() => void) | void }
+    ).onStateChanged;
+    if (typeof subscribe !== 'function') {
+      return;
+    }
+    let unmounted = false;
+    let scheduled = false;
+    const unsubscribe = subscribe(() => {
+      if (unmounted || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (unmounted) return;
+        const currentId = activeProfileIdRef.current;
+        if (currentId) {
+          void refreshTelemetry(currentId);
+        }
+      });
+    });
+    return () => {
+      unmounted = true;
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
   const handleOpenIsolatedWindow = async (target: IsolatedWindowTarget) => {
     if (!activeProfile) return;
     const targetProfileId = activeProfile.id;
@@ -690,7 +740,7 @@ export function ActiveWorkbenchView({
       });
       return;
     }
-    if (busyWindowProfileIdsRef.current.has(targetProfileId)) {
+    if (busyWindowProfileIdsRef.current.has(targetProfileId) || busyProfileIds?.has(targetProfileId)) {
       return;
     }
     setProfileWindowBusy(targetProfileId, true);
@@ -728,7 +778,7 @@ export function ActiveWorkbenchView({
   const handleCloseIsolatedWindow = async () => {
     if (!activeProfile || !api.closeIsolatedWindow) return;
     const targetProfileId = activeProfile.id;
-    if (busyWindowProfileIdsRef.current.has(targetProfileId)) {
+    if (busyWindowProfileIdsRef.current.has(targetProfileId) || busyProfileIds?.has(targetProfileId)) {
       return;
     }
     setProfileWindowBusy(targetProfileId, true);
@@ -1116,7 +1166,7 @@ export function ActiveWorkbenchView({
                 id={`${baseTabId}-prof-${prof.id}`}
                 aria-controls={profilePanelId}
                 aria-selected={selected}
-                tabIndex={selected ? 0 : -1}
+                tabIndex={selected || (!activeProfileIsRunning && idx === 0) ? 0 : -1}
                 onClick={() => onSelectProfileId(prof.id)}
               >
                 <span
@@ -1197,7 +1247,10 @@ export function ActiveWorkbenchView({
                 <span className="badge badge--ok">
                   {activeRuntimeInfo?.vncWsEndpoint ??
                     activeRuntimeInfo?.vncEndpoint ??
-                    'Isolated Xvnc / Wayland Compositor Ready'}
+                    t(
+                      '隔离 Xvnc / Wayland 合成器就绪',
+                      'Isolated Xvnc / Wayland Compositor Ready',
+                    )}
                 </span>
               </div>
 
@@ -1205,6 +1258,7 @@ export function ActiveWorkbenchView({
                 profile={activeProfile}
                 windowInfo={activeIsolatedWindowInfo}
                 busy={isActiveWindowBusy}
+                isBusy={isActiveBusy}
                 error={activeWindowError}
                 onOpen={(target) => void handleOpenIsolatedWindow(target)}
                 onClose={() => void handleCloseIsolatedWindow()}
@@ -1212,7 +1266,7 @@ export function ActiveWorkbenchView({
 
               <div className="grid-4">
                 <div className="kv-item">
-                  <span className="kv-item__key">Virtual Display</span>
+                  <span className="kv-item__key">{t('虚拟显示器', 'Virtual Display')}</span>
                   <span className="kv-item__val">
                     {activeProfile.fingerprint.display.screenWidth}×
                     {activeProfile.fingerprint.display.screenHeight} @
@@ -1220,22 +1274,24 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
                 <div className="kv-item">
-                  <span className="kv-item__key">Exit IP &amp; Country</span>
+                  <span className="kv-item__key">{t('出口 IP 与国家', 'Exit IP & Country')}</span>
                   <span className="kv-item__val">
-                    {activeProfile.geo.resolvedExitIp ?? 'Pending'} (
+                    {activeProfile.geo.resolvedExitIp ?? t('待核验', 'Pending')} (
                     {activeProfile.geo.resolvedCountryCode ?? '--'})
                   </span>
                 </div>
                 <div className="kv-item">
-                  <span className="kv-item__key">Locked Guest TZ</span>
+                  <span className="kv-item__key">{t('锁定时区 (TZ)', 'Locked Guest TZ')}</span>
                   <span className="kv-item__val">
                     {activeRuntimeInfo?.appliedEnv.TZ ??
                       activeProfile.geo.resolvedTimezone ??
-                      'Unverified'}
+                      t('未核验', 'Unverified')}
                   </span>
                 </div>
                 <div className="kv-item">
-                  <span className="kv-item__key">Locked Guest Locale</span>
+                  <span className="kv-item__key">
+                    {t('锁定语言 (Locale)', 'Locked Guest Locale')}
+                  </span>
                   <span className="kv-item__val">
                     {activeRuntimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}
                   </span>
@@ -1244,6 +1300,7 @@ export function ActiveWorkbenchView({
 
               <VncCanvasViewer
                 key={activeProfile.id}
+                profileId={activeProfile.id}
                 endpoint={activeRuntimeInfo?.vncEndpoint ?? null}
                 wsEndpoint={activeRuntimeInfo?.vncWsEndpoint ?? null}
                 wsToken={activeRuntimeInfo?.vncWsToken ?? null}
@@ -1310,6 +1367,7 @@ export function ActiveWorkbenchView({
                 profile={activeProfile}
                 windowInfo={activeIsolatedWindowInfo}
                 busy={isActiveWindowBusy}
+                isBusy={isActiveBusy}
                 error={activeWindowError}
                 onOpen={(target) => void handleOpenIsolatedWindow(target)}
                 onClose={() => void handleCloseIsolatedWindow()}
@@ -1364,7 +1422,10 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
                 <span className="badge mono">
-                  Session: {activeRuntimeInfo?.codeSessionId ?? 'Standby'}
+                  {t(
+                    `会话: ${activeRuntimeInfo?.codeSessionId ?? '待命'}`,
+                    `Session: ${activeRuntimeInfo?.codeSessionId ?? 'Standby'}`,
+                  )}
                 </span>
               </div>
 
@@ -1436,8 +1497,10 @@ export function ActiveWorkbenchView({
                       activeRuntimeInfo?.tunnelConnected ? 'badge badge--ok' : 'badge badge--warn'
                     }
                   >
-                    WSS Cert-Pinned Tunnel:{' '}
-                    {activeRuntimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}
+                    {t(
+                      `WSS 证书固定隧道: ${activeRuntimeInfo?.tunnelConnected ? '已连接' : '待命'}`,
+                      `WSS Cert-Pinned Tunnel: ${activeRuntimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}`,
+                    )}
                   </span>
                 ) : null}
               </div>
@@ -1481,7 +1544,9 @@ export function ActiveWorkbenchView({
                             </span>
                           </div>
                           <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
-                            {m.readOnly ? 'READ-ONLY' : 'READ-WRITE'}
+                            {m.readOnly
+                              ? t('只读 (RO)', 'READ-ONLY')
+                              : t('读写 (RW)', 'READ-WRITE')}
                           </span>
                         </button>
                       );
@@ -1522,7 +1587,17 @@ export function ActiveWorkbenchView({
                           })}
                         </nav>
                         <span className="badge badge--ok">
-                          <ShieldCheck size={11} aria-hidden="true" /> Host path redacted · Jailed read-only explorer
+                          <ShieldCheck size={11} aria-hidden="true" />{' '}
+                          {isEn ? (
+                            'Host path redacted · Jailed read-only explorer'
+                          ) : (
+                            <>
+                              宿主机路径已脱敏 · 沙箱只读浏览
+                              <span className="sr-only">
+                                Host path redacted · Jailed read-only explorer
+                              </span>
+                            </>
+                          )}
                         </span>
                       </div>
 
@@ -1608,17 +1683,44 @@ export function ActiveWorkbenchView({
                                     {formatBytes(filePreview.size)}
                                   </span>
                                   {filePreview.truncated ? (
-                                    <span className="badge badge--warn">TRUNCATED</span>
+                                    <span className="badge badge--warn">
+                                      {isEn ? (
+                                        'TRUNCATED'
+                                      ) : (
+                                        <>
+                                          已截断<span className="sr-only">TRUNCATED</span>
+                                        </>
+                                      )}
+                                    </span>
                                   ) : null}
                                   {filePreview.isBinary ? (
-                                    <span className="badge badge--warn">BINARY</span>
+                                    <span className="badge badge--warn">
+                                      {isEn ? (
+                                        'BINARY'
+                                      ) : (
+                                        <>
+                                          二进制<span className="sr-only">BINARY</span>
+                                        </>
+                                      )}
+                                    </span>
                                   ) : (
-                                    <span className="badge badge--ok">UTF-8 TEXT</span>
+                                    <span className="badge badge--ok">
+                                      {isEn ? (
+                                        'UTF-8 TEXT'
+                                      ) : (
+                                        <>
+                                          UTF-8 文本<span className="sr-only">UTF-8 TEXT</span>
+                                        </>
+                                      )}
+                                    </span>
                                   )}
                                 </div>
                               </div>
                               <span className="field__hint">
-                                Host path redacted · Jailed read-only explorer
+                                {t(
+                                  '宿主机路径已脱敏 · 沙箱只读浏览',
+                                  'Host path redacted · Jailed read-only explorer',
+                                )}
                               </span>
                               {filePreview.isBinary ? (
                                 <div className="alert alert--info">
@@ -1650,14 +1752,17 @@ export function ActiveWorkbenchView({
 
               {activeRuntimeInfo?.bundleDir ? (
                 <pre className="code-pre">
-                  {[
-                    `# Materialized Isolation Bundle Artifacts`,
-                    `${activeRuntimeInfo.bundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
-                    `${activeRuntimeInfo.bundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
-                    `${activeRuntimeInfo.bundleDir}/guest-env.json       #Clean-room TZ + ${activeProfile.geo.resolvedLocale} snapshot`,
-                    `${activeRuntimeInfo.bundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
-                    `${activeRuntimeInfo.bundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
-                  ].join('\n')}
+                  {(() => {
+                    const safeBundleDir = redactHostHomeForDisplay(activeRuntimeInfo.bundleDir);
+                    return [
+                      `# Materialized Isolation Bundle Artifacts`,
+                      `${safeBundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
+                      `${safeBundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
+                      `${safeBundleDir}/guest-env.json       #Clean-room TZ + ${activeProfile.geo.resolvedLocale} snapshot`,
+                      `${safeBundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
+                      `${safeBundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
+                    ].join('\n');
+                  })()}
                 </pre>
               ) : null}
             </div>
@@ -1682,7 +1787,9 @@ export function ActiveWorkbenchView({
                     </>
                   )}
                 </h2>
-                <span className="badge badge--cyan">Preflight &amp; Live Invariants</span>
+                <span className="badge badge--cyan">
+                  {t('预检与实时不变量', 'Preflight & Live Invariants')}
+                </span>
               </div>
 
               {activeDiagnostics ? (
@@ -1710,7 +1817,9 @@ export function ActiveWorkbenchView({
                         <span className="field__hint">{chk.detail}</span>
                       </div>
                       <span className={chk.passed ? 'badge badge--ok' : 'badge badge--warn'}>
-                        {chk.passed ? 'PASS' : 'PENDING / BLOCKED'}
+                        {chk.passed
+                          ? t('通过 (PASS)', 'PASS')
+                          : t('待处理 / 已阻断', 'PENDING / BLOCKED')}
                       </span>
                     </div>
                   ))}

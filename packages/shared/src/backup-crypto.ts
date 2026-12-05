@@ -297,15 +297,42 @@ function parseAndValidateEnvelope(payload: string): ValidatedBackupEnvelope {
   };
 }
 
-/**
- * Encrypts profiles into a canonical `.cdeck` v3 envelope (`scrypt N=131072, r=8, p=1`,
- * `aes-256-gcm` with header-bound canonical AAD). Automatically strips stale geo verification,
- * host mount paths, transient status/errors, and remote VPS secret references.
- */
-export function encryptProfileBackupEnvelope(
+function deriveScryptKeyAsync(
+  passphrase: string,
+  salt: Buffer,
+  keylen: number,
+  options: crypto.ScryptOptions,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(passphrase, salt, keylen, options, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
+}
+
+interface PreparedBackupEncryptMaterials {
+  sanitizedCount: number;
+  plaintextJson: string;
+  salt: Buffer;
+  saltB64: string;
+  iv: Buffer;
+  ivB64: string;
+  kdfParams: {
+    readonly N: typeof SCRYPT_N_V3;
+    readonly r: typeof SCRYPT_R;
+    readonly p: typeof SCRYPT_P;
+  };
+  aad: Buffer;
+}
+
+function prepareBackupEncryptMaterials(
   profiles: readonly Profile[],
   passphrase: string,
-): EncryptProfileBackupResult {
+): PreparedBackupEncryptMaterials {
   assertValidPassphrase(passphrase);
 
   if (profiles.length === 0) {
@@ -342,27 +369,39 @@ export function encryptProfileBackupEnvelope(
     iv: ivB64,
   });
 
-  const key = crypto.scryptSync(passphrase, salt, SCRYPT_KEY_BYTES, {
-    N: SCRYPT_N_V3,
-    r: SCRYPT_R,
-    p: SCRYPT_P,
-    maxmem: SCRYPT_MAXMEM_V3,
-  });
+  return {
+    sanitizedCount: sanitizedProfiles.length,
+    plaintextJson,
+    salt,
+    saltB64,
+    iv,
+    ivB64,
+    kdfParams,
+    aad,
+  };
+}
 
+function finalizeBackupEncryptWithKey(
+  materials: PreparedBackupEncryptMaterials,
+  key: Buffer,
+): EncryptProfileBackupResult {
   try {
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(aad);
-    const ciphertext = Buffer.concat([cipher.update(plaintextJson, 'utf8'), cipher.final()]);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, materials.iv);
+    cipher.setAAD(materials.aad);
+    const ciphertext = Buffer.concat([
+      cipher.update(materials.plaintextJson, 'utf8'),
+      cipher.final(),
+    ]);
     const tag = cipher.getAuthTag();
 
     const envelope: EncryptedProfileBackupEnvelope = {
       format: BACKUP_FORMAT,
       version: BACKUP_VERSION_V3,
       kdf: 'scrypt',
-      kdfParams: { ...kdfParams },
+      kdfParams: { ...materials.kdfParams },
       cipher: 'aes-256-gcm',
-      salt: saltB64,
-      iv: ivB64,
+      salt: materials.saltB64,
+      iv: materials.ivB64,
       tag: tag.toString('base64'),
       ciphertext: ciphertext.toString('base64'),
     };
@@ -376,7 +415,7 @@ export function encryptProfileBackupEnvelope(
 
     return {
       payload: serialized,
-      count: sanitizedProfiles.length,
+      count: materials.sanitizedCount,
       version: BACKUP_VERSION_V3,
     };
   } finally {
@@ -384,18 +423,10 @@ export function encryptProfileBackupEnvelope(
   }
 }
 
-/**
- * Decrypts and strictly validates a `.cdeck` v1, v2, or v3 backup envelope.
- * Enforces size cap (16 MiB), strict base64/length/KDF/AAD verification, prototype-pollution-free
- * JSON parsing, and strict Zod `ProfileSchema` validation on every decrypted profile.
- */
-export function decryptProfileBackupEnvelope(
-  payload: string,
-  passphrase: string,
-): DecryptProfileBackupResult {
-  assertValidPassphrase(passphrase);
-  const env = parseAndValidateEnvelope(payload);
-
+function resolveEnvelopeAadAndScryptOptions(env: ValidatedBackupEnvelope): {
+  aad: Buffer;
+  scryptOptions: crypto.ScryptOptions;
+} {
   const aad =
     env.version === BACKUP_VERSION_V1
       ? BACKUP_AAD_V1
@@ -413,10 +444,7 @@ export function decryptProfileBackupEnvelope(
           iv: env.ivB64,
         });
 
-  const key = crypto.scryptSync(
-    passphrase,
-    env.salt,
-    SCRYPT_KEY_BYTES,
+  const scryptOptions: crypto.ScryptOptions =
     env.version === BACKUP_VERSION_V3
       ? {
           N: SCRYPT_N_V3,
@@ -428,9 +456,16 @@ export function decryptProfileBackupEnvelope(
           N: SCRYPT_N_LEGACY,
           r: SCRYPT_R,
           p: SCRYPT_P,
-        },
-  );
+        };
 
+  return { aad, scryptOptions };
+}
+
+function finalizeBackupDecryptWithKey(
+  env: ValidatedBackupEnvelope,
+  aad: Buffer,
+  key: Buffer,
+): DecryptProfileBackupResult {
   let decryptedJson: string;
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, env.iv);
@@ -485,6 +520,74 @@ export function decryptProfileBackupEnvelope(
     exportedAt: rawExportedAt,
     profiles,
   };
+}
+
+/**
+ * Encrypts profiles into a canonical `.cdeck` v3 envelope (`scrypt N=131072, r=8, p=1`,
+ * `aes-256-gcm` with header-bound canonical AAD). Automatically strips stale geo verification,
+ * host mount paths, transient status/errors, and remote VPS secret references.
+ */
+export function encryptProfileBackupEnvelope(
+  profiles: readonly Profile[],
+  passphrase: string,
+): EncryptProfileBackupResult {
+  const materials = prepareBackupEncryptMaterials(profiles, passphrase);
+  const key = crypto.scryptSync(passphrase, materials.salt, SCRYPT_KEY_BYTES, {
+    N: SCRYPT_N_V3,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM_V3,
+  });
+  return finalizeBackupEncryptWithKey(materials, key);
+}
+
+/**
+ * Non-blocking async variant of `encryptProfileBackupEnvelope` using `crypto.scrypt` on libuv's
+ * threadpool so the Electron main-process event loop never stalls during `N=131072` key derivation.
+ */
+export async function encryptProfilesBackupAsync(
+  profiles: readonly Profile[],
+  passphrase: string,
+): Promise<EncryptProfileBackupResult> {
+  const materials = prepareBackupEncryptMaterials(profiles, passphrase);
+  const key = await deriveScryptKeyAsync(passphrase, materials.salt, SCRYPT_KEY_BYTES, {
+    N: SCRYPT_N_V3,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM_V3,
+  });
+  return finalizeBackupEncryptWithKey(materials, key);
+}
+
+/**
+ * Decrypts and strictly validates a `.cdeck` v1, v2, or v3 backup envelope.
+ * Enforces size cap (16 MiB), strict base64/length/KDF/AAD verification, prototype-pollution-free
+ * JSON parsing, and strict Zod `ProfileSchema` validation on every decrypted profile.
+ */
+export function decryptProfileBackupEnvelope(
+  payload: string,
+  passphrase: string,
+): DecryptProfileBackupResult {
+  assertValidPassphrase(passphrase);
+  const env = parseAndValidateEnvelope(payload);
+  const { aad, scryptOptions } = resolveEnvelopeAadAndScryptOptions(env);
+  const key = crypto.scryptSync(passphrase, env.salt, SCRYPT_KEY_BYTES, scryptOptions);
+  return finalizeBackupDecryptWithKey(env, aad, key);
+}
+
+/**
+ * Non-blocking async variant of `decryptProfileBackupEnvelope` using `crypto.scrypt` on libuv's
+ * threadpool so the Electron main-process event loop stays responsive during decryption.
+ */
+export async function decryptProfilesBackupAsync(
+  payload: string,
+  passphrase: string,
+): Promise<DecryptProfileBackupResult> {
+  assertValidPassphrase(passphrase);
+  const env = parseAndValidateEnvelope(payload);
+  const { aad, scryptOptions } = resolveEnvelopeAadAndScryptOptions(env);
+  const key = await deriveScryptKeyAsync(passphrase, env.salt, SCRYPT_KEY_BYTES, scryptOptions);
+  return finalizeBackupDecryptWithKey(env, aad, key);
 }
 
 /**

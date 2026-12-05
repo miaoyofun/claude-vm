@@ -87,9 +87,11 @@ function createDomSandbox() {
   });
   Object.assign(MockWebGLRenderingContext.prototype, {
     getParameter: origWebglGetParameter,
+    readPixels: vi.fn(),
   });
   Object.assign(MockWebGL2RenderingContext.prototype, {
     getParameter: origWebgl2GetParameter,
+    readPixels: vi.fn(),
   });
 
   const screenObj: Record<string, unknown> = {
@@ -915,5 +917,603 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       'candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
     ]);
     expect(leakedStatuses.webrtc).toBe('FAIL');
+  });
+
+  it('enforces unified coordinate-invariant noise across toDataURL, toBlob, getImageData, OffscreenCanvas, and WebGL readPixels without mutating visible canvas', async () => {
+    const createCanvasConsistencySandbox = () => {
+      const W = 8;
+      const H = 6;
+      const makeRawBacking = () => {
+        const buf = new Uint8ClampedArray(W * H * 4);
+        for (let i = 0; i < W * H; i += 1) {
+          const base = i * 4;
+          buf[base] = (40 + i * 3) & 0xff;
+          buf[base + 1] = (90 + i * 5) & 0xff;
+          buf[base + 2] = (150 + i * 2) & 0xff;
+          buf[base + 3] = i === 0 ? 0 : 255;
+        }
+        return buf;
+      };
+
+      class RealisticCtx2D {
+        public readonly canvas: RealisticHtmlCanvas;
+        constructor(canvas: RealisticHtmlCanvas) {
+          this.canvas = canvas;
+        }
+        getImageData(sx: number, sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          for (let y = 0; y < sh; y += 1) {
+            for (let x = 0; x < sw; x += 1) {
+              const srcIdx = ((sy + y) * this.canvas.width + (sx + x)) * 4;
+              const dstIdx = (y * sw + x) * 4;
+              out[dstIdx] = this.canvas.backing[srcIdx]!;
+              out[dstIdx + 1] = this.canvas.backing[srcIdx + 1]!;
+              out[dstIdx + 2] = this.canvas.backing[srcIdx + 2]!;
+              out[dstIdx + 3] = this.canvas.backing[srcIdx + 3]!;
+            }
+          }
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }, dx: number, dy: number) {
+          if (dx === 0 && dy === 0 && img.data.length === this.canvas.backing.length) {
+            this.canvas.backing.set(img.data);
+          }
+        }
+        drawImage(src: RealisticHtmlCanvas) {
+          this.canvas.backing.set(src.backing);
+        }
+      }
+
+      class RealisticHtmlCanvas {
+        public width = W;
+        public height = H;
+        public tainted = false;
+        public backing = makeRawBacking();
+        private ctx: RealisticCtx2D | null = null;
+        getContext(type: string) {
+          if (type === '2d') {
+            if (!this.ctx) {
+              this.ctx = new RealisticCtx2D(this);
+            }
+            return this.ctx;
+          }
+          return null;
+        }
+        toDataURL() {
+          if (this.tainted) {
+            throw new Error('Tainted canvas may not be exported.');
+          }
+          return 'data:image/raw;hex,' + Buffer.from(this.backing).toString('hex');
+        }
+        toBlob(cb: (blob: { bytes: number[] }) => void) {
+          if (this.tainted) {
+            throw new Error('Tainted canvas may not be exported.');
+          }
+          cb({ bytes: Array.from(this.backing) });
+        }
+      }
+
+      // Apply prototype methods on RealisticCtx2D.prototype so prototype hooks wrap them properly
+      class RealisticOffscreenCtx2D {
+        public readonly canvas: RealisticOffscreenCanvas;
+        constructor(canvas: RealisticOffscreenCanvas) {
+          this.canvas = canvas;
+        }
+        getImageData(sx: number, sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          for (let y = 0; y < sh; y += 1) {
+            for (let x = 0; x < sw; x += 1) {
+              const srcIdx = ((sy + y) * this.canvas.width + (sx + x)) * 4;
+              const dstIdx = (y * sw + x) * 4;
+              out[dstIdx] = this.canvas.backing[srcIdx]!;
+              out[dstIdx + 1] = this.canvas.backing[srcIdx + 1]!;
+              out[dstIdx + 2] = this.canvas.backing[srcIdx + 2]!;
+              out[dstIdx + 3] = this.canvas.backing[srcIdx + 3]!;
+            }
+          }
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }, dx: number, dy: number) {
+          if (dx === 0 && dy === 0 && img.data.length === this.canvas.backing.length) {
+            this.canvas.backing.set(img.data);
+          }
+        }
+        drawImage(src: RealisticOffscreenCanvas) {
+          this.canvas.backing.set(src.backing);
+        }
+      }
+
+      class RealisticOffscreenCanvas {
+        public width: number;
+        public height: number;
+        public backing: Uint8ClampedArray;
+        private ctx: RealisticOffscreenCtx2D | null = null;
+        constructor(width = W, height = H) {
+          this.width = width;
+          this.height = height;
+          this.backing = width === W && height === H ? makeRawBacking() : new Uint8ClampedArray(width * height * 4);
+        }
+        getContext(type: string) {
+          if (type === '2d') {
+            if (!this.ctx) {
+              this.ctx = new RealisticOffscreenCtx2D(this);
+            }
+            return this.ctx;
+          }
+          return null;
+        }
+        async convertToBlob() {
+          return { bytes: Array.from(this.backing) };
+        }
+      }
+
+      class MockWebGL {
+        readPixels(
+          _x: number,
+          _y: number,
+          w: number,
+          h: number,
+          _fmt: number,
+          _type: number,
+          dst: Uint8Array,
+        ) {
+          for (let i = 0; i < w * h; i += 1) {
+            const b = i * 4;
+            dst[b] = 50 + i;
+            dst[b + 1] = 100 + i;
+            dst[b + 2] = 150 + i;
+            dst[b + 3] = 255;
+          }
+        }
+        getParameter(p: number) {
+          return p;
+        }
+      }
+      class MockWebGL2 extends MockWebGL {}
+
+      const origGetImg = RealisticCtx2D.prototype.getImageData;
+      RealisticCtx2D.prototype.getImageData = function (
+        this: RealisticCtx2D,
+        sx: number,
+        sy: number,
+        sw: number,
+        sh: number,
+      ) {
+        if (this.canvas.tainted) {
+          throw new Error('SecurityError: tainted canvas');
+        }
+        return origGetImg.call(this, sx, sy, sw, sh);
+      };
+
+      const sb = {
+        window: { screen: { width: 1920, height: 1080 }, devicePixelRatio: 2 },
+        document: {
+          createElement(tag: string) {
+            if (tag === 'canvas') return new RealisticHtmlCanvas();
+            return {};
+          },
+        },
+        HTMLCanvasElement: RealisticHtmlCanvas,
+        CanvasRenderingContext2D: RealisticCtx2D,
+        OffscreenCanvas: RealisticOffscreenCanvas,
+        OffscreenCanvasRenderingContext2D: RealisticOffscreenCtx2D,
+        WebGLRenderingContext: MockWebGL,
+        WebGL2RenderingContext: MockWebGL2,
+      };
+      return { sb, makeRawBacking, W, H, RealisticHtmlCanvas, RealisticOffscreenCanvas, MockWebGL, MockWebGL2 };
+    };
+
+    const scriptA = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0x31415926,
+    });
+    const scriptB = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0x27182818,
+    });
+    const scriptBlocked = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0x31415926,
+    });
+
+    const envA = createCanvasConsistencySandbox();
+    vm.runInNewContext(scriptA!, envA.sb);
+
+    const canvasA = new envA.RealisticHtmlCanvas();
+    const rawBaseline = Array.from(envA.makeRawBacking());
+    const ctxA = canvasA.getContext('2d')!;
+    const fullImgA = Array.from(ctxA.getImageData(0, 0, envA.W, envA.H).data);
+    const dataUrlA = canvasA.toDataURL();
+    const dataUrlBytesA = Array.from(
+      Buffer.from(dataUrlA.slice('data:image/raw;hex,'.length), 'hex'),
+    );
+
+    let blobBytesA: number[] = [];
+    canvasA.toBlob((b) => {
+      blobBytesA = b.bytes;
+    });
+
+    // Visible source canvas backing was NOT mutated, yet toDataURL / toBlob / getImageData match 100% pixel-for-pixel!
+    expect(Array.from(canvasA.backing)).toEqual(rawBaseline);
+    expect(fullImgA).not.toEqual(rawBaseline);
+    expect(dataUrlBytesA).toEqual(fullImgA);
+    expect(blobBytesA).toEqual(fullImgA);
+
+    // Coordinate invariance: sub-region getImageData(2, 1, 4, 3) matches corresponding coordinates in full getImageData(0, 0, W, H)!
+    const subImgA = ctxA.getImageData(2, 1, 4, 3).data;
+    for (let y = 0; y < 3; y += 1) {
+      for (let x = 0; x < 4; x += 1) {
+        const subOff = (y * 4 + x) * 4;
+        const fullOff = ((1 + y) * envA.W + (2 + x)) * 4;
+        expect(Array.from(subImgA.slice(subOff, subOff + 4))).toEqual(
+          fullImgA.slice(fullOff, fullOff + 4),
+        );
+      }
+    }
+
+    // OffscreenCanvas convertToBlob & OffscreenCanvasRenderingContext2D.getImageData match HTMLCanvasElement pixel-for-pixel!
+    const offA = new envA.RealisticOffscreenCanvas(envA.W, envA.H);
+    const offCtxA = offA.getContext('2d')!;
+    const offImgA = Array.from(offCtxA.getImageData(0, 0, envA.W, envA.H).data);
+    const offBlobA = await offA.convertToBlob();
+    expect(offImgA).toEqual(fullImgA);
+    expect(offBlobA.bytes).toEqual(fullImgA);
+
+    // Profile B produces a distinct toDataURL hash from Profile A
+    const envB = createCanvasConsistencySandbox();
+    vm.runInNewContext(scriptB!, envB.sb);
+    const canvasB = new envB.RealisticHtmlCanvas();
+    canvasB.getContext('2d');
+    expect(canvasB.toDataURL()).not.toBe(dataUrlA);
+
+    // Tainted cross-origin canvas falls back cleanly to original toDataURL error
+    canvasA.tainted = true;
+    expect(() => canvasA.toDataURL()).toThrow(/Tainted canvas/i);
+
+    // WebGL & WebGL2 readPixels: deterministic coordinate-consistent LSB noise when native, zero-fill when block-readback
+    const glA = new envA.MockWebGL();
+    const glBufA1 = new Uint8Array(4 * 4 * 4);
+    const glBufA2 = new Uint8Array(4 * 4 * 4);
+    glA.readPixels(0, 0, 4, 4, 0x1908, 0x1401, glBufA1);
+    glA.readPixels(0, 0, 4, 4, 0x1908, 0x1401, glBufA2);
+    expect(Array.from(glBufA1)).toEqual(Array.from(glBufA2));
+
+    // WebGL canvas.toDataURL() Y-flip consistency: top-down toDataURL row y matches bottom-up gl.readPixels row (H - 1 - y)
+    const glCanvas = new envA.RealisticHtmlCanvas();
+    // Simulate a WebGL canvas (never requested '2d', so !knownSrcCtx -> flipY = true)
+    // Populate glCanvas.backing top-down and matching bottom-up buffer for MockWebGL.readPixels
+    const glFullReadBuf = new Uint8Array(envA.W * envA.H * 4);
+    for (let yTop = 0; yTop < envA.H; yTop += 1) {
+      const yBottom = envA.H - 1 - yTop;
+      for (let x = 0; x < envA.W; x += 1) {
+        const topOff = (yTop * envA.W + x) * 4;
+        const botOff = (yBottom * envA.W + x) * 4;
+        const r = (30 + x * 7 + yTop * 11) & 0xff;
+        const g = (80 + x * 5 + yTop * 3) & 0xff;
+        const b = (140 + x * 2 + yTop * 9) & 0xff;
+        glCanvas.backing[topOff] = r;
+        glCanvas.backing[topOff + 1] = g;
+        glCanvas.backing[topOff + 2] = b;
+        glCanvas.backing[topOff + 3] = 255;
+        glFullReadBuf[botOff] = r;
+        glFullReadBuf[botOff + 1] = g;
+        glFullReadBuf[botOff + 2] = b;
+        glFullReadBuf[botOff + 3] = 255;
+      }
+    }
+    const glForFlip = Object.create(envA.MockWebGL.prototype) as InstanceType<typeof envA.MockWebGL>;
+    const origMockRead = envA.MockWebGL.prototype.readPixels;
+    // Let readPixels invoke the patched wrapper over pre-filled bottom-up pixels
+    const customGlSandbox = createCanvasConsistencySandbox();
+    customGlSandbox.MockWebGL.prototype.readPixels = function (
+      _x: number,
+      _y: number,
+      w: number,
+      h: number,
+      _fmt: number,
+      _type: number,
+      dst: Uint8Array,
+    ) {
+      dst.set(glFullReadBuf.subarray(0, w * h * 4));
+    };
+    vm.runInNewContext(scriptA!, customGlSandbox.sb);
+    const glWebglCanvas = new customGlSandbox.RealisticHtmlCanvas();
+    glWebglCanvas.backing.set(glCanvas.backing);
+    const webglDataUrlBytes = Array.from(
+      Buffer.from(glWebglCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
+    );
+    const webglReadOut = new Uint8Array(envA.W * envA.H * 4);
+    new customGlSandbox.MockWebGL().readPixels(0, 0, envA.W, envA.H, 0x1908, 0x1401, webglReadOut);
+    for (let yTop = 0; yTop < envA.H; yTop += 1) {
+      const yBottom = envA.H - 1 - yTop;
+      const topRow = webglDataUrlBytes.slice(yTop * envA.W * 4, (yTop + 1) * envA.W * 4);
+      const botRow = Array.from(
+        webglReadOut.slice(yBottom * envA.W * 4, (yBottom + 1) * envA.W * 4),
+      );
+      expect(topRow).toEqual(botRow);
+    }
+    void glForFlip;
+    void origMockRead;
+
+    const glB = new envB.MockWebGL();
+    const glBufB = new Uint8Array(4 * 4 * 4);
+    glB.readPixels(0, 0, 4, 4, 0x1908, 0x1401, glBufB);
+    expect(Array.from(glBufB)).not.toEqual(Array.from(glBufA1));
+
+    const envBlocked = createCanvasConsistencySandbox();
+    vm.runInNewContext(scriptBlocked!, envBlocked.sb);
+    const glBlocked = new envBlocked.MockWebGL2();
+    const blockedBuf = new Uint8Array(16).fill(0xaa);
+    glBlocked.readPixels(0, 0, 2, 2, 0x1908, 0x1401, blockedBuf);
+    expect(Array.from(blockedBuf)).toEqual(new Array(16).fill(0));
+  });
+
+  it('protects WebGPU navigator.gpu, masks Function.prototype.toString & .name as native code, and patches Screen.prototype with realistic macOS availHeight', async () => {
+    const createAdvancedAntiDetectSandbox = (userAgent: string) => {
+      class MockScreen {}
+      Object.assign(MockScreen.prototype, {
+        width: 2560,
+        height: 1600,
+        availWidth: 2560,
+        availHeight: 1575,
+        availTop: 25,
+        availLeft: 0,
+      });
+      const screenInstance = new MockScreen() as Record<string, unknown>;
+
+      class MockGPUAdapterInfo {}
+      class MockGPUDevice {
+        get adapterInfo() {
+          return {
+            vendor: 'apple',
+            architecture: 'metal-3',
+            device: 'Apple M4 Max Device Leak',
+            description: 'Host Device Leak',
+          };
+        }
+      }
+      class MockGPUAdapter {
+        get info() {
+          return {
+            vendor: 'apple',
+            architecture: 'metal-3',
+            device: 'Apple M4 Max Host Leak',
+            description: 'Host GPU Leak',
+          };
+        }
+        async requestDevice() {
+          return new MockGPUDevice();
+        }
+      }
+      class MockGPU {
+        async requestAdapter() {
+          return new MockGPUAdapter();
+        }
+      }
+      const gpuInstance = new MockGPU();
+
+      class MockNavigator {
+        get userAgent() {
+          return userAgent;
+        }
+        get gpu() {
+          return gpuInstance;
+        }
+        async getBattery() {
+          return { charging: false, level: 0.42 };
+        }
+      }
+      const navInstance = new MockNavigator();
+
+      const { sandbox } = createDomSandbox();
+      return {
+        ...sandbox,
+        Screen: MockScreen,
+        GPU: MockGPU,
+        GPUAdapter: MockGPUAdapter,
+        GPUAdapterInfo: MockGPUAdapterInfo,
+        GPUDevice: MockGPUDevice,
+        Navigator: MockNavigator,
+        navigator: navInstance,
+        window: {
+          screen: screenInstance,
+          navigator: navInstance,
+          devicePixelRatio: 1,
+        },
+      };
+    };
+
+    // 1. WebGL disabled -> navigator.gpu.requestAdapter() resolves to null & canvas.getContext('webgpu') returns null
+    const disabledScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    const macDisabledSb = createAdvancedAntiDetectSandbox(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+    );
+    vm.runInNewContext(disabledScript!, macDisabledSb);
+
+    const disabledAdapter = await (
+      macDisabledSb.navigator as unknown as { gpu: { requestAdapter(): Promise<unknown> } }
+    ).gpu.requestAdapter();
+    expect(disabledAdapter).toBeNull();
+    const disabledCanvas = new macDisabledSb.HTMLCanvasElement() as unknown as {
+      getContext(type: string): unknown;
+    };
+    expect(disabledCanvas.getContext('webgpu')).toBeNull();
+
+    // Screen.prototype patching: Object.hasOwn(window.screen, 'width') === false & macOS availTop=25, availHeight=1055
+    const macScreen = macDisabledSb.window.screen as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(macScreen, 'width')).toBe(false);
+    expect(macScreen.width).toBe(1920);
+    expect(macScreen.height).toBe(1080);
+    expect(macScreen.availTop).toBe(25);
+    expect(macScreen.availHeight).toBe(1055);
+
+    // 2. WebGL enabled -> WebGPU adapter.info spoofs vendor/architecture matching webglVendor & hides host device strings
+    const enabledScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 1,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0xabcdef01,
+      webglVendor: 'Google Inc. (NVIDIA)',
+      webglRenderer:
+        'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+    });
+    const winEnabledSb = createAdvancedAntiDetectSandbox(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+    );
+    vm.runInNewContext(enabledScript!, winEnabledSb);
+
+    const spoofedAdapter = (await (
+      winEnabledSb.navigator as unknown as {
+        gpu: {
+          requestAdapter(): Promise<{
+            info: {
+              vendor: string;
+              architecture: string;
+              device: string;
+              description: string;
+              isFallbackAdapter: boolean;
+              subgroupMinSize: number;
+              subgroupMaxSize: number;
+            };
+            requestDevice(): Promise<{
+              adapterInfo: {
+                vendor: string;
+                architecture: string;
+                device: string;
+                description: string;
+                isFallbackAdapter: boolean;
+                subgroupMinSize: number;
+                subgroupMaxSize: number;
+              };
+            }>;
+          }>;
+        };
+      }
+    ).gpu.requestAdapter())!;
+    expect(spoofedAdapter.info.vendor).toBe('nvidia');
+    expect(spoofedAdapter.info.architecture).toBe('ada-lovelace');
+    expect(spoofedAdapter.info.device).toBe('');
+    expect(spoofedAdapter.info.description).toBe('');
+    expect(spoofedAdapter.info.isFallbackAdapter).toBe(false);
+    expect(spoofedAdapter.info.subgroupMinSize).toBe(32);
+    expect(spoofedAdapter.info.subgroupMaxSize).toBe(32);
+    expect(spoofedAdapter.info instanceof winEnabledSb.GPUAdapterInfo).toBe(true);
+
+    const spoofedDevice = await spoofedAdapter.requestDevice();
+    expect(spoofedDevice.adapterInfo.vendor).toBe('nvidia');
+    expect(spoofedDevice.adapterInfo.architecture).toBe('ada-lovelace');
+    expect(spoofedDevice.adapterInfo.device).toBe('');
+    expect(spoofedDevice.adapterInfo.isFallbackAdapter).toBe(false);
+    expect(spoofedDevice.adapterInfo.subgroupMinSize).toBe(32);
+    expect(spoofedDevice.adapterInfo.subgroupMaxSize).toBe(32);
+
+    // Non-macOS UA keeps availTop=0 and availHeight === screenHeight
+    const winScreen = winEnabledSb.window.screen as Record<string, unknown>;
+    expect(winScreen.availTop).toBe(0);
+    expect(winScreen.availHeight).toBe(1080);
+
+    // 3. Native Function.prototype.toString & .name preservation across methods and getters
+    const nativeStringChecks = vm.runInNewContext(
+      `({
+        fnToStringName: Function.prototype.toString.name,
+        fnToStringStr: Function.prototype.toString.call(Function.prototype.toString),
+        toDataUrlName: HTMLCanvasElement.prototype.toDataURL.name,
+        toDataUrlStr: Function.prototype.toString.call(HTMLCanvasElement.prototype.toDataURL),
+        toDataUrlHasProto: Object.prototype.hasOwnProperty.call(HTMLCanvasElement.prototype.toDataURL, 'prototype'),
+        getImgName: CanvasRenderingContext2D.prototype.getImageData.name,
+        getImgStr: Function.prototype.toString.call(CanvasRenderingContext2D.prototype.getImageData),
+        glGetParamName: WebGLRenderingContext.prototype.getParameter.name,
+        glGetParamStr: Function.prototype.toString.call(WebGLRenderingContext.prototype.getParameter),
+        reqAdapterName: GPU.prototype.requestAdapter.name,
+        reqAdapterStr: Function.prototype.toString.call(GPU.prototype.requestAdapter),
+        screenWidthGetterStr: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(Screen.prototype, 'width').get),
+        navLangGetterStr: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(Navigator.prototype, 'language').get),
+      })`,
+      winEnabledSb,
+    ) as Record<string, unknown>;
+
+    expect(nativeStringChecks).toEqual({
+      fnToStringName: 'toString',
+      fnToStringStr: 'function toString() { [native code] }',
+      toDataUrlName: 'toDataURL',
+      toDataUrlStr: 'function toDataURL() { [native code] }',
+      toDataUrlHasProto: false,
+      getImgName: 'getImageData',
+      getImgStr: 'function getImageData() { [native code] }',
+      glGetParamName: 'getParameter',
+      glGetParamStr: 'function getParameter() { [native code] }',
+      reqAdapterName: 'requestAdapter',
+      reqAdapterStr: 'function requestAdapter() { [native code] }',
+      screenWidthGetterStr: 'function get width() { [native code] }',
+      navLangGetterStr: 'function get language() { [native code] }',
+    });
+
+    // 4. Function .length preservation & non-function/Symbol TypeError parity (no static Symbol.for leak!)
+    const antiDetectChecks = vm.runInNewContext(
+      `({
+        toDataUrlLen: HTMLCanvasElement.prototype.toDataURL.length,
+        toBlobLen: HTMLCanvasElement.prototype.toBlob.length,
+        getImgLen: CanvasRenderingContext2D.prototype.getImageData.length,
+        readPixelsLen: WebGLRenderingContext.prototype.readPixels.length,
+        staticRealmSymOnToString: Symbol.for('claudedeck.isolated.realm.v2') in Function.prototype.toString,
+        symbolCallThrewTypeError: (() => {
+          try {
+            Function.prototype.toString.call(Symbol('probe'));
+            return false;
+          } catch (err) {
+            return err instanceof TypeError;
+          }
+        })(),
+        staticRealmSymbolCallThrewTypeError: (() => {
+          try {
+            Function.prototype.toString.call(Symbol.for('claudedeck.isolated.realm.v2'));
+            return false;
+          } catch (err) {
+            return err instanceof TypeError;
+          }
+        })(),
+      })`,
+      winEnabledSb,
+    ) as Record<string, unknown>;
+
+    expect(antiDetectChecks).toEqual({
+      toDataUrlLen: 0,
+      toBlobLen: 1,
+      getImgLen: 4,
+      readPixelsLen: 7,
+      staticRealmSymOnToString: false,
+      symbolCallThrewTypeError: true,
+      staticRealmSymbolCallThrewTypeError: true,
+    });
   });
 });

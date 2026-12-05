@@ -27,19 +27,40 @@ function compareAscii(a: string, b: string): number {
 }
 
 /**
+ * Returns the effective 5-hour rolling quota usage percentage for `profile` at `now`,
+ * automatically resetting to `0` once `claudeAccount.quotaResetAt` has elapsed (`<= now`).
+ */
+export function getEffectiveFiveHourUsagePercent(
+  profile: Profile,
+  now: Date = new Date(),
+): number {
+  const { quotaResetAt, fiveHourUsagePercent } = profile.claudeAccount;
+  if (quotaResetAt !== null && quotaResetAt !== undefined) {
+    const resetMs = Date.parse(quotaResetAt);
+    if (Number.isFinite(resetMs) && resetMs <= now.getTime()) {
+      return 0;
+    }
+  }
+  return fiveHourUsagePercent;
+}
+
+/**
  * Computes the balanced composite load score for an eligible Claude account profile.
  * Lower score = preferred candidate.
  */
-export function computeBalancedAccountLoadScore(profile: Profile): number {
+export function computeBalancedAccountLoadScore(
+  profile: Profile,
+  now: Date = new Date(),
+): number {
+  const effectiveFiveHour = getEffectiveFiveHourUsagePercent(profile, now);
   const {
-    fiveHourUsagePercent,
     sevenDayUsagePercent,
     activeSessionCount,
     priority,
   } = profile.claudeAccount;
 
   const rawScore =
-    fiveHourUsagePercent * 1.0 +
+    effectiveFiveHour * 1.0 +
     sevenDayUsagePercent * 0.4 +
     activeSessionCount * 12 +
     (priority - 100) * 0.05;
@@ -51,6 +72,7 @@ function getSkipReason(
   profile: Profile,
   input: DispatchAccountInput,
   excludedIds: ReadonlySet<string>,
+  now: Date,
 ): string | null {
   // 1. Caller exclusion list
   if (excludedIds.has(profile.id)) {
@@ -104,7 +126,8 @@ function getSkipReason(
   }
 
   // 6. Rolling 5h and weekly 7d quota guardrails
-  if (profile.claudeAccount.fiveHourUsagePercent >= input.maxFiveHourPercent) {
+  const effectiveFiveHour = getEffectiveFiveHourUsagePercent(profile, now);
+  if (effectiveFiveHour >= input.maxFiveHourPercent) {
     return '5h rolling quota reached limit';
   }
   if (profile.claudeAccount.sevenDayUsagePercent >= input.maxSevenDayPercent) {
@@ -142,7 +165,7 @@ export function selectNextClaudeAccount(
   }> = [];
 
   for (const profile of profiles) {
-    const skipReason = getSkipReason(profile, parsedInput, excludedIds);
+    const skipReason = getSkipReason(profile, parsedInput, excludedIds, now);
     if (skipReason !== null) {
       skippedProfiles.push({
         profileId: profile.id,
@@ -152,11 +175,12 @@ export function selectNextClaudeAccount(
       continue;
     }
 
+    const effectiveFiveHour = getEffectiveFiveHourUsagePercent(profile, now);
     candidates.push({
       profileId: profile.id,
       profileName: profile.name,
-      score: computeBalancedAccountLoadScore(profile),
-      fiveHourUsagePercent: profile.claudeAccount.fiveHourUsagePercent,
+      score: computeBalancedAccountLoadScore(profile, now),
+      fiveHourUsagePercent: effectiveFiveHour,
       sevenDayUsagePercent: profile.claudeAccount.sevenDayUsagePercent,
       priority: profile.claudeAccount.priority,
       activeSessionCount: profile.claudeAccount.activeSessionCount,

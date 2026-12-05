@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   FleetAuditReportSchema,
   ProfileSchema,
+  computeProfileSubnetSlot as computeProfileSubnetSlotShared,
   type AlignedGeoLocale,
   type Profile,
 } from '@claudedeck/shared';
@@ -16,6 +18,7 @@ import {
   IsolatedWindowManager,
   buildChromeUserAgentMetadata,
   buildIsolatedPageWorldScript,
+  buildIsolatedWorkerWorldScript,
   buildSelfTestHtml,
   computeSideBySideBounds,
   deriveProfileHardwareProfile,
@@ -600,6 +603,7 @@ describe('Isolated Window Helpers & Manager', () => {
       noiseSeed: expectedHw.noiseSeed,
       webglVendor: expectedWebgl.vendor,
       webglRenderer: expectedWebgl.renderer,
+      realmGuardToken: expect.stringMatching(/^[0-9a-f]{32}$/),
     });
 
     expect(winA.webrtcPolicy).toBe('disable_non_proxied_udp');
@@ -668,6 +672,9 @@ describe('Isolated Window Helpers & Manager', () => {
       'Emulation.setLocaleOverride',
       'Emulation.setUserAgentOverride',
       'Emulation.setHardwareConcurrencyOverride',
+      'Target.setAutoAttach',
+      'Runtime.enable',
+      'Runtime.evaluate',
       'Runtime.runIfWaitingForDebugger',
     ]);
     expect(workerCmds[0]!.params).toEqual({ timezoneId: 'America/New_York' });
@@ -680,6 +687,41 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(workerCmds[3]!.params).toEqual({
       hardwareConcurrency: expectedHw.hardwareConcurrency,
     });
+    expect(workerCmds[4]!.params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+    expect(workerCmds[6]!.params?.silent).toBe(true);
+    expect(String(workerCmds[6]!.params?.expression ?? '')).toContain('WorkerNavigator');
+
+    // Async Runtime.executionContextCreated on tracked worker session evaluates workerWorldScript in contextId
+    const cdpCountBeforeWorkerCtx = winA.cdpCommands.length;
+    for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Runtime.executionContextCreated', {
+        context: { id: 7 },
+      }, 'worker-sess-1');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    const workerCtxCmds = winA.cdpCommands
+      .slice(cdpCountBeforeWorkerCtx)
+      .filter((c) => c.sessionId === 'worker-sess-1');
+    expect(workerCtxCmds).toHaveLength(1);
+    expect(workerCtxCmds[0]!.method).toBe('Runtime.evaluate');
+    expect(workerCtxCmds[0]!.params?.contextId).toBe(7);
+    expect(String(workerCtxCmds[0]!.params?.expression ?? '')).toContain('WorkerNavigator');
+
+    // Target.detachedFromTarget cleans up tracked worker session
+    for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.detachedFromTarget', { sessionId: 'worker-sess-1' });
+      msgListener({}, 'Runtime.executionContextCreated', { context: { id: 8 } }, 'worker-sess-1');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    expect(
+      winA.cdpCommands.some(
+        (c) => c.sessionId === 'worker-sess-1' && c.params?.contextId === 8,
+      ),
+    ).toBe(false);
 
     // Verify Target.attachedToTarget propagates full OOPIF overrides (Network, DeviceMetrics, Page script, AutoAttach) BEFORE Runtime.runIfWaitingForDebugger
     const cdpCountBeforeIframe = winA.cdpCommands.length;
@@ -1266,6 +1308,225 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(source).toContain('webFrame.executeJavaScript');
     expect(source).toContain('--claudedeck-fp-b64=');
   });
+
+  it('injects worker anti-detect script into worker, shared_worker, and service_worker targets before runIfWaitingForDebugger and notifies onWindowClosed once', async () => {
+    const closedEvents: string[] = [];
+    const { runtime, createdWindows } = createMockElectronRuntime();
+    const manager = new IsolatedWindowManager({
+      electronModule: runtime,
+      onWindowClosed: (closedProfileId) => {
+        closedEvents.push(closedProfileId);
+      },
+    });
+    const profile = makeProfile({
+      name: 'Worker-Guard',
+      mixedPort: 24140,
+      dnsPort: 34140,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+    });
+    const geo: AlignedGeoLocale = {
+      tz: 'Europe/London',
+      posixLocale: 'en_GB.UTF-8',
+      browserLang: 'en-GB',
+      acceptLanguage: 'en-GB,en;q=0.9',
+    };
+
+    await manager.openWindow(profile, geo, { profileId: profile.id, target: 'claude-web' });
+    const win = createdWindows[0]!;
+
+    for (const workerType of ['worker', 'shared_worker', 'service_worker'] as const) {
+      const sessId = `${workerType}-sess`;
+      for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+        msgListener({}, 'Target.attachedToTarget', {
+          sessionId: sessId,
+          targetInfo: { targetId: `t-${workerType}`, type: workerType, url: 'https://claude.ai/sw.js' },
+          waitingForDebugger: true,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      const cmds = win.cdpCommands.filter((c) => c.sessionId === sessId);
+      expect(cmds.map((c) => c.method)).toEqual([
+        'Emulation.setTimezoneOverride',
+        'Emulation.setLocaleOverride',
+        'Emulation.setUserAgentOverride',
+        'Emulation.setHardwareConcurrencyOverride',
+        'Target.setAutoAttach',
+        'Runtime.enable',
+        'Runtime.evaluate',
+        'Runtime.runIfWaitingForDebugger',
+      ]);
+    }
+
+    // Execute worker script inside a pure WorkerGlobalScope (NO window, document, or screen!)
+    const createWorkerGlobalSandbox = () => {
+      class MockGPU {
+        async requestAdapter() {
+          return {
+            info: {
+              vendor: 'apple',
+              architecture: 'metal-3',
+              device: 'Apple M4 Max Host Leak',
+              description: '',
+            },
+          };
+        }
+      }
+      const gpuInstance = new MockGPU();
+      class MockWorkerNavigator {
+        get hardwareConcurrency() {
+          return 14;
+        }
+        get deviceMemory() {
+          return 32;
+        }
+        get language() {
+          return 'zh-CN';
+        }
+        get languages() {
+          return ['zh-CN'];
+        }
+        get webdriver() {
+          return true;
+        }
+        get gpu() {
+          return gpuInstance;
+        }
+      }
+      class MockOffscreenCtx2D {
+        getImageData(_sx: number, _sy: number, sw: number, sh: number) {
+          const buf = new Uint8ClampedArray(sw * sh * 4);
+          for (let i = 0; i < sw * sh; i += 1) {
+            buf[i * 4] = 80 + i;
+            buf[i * 4 + 1] = 120 + i;
+            buf[i * 4 + 2] = 160 + i;
+            buf[i * 4 + 3] = 255;
+          }
+          return { data: buf, width: sw, height: sh };
+        }
+        putImageData() {}
+        drawImage() {}
+      }
+      class MockOffscreenCanvas {
+        public width: number;
+        public height: number;
+        constructor(w = 4, h = 4) {
+          this.width = w;
+          this.height = h;
+        }
+        getContext(type: string) {
+          if (type === '2d') return new MockOffscreenCtx2D();
+          return { kind: `worker-${type}` };
+        }
+        async convertToBlob() {
+          return { size: 16 };
+        }
+      }
+      class MockWebGL {
+        getParameter(pname: number) {
+          if (pname === 0x9245) return 'Host Apple Vendor';
+          if (pname === 0x9246) return 'Host Apple M4 Max';
+          return 'ok';
+        }
+        readPixels(_x: number, _y: number, w: number, h: number, _f: number, _t: number, dst: Uint8Array) {
+          dst.fill(200, 0, w * h * 4);
+        }
+      }
+      class MockWebGL2 extends MockWebGL {}
+
+      const workerNav = new MockWorkerNavigator();
+      const workerScope: Record<string, unknown> = {
+        WorkerNavigator: MockWorkerNavigator,
+        navigator: workerNav,
+        GPU: MockGPU,
+        OffscreenCanvas: MockOffscreenCanvas,
+        OffscreenCanvasRenderingContext2D: MockOffscreenCtx2D,
+        WebGLRenderingContext: MockWebGL,
+        WebGL2RenderingContext: MockWebGL2,
+      };
+      workerScope.self = workerScope;
+      return { workerScope, MockOffscreenCanvas, MockOffscreenCtx2D, MockWebGL };
+    };
+
+    // Mode 1: Strict WebGL disabled + Canvas block-readback inside WorkerGlobalScope
+    const strictWorkerScript = buildIsolatedWorkerWorldScript({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      browserLang: 'en-GB',
+      acceptLanguage: 'en-GB,en;q=0.9',
+      hardwareConcurrency: 6,
+      deviceMemory: 8,
+      noiseSeed: 0x13572468,
+    });
+    const strictWorker = createWorkerGlobalSandbox();
+    vm.runInNewContext(strictWorkerScript, strictWorker.workerScope);
+
+    const sNav = strictWorker.workerScope.navigator as {
+      hardwareConcurrency: number;
+      deviceMemory: number;
+      language: string;
+      languages: readonly string[];
+      webdriver: boolean;
+      gpu: { requestAdapter(): Promise<unknown> };
+    };
+    expect(sNav.hardwareConcurrency).toBe(6);
+    expect(sNav.deviceMemory).toBe(8);
+    expect(sNav.language).toBe('en-GB');
+    expect(sNav.languages).toEqual(['en-GB', 'en']);
+    expect(Object.isFrozen(sNav.languages)).toBe(true);
+    expect(sNav.webdriver).toBe(false);
+    expect(await sNav.gpu.requestAdapter()).toBeNull();
+
+    const sOff = new strictWorker.MockOffscreenCanvas(4, 4);
+    expect(sOff.getContext('webgl')).toBeNull();
+    expect(sOff.getContext('webgl2')).toBeNull();
+    expect(sOff.getContext('webgpu')).toBeNull();
+    await expect(sOff.convertToBlob()).rejects.toThrow(/Canvas readback is blocked/i);
+    const sCtx2d = sOff.getContext('2d') as InstanceType<typeof strictWorker.MockOffscreenCtx2D>;
+    expect(() => sCtx2d.getImageData(0, 0, 4, 4)).toThrow(/Canvas readback is blocked/i);
+
+    // Mode 2: Native WebGL + Canvas with noiseSeed inside WorkerGlobalScope
+    const nativeWorkerScript = buildIsolatedWorkerWorldScript({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      hardwareConcurrency: 12,
+      deviceMemory: 16,
+      noiseSeed: 0x24681357,
+      webglVendor: 'Google Inc. (Intel)',
+      webglRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics, OpenGL 4.6.0)',
+    });
+    const nativeWorker = createWorkerGlobalSandbox();
+    vm.runInNewContext(nativeWorkerScript, nativeWorker.workerScope);
+
+    const nNav = nativeWorker.workerScope.navigator as {
+      gpu: { requestAdapter(): Promise<{ info: { vendor: string; architecture: string; device: string } }> };
+    };
+    const wAdapter = await nNav.gpu.requestAdapter();
+    expect(wAdapter.info.vendor).toBe('intel');
+    expect(wAdapter.info.architecture).toBe('gen-12lp');
+    expect(wAdapter.info.device).toBe('');
+
+    const wGl = new nativeWorker.MockWebGL();
+    expect(wGl.getParameter(0x9245)).toBe('Google Inc. (Intel)');
+    expect(wGl.getParameter(0x9246)).toBe('ANGLE (Intel, Intel(R) Iris(R) Xe Graphics, OpenGL 4.6.0)');
+    const wPixels = new Uint8Array(4 * 4 * 4);
+    wGl.readPixels(0, 0, 4, 4, 0x1908, 0x1401, wPixels);
+    expect(Array.from(wPixels)).not.toEqual(new Array(64).fill(200));
+
+    // Verify onWindowClosed fires exactly once when window closes
+    expect(closedEvents).toEqual([]);
+    await manager.closeWindow(profile.id);
+    await manager.closeWindow(profile.id);
+    expect(closedEvents).toEqual([profile.id]);
+  });
 });
 
 describe('Fleet Isolation Audit', () => {
@@ -1321,6 +1582,7 @@ describe('Fleet Isolation Audit', () => {
       dnsPort: 34102,
     });
 
+    expect(computeProfileSubnetSlot).toBe(computeProfileSubnetSlotShared);
     expect(computeProfileSubnetSlot(24100)).toBe(1);
     expect(computeProfileSubnetSlot(24350)).toBe(1);
 

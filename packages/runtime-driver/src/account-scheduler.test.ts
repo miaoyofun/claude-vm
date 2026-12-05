@@ -10,6 +10,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   computeBalancedAccountLoadScore,
+  getEffectiveFiveHourUsagePercent,
   selectNextClaudeAccount,
 } from './index.js';
 
@@ -627,5 +628,111 @@ describe('selectNextClaudeAccount', () => {
     const skippedById = new Map(decision.skippedProfiles.map((s) => [s.profileId, s.reason]));
     expect(skippedById.get(leakedZhOnEnglish.id)).toBe('Locale is not locked to en_XX.UTF-8');
     expect(skippedById.get(mismatchedEnOnZh.id)).toBe('Locale is not locked to zh_CN.UTF-8');
+  });
+
+  it('resets effective 5h usage to 0% once quotaResetAt has elapsed (<= now) while preserving future quotaResetAt and 7d limits', () => {
+    const expired5hExhausted = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000091',
+      name: 'Expired 5h Reset Account',
+      claudeAccount: {
+        priority: 100,
+        fiveHourUsagePercent: 98, // Would be skipped (>=90) if not reset!
+        sevenDayUsagePercent: 25,
+        quotaResetAt: '2026-12-04T19:59:59.000Z', // 1s before fixedNow
+        activeSessionCount: 0,
+      },
+    });
+    const exactBoundaryReset = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000092',
+      name: 'Exact Boundary Reset Account',
+      claudeAccount: {
+        priority: 100,
+        fiveHourUsagePercent: 95,
+        sevenDayUsagePercent: 50,
+        quotaResetAt: fixedNow.toISOString(), // == fixedNow
+        activeSessionCount: 0,
+      },
+    });
+    const futureResetExhausted = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000093',
+      name: 'Future Reset Still Exhausted',
+      claudeAccount: {
+        priority: 10,
+        fiveHourUsagePercent: 92,
+        sevenDayUsagePercent: 10,
+        quotaResetAt: '2026-12-04T20:00:01.000Z', // 1s after fixedNow
+        activeSessionCount: 0,
+      },
+    });
+    const expired5hBut7dExhausted = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000094',
+      name: 'Expired 5h But 7d Exhausted',
+      claudeAccount: {
+        priority: 10,
+        fiveHourUsagePercent: 99,
+        sevenDayUsagePercent: 96, // >= 95% 7d limit
+        quotaResetAt: '2026-12-04T18:00:00.000Z',
+        activeSessionCount: 0,
+      },
+    });
+    const activeWindowModerate = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000095',
+      name: 'Active Window Moderate',
+      claudeAccount: {
+        priority: 100,
+        fiveHourUsagePercent: 30,
+        sevenDayUsagePercent: 25,
+        quotaResetAt: '2026-12-04T22:00:00.000Z', // future
+        activeSessionCount: 0,
+      },
+    });
+
+    expect(getEffectiveFiveHourUsagePercent(expired5hExhausted, fixedNow)).toBe(0);
+    expect(getEffectiveFiveHourUsagePercent(exactBoundaryReset, fixedNow)).toBe(0);
+    expect(getEffectiveFiveHourUsagePercent(futureResetExhausted, fixedNow)).toBe(92);
+    expect(getEffectiveFiveHourUsagePercent(activeWindowModerate, fixedNow)).toBe(30);
+
+    // Score for expired5hExhausted: 0 * 1.0 + 25 * 0.4 + 0 + 0 = 10
+    // Score for exactBoundaryReset: 0 * 1.0 + 50 * 0.4 + 0 + 0 = 20
+    // Score for activeWindowModerate: 30 * 1.0 + 25 * 0.4 + 0 + 0 = 40
+    expect(computeBalancedAccountLoadScore(expired5hExhausted, fixedNow)).toBe(10);
+    expect(computeBalancedAccountLoadScore(exactBoundaryReset, fixedNow)).toBe(20);
+    expect(computeBalancedAccountLoadScore(activeWindowModerate, fixedNow)).toBe(40);
+
+    const balanced = selectNextClaudeAccount(
+      [
+        futureResetExhausted,
+        expired5hBut7dExhausted,
+        activeWindowModerate,
+        exactBoundaryReset,
+        expired5hExhausted,
+      ],
+      { strategy: 'balanced' },
+      fixedNow,
+    );
+
+    expect(balanced.selectedProfileId).toBe(expired5hExhausted.id);
+    expect(balanced.rankedCandidates.map((c) => ({
+      id: c.profileId,
+      fiveHour: c.fiveHourUsagePercent,
+      score: c.score,
+    }))).toEqual([
+      { id: expired5hExhausted.id, fiveHour: 0, score: 10 },
+      { id: exactBoundaryReset.id, fiveHour: 0, score: 20 },
+      { id: activeWindowModerate.id, fiveHour: 30, score: 40 },
+    ]);
+
+    const skippedById = new Map(balanced.skippedProfiles.map((s) => [s.profileId, s.reason]));
+    expect(skippedById.get(futureResetExhausted.id)).toBe('5h rolling quota reached limit');
+    expect(skippedById.get(expired5hBut7dExhausted.id)).toBe('7d weekly quota reached limit');
+
+    // Priority-order tie-breaker also uses effective 0% fiveHourUsagePercent
+    const priorityDecision = selectNextClaudeAccount(
+      [activeWindowModerate, expired5hExhausted],
+      { strategy: 'priority-order' },
+      fixedNow,
+    );
+    expect(priorityDecision.selectedProfileId).toBe(expired5hExhausted.id);
+    expect(priorityDecision.rankedCandidates[0]?.fiveHourUsagePercent).toBe(0);
   });
 });

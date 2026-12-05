@@ -4,6 +4,9 @@
 #   ${PROXY_GATEWAY_IP} - Dedicated host-bridge veth IPv4 gateway (e.g. 10.200.<slot>.1)
 #   ${PROXY_PORT}       - Profile-dedicated Mihomo mixed SOCKS5/HTTP port
 #   ${DNS_PORT}         - Profile-dedicated Mihomo DNS port
+#   ${VETH_GUEST}       - Guest namespace veth interface (eth0)
+#   ${VNC_PORT}         - Workspace Xvnc port
+#   ${BROWSER_VNC_PORT} - Isolated browser Xvnc port
 #
 # Invariants:
 #   1. Default policy DROP across input, forward, and output in table inet (IPv4 + IPv6).
@@ -25,9 +28,11 @@ table inet claudedeck_failclosed {
     type filter hook input priority 0; policy drop;
 
     iif "lo" accept
+    iifname "lo" tcp dport {{VNC_PORT}} accept
     ct state invalid drop
     meta nfproto ipv6 drop
     ct state established,related accept
+    iifname "${VETH_GUEST}" ip saddr ${PROXY_GATEWAY_IP} tcp dport { {{VNC_PORT}}, ${BROWSER_VNC_PORT} } ct state new accept
   }
 
   chain forward {

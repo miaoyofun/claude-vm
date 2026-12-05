@@ -150,8 +150,9 @@ function makeProfile(overrides: {
       resolvedAsn: 'AS13335',
       resolvedTimezone:
         overrides.timezone !== undefined ? overrides.timezone : 'America/Los_Angeles',
-      resolvedLocale: overrides.locale ?? 'en_US.UTF-8',
-      resolvedBrowserLang: 'en-US',
+      resolvedLocale:
+        overrides.locale ?? (overrides.localeMode === 'zh_CN' ? 'zh_CN.UTF-8' : 'en_US.UTF-8'),
+      resolvedBrowserLang: overrides.localeMode === 'zh_CN' ? 'zh-CN' : 'en-US',
       lastVerifiedAt:
         overrides.lastVerifiedAt !== undefined
           ? overrides.lastVerifiedAt
@@ -835,6 +836,62 @@ describe('@claudedeck/cli', () => {
       expect(
         userLeakReport.warnings.some((w) => /Leaked host username/i.test(w)),
       ).toBe(true);
+    });
+
+    it('supports inspect and inspect --write-bundle cleanly on opt-in localeMode: zh_CN profiles', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-inspect-zhcn-');
+      const zhProfile = makeProfile({
+        id: 'bbbbbbbb-2222-4222-8222-222222222222',
+        name: 'Inspect-ZH-CN',
+        mixedPort: 24140,
+        dnsPort: 34140,
+        exitIp: '203.0.113.88',
+        countryCode: 'SG',
+        expectedCountryCode: 'SG',
+        timezone: 'Asia/Singapore',
+        localeMode: 'zh_CN',
+      });
+
+      await writeStateFixture(dataDir, { profiles: [zhProfile] });
+
+      // 1. Read-only inspect succeeds with zero warnings and emits zh_CN.UTF-8 guest env preview
+      const previewRes = await runCliCommand(['inspect', 'Inspect-ZH-CN', '--json'], { dataDir });
+      expect(previewRes.exitCode).toBe(0);
+      expect(previewRes.stderr).toBe('');
+      const previewReport = JSON.parse(previewRes.stdout) as ProfileInspectionReport;
+      expect(previewReport.bundleMaterialized).toBe(false);
+      expect(previewReport.warnings).toEqual([]);
+      expect(previewReport.artifacts['guest-env.json']).toMatchObject({
+        TZ: 'Asia/Singapore',
+        LANG: 'zh_CN.UTF-8',
+        LC_ALL: 'zh_CN.UTF-8',
+        LANGUAGE: 'zh_CN',
+      });
+
+      // 2. inspect --write-bundle materializes and verifies on-disk zh_CN guest-env.json cleanly
+      const writeRes = await runCliCommand(
+        ['inspect', 'Inspect-ZH-CN', '--write-bundle', '--json'],
+        { dataDir },
+      );
+      expect(writeRes.exitCode).toBe(0);
+      expect(writeRes.stderr).toBe('');
+      const writeReport = JSON.parse(writeRes.stdout) as ProfileInspectionReport;
+      expect(writeReport.bundleMaterialized).toBe(true);
+      expect(writeReport.warnings).toEqual([]);
+      expect(writeReport.artifacts['guest-env.json']).toMatchObject({
+        TZ: 'Asia/Singapore',
+        LANG: 'zh_CN.UTF-8',
+        LC_ALL: 'zh_CN.UTF-8',
+        LANGUAGE: 'zh_CN',
+      });
+      expect(writeReport.artifacts['chromium-flags.json'].args).toContain('--lang=zh-CN');
+
+      // 3. Subsequent read-only inspect validates the existing on-disk zh_CN guest-env.json without false leak error
+      const reInspectRes = await runCliCommand(['inspect', 'Inspect-ZH-CN', '--json'], { dataDir });
+      expect(reInspectRes.exitCode).toBe(0);
+      const reInspectReport = JSON.parse(reInspectRes.stdout) as ProfileInspectionReport;
+      expect(reInspectReport.warnings).toEqual([]);
+      expect(reInspectReport.artifacts['guest-env.json']?.LANG).toBe('zh_CN.UTF-8');
     });
   });
 
@@ -2284,6 +2341,123 @@ describe('@claudedeck/cli', () => {
       expect(hyphenPassRes.stderr).toMatch(/--passphrase is forbidden/i);
       expect(hyphenPassRes.stderr).not.toContain(hyphenSecret);
       expect(hyphenPassRes.stdout).not.toContain(hyphenSecret);
+    });
+  });
+
+  describe('verify geo persistence & inspect --write-bundle --force hardening', () => {
+    it('persists verified geo alignment back to state.json (preserving proxy secrets) and refuses to clobber existing runtime bundle dir without --force', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-persist-force-');
+
+      // Start profile with UNVERIFIED geo fields in state.json
+      const unverifiedProfile = makeProfile({
+        id: '12121212-3434-4545-8686-787878787878',
+        name: 'Unverified-To-Live',
+        mixedPort: 24250,
+        dnsPort: 34250,
+        expectedCountryCode: 'US',
+        exitIp: null,
+        countryCode: null,
+        timezone: null,
+        lastVerifiedAt: null,
+      });
+      await writeStateFixture(dataDir, { profiles: [unverifiedProfile] });
+
+      // 1. Before verify: inspect --write-bundle refuses because geo is unverified
+      const preInspect = await runCliCommand(
+        ['inspect', 'Unverified-To-Live', '--write-bundle', '--json'],
+        { dataDir },
+      );
+      expect(preInspect.exitCode).toBe(0);
+      expect((JSON.parse(preInspect.stdout) as ProfileInspectionReport).bundleMaterialized).toBe(
+        false,
+      );
+
+      // 2. Run verify -> persists resolvedExitIp, resolvedCountryCode, resolvedCity, resolvedAsn,
+      //    resolvedTimezone, resolvedLocale, resolvedBrowserLang, lastVerifiedAt back to state.json!
+      const verifiedAtIso = new Date().toISOString();
+      const verifyRes = await runCliCommand(['verify', 'Unverified-To-Live', '--json'], {
+        dataDir,
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.201',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'Seattle',
+          asn: 'AS16509',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 42,
+          checkedAt: verifiedAtIso,
+          error: null,
+        }),
+      });
+      expect(verifyRes.exitCode).toBe(0);
+
+      const persistedRaw = JSON.parse(
+        await fsp.readFile(path.join(dataDir, 'state.json'), 'utf8'),
+      ) as {
+        profiles: Profile[];
+        proxyNodes: Array<{ outboundConfig?: Record<string, unknown>; secretRefId?: string }>;
+      };
+      expect(persistedRaw.profiles[0]?.geo).toMatchObject({
+        resolvedExitIp: '198.51.100.201',
+        resolvedCountryCode: 'US',
+        resolvedCity: 'Seattle',
+        resolvedAsn: 'AS16509',
+        resolvedTimezone: 'America/Los_Angeles',
+        resolvedLocale: 'en_US.UTF-8',
+        resolvedBrowserLang: 'en-US',
+        lastVerifiedAt: verifiedAtIso,
+      });
+      // Raw proxy node secrets in state.json MUST remain completely intact!
+      expect(persistedRaw.proxyNodes[0]?.secretRefId).toBe('vault-secret-ref-proxy-001');
+      expect(JSON.stringify(persistedRaw.proxyNodes[0]?.outboundConfig)).toContain(
+        'SUPER_SECRET_VLESS_UUID_DO_NOT_LEAK',
+      );
+
+      // 3. First inspect --write-bundle (bundleDir does not exist yet) succeeds using freshly persisted geo!
+      const firstWrite = await runCliCommand(
+        ['inspect', 'Unverified-To-Live', '--write-bundle', '--json'],
+        { dataDir },
+      );
+      expect(firstWrite.exitCode).toBe(0);
+      expect((JSON.parse(firstWrite.stdout) as ProfileInspectionReport).bundleMaterialized).toBe(
+        true,
+      );
+
+      // Simulate live Lima HOST_PROXY_UPSTREAM=192.168.5.2 in bootstrap.env inside bundleDir
+      const bundleDir = path.join(dataDir, 'runtimes', unverifiedProfile.id);
+      const bootstrapPath = path.join(bundleDir, 'bootstrap.env');
+      const origBootstrap = await fsp.readFile(bootstrapPath, 'utf8');
+      await fsp.writeFile(
+        bootstrapPath,
+        `${origBootstrap}HOST_PROXY_UPSTREAM=192.168.5.2\n# LIVE_CANARY\n`,
+        { mode: 0o600 },
+      );
+
+      // 4. Second inspect --write-bundle WITHOUT --force refuses to clobber existing Lima bundle dir!
+      const blockedClobber = await runCliCommand(
+        ['inspect', 'Unverified-To-Live', '--write-bundle', '--json'],
+        { dataDir },
+      );
+      expect(blockedClobber.exitCode).toBe(0);
+      const blockedReport = JSON.parse(blockedClobber.stdout) as ProfileInspectionReport;
+      expect(blockedReport.bundleMaterialized).toBe(false);
+      expect(blockedReport.warnings.some((w) => /without --force/i.test(w))).toBe(true);
+      expect(await fsp.readFile(bootstrapPath, 'utf8')).toContain('# LIVE_CANARY');
+
+      // 5. Passing --write-bundle --force overwrites bundleDir cleanly while preserving HOST_PROXY_UPSTREAM!
+      const forcedWrite = await runCliCommand(
+        ['inspect', 'Unverified-To-Live', '--write-bundle', '--force', '--json'],
+        { dataDir },
+      );
+      expect(forcedWrite.exitCode).toBe(0);
+      const forcedReport = JSON.parse(forcedWrite.stdout) as ProfileInspectionReport;
+      expect(forcedReport.bundleMaterialized).toBe(true);
+      const rewrittenBootstrap = await fsp.readFile(bootstrapPath, 'utf8');
+      expect(rewrittenBootstrap).not.toContain('# LIVE_CANARY');
+      expect(rewrittenBootstrap).toContain('HOST_PROXY_UPSTREAM=192.168.5.2');
     });
   });
 });

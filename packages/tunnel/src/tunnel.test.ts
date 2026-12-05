@@ -1603,4 +1603,173 @@ describe('@claudedeck/tunnel', () => {
     expect(parsed.LANG).toBe('en_US.UTF-8');
     expect(parsed.LC_ALL).toBe('en_US.UTF-8');
   });
+
+  it('treats HTTP 429 during reconnect as retryable with backoff and invokes onReconnectExhausted when maxReconnectAttempts are exhausted', async () => {
+    const cert = await generateSelfSignedTlsCert({ commonName: 'rate-limit-reconnect.local' });
+    const token = 'rate-limit-reconnect-token-123456';
+
+    // Build custom TLS WSS server that returns 429 on the first 2 reconnect attempts, then succeeds on attempt 3
+    let allowUpgrade = true;
+    let remaining429s = 0;
+    const activeWssSockets = new Set<WebSocket>();
+
+    const httpsSrv = https.createServer({
+      cert: cert.certPem,
+      key: cert.keyPem,
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    httpsSrv.on('upgrade', (req, socket, head) => {
+      socket.on('error', () => socket.destroy());
+      if (!allowUpgrade || remaining429s > 0) {
+        if (remaining429s > 0) {
+          remaining429s -= 1;
+        }
+        socket.write(
+          'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo Many Requests\r\n',
+        );
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    });
+
+    wss.on('connection', (ws) => {
+      activeWssSockets.add(ws);
+      ws.on('error', () => ws.terminate());
+      ws.once('close', () => activeWssSockets.delete(ws));
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(decodeWsFrameUtf8(raw)) as { type?: string; sessionId?: string };
+        if (parsed.type === 'hello' && parsed.sessionId) {
+          ws.send(
+            JSON.stringify({
+              type: 'hello_ack',
+              sessionId: parsed.sessionId,
+              serverTime: new Date().toISOString(),
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      httpsSrv.once('error', reject);
+      httpsSrv.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const addr = httpsSrv.address() as net.AddressInfo;
+      const endpointUrl = `wss://127.0.0.1:${addr.port}/tunnel`;
+
+      // 1. Recoverable 429 rate limiting during reconnect retries with backoff and reconnects!
+      const reconnectingAttempts: number[] = [];
+      const failedCalls: string[] = [];
+      const exhaustedErrors: Error[] = [];
+      let reconnectedAttempt = 0;
+      let resolveReconnected!: () => void;
+      const reconnectedPromise = new Promise<void>((resolve) => {
+        resolveReconnected = resolve;
+      });
+
+      const client = new TunnelClient({
+        endpointUrl,
+        pinnedCertSha256: cert.fingerprintSha256,
+        token,
+        sessionId: 'retryable-429-session',
+        autoReconnect: true,
+        reconnectBaseDelayMs: 20,
+        reconnectMaxDelayMs: 80,
+        maxReconnectAttempts: 5,
+        onReconnecting: (attempt) => {
+          reconnectingAttempts.push(attempt);
+        },
+        onReconnected: (attempt) => {
+          reconnectedAttempt = attempt;
+          resolveReconnected();
+        },
+        onReconnectFailed: (reason) => {
+          failedCalls.push(reason);
+        },
+        onReconnectExhausted: (err) => {
+          exhaustedErrors.push(err);
+        },
+      });
+      activeClients.push(client);
+
+      await client.connect();
+      expect(client.isConnected()).toBe(true);
+
+      // Trigger 2 transient 429 responses followed by normal upgrade acceptance, then drop active socket
+      remaining429s = 2;
+      for (const s of activeWssSockets) {
+        s.terminate();
+      }
+
+      await Promise.race([
+        reconnectedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Timed out waiting for 429 backoff reconnect')), 3_000),
+        ),
+      ]);
+
+      expect(reconnectedAttempt).toBe(3);
+      expect(reconnectingAttempts).toEqual([1, 2, 3]);
+      expect(failedCalls).toEqual([]);
+      expect(exhaustedErrors).toEqual([]);
+      expect(client.isConnected()).toBe(true);
+      await client.close();
+
+      // 2. Persistent 429 exhausting maxReconnectAttempts invokes onReconnectExhausted(err)
+      let resolveExhausted!: (err: Error) => void;
+      const exhaustedPromise = new Promise<Error>((resolve) => {
+        resolveExhausted = resolve;
+      });
+      const exhaustedFailedReasons: string[] = [];
+
+      allowUpgrade = true;
+      remaining429s = 0;
+      const client2 = new TunnelClient({
+        endpointUrl,
+        pinnedCertSha256: cert.fingerprintSha256,
+        token,
+        sessionId: 'exhausted-429-session',
+        autoReconnect: true,
+        reconnectBaseDelayMs: 15,
+        reconnectMaxDelayMs: 40,
+        maxReconnectAttempts: 2,
+        onReconnectFailed: (reason) => {
+          exhaustedFailedReasons.push(reason);
+        },
+        onReconnectExhausted: (err) => {
+          resolveExhausted(err);
+        },
+      });
+      activeClients.push(client2);
+
+      await client2.connect();
+      allowUpgrade = false;
+      for (const s of activeWssSockets) {
+        s.terminate();
+      }
+
+      const exhaustedErr = await Promise.race([
+        exhaustedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Timed out waiting for onReconnectExhausted')), 3_000),
+        ),
+      ]);
+
+      expect(exhaustedErr).toBeInstanceOf(Error);
+      expect(exhaustedErr.message).toMatch(/Reconnect aborted after 2 attempts.*429/i);
+      expect(exhaustedFailedReasons).toHaveLength(1);
+      expect(client2.isConnected()).toBe(false);
+      expect(client2.getConnectionMetrics().reconnecting).toBe(false);
+    } finally {
+      for (const s of activeWssSockets) s.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      httpsSrv.closeAllConnections();
+      await new Promise<void>((resolve) => httpsSrv.close(() => resolve()));
+    }
+  });
 });

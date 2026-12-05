@@ -504,8 +504,9 @@ export interface ClaudeDeckBridgeApi {
   ): Promise<{ payload: string; count: number }>;
   importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]>;
 
-  readClipboardText(): Promise<string>;
-  writeClipboardText(text: string): Promise<void>;
+  readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string>;
+  writeClipboardText(text: string, options?: { profileId?: string }): Promise<void>;
+  onStateChanged?(listener: () => void): () => void;
 }
 
 export {

@@ -757,10 +757,22 @@ dialog::backdrop {
 @media (width < 900px) {
   .nav-rail {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     border-inline-end: none;
     border-block-end: 1px solid var(--border-subtle);
     padding: 36px 14px 10px;
+    gap: 10px 12px;
+  }
+
+  .nav-rail > div:first-child {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
   }
 
   .brand-box {
@@ -768,8 +780,23 @@ dialog::backdrop {
   }
 
   .brand-caption,
-  .rail-footer {
+  .rail-meta {
     display: none;
+  }
+
+  .rail-footer {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border-block-start: none;
+    flex-shrink: 0;
+  }
+
+  .rail-footer .theme-switcher {
+    inline-size: auto;
   }
 
   .nav-list {
@@ -1060,6 +1087,13 @@ dialog::backdrop {
   inline-size: 240px;
 }
 
+input[type='search']::-webkit-search-cancel-button,
+input[type='search']::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .textarea {
   min-block-size: 112px;
   resize: vertical;
@@ -1133,10 +1167,17 @@ dialog::backdrop {
   border-collapse: separate;
   border-spacing: 0;
   font-size: 13px;
-  --label-fp: '设备指纹 Fingerprint';
-  --label-egress: '出口与时区 Egress & TZ';
-  --label-mounts: '项目白名单 Jailed Mounts';
-  --label-actions: '状态与操作 Actions';
+  --label-fp: '设备指纹';
+  --label-egress: '出口与时区';
+  --label-mounts: '项目挂载';
+  --label-actions: '状态与操作';
+}
+
+:root:lang(en) .deck-table {
+  --label-fp: 'Fingerprint';
+  --label-egress: 'Egress & Locale';
+  --label-mounts: 'Jailed Mounts';
+  --label-actions: 'Status & Actions';
 }
 
 .deck-table thead {
@@ -1156,6 +1197,14 @@ dialog::backdrop {
   white-space: nowrap;
 }
 
+.deck-table thead th:first-child {
+  position: sticky;
+  left: 0;
+  inset-inline-start: 0;
+  z-index: 3;
+  background: var(--bg-elevated);
+}
+
 .deck-table tbody tr:hover td,
 .deck-table tbody tr:hover th {
   background: var(--bg-row-hover);
@@ -1169,10 +1218,15 @@ dialog::backdrop {
   background: var(--bg-surface);
 }
 
-.deck-table tbody th {
+.deck-table tbody th,
+.deck-table tbody td:first-child:not([colspan]) {
   position: sticky;
+  left: 0;
   inset-inline-start: 0;
   z-index: 1;
+}
+
+.deck-table tbody th {
   font-weight: 600;
   text-align: start;
   min-inline-size: 210px;
@@ -1208,9 +1262,14 @@ dialog::backdrop {
   .deck-table tbody th {
     position: sticky;
     inset-block-start: 0;
+    left: auto;
     inset-inline-start: auto;
     border-inline-end: none;
     background: var(--bg-elevated);
+  }
+
+  .deck-table tbody td:first-child:not([colspan]) {
+    position: static;
   }
 
   .deck-table tbody td:not([colspan])::before {
@@ -1220,10 +1279,6 @@ dialog::backdrop {
     font-weight: 600;
     color: var(--text-muted);
     font-family: var(--font-mono);
-  }
-
-  .deck-table tbody td[data-label]::before {
-    content: attr(data-label);
   }
 
   .deck-table--profiles tbody td:nth-child(2):not([colspan])::before {
@@ -1245,6 +1300,12 @@ dialog::backdrop {
     --label-proxy-transport: '传输与 TLS Transport';
     --label-proxy-latency: 'TCP 延迟 Latency';
   }
+  :root:lang(en) .deck-table--proxies {
+    --label-proxy-protocol: 'Protocol';
+    --label-proxy-endpoint: 'Endpoint';
+    --label-proxy-transport: 'Transport & TLS';
+    --label-proxy-latency: 'TCP Latency';
+  }
   .deck-table--proxies tbody td:nth-child(2):not([colspan])::before {
     content: var(--label-proxy-protocol);
   }
@@ -1259,11 +1320,18 @@ dialog::backdrop {
   }
 
   .deck-table--accounts {
-    --label-auth: '授权状态 Auth';
-    --label-quota: '5h / 7d 额度水位 Quota';
-    --label-acct-egress: '出口 IP 与时区对齐 Egress & TZ';
-    --label-dispatch: '自动调度与优先级 Dispatch';
-    --label-acct-actions: '操作 Actions';
+    --label-auth: '授权状态';
+    --label-quota: '5h / 7d 额度水位';
+    --label-acct-egress: '出口与时区';
+    --label-dispatch: '自动调度';
+    --label-acct-actions: '操作';
+  }
+  :root:lang(en) .deck-table--accounts {
+    --label-auth: 'Authorization';
+    --label-quota: '5h / 7d Quota';
+    --label-acct-egress: 'Egress & Locale';
+    --label-dispatch: 'Auto-Dispatch';
+    --label-acct-actions: 'Actions';
   }
 
   .deck-table--accounts tbody td:nth-child(2):not([colspan])::before {
@@ -1283,10 +1351,17 @@ dialog::backdrop {
   }
 
   .deck-table--skipped {
-    --label-skip-reason: '安全跳过原因 Skip Reason';
+    --label-skip-reason: '安全跳过原因';
+  }
+  :root:lang(en) .deck-table--skipped {
+    --label-skip-reason: 'Skip Reason';
   }
   .deck-table--skipped tbody td:nth-child(2):not([colspan])::before {
     content: var(--label-skip-reason);
+  }
+
+  .deck-table tbody td[data-label]::before {
+    content: attr(data-label);
   }
 }
 
@@ -1805,17 +1880,56 @@ dialog::backdrop {
 /* Dedicated Pop-out Desktop Window & Fullscreen mode (100% edge-to-edge) */
 .vnc-popout-shell {
   inline-size: 100vw;
-  block-size: 100vh;
+  block-size: 100dvh;
   display: flex;
   flex-direction: column;
-  background: #111113;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
   overflow: hidden;
 }
 
 .vnc-popout-shell--center {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.vnc-popout-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  block-size: 38px;
+  min-block-size: 38px;
+  padding: 0 14px 0 82px;
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  user-select: none;
+  flex-shrink: 0;
+  -webkit-app-region: drag;
+}
+
+.vnc-popout-titlebar__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vnc-popout-titlebar button,
+.vnc-popout-titlebar a,
+.vnc-popout-titlebar input {
+  -webkit-app-region: no-drag;
+}
+
+.vnc-popout-center-body {
+  flex: 1;
+  display: flex;
   align-items: center;
   justify-content: center;
   padding: 2rem;
+  min-block-size: 0;
 }
 
 .vnc-viewer--popout,

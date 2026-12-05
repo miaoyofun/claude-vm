@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
 
 const tempDirs: string[] = [];
@@ -14,6 +14,7 @@ function makeTempDir(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -247,5 +248,22 @@ describe('SecretVault', () => {
     expect(() => mismatchedVault.getSecret(kcId)).toThrow(
       /Failed to decrypt secret.*safeStorage keychain.*re-import/i,
     );
+  });
+
+  it('calls fsyncSync on atomic keyfile and vault envelope writes and leaves zero temp files', () => {
+    const dataDir = makeTempDir();
+    const fsyncSpy = vi.spyOn(fs, 'fsyncSync');
+
+    const vault = new SecretVault({ dataDir });
+    const secretId = vault.putSecret('durable-vault-secret');
+    // 1 fsync for .vault.key + 1 fsync for secrets.enc.json
+    expect(fsyncSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    const callsAfterPut = fsyncSpy.mock.calls.length;
+    expect(vault.deleteSecret(secretId)).toBe(true);
+    expect(fsyncSpy.mock.calls.length).toBeGreaterThan(callsAfterPut);
+
+    const entries = fs.readdirSync(dataDir);
+    expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
   });
 });

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import {
   ProxyChainSchema,
   ProxyNodeSchema,
+  buildAutoProxyDedupKey,
   isSelfReferentialProxyLoopback,
   type ProxyChain,
   type ProxyNode,
@@ -572,18 +573,22 @@ function parseProxyOptionTokens(
 
   for (const token of rawTokens) {
     const eqIdx = token.indexOf('=');
-    if (eqIdx > 0) {
+    const isQuotedToken =
+      (token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'"));
+
+    if (eqIdx > 0 && !isQuotedToken) {
       const rawCandidateKey = token.slice(0, eqIdx).trim();
       const candidateKey = rawCandidateKey.toLowerCase();
       const candidateVal = unquote(token.slice(eqIdx + 1).trim());
-      const looksLikeOptionKey =
-        KNOWN_SURGE_OPTION_KEYS.has(candidateKey) ||
-        (/^[a-z][a-z0-9_-]*$/.test(rawCandidateKey) &&
-          (rawCandidateKey.includes('-') || rawCandidateKey.includes('_')) &&
-          candidateVal.length > 0 &&
-          !candidateVal.startsWith('='));
 
-      if (looksLikeOptionKey || seenKv || positional.length >= maxPositionalArgs) {
+      // While positional arguments (such as SS/SOCKS5/HTTP password) are still expected,
+      // ONLY classify a token as `key=value` if `candidateKey` is a known Surge option key.
+      // That way positional passwords containing `-`/`_` and `=` (like `My_Pass=123`) are
+      // never misclassified as options!
+      const isKnownSurgeKey = KNOWN_SURGE_OPTION_KEYS.has(candidateKey);
+
+      if (isKnownSurgeKey || seenKv || positional.length >= maxPositionalArgs) {
         if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(rawCandidateKey)) {
           kv.set(candidateKey, candidateVal);
           seenKv = true;
@@ -906,6 +911,14 @@ function parseSurgeProxyLine(
     skipCertVerify,
     transport,
     outboundConfig,
+    dedupKey: buildAutoProxyDedupKey({
+      protocol,
+      tls,
+      server,
+      port,
+      sni,
+      outboundConfig,
+    }),
     secretRefId: null,
     latencyMs: null,
     lastError: null,

@@ -127,7 +127,7 @@ export async function defaultFetchHttpsText(
         timeout: remainingMs,
         lookup: pinnedLookup,
         headers: {
-          'User-Agent': 'ClashMetaForClaudeDeck/1.0',
+          'User-Agent': 'clash-verge/v1.7.7',
           Accept: 'text/plain, application/yaml, */*',
         },
       },

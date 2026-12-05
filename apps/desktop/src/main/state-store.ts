@@ -45,11 +45,13 @@ function createEmptyState(): DeckPersistedState {
 export class DeckStateStore {
   private readonly dataDir: string;
   private readonly stateFilePath: string;
+  private readonly backupFilePath: string;
   private state: DeckPersistedState;
 
   constructor(options: { dataDir: string }) {
     this.dataDir = path.resolve(options.dataDir);
     this.stateFilePath = path.join(this.dataDir, 'state.json');
+    this.backupFilePath = path.join(this.dataDir, 'state.json.bak');
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
     this.state = this.loadAndSanitizeColdStart();
   }
@@ -78,25 +80,48 @@ export class DeckStateStore {
     return result;
   }
 
-  private loadAndSanitizeColdStart(): DeckPersistedState {
-    if (!fs.existsSync(this.stateFilePath)) {
-      const initial = createEmptyState();
-      this.writeFileAtomically(initial);
-      return initial;
+  private parseAndSanitizeRawState(raw: string): {
+    loaded: DeckPersistedState;
+    dirty: boolean;
+  } {
+    const parsedUnknown: unknown = JSON.parse(raw);
+    if (
+      typeof parsedUnknown !== 'object' ||
+      parsedUnknown === null ||
+      Array.isArray(parsedUnknown)
+    ) {
+      throw new Error('Invalid persisted state: expected root JSON object.');
     }
+    const parsed = parsedUnknown as Partial<DeckPersistedState>;
 
-    const raw = fs.readFileSync(this.stateFilePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DeckPersistedState>;
+    if (parsed.profiles !== undefined && !Array.isArray(parsed.profiles)) {
+      throw new Error('Invalid persisted state: "profiles" must be an array.');
+    }
+    if (parsed.proxySources !== undefined && !Array.isArray(parsed.proxySources)) {
+      throw new Error('Invalid persisted state: "proxySources" must be an array.');
+    }
+    if (parsed.proxyNodes !== undefined && !Array.isArray(parsed.proxyNodes)) {
+      throw new Error('Invalid persisted state: "proxyNodes" must be an array.');
+    }
+    if (parsed.proxyChains !== undefined && !Array.isArray(parsed.proxyChains)) {
+      throw new Error('Invalid persisted state: "proxyChains" must be an array.');
+    }
 
     let dirty = false;
     const rawProfiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
     const profiles: Profile[] = rawProfiles.map((item) => {
       const validated = ProfileSchema.parse(item);
-      if (TRANSIENT_STATUSES.has(validated.status)) {
+      const isTransient = TRANSIENT_STATUSES.has(validated.status);
+      const hasStaleActiveSessions = validated.claudeAccount.activeSessionCount > 0;
+      if (isTransient || hasStaleActiveSessions) {
         dirty = true;
         return {
           ...validated,
-          status: 'stopped',
+          status: isTransient ? 'stopped' : validated.status,
+          claudeAccount: {
+            ...validated.claudeAccount,
+            activeSessionCount: 0,
+          },
           updatedAt: new Date().toISOString(),
         };
       }
@@ -113,26 +138,105 @@ export class DeckStateStore {
       ProxyChainSchema.parse(c),
     );
 
-    const loaded: DeckPersistedState = {
-      version: 1,
-      profiles,
-      proxySources,
-      proxyNodes,
-      proxyChains,
+    return {
+      loaded: {
+        version: 1,
+        profiles,
+        proxySources,
+        proxyNodes,
+        proxyChains,
+      },
+      dirty,
     };
+  }
 
-    if (dirty) {
-      this.writeFileAtomically(loaded);
+  private tryReadValidBackup(): DeckPersistedState | null {
+    if (!fs.existsSync(this.backupFilePath)) {
+      return null;
+    }
+    try {
+      const bakRaw = fs.readFileSync(this.backupFilePath, 'utf8');
+      return this.parseAndSanitizeRawState(bakRaw).loaded;
+    } catch {
+      return null;
+    }
+  }
+
+  private loadAndSanitizeColdStart(): DeckPersistedState {
+    if (!fs.existsSync(this.stateFilePath)) {
+      const recoveredFromBak = this.tryReadValidBackup();
+      if (recoveredFromBak) {
+        this.writeFileAtomically(recoveredFromBak);
+        return recoveredFromBak;
+      }
+      const initial = createEmptyState();
+      this.writeFileAtomically(initial);
+      return initial;
     }
 
-    return loaded;
+    let loadedResult: { loaded: DeckPersistedState; dirty: boolean };
+    try {
+      const raw = fs.readFileSync(this.stateFilePath, 'utf8');
+      loadedResult = this.parseAndSanitizeRawState(raw);
+    } catch (primaryErr) {
+      const recoveredFromBak = this.tryReadValidBackup();
+      if (recoveredFromBak) {
+        this.writeFileAtomically(recoveredFromBak);
+        return recoveredFromBak;
+      }
+      throw primaryErr;
+    }
+
+    if (loadedResult.dirty || !fs.existsSync(this.backupFilePath)) {
+      this.writeFileAtomically(loadedResult.loaded);
+    }
+
+    return loadedResult.loaded;
+  }
+
+  private writeAtomicWithFsync(targetPath: string, serialized: string): void {
+    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpPath, 'w', 0o600);
+      fs.writeFileSync(fd, serialized, 'utf8');
+      fs.fchmodSync(fd, 0o600);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.chmodSync(tmpPath, 0o600);
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error during cleanup
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore rm error during cleanup
+      }
+      throw err;
+    }
   }
 
   private writeFileAtomically(payload: DeckPersistedState): void {
     const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-    const tmpPath = `${this.stateFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-    fs.chmodSync(tmpPath, 0o600);
-    fs.renameSync(tmpPath, this.stateFilePath);
+
+    if (fs.existsSync(this.stateFilePath)) {
+      try {
+        const existingRaw = fs.readFileSync(this.stateFilePath, 'utf8');
+        this.parseAndSanitizeRawState(existingRaw);
+        this.writeAtomicWithFsync(this.backupFilePath, existingRaw);
+      } catch {
+        // Never overwrite a valid .bak with an unreadable or corrupt state.json
+      }
+    }
+
+    this.writeAtomicWithFsync(this.stateFilePath, serialized);
+    this.writeAtomicWithFsync(this.backupFilePath, serialized);
   }
 }

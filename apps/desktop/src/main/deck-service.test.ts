@@ -8,7 +8,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
-import type { ProxyNode } from '@claudedeck/shared';
+import {
+  buildAutoProxyDedupKey,
+  computeProfileSubnetSlot,
+  type ProxyNode,
+} from '@claudedeck/shared';
 import {
   DeckService,
   SENSITIVE_OUTBOUND_KEYS,
@@ -24,6 +28,11 @@ import {
   type ElectronRuntimeLike,
   type IsolatedBrowserWindowLike,
 } from './isolated-window-manager.js';
+import {
+  exportEncryptedProfilesBackupAsync,
+  importEncryptedProfilesBackupAsync,
+  prepareImportedProfiles,
+} from './profile-backup.js';
 import {
   deepMergeOutboundRecords,
   extractAndStripNodeSecrets as extractSecretsDirect,
@@ -3990,9 +3999,17 @@ describe('DeckStateStore & DeckService', () => {
     }
 
     const stateJsonRaw = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    const persistedState = JSON.parse(stateJsonRaw) as {
+      proxyNodes: Array<{ dedupKey?: string; outboundConfig: Record<string, unknown> }>;
+    };
+    expect(persistedState.proxyNodes).toHaveLength(5);
     for (let i = 1; i <= 5; i += 1) {
-      expect(stateJsonRaw).not.toContain(`fakeuser${i}`);
       expect(stateJsonRaw).not.toContain(`fakepass${i}`);
+      for (const persistedNode of persistedState.proxyNodes) {
+        expect(persistedNode.dedupKey).toBeTruthy();
+        expect(JSON.stringify(persistedNode.outboundConfig)).not.toContain(`fakeuser${i}`);
+        expect(JSON.stringify(persistedNode.outboundConfig)).not.toContain(`fakepass${i}`);
+      }
     }
 
     // Rehydration into Mihomo in-memory restores both username and password when bound to a profile
@@ -4078,7 +4095,7 @@ describe('DeckStateStore & DeckService', () => {
     let shouldFailEgress = false;
     const service = new DeckService({
       dataDir,
-      mihomo: createStubMihomo(),
+      mihomoManager: createStubMihomo(),
       verifyExitFn: async ({ localeMode }) => {
         if (shouldFailEgress) {
           return {
@@ -4263,7 +4280,7 @@ describe('DeckStateStore & DeckService', () => {
     const service1 = new DeckService({
       dataDir,
       safeStorage: keychainSafeStorage,
-      mihomo: createStubMihomo(),
+      mihomoManager: createStubMihomo(),
     });
     await service1.importProxyContent({
       sourceName: 'Old Unbound Node',
@@ -4279,7 +4296,7 @@ describe('DeckStateStore & DeckService', () => {
     const service2 = new DeckService({
       dataDir,
       safeStorage: keychainSafeStorage,
-      mihomo: createStubMihomo(),
+      mihomoManager: createStubMihomo(),
     });
     try {
       const imported = await service2.importProxyContent({
@@ -4293,6 +4310,1055 @@ describe('DeckStateStore & DeckService', () => {
       expect(imported.nodes.some((n) => n.server === '198.51.100.89')).toBe(true);
     } finally {
       await service2.shutdown();
+    }
+  });
+
+  it('enforces fleet-unique fingerprints & /30 subnet slots, resets cloned claudeAccount auth, pre-stages allConfiguredMounts, and tracks live activeSessionCount', async () => {
+    const dataDir = makeWorkspaceTemp('wave2a-fp-mounts-sessions-');
+    const projRoot = fs.mkdtempSync('/var/tmp/claudedeck_w2a_proj_');
+    tempRoots.push(projRoot);
+    const mountDirA = path.join(projRoot, 'repo-vm-a');
+    const mountDirB = path.join(projRoot, 'repo-vm-b');
+    fs.mkdirSync(mountDirA, { recursive: true });
+    fs.mkdirSync(mountDirB, { recursive: true });
+
+    let nextWinId = 700;
+    const createdWinRefs: IsolatedBrowserWindowLike[] = [];
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        constructor() {
+          createdWinRefs.push(this);
+        }
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          if (!this.destroyed) {
+            this.destroyed = true;
+            for (const fn of this.listeners.get('closed') ?? []) {
+              fn();
+            }
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 24, width: 1920, height: 1056 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    const runningProfileIds = new Set<string>();
+    const capturedStartOptions: Array<{
+      profileId: string;
+      allConfiguredMounts: unknown;
+    }> = [];
+
+    const spyRuntime: RuntimeDriverLike = {
+      async start(profile, _secretLookup, options) {
+        capturedStartOptions.push({
+          profileId: profile.id,
+          allConfiguredMounts: options?.allConfiguredMounts,
+        });
+        await service.verifyProfileEgress(profile.id);
+        runningProfileIds.add(profile.id);
+        return {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['claude-desktop'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profile.id.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: {
+            TZ: 'America/Los_Angeles',
+            LANG: 'en_US.UTF-8',
+          },
+          mountedPaths: [],
+          bundleDir: path.join(dataDir, 'runtimes', profile.id),
+          startedAt: new Date().toISOString(),
+        };
+      },
+      async stop(profileId) {
+        runningProfileIds.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'local-vm',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface(profileId) {
+        return this.getStatus(profileId)!;
+      },
+      getStatus(profileId) {
+        if (!runningProfileIds.has(profileId)) return null;
+        return {
+          profileId,
+          status: 'running',
+          runtimeMode: 'local-vm',
+          activeSurfaces: ['claude-desktop'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profileId.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: path.join(dataDir, 'runtimes', profileId),
+          startedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      runtimeManager: spyRuntime,
+      isolatedWindowManager,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.44',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'San Jose',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 18,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const proxies = await service.addManualProxy({
+        name: 'VM-Proxy-US',
+        protocol: 'socks5',
+        server: '198.51.100.44',
+        port: 1080,
+      });
+      const nodeId = proxies.nodes[0]!.id;
+
+      const vmA = await service.createProfile({
+        name: 'VM-Alpha',
+        group: 'Fleet',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: nodeId,
+        expectedCountryCode: 'US',
+        initialMounts: [{ hostPath: mountDirA, guestAlias: 'repo-vm-a', readOnly: false }],
+      });
+      const vmB = await service.createProfile({
+        name: 'VM-Beta',
+        group: 'Fleet',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: nodeId,
+        expectedCountryCode: 'US',
+        initialMounts: [{ hostPath: mountDirB, guestAlias: 'repo-vm-b', readOnly: true }],
+      });
+
+      // Configure rich authenticated claudeAccount metadata on vmA, then clone
+      await service.updateClaudeAccountMeta({
+        profileId: vmA.id,
+        email: 'primary-team@example.com',
+        plan: 'Max 20x',
+        desktopAuthorized: true,
+        codeAuthorized: true,
+        autoDispatch: true,
+        priority: 15,
+        fiveHourUsagePercent: 50,
+        sevenDayUsagePercent: 35,
+        quotaResetAt: '2099-01-01T00:00:00.000Z',
+        activeSessionCount: 3,
+      });
+      await service.updateClaudeAccountMeta({
+        profileId: vmB.id,
+        email: 'secondary-team@example.com',
+        plan: 'Max 20x',
+        desktopAuthorized: true,
+        codeAuthorized: true,
+        autoDispatch: true,
+        priority: 15,
+        fiveHourUsagePercent: 10,
+        sevenDayUsagePercent: 10,
+      });
+
+      const cloned = await service.cloneProfile(vmA.id, 'VM-Alpha-Clone');
+      expect(cloned.claudeAccount).toEqual({
+        email: null,
+        plan: 'Max 20x',
+        desktopAuthorized: false,
+        codeAuthorized: false,
+        autoDispatch: false,
+        priority: 15,
+        fiveHourUsagePercent: 0,
+        sevenDayUsagePercent: 0,
+        quotaResetAt: null,
+        activeSessionCount: 0,
+      });
+
+      // Rotate identities & preview fingerprints across fleet -> zero collisions on audit
+      await service.resetProfileIdentity(cloned.id, 'quick');
+      await service.resetProfileIdentity(cloned.id, 'full');
+      const previewFp = await service.previewFingerprint();
+      const allProfiles = await service.listProfiles();
+      expect(allProfiles.some((p) => p.fingerprint.hostname === previewFp.hostname)).toBe(false);
+      expect(allProfiles.some((p) => p.fingerprint.machineId === previewFp.machineId)).toBe(false);
+
+      const slots = new Set(allProfiles.map((p) => computeProfileSubnetSlot(p.proxy.dedicatedMixedPort)));
+      expect(slots.size).toBe(allProfiles.length);
+
+      const audit = await service.runFleetIsolationAudit();
+      expect(
+        audit.findings.filter(
+          (f) => f.category === 'fingerprint-collision' || f.category === 'network-collision',
+        ),
+      ).toEqual([]);
+
+      // Start vmB -> pre-stages allConfiguredMounts from BOTH vmA & vmB AND updates activeSessionCount: 1
+      await service.verifyProfileEgress(vmA.id);
+      await service.startProfileRuntime(vmB.id);
+      expect(capturedStartOptions).toHaveLength(1);
+      expect(capturedStartOptions[0]!.allConfiguredMounts).toEqual([
+        ...vmA.authorizedMounts.map((m) => ({ ...m, profileId: vmA.id })),
+        ...vmB.authorizedMounts.map((m) => ({ ...m, profileId: vmB.id })),
+        ...cloned.authorizedMounts.map((m) => ({ ...m, profileId: cloned.id })),
+      ]);
+
+      let listedVmB = (await service.listProfiles()).find((p) => p.id === vmB.id)!;
+      expect(listedVmB.claudeAccount.activeSessionCount).toBe(1);
+
+      // Also open isolated browser window for vmB -> activeSessionCount becomes 2
+      await service.openIsolatedWindow({ profileId: vmB.id, target: 'claude-web' });
+      listedVmB = (await service.listProfiles()).find((p) => p.id === vmB.id)!;
+      expect(listedVmB.claudeAccount.activeSessionCount).toBe(2);
+
+      // dispatchNextClaudeAccount sees vmB's live activeSessionCount=2 (+24 load penalty) and skips unauthorized clone
+      const dispatchWhileBusy = await service.dispatchNextClaudeAccount({ strategy: 'balanced' });
+      expect(dispatchWhileBusy.skippedProfiles.some((s) => s.profileId === cloned.id)).toBe(true);
+      const rankedVmB = dispatchWhileBusy.rankedCandidates.find((c) => c.profileId === vmB.id)!;
+      // 10*1.0 + 10*0.4 + 2*12 + (15-100)*0.05 = 10 + 4 + 24 - 4.25 = 33.75
+      expect(rankedVmB.score).toBe(33.75);
+
+      // Simulate native BrowserWindow close (user clicking window X) -> reconciles activeSessionCount to 1
+      createdWinRefs[0]!.close();
+      listedVmB = (await service.listProfiles()).find((p) => p.id === vmB.id)!;
+      expect(listedVmB.claudeAccount.activeSessionCount).toBe(1);
+
+      // Stop runtime -> activeSessionCount becomes 0
+      await service.stopProfileRuntime(vmB.id);
+      listedVmB = (await service.listProfiles()).find((p) => p.id === vmB.id)!;
+      expect(listedVmB.claudeAccount.activeSessionCount).toBe(0);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('persists pre-vault dedupKey on ProxyNode, deduplicates even when vault decryption fails, and fails closed on strict bound-node secret failure', async () => {
+    const dataDir = makeWorkspaceTemp('wave2a-dedup-strict-rehydrate-');
+    let failBoundDecryption = false;
+    const boundTag = 'BOUND_ENC:';
+    const okTag = 'OK_ENC:';
+
+    const selectiveSafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain) =>
+        Buffer.from(`${plain.includes('boundpass') ? boundTag : okTag}${plain}`, 'utf8'),
+      decryptString: (buf) => {
+        const text = buf.toString('utf8');
+        if (text.startsWith(boundTag)) {
+          if (failBoundDecryption) {
+            throw new Error('Simulated keychain entry lost');
+          }
+          return text.slice(boundTag.length);
+        }
+        if (text.startsWith(okTag)) {
+          return text.slice(okTag.length);
+        }
+        throw new Error('Malformed encrypted buffer');
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      safeStorage: selectiveSafeStorage,
+      mihomoManager: createStubMihomo(),
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '203.0.113.10',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Seattle',
+        asn: 'AS16509',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 15,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const snap1 = await service.importProxyContent({
+        sourceName: 'Bound Source',
+        kind: 'uri-list',
+        contentOrUrl: '198.51.100.200:9000:bounduser:boundpass{Bound-Socks-Node}',
+        defaultProtocol: 'socks5',
+        deduplicate: true,
+      });
+      const boundNode = snap1.nodes[0]!;
+      const expectedDedupKey = buildAutoProxyDedupKey({
+        protocol: 'socks5',
+        tls: false,
+        server: '198.51.100.200',
+        port: 9000,
+        username: 'bounduser',
+        password: 'boundpass',
+      });
+      expect(boundNode.dedupKey).toBe(expectedDedupKey);
+      expect(boundNode.dedupKey).not.toContain('boundpass');
+
+      const manualSnap = await service.addManualProxy({
+        name: 'Manual-Auth-Socks',
+        protocol: 'socks5',
+        server: '198.51.100.201',
+        port: 9001,
+        username: 'manualuser',
+        password: 'manualsecret999',
+      });
+      const manualNode = manualSnap.nodes.find((n) => n.name === 'Manual-Auth-Socks')!;
+      expect(manualNode.dedupKey).toBeTruthy();
+      expect(manualNode.dedupKey).not.toContain('manualsecret999');
+
+      const profile = await service.createProfile({
+        name: 'Strict-Bound-Profile',
+        group: 'Sec',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: boundNode.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      // Break decryption of boundNode's secret
+      failBoundDecryption = true;
+
+      // 1. Deduplicated import of the EXACT same node STILL deduplicates cleanly via persisted dedupKey without crashing!
+      const afterDupImport = await service.importProxyContent({
+        sourceName: 'Duplicate Reimport',
+        kind: 'uri-list',
+        contentOrUrl: '198.51.100.200:9000:bounduser:boundpass{Dup-Copy}',
+        defaultProtocol: 'socks5',
+        deduplicate: true,
+      });
+      expect(afterDupImport.nodes).toHaveLength(2);
+
+      // 2. verifyProfileEgress & startProfileRuntime on the bound profile MUST fail closed with descriptive SecretVault error!
+      await expect(service.verifyProfileEgress(profile.id)).rejects.toThrow(
+        'Proxy credentials for node "Bound-Socks-Node" could not be decrypted from SecretVault; re-import the proxy node.',
+      );
+      await expect(service.startProfileRuntime(profile.id)).rejects.toThrow(
+        'Proxy credentials for node "Bound-Socks-Node" could not be decrypted from SecretVault; re-import the proxy node.',
+      );
+      const afterFailedStart = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+      expect(afterFailedStart.status).toBe('error');
+      expect(afterFailedStart.lastError).toContain(
+        'Proxy credentials for node "Bound-Socks-Node" could not be decrypted from SecretVault',
+      );
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('invokes vncPopoutCloser & onStateBroadcast on all runtime stops, Mihomo crashes, and remote-vps tunnel reconnect exhaustion', async () => {
+    const dataDir = makeWorkspaceTemp('wave2a-callbacks-tunnel-');
+    const closedPopoutIds: string[] = [];
+    const broadcastReasons: string[] = [];
+
+    let mihomoExitHandler: ((code: number | null, signal: NodeJS.Signals | null) => void) | null =
+      null;
+    let tunnelExhaustedHandler: ((profileId: string, err: Error) => void) | null = null;
+    const runningIds = new Set<string>();
+
+    const controllableMihomo: MihomoManagerLike = {
+      ...createStubMihomo(),
+      setOnUnexpectedExit(handler) {
+        mihomoExitHandler = handler;
+      },
+    };
+
+    const controllableRuntime: RuntimeDriverLike = {
+      setOnReconnectExhausted(handler) {
+        tunnelExhaustedHandler = handler;
+      },
+      async start(profile) {
+        await service.verifyProfileEgress(profile.id);
+        runningIds.add(profile.id);
+        return {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['claude-code'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profile.id.slice(0, 8)}`,
+          tunnelConnected: profile.runtimeMode === 'remote-vps',
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: path.join(dataDir, 'runtimes', profile.id),
+          startedAt: new Date().toISOString(),
+        };
+      },
+      async stop(profileId) {
+        runningIds.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'remote-vps',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface(profileId) {
+        return this.getStatus(profileId)!;
+      },
+      getStatus(profileId) {
+        if (!runningIds.has(profileId)) return null;
+        return {
+          profileId,
+          status: 'running',
+          runtimeMode: 'remote-vps',
+          activeSurfaces: ['claude-code'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profileId.slice(0, 8)}`,
+          tunnelConnected: true,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: path.join(dataDir, 'runtimes', profileId),
+          startedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    let failEgress = false;
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: controllableMihomo,
+      runtimeManager: controllableRuntime,
+      vncPopoutCloser: (profileId) => {
+        closedPopoutIds.push(profileId);
+      },
+      onStateBroadcast: (reason) => {
+        broadcastReasons.push(reason);
+      },
+      verifyExitFn: async () =>
+        failEgress
+          ? {
+              ok: false,
+              exitIp: null,
+              countryCode: null,
+              countryName: null,
+              city: null,
+              asn: null,
+              timezone: null,
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: null,
+              checkedAt: new Date().toISOString(),
+              error: 'Proxy outage',
+            }
+          : {
+              ok: true,
+              exitIp: '198.51.100.50',
+              countryCode: 'US',
+              countryName: 'United States',
+              city: 'San Jose',
+              asn: 'AS15169',
+              timezone: 'America/Los_Angeles',
+              alignedLocale: 'en_US.UTF-8',
+              alignedBrowserLang: 'en-US',
+              latencyMs: 12,
+              checkedAt: new Date().toISOString(),
+              error: null,
+            },
+    });
+
+    try {
+      const proxies = await service.importProxyContent({
+        sourceName: 'Tunnel Pool',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://u:p@hop1.example.net:1080#Hop-1',
+          'socks5://u:p@hop2.example.net:1080#Hop-2',
+          'socks5://u:p@hop3.example.net:1080#Hop-3',
+        ].join('\n'),
+      });
+      const chainSnap = await service.saveProxyChain({
+        name: 'Hop1-Hop2',
+        hopNodeIds: [proxies.nodes[0]!.id, proxies.nodes[1]!.id],
+      });
+      const chainId = chainSnap.chains[0]!.id;
+
+      const remoteProfile = await service.createProfile({
+        name: 'Remote-VPS-Prod',
+        group: 'Remote',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'remote-vps',
+        localeMode: 'en_US',
+        proxyMode: 'chain',
+        proxyTargetId: chainId,
+        expectedCountryCode: 'US',
+        remoteVps: {
+          endpointUrl: 'wss://remote.example.net:8443/tunnel',
+          pinnedCertSha256: 'b'.repeat(64),
+          credentialToken: 'super-secret-remote-bearer-token',
+        },
+        initialMounts: [],
+      });
+
+      // 1. Explicit stopProfileRuntime closes VNC popout
+      await service.startProfileRuntime(remoteProfile.id);
+      await service.stopProfileRuntime(remoteProfile.id);
+      expect(closedPopoutIds).toContain(remoteProfile.id);
+
+      // 2. Fail-closed verifyProfileEgress closes VNC popout & broadcasts state
+      closedPopoutIds.length = 0;
+      broadcastReasons.length = 0;
+      await service.startProfileRuntime(remoteProfile.id);
+      failEgress = true;
+      await service.verifyProfileEgress(remoteProfile.id);
+      expect(closedPopoutIds).toContain(remoteProfile.id);
+      expect(broadcastReasons).toContain('egress-fail-closed');
+      failEgress = false;
+
+      // 3. Mihomo unexpected exit closes VNC popout, stops runtime, and broadcasts
+      closedPopoutIds.length = 0;
+      broadcastReasons.length = 0;
+      await service.startProfileRuntime(remoteProfile.id);
+      expect(mihomoExitHandler).toBeTypeOf('function');
+      mihomoExitHandler!(1, null);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(closedPopoutIds).toContain(remoteProfile.id);
+      expect(broadcastReasons).toContain('mihomo-unexpected-exit');
+      expect((await service.listProfiles())[0]!.status).toBe('stopped');
+
+      // 4. Remote tunnel onReconnectExhausted transitions profile out of 'running' fail-closed, redacts token, closes VNC popout, and broadcasts
+      closedPopoutIds.length = 0;
+      broadcastReasons.length = 0;
+      await service.startProfileRuntime(remoteProfile.id);
+      expect((await service.listProfiles())[0]!.status).toBe('running');
+      expect(tunnelExhaustedHandler).toBeTypeOf('function');
+      tunnelExhaustedHandler!(
+        remoteProfile.id,
+        new Error('WSS handshake rejected Bearer super-secret-remote-bearer-token'),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(closedPopoutIds).toContain(remoteProfile.id);
+      expect(broadcastReasons).toContain('remote-tunnel-reconnect-exhausted');
+      const afterTunnelExhausted = (await service.listProfiles())[0]!;
+      expect(afterTunnelExhausted.status).toBe('stopped');
+      expect(afterTunnelExhausted.claudeAccount.activeSessionCount).toBe(0);
+      expect(afterTunnelExhausted.lastError).toContain('Remote VPS tunnel reconnects exhausted');
+      expect(afterTunnelExhausted.lastError).not.toContain('super-secret-remote-bearer-token');
+
+      // 5. Chain hop mutation & deleteProxyChain & deleteProxySource also close VNC popout
+      closedPopoutIds.length = 0;
+      await service.startProfileRuntime(remoteProfile.id);
+      await service.saveProxyChain({
+        id: chainId,
+        name: 'Hop1-Hop3',
+        hopNodeIds: [proxies.nodes[0]!.id, proxies.nodes[2]!.id],
+      });
+      expect(closedPopoutIds).toContain(remoteProfile.id);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('serializes out-of-order refreshProxySource calls with async mutex and remaps proxy targetId during async .cdeck backup import', async () => {
+    const dataDir = makeWorkspaceTemp('wave2a-mutex-async-backup-');
+    let fetchAttempt = 0;
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      fetchSubscriptionFn: async () => {
+        fetchAttempt += 1;
+        if (fetchAttempt === 1) {
+          return 'socks5://u1:pass-initial@edge.example.net:1080#Edge-1';
+        }
+        if (fetchAttempt === 2) {
+          // Slow refresh #1 (50ms) would lose race without full-method mutex!
+          await new Promise((r) => setTimeout(r, 50));
+          return 'socks5://u1:pass-older@edge.example.net:1080#Edge-1';
+        }
+        // Fast refresh #2 (5ms) carries newer rotated credential
+        await new Promise((r) => setTimeout(r, 5));
+        return 'socks5://u1:pass-newer@edge.example.net:1080#Edge-1';
+      },
+    });
+
+    try {
+      const subImported = await service.importProxyContent({
+        sourceName: 'OutOfOrder Sub',
+        kind: 'subscription-url',
+        contentOrUrl: 'https://sub.example.net/feed',
+      });
+      const subSourceId = subImported.sources[0]!.id;
+
+      // Fire two concurrent refreshes: #1 must fetch+commit BEFORE #2 starts fetching, so pass-newer wins!
+      const [res1, res2] = await Promise.all([
+        service.refreshProxySource(subSourceId),
+        service.refreshProxySource(subSourceId),
+      ]);
+      expect(res1.updatedCount).toBe(1);
+      expect(res2.updatedCount).toBe(1);
+      const latestSubNode = (await service.getProxiesState()).nodes[0]!;
+      expect(service.vault.getSecret(latestSubNode.secretRefId!)).toContain('pass-newer');
+
+      // Async .cdeck backup + proxy node/chain targetId remapping when proxy content is re-imported with new IDs
+      const uriSnap1 = await service.importProxyContent({
+        sourceName: 'Backup Proxies v1',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://backupu:backupp@n1.example.net:1080#Node-One',
+          'socks5://backupu:backupp@n2.example.net:1080#Node-Two',
+        ].join('\n'),
+      });
+      const oldNode1 = uriSnap1.nodes.find((n) => n.name === 'Node-One')!;
+      const oldNode2 = uriSnap1.nodes.find((n) => n.name === 'Node-Two')!;
+      const chainSnap1 = await service.saveProxyChain({
+        name: 'Two-Hop-Backup-Chain',
+        hopNodeIds: [oldNode1.id, oldNode2.id],
+      });
+      const oldChain = chainSnap1.chains[0]!;
+
+      const profNodeBound = await service.createProfile({
+        name: 'Node-Bound-Backup',
+        group: 'Backup',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: oldNode1.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      const profChainBound = await service.createProfile({
+        name: 'Chain-Bound-Backup',
+        group: 'Backup',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'chain',
+        proxyTargetId: oldChain.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      await service.updateClaudeAccountMeta({
+        profileId: profNodeBound.id,
+        activeSessionCount: 4,
+      });
+
+      const backup = await service.exportProfilesBackup({
+        profileIds: [profNodeBound.id, profChainBound.id],
+        passphrase: 'async-scrypt-passphrase-2026',
+      });
+      expect(backup.count).toBe(2);
+
+      // Delete original proxy source (which also removes oldChain) and re-import the same URIs & chain under brand-new IDs!
+      await service.deleteProxySource(uriSnap1.sources.find((s) => s.name === 'Backup Proxies v1')!.id);
+      const uriSnap2 = await service.importProxyContent({
+        sourceName: 'Backup Proxies Reimported',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://backupu:backupp@n1.example.net:1080#Node-One',
+          'socks5://backupu:backupp@n2.example.net:1080#Node-Two',
+        ].join('\n'),
+      });
+      const newNode1 = uriSnap2.nodes.find((n) => n.name === 'Node-One')!;
+      const newNode2 = uriSnap2.nodes.find((n) => n.name === 'Node-Two')!;
+      expect(newNode1.id).not.toBe(oldNode1.id);
+      const chainSnap2 = await service.saveProxyChain({
+        name: 'Two-Hop-Backup-Chain',
+        hopNodeIds: [newNode1.id, newNode2.id],
+      });
+      const newChain = chainSnap2.chains[0]!;
+      expect(newChain.id).not.toBe(oldChain.id);
+
+      const importedProfiles = await service.importProfilesBackup({
+        payload: backup.payload,
+        passphrase: 'async-scrypt-passphrase-2026',
+        regenerateFingerprints: true,
+      });
+      expect(importedProfiles).toHaveLength(2);
+      const restoredNodeProf = importedProfiles.find((p) => p.name === 'Node-Bound-Backup')!;
+      const restoredChainProf = importedProfiles.find((p) => p.name === 'Chain-Bound-Backup')!;
+      expect(restoredNodeProf.proxy.targetId).toBe(newNode1.id);
+      expect(restoredChainProf.proxy.targetId).toBe(newChain.id);
+      expect(restoredNodeProf.claudeAccount.activeSessionCount).toBe(0);
+      expect(restoredChainProf.claudeAccount.activeSessionCount).toBe(0);
+
+      // Also verify direct exportEncryptedProfilesBackupAsync / importEncryptedProfilesBackupAsync / prepareImportedProfiles
+      const directAsyncExport = await exportEncryptedProfilesBackupAsync(
+        [restoredNodeProf],
+        'direct-async-passphrase',
+      );
+      const directAsyncImport = await importEncryptedProfilesBackupAsync({
+        payload: directAsyncExport.payload,
+        passphrase: 'direct-async-passphrase',
+        existingProfiles: [],
+        proxyNodeIdMap: { [newNode1.id]: 'node-mapped-target' },
+      });
+      expect(directAsyncImport[0]!.proxy.targetId).toBe('node-mapped-target');
+      expect(directAsyncImport[0]!.claudeAccount.activeSessionCount).toBe(0);
+
+      const remappedPrepared = prepareImportedProfiles([restoredNodeProf], {
+        existingProfiles: [restoredNodeProf],
+        validNodeIds: new Set(['node-remapped-2']),
+        proxyNodeIdMap: new Map([[newNode1.id, 'node-remapped-2']]),
+      });
+      expect(remappedPrepared[0]!.proxy.targetId).toBe('node-remapped-2');
+      expect(
+        computeProfileSubnetSlot(remappedPrepared[0]!.proxy.dedicatedMixedPort),
+      ).not.toBe(computeProfileSubnetSlot(restoredNodeProf.proxy.dedicatedMixedPort));
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('exposes dedupKey on getProxiesState(), passes local-vm & local-container allConfiguredMounts with profileId, and fail-closes isolated-window-only profiles on Mihomo crash', async () => {
+    const dataDir = makeWorkspaceTemp('svc-polish-b-');
+    const mountVmDir = path.join(dataDir, 'proj-vm');
+    const mountContainerDir = path.join(dataDir, 'proj-container');
+    fs.mkdirSync(mountVmDir, { recursive: true });
+    fs.mkdirSync(mountContainerDir, { recursive: true });
+
+    let triggerUnexpectedExit: (() => void) | null = null;
+    let runningMihomo = false;
+    const crashableMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => runningMihomo,
+      setOnUnexpectedExit(handler) {
+        triggerUnexpectedExit = () => handler(1, null);
+      },
+      async applyConfig(params) {
+        runningMihomo = params.nodes.length > 0;
+        return {
+          running: runningMihomo,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        runningMihomo = false;
+      },
+    };
+
+    let capturedAllConfiguredMounts:
+      | readonly { id: string; hostPath: string; guestAlias: string; readOnly: boolean; profileId?: string }[]
+      | undefined;
+    const statuses = new Map<string, ReturnType<RuntimeDriverLike['getStatus']>>();
+    const spyRuntime: RuntimeDriverLike = {
+      async start(profile, _resolveSecret, options) {
+        capturedAllConfiguredMounts = options?.allConfiguredMounts;
+        const info = {
+          profileId: profile.id,
+          status: 'running' as const,
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        statuses.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        const stopped = {
+          profileId,
+          status: 'stopped' as const,
+          runtimeMode: 'local-vm' as const,
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+        statuses.set(profileId, stopped);
+        return stopped;
+      },
+      async openSurface(profileId) {
+        return statuses.get(profileId)!;
+      },
+      getStatus(profileId) {
+        return statuses.get(profileId) ?? null;
+      },
+    };
+
+    let nextWinId = 7000;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: crashableMihomo,
+      runtimeManager: spyRuntime,
+      isolatedWindowManager,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.88',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Seattle',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 18,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const snap = await service.importProxyContent({
+        sourceName: 'Dedup Check Pool',
+        kind: 'uri-list',
+        contentOrUrl: 'socks5://u1:p1@198.51.100.55:1080#US-Dedup-Node',
+      });
+      const stateWithDedup = await service.getProxiesState();
+      expect(stateWithDedup.nodes[0]!.dedupKey).toBe(
+        buildAutoProxyDedupKey({
+          protocol: 'socks5',
+          server: '198.51.100.55',
+          port: 1080,
+          username: 'u1',
+          password: 'p1',
+        }),
+      );
+
+      const pVm = await service.createProfile({
+        name: 'VM-With-Mount',
+        group: 'Fleet',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: snap.nodes[0]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [{ hostPath: mountVmDir, guestAlias: 'vm-app', readOnly: false }],
+      });
+      const pContainer = await service.createProfile({
+        name: 'Container-With-Mount',
+        group: 'Fleet',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-container',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: snap.nodes[0]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [
+          { hostPath: mountContainerDir, guestAlias: 'container-app', readOnly: true },
+        ],
+      });
+
+      await service.startProfileRuntime(pVm.id);
+      expect(capturedAllConfiguredMounts).toEqual([
+        expect.objectContaining({
+          hostPath: fs.realpathSync(mountVmDir),
+          guestAlias: 'vm-app',
+          profileId: pVm.id,
+        }),
+        expect.objectContaining({
+          hostPath: fs.realpathSync(mountContainerDir),
+          guestAlias: 'container-app',
+          profileId: pContainer.id,
+        }),
+      ]);
+      await service.stopProfileRuntime(pVm.id);
+
+      // Open ONLY an isolated window on pContainer (runtime is stopped!)
+      await service.verifyProfileEgress(pContainer.id);
+      await service.openIsolatedWindow({ profileId: pContainer.id, target: 'claude-web' });
+      expect((await service.listProfiles()).find((p) => p.id === pContainer.id)!.claudeAccount.activeSessionCount).toBe(1);
+
+      // Simulate unexpected Mihomo crash -> closedWindowIds snapshot must reset activeSessionCount & set fail-closed lastError
+      triggerUnexpectedExit!();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const afterCrash = (await service.listProfiles()).find((p) => p.id === pContainer.id)!;
+      expect(afterCrash.claudeAccount.activeSessionCount).toBe(0);
+      expect(afterCrash.lastError).toMatch(/Mihomo proxy sidecar exited unexpectedly/i);
+      expect(await service.listIsolatedWindows()).toHaveLength(0);
+    } finally {
+      await service.shutdown();
     }
   });
 });

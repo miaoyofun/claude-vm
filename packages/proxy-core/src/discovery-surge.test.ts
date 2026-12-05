@@ -575,6 +575,10 @@ Exit = socks5, 203.0.113.2, 1080, username=u, password=p, underlying-proxy=Relay
         '[Proxy]',
         'HTTP-SingleEq = http, 203.0.113.80, 8080, my-user, my-secret-key=',
         'SS2022-Pos = ss, 203.0.113.81, 8388, 2022-blake3-aes-128-gcm, aB3_dE5-fG7=',
+        'SS-UnderscoreEq = ss, 203.0.113.84, 8388, chacha20-ietf-poly1305, My_Pass=123',
+        'SS-LowerSnakeEq = ss, 203.0.113.85, 8388, aes-256-gcm, my_pass-word=456, udp-relay=true',
+        'SOCKS-EqPass = socks5, 203.0.113.86, 1080, user_1, my_secret=abc=def, tls=true',
+        'HTTP-QuotedEq = http, 203.0.113.87, 8080, alice, "password=literal=val"',
         'SSH-BadPath = ssh, 203.0.113.82, 22, username=ops, private-key=/Users/victim/.ssh/id_ed25519',
         `SSH-InlinePem = ssh, 203.0.113.83, 22, username=ops, private-key="${inlinePem.replace(/\n/g, ' ')}"`,
         '#!include ..extra.conf',
@@ -594,6 +598,28 @@ Exit = socks5, 203.0.113.2, 1080, username=u, password=p, underlying-proxy=Relay
       expect(byName.get('SS2022-Pos')?.outboundConfig).toMatchObject({
         cipher: '2022-blake3-aes-128-gcm',
         password: 'aB3_dE5-fG7=',
+      });
+      expect(byName.get('SS-UnderscoreEq')?.outboundConfig).toMatchObject({
+        cipher: 'chacha20-ietf-poly1305',
+        password: 'My_Pass=123',
+      });
+      expect(byName.get('SS-LowerSnakeEq')?.outboundConfig).toMatchObject({
+        cipher: 'aes-256-gcm',
+        password: 'my_pass-word=456',
+        udp: true,
+      });
+      expect(byName.get('SOCKS-EqPass')).toMatchObject({
+        protocol: 'socks5',
+        tls: true,
+        outboundConfig: {
+          username: 'user_1',
+          password: 'my_secret=abc=def',
+          udp: true,
+        },
+      });
+      expect(byName.get('HTTP-QuotedEq')?.outboundConfig).toEqual({
+        username: 'alice',
+        password: 'password=literal=val',
       });
       expect(byName.get('SSH-BadPath')?.outboundConfig['private-key']).toBeUndefined();
       expect(res.warnings.some((w) => w.includes('private-key'))).toBe(true);

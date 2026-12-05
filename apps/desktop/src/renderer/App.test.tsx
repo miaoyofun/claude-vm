@@ -7,11 +7,16 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 (globalThis as Record<string, unknown>).React = React;
 
 import { App } from './App.js';
-import { getBridgeApi, resetMockBridgeForTesting } from './bridge/mock-bridge.js';
+import {
+  getBridgeApi,
+  resetMockBridgeForTesting,
+  validateMountPathClientPreview,
+} from './bridge/mock-bridge.js';
 import { AccountPoolView } from './components/AccountPoolView.js';
 import {
   ActiveWorkbenchView,
   buildRedactedDiagnosticSnapshot,
+  redactHostHomeForDisplay,
   sanitizeDiagnosticText,
 } from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
@@ -20,6 +25,8 @@ import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 import { VncCanvasViewer } from './components/VncCanvasViewer.js';
+import { VncPopoutView } from './components/VncPopoutView.js';
+import { LocaleProvider } from './i18n/LocaleContext.js';
 import type {
   AccountDispatchDecision,
   ClaudeDeckBridgeApi,
@@ -3534,5 +3541,815 @@ describe('Claude-VM Desktop Console UI', () => {
     });
     const dispatch = await baseApi.dispatchNextClaudeAccount!({ strategy: 'balanced' });
     expect(dispatch.selectedProfileId).toBe(created!.id);
+  });
+
+  it('prevents runningProfiles[0] from hijacking selected stopped profile in ActiveWorkbenchView, redacts bundleDir home path, and disables IsolatedWindowControlBar while busy', async () => {
+    expect(redactHostHomeForDisplay('/Users/alice/.claudedeck/runtimes/p1')).toBe(
+      '~/.claudedeck/runtimes/p1',
+    );
+    expect(redactHostHomeForDisplay('/home/ubuntu/claudedeck/runtimes/p2/')).toBe(
+      '~/claudedeck/runtimes/p2',
+    );
+    expect(redactHostHomeForDisplay('C:\\Users\\bob\\AppData\\Local\\claudedeck')).toBe(
+      '~\\AppData\\Local\\claudedeck',
+    );
+    expect(redactHostHomeForDisplay('/var/lib/claudedeck/runtimes/p3')).toBe(
+      '/var/lib/claudedeck/runtimes/p3',
+    );
+
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Workbench Hijack Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Exit',
+      ].join('\n'),
+    });
+
+    const runningProfA = await baseApi.createProfile({
+      name: 'Running-Profile-Alpha',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const stoppedProfB = await baseApi.createProfile({
+      name: 'Stopped-Profile-Beta',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [
+        { hostPath: '/workspace-host/beta-repo', guestAlias: 'beta-repo', readOnly: true },
+      ],
+    });
+
+    const rtA = await baseApi.startProfileRuntime(runningProfA.id);
+    const profiles = await baseApi.listProfiles();
+
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      getRuntimeStatus: vi.fn(async (pid: string) => {
+        if (pid === runningProfA.id) {
+          return {
+            ...rtA,
+            bundleDir: '/Users/secretuser/Library/Application Support/claudedeck/runtimes/alpha',
+          };
+        }
+        return null;
+      }),
+    };
+
+    const { rerender } = render(
+      <ActiveWorkbenchView
+        profiles={profiles}
+        selectedProfileId={stoppedProfB.id}
+        busyProfileIds={new Set([stoppedProfB.id])}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+
+    // 1. Stopped Profile B MUST be rendered (NOT hijacked by runningProfA!)
+    expect(
+      screen.getByRole('heading', {
+        name: new RegExp(stoppedProfB.fingerprint.hostname),
+      }),
+    ).toBeTruthy();
+    const launchBtn = screen.getByRole('button', {
+      name: /启动实例 \(Launch Runtime\)/i,
+    }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+
+    // 2. IsolatedWindowControlBar buttons MUST also be disabled when busyProfileIds contains activeProfile.id
+    const openClaudeWinBtns = screen.getAllByRole('button', {
+      name: /打开 Claude\.ai 独立隔离窗口/i,
+    }) as HTMLButtonElement[];
+    const verifyIpBtns = screen.getAllByRole('button', {
+      name: /出口 IP 核验/i,
+    }) as HTMLButtonElement[];
+    expect(openClaudeWinBtns[0]!.disabled).toBe(true);
+    expect(verifyIpBtns[0]!.disabled).toBe(true);
+
+    // Clear busy state and switch to Project Mounts on Stopped-Profile-Beta -> shows beta-repo mount!
+    rerender(
+      <ActiveWorkbenchView
+        profiles={profiles}
+        selectedProfileId={stoppedProfB.id}
+        busyProfileIds={new Set()}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+    expect(openClaudeWinBtns[0]!.disabled).toBe(false);
+    fireEvent.click(screen.getByRole('tab', { name: /项目挂载隧道/i }));
+    expect(
+      await screen.findByRole('button', { name: /\/workspace\/projects\/beta-repo/i }),
+    ).toBeTruthy();
+
+    // 3. Switch to Running-Profile-Alpha -> bundleDir redacts /Users/secretuser to ~
+    rerender(
+      <ActiveWorkbenchView
+        profiles={profiles}
+        selectedProfileId={runningProfA.id}
+        busyProfileIds={new Set()}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/~\/Library\/Application Support\/claudedeck\/runtimes\/alpha\/nftables\.conf/),
+      ).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('secretuser');
+  });
+
+  it('keeps VncPopoutView mounted across 中文 ↔ EN switches, silently refreshes rotated credentials via onStateChanged without dropping healthy sessions, and renders draggable titlebar', async () => {
+    const wsInstances: Array<{
+      url: string;
+      readyState: number;
+      close: ReturnType<typeof vi.fn>;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      onerror: (() => void) | null;
+      onclose: ((ev: { code?: number }) => void) | null;
+    }> = [];
+
+    class MockPopoutWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      url: string;
+      binaryType = 'blob';
+      readyState = MockPopoutWs.CONNECTING;
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = MockPopoutWs.CLOSED;
+      });
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: { code?: number }) => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        wsInstances.push(this);
+      }
+    }
+
+    const originalWebSocket = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockPopoutWs;
+
+    try {
+      const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+      const proxies = await baseApi.importProxyContent({
+        sourceName: 'Popout Pool',
+        kind: 'uri-list',
+        contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Popout',
+      });
+      const prof = await baseApi.createProfile({
+        name: 'Popout-Desktop-01',
+        group: 'Prod',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-container',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: proxies.nodes[0]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      const stateListeners = new Set<() => void>();
+      let currentWsEndpoint: string | null = null;
+      let currentWsToken: string | null = null;
+      let currentAuthPass: string | null = null;
+      let currentRunning = false;
+
+      const rtTemplate = await baseApi.startProfileRuntime(prof.id);
+      const listProfilesSpy = vi.fn(async () => {
+        const list = await baseApi.listProfiles();
+        return list.map((p) =>
+          p.id === prof.id ? { ...p, status: currentRunning ? ('running' as const) : ('stopped' as const) } : p,
+        );
+      });
+      const getRuntimeStatusSpy = vi.fn(async (pid: string) => {
+        if (pid !== prof.id || !currentRunning) return null;
+        return {
+          ...rtTemplate,
+          status: 'running' as const,
+          vncWsEndpoint: currentWsEndpoint,
+          vncWsToken: currentWsToken,
+          vncAuthPassword: currentAuthPass,
+        };
+      });
+
+      window.claudedeck = {
+        ...baseApi,
+        listProfiles: listProfilesSpy,
+        getRuntimeStatus: getRuntimeStatusSpy,
+        onStateChanged: (cb: () => void) => {
+          stateListeners.add(cb);
+          return () => {
+            stateListeners.delete(cb);
+          };
+        },
+      };
+
+      const { unmount } = render(
+        <LocaleProvider>
+          <VncPopoutView profileId={prof.id} />
+        </LocaleProvider>,
+      );
+
+      // 1. Not-running error state renders draggable titlebar and localizes dynamically without re-fetching
+      await waitFor(() => {
+        expect(screen.getByTestId('vnc-popout-titlebar')).toBeTruthy();
+        expect(screen.getByText(/未运行或 VNC 通道尚未就绪/)).toBeTruthy();
+      });
+      const callsAfterInit = getRuntimeStatusSpy.mock.calls.length;
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: 'claudedeck:ui-lang', newValue: 'en' }),
+        );
+      });
+      expect(screen.getByText(/Isolated Linux desktop runtime is not running/i)).toBeTruthy();
+      expect(getRuntimeStatusSpy).toHaveBeenCalledTimes(callsAfterInit);
+
+      // 2. Profile starts in main window -> onStateChanged mounts VncCanvasViewer and auto-connects
+      currentRunning = true;
+      currentWsEndpoint = 'ws://127.0.0.1:46001/vnc';
+      currentWsToken = 'popout-token-v1';
+      currentAuthPass = 'popout-pass-v1';
+
+      await act(async () => {
+        for (const fn of stateListeners) fn();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(wsInstances).toHaveLength(1);
+      });
+      expect(wsInstances[0]!.url).toBe('ws://127.0.0.1:46001/vnc?token=popout-token-v1');
+      wsInstances[0]!.readyState = MockPopoutWs.OPEN;
+      act(() => {
+        wsInstances[0]!.onopen?.();
+      });
+
+      // 3. Toggling UI language EN -> 中文 -> EN MUST NOT re-run loadSession, unmount VncCanvasViewer, or close WS!
+      const callsBeforeLangFlip = getRuntimeStatusSpy.mock.calls.length;
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: 'claudedeck:ui-lang', newValue: 'zh' }),
+        );
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: 'claudedeck:ui-lang', newValue: 'en' }),
+        );
+      });
+      expect(getRuntimeStatusSpy).toHaveBeenCalledTimes(callsBeforeLangFlip);
+      expect(wsInstances[0]!.close).not.toHaveBeenCalled();
+      expect(wsInstances).toHaveLength(1);
+
+      // 4. Unrelated onStateChanged while wsEndpoint is unchanged keeps healthy WS alive!
+      await act(async () => {
+        for (const fn of stateListeners) fn();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(getRuntimeStatusSpy.mock.calls.length).toBeGreaterThan(callsBeforeLangFlip);
+      });
+      expect(wsInstances[0]!.close).not.toHaveBeenCalled();
+      expect(wsInstances).toHaveLength(1);
+
+      // 5. Profile restarts in main window with rotated wsEndpoint & token -> silently reconnects without loading splash!
+      currentWsEndpoint = 'ws://127.0.0.1:46002/vnc';
+      currentWsToken = 'popout-token-v2';
+      currentAuthPass = 'popout-pass-v2';
+
+      await act(async () => {
+        for (const fn of stateListeners) fn();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(wsInstances).toHaveLength(2);
+      });
+      expect(wsInstances[0]!.close).toHaveBeenCalledTimes(1);
+      expect(wsInstances[1]!.url).toBe('ws://127.0.0.1:46002/vnc?token=popout-token-v2');
+      expect(document.body.textContent).not.toContain('popout-token-v2');
+      expect(document.body.textContent).not.toContain('popout-pass-v2');
+
+      unmount();
+      expect(stateListeners.size).toBe(0);
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = originalWebSocket;
+    }
+  });
+
+  it('uses node.dedupKey for vault-safe proxy deduplication and renders English line.reasonEn in ProxyPoolView', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const imported = await baseApi.importProxyContent({
+      sourceName: 'Vault Dedup Pool',
+      kind: 'uri-list',
+      contentOrUrl: '198.51.100.55:8000:vaultuser:VaultSecret99{US-Vault-Node}',
+    });
+
+    // Confirm mock-bridge populated dedupKey and never stored plaintext password in outboundConfig
+    expect(imported.nodes).toHaveLength(1);
+    const storedNode = imported.nodes[0]!;
+    expect(storedNode.dedupKey).toBeTruthy();
+    expect(JSON.stringify(storedNode.outboundConfig)).not.toContain('VaultSecret99');
+    expect(storedNode.dedupKey).not.toContain('VaultSecret99');
+
+    window.claudedeck = baseApi;
+    render(<App />);
+
+    // Navigate to ProxyPoolView
+    fireEvent.click(await screen.findByRole('button', { name: /代理与链路/i }));
+    const pasteInput = await screen.findByLabelText('批量粘贴代理 IP');
+
+    // Paste the exact same authenticated line + 1 invalid line
+    fireEvent.change(pasteInput, {
+      target: {
+        value: [
+          '198.51.100.55:8000:vaultuser:VaultSecret99',
+          'invalid-proxy-line-xyz',
+        ].join('\n'),
+      },
+    });
+
+    // Vault-safe node.dedupKey detects duplicate even though password is in SecretVault!
+    expect(screen.getByText('重复 1 条')).toBeTruthy();
+    expect(screen.getByText('无效 1 条')).toBeTruthy();
+    const previewRegion = screen.getByRole('region', { name: '自动识别代理预览' });
+    expect(within(previewRegion).getByText(/与已有代理或本批次内条目重复/)).toBeTruthy();
+    expect(within(previewRegion).getByText(/格式无法识别/)).toBeTruthy();
+
+    // Switch UI language to English -> renders line.reasonEn instead of hardcoded Chinese!
+    const langSwitcher = screen.getByRole('group', { name: '界面语言' });
+    fireEvent.click(within(langSwitcher).getByRole('button', { name: 'EN' }));
+
+    const previewRegionEn = screen.getByRole('region', { name: 'Auto-Detected Proxy Preview' });
+    expect(
+      within(previewRegionEn).getByText(/Duplicate of an existing proxy or earlier entry/i),
+    ).toBeTruthy();
+    expect(
+      within(previewRegionEn).getByText(/Unrecognized proxy format/i),
+    ).toBeTruthy();
+  });
+
+  it('guards rapid double-clicks with ref-counted busyProfileIds & sync inFlight guard, and refreshes App + ActiveWorkbenchView on onStateChanged', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Sync Guard Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Guard',
+    });
+    const prof = await baseApi.createProfile({
+      name: 'Guard-Profile-01',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    let resolveStart!: (val: Awaited<ReturnType<ClaudeDeckBridgeApi['startProfileRuntime']>>) => void;
+    const pendingStart = new Promise<Awaited<ReturnType<ClaudeDeckBridgeApi['startProfileRuntime']>>>(
+      (resolve) => {
+        resolveStart = resolve;
+      },
+    );
+    let resolveBatchVerify!: (val: VerifyAllProfilesEgressResult) => void;
+    const pendingBatchVerify = new Promise<VerifyAllProfilesEgressResult>((resolve) => {
+      resolveBatchVerify = resolve;
+    });
+
+    const startSpy = vi.fn(() => pendingStart);
+    const verifySingleSpy = vi.spyOn(baseApi, 'verifyProfileEgress');
+    const verifyAllSpy = vi.fn(() => pendingBatchVerify);
+    const stateListeners = new Set<() => void>();
+
+    window.claudedeck = {
+      ...baseApi,
+      startProfileRuntime: startSpy,
+      verifyAllProfilesEgress: verifyAllSpy,
+      onStateChanged: (cb: () => void) => {
+        stateListeners.add(cb);
+        return () => {
+          stateListeners.delete(cb);
+        };
+      },
+    };
+
+    const { unmount } = render(<App />);
+    await screen.findByText('Guard-Profile-01');
+
+    // 1. Synchronous double-click on Launch + click on Verify IP while Launch is in-flight -> ONLY 1 startProfileRuntime call and 0 verifyProfileEgress calls!
+    const launchBtn = screen.getByRole('button', { name: /启动 \(Launch\)/i }) as HTMLButtonElement;
+    const verifyBtn = screen.getByRole('button', { name: /测出口 \(Verify IP & TZ\)/i });
+    fireEvent.click(launchBtn);
+    fireEvent.click(launchBtn);
+    fireEvent.click(verifyBtn);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(verifySingleSpy).not.toHaveBeenCalled();
+
+    // Overlap a fleet-wide Verify All Egress -> increments ref-counted busy counter from 1 -> 2!
+    fireEvent.click(screen.getByRole('button', { name: /批量验证出口/i }));
+    expect(verifyAllSpy).toHaveBeenCalledTimes(1);
+
+    // Finish batch verify first -> profile MUST remain busy because startProfileRuntime is still in flight!
+    await act(async () => {
+      resolveBatchVerify({
+        checkedAt: new Date().toISOString(),
+        total: 1,
+        verifiedCount: 1,
+        failedCount: 0,
+        skippedCount: 0,
+        results: [{ profileId: prof.id, profileName: prof.name, status: 'verified', egress: null }],
+      });
+      await pendingBatchVerify;
+      await Promise.resolve();
+    });
+    expect(launchBtn.disabled).toBe(true);
+
+    // Now finish startProfileRuntime -> switches to Active Workbenches
+    const realRt = await baseApi.startProfileRuntime(prof.id);
+    await baseApi.openIsolatedWindow({ profileId: prof.id, target: 'claude-web' });
+    await act(async () => {
+      resolveStart(realRt);
+      await pendingStart;
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('status', { name: 'Isolated Window Live Telemetry' }),
+      ).toBeTruthy();
+    });
+
+    // 2. Simulate OS-closed isolated window + background runtime stop via onStateChanged
+    await baseApi.closeIsolatedWindow(prof.id);
+    await baseApi.stopProfileRuntime(prof.id);
+
+    await act(async () => {
+      for (const fn of stateListeners) fn();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('status', { name: 'Isolated Window Live Telemetry' }),
+      ).toBeNull();
+      expect(screen.getByRole('button', { name: /启动实例 \(Launch Runtime\)/i })).toBeTruthy();
+    });
+
+    unmount();
+    expect(stateListeners.size).toBe(0);
+  });
+
+  it('applies mount edits transactionally in ProfileFormModal, auto-adds pending mount path on Save, locks running profile fields, and rejects uppercase .SSH/.Claude', async () => {
+    // 1. Case-insensitive forbidden mount path checks in validateMountPathClientPreview
+    expect(validateMountPathClientPreview('/Users/alice/.SSH', 'ssh-keys')).toMatch(/dot-directories/i);
+    expect(validateMountPathClientPreview('/Users/alice/.Claude', 'claude-cfg')).toMatch(/dot-directories/i);
+    expect(validateMountPathClientPreview('/Users/alice/LIBRARY/Caches', 'caches')).toMatch(/forbidden/i);
+    expect(validateMountPathClientPreview('/SYSTEM/Library', 'sys')).toMatch(/forbidden/i);
+
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Modal Tx Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Modal',
+    });
+    const prof = await baseApi.createProfile({
+      name: 'Tx-Mount-Profile',
+      group: 'Prod',
+      tags: ['v1'],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [
+        { hostPath: '/workspace-host/orig-app', guestAlias: 'orig-app', readOnly: false },
+      ],
+    });
+
+    const addMountSpy = vi.spyOn(baseApi, 'addAuthorizedMount');
+    const removeMountSpy = vi.spyOn(baseApi, 'removeAuthorizedMount');
+    window.claudedeck = baseApi;
+
+    render(<App />);
+    await screen.findByText('Tx-Mount-Profile');
+
+    // 2. Open Edit Modal -> Remove orig-app + Add temp-app -> Click Cancel -> ZERO IPC mutations!
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const editDialog1 = screen.getByRole('dialog', { name: /编辑隔离环境 · Tx-Mount-Profile/i });
+    fireEvent.click(within(editDialog1).getByRole('button', { name: /Remove mount orig-app/i }));
+    fireEvent.change(within(editDialog1).getByLabelText(/宿主机项目路径/i), {
+      target: { value: '/workspace-host/temp-app' },
+    });
+    fireEvent.click(within(editDialog1).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    expect(within(editDialog1).getByText('/workspace/projects/temp-app')).toBeTruthy();
+    expect(addMountSpy).not.toHaveBeenCalled();
+    expect(removeMountSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(within(editDialog1).getByRole('button', { name: /取消 \(Cancel\)/i }));
+    expect(addMountSpy).not.toHaveBeenCalled();
+    expect(removeMountSpy).not.toHaveBeenCalled();
+    const unchanged = (await baseApi.listProfiles()).find((p) => p.id === prof.id)!;
+    expect(unchanged.authorizedMounts.map((m) => m.guestAlias)).toEqual(['orig-app']);
+
+    // 3. Re-open Edit Modal -> test pending mount path validation & auto-add on Save without clicking "+ Add Mount"
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const editDialog2 = screen.getByRole('dialog', { name: /编辑隔离环境 · Tx-Mount-Profile/i });
+
+    // Remove orig-app locally
+    fireEvent.click(within(editDialog2).getByRole('button', { name: /Remove mount orig-app/i }));
+    expect(removeMountSpy).not.toHaveBeenCalled();
+
+    // Type forbidden uppercase /Users/alice/.SSH into #pf-mount-path and click Save directly -> blocked!
+    const pathInput = within(editDialog2).getByLabelText(/宿主机项目路径/i);
+    fireEvent.change(pathInput, { target: { value: '/Users/alice/.SSH' } });
+    fireEvent.click(within(editDialog2).getByRole('button', { name: /保存修改/i }));
+    expect(within(editDialog2).getByRole('alert').textContent).toMatch(/dot-directories/i);
+    expect(removeMountSpy).not.toHaveBeenCalled();
+
+    // Now type valid pending path WITHOUT clicking "+ Add Mount" and click Save -> auto-added transactionally!
+    const aliasInput = within(editDialog2).getByLabelText(/容器内别名/i);
+    fireEvent.change(aliasInput, { target: { value: '' } });
+    fireEvent.change(pathInput, { target: { value: '/workspace-host/pending-saved-app' } });
+    fireEvent.click(within(editDialog2).getByRole('button', { name: /保存修改/i }));
+
+    await waitFor(() => {
+      expect(removeMountSpy).toHaveBeenCalledTimes(1);
+      expect(addMountSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/\/workspace\/projects\/pending-saved-app/)).toBeTruthy();
+    });
+
+    // 4. Start profile -> open Edit Modal while running -> runtime/locale/proxy/cc fields are locked with bilingual hint
+    fireEvent.click(screen.getByRole('button', { name: /启动 \(Launch\)/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('tablist', { name: 'Workbench Isolated Surfaces' })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /环境管理/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /编辑 \(Edit\)/i }));
+
+    const runningDialog = screen.getByRole('dialog', { name: /编辑隔离环境 · Tx-Mount-Profile/i });
+    expect(within(runningDialog).getByTestId('running-profile-lock-hint').textContent).toContain(
+      '运行中的隔离环境已锁定代理与语言配置，请先停止实例再修改',
+    );
+    expect(
+      (within(runningDialog).getByLabelText(/隔离运行模式/i) as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(
+      (within(runningDialog).getByLabelText(/语言策略/i) as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(
+      (within(runningDialog).getByLabelText(/路由模式/i) as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(
+      (within(runningDialog).getByLabelText(/目标节点 \/ 代理链/i) as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(
+      (within(runningDialog).getByLabelText(/期望出口国家守卫/i) as HTMLInputElement).disabled,
+    ).toBe(true);
+
+    // Renaming while running still succeeds cleanly without touching locked security fields or mounts!
+    fireEvent.change(within(runningDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Tx-Mount-Profile-Renamed' },
+    });
+    fireEvent.click(within(runningDialog).getByRole('button', { name: /保存修改/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Tx-Mount-Profile-Renamed')).toBeTruthy();
+    });
+  });
+
+  it('localizes responsive data-label attributes & remaining badges across ProfilesView, AccountPoolView, SecurityGuardrailsView, and enforces responsive CSS rules', async () => {
+    // 1. Verify required responsive & WebKit CSS rules in styles.css
+    const fsMod = (await import('node:fs/promises' as string)) as {
+      readFile: (path: string, encoding: string) => Promise<string>;
+    };
+    let stylesCssText: string;
+    try {
+      stylesCssText = await fsMod.readFile('src/renderer/styles.css', 'utf8');
+    } catch {
+      stylesCssText = await fsMod.readFile('apps/desktop/src/renderer/styles.css', 'utf8');
+    }
+    expect(stylesCssText).toContain('::-webkit-search-cancel-button');
+    expect(stylesCssText).toContain('::-webkit-search-decoration');
+    expect(stylesCssText).toMatch(/\.deck-table thead th:first-child\s*\{[^}]*left:\s*0;[^}]*z-index:\s*3;/s);
+    expect(stylesCssText).toMatch(/@media \(width < 900px\)\s*\{[\s\S]*?\.rail-footer\s*\{\s*display:\s*flex;/);
+    expect(stylesCssText).toMatch(/\.vnc-popout-titlebar\s*\{[^}]*block-size:\s*38px;[^}]*-webkit-app-region:\s*drag;/s);
+
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'i18n Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-i18n',
+    });
+    await baseApi.createProfile({
+      name: 'Bilingual-Profile-01',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    window.claudedeck = baseApi;
+
+    render(<App />);
+    await screen.findByText('Bilingual-Profile-01');
+
+    // 2. Check Chinese localized badges & data-label attributes in ProfilesView
+    const profilesTable = screen.getByRole('region', { name: 'Isolated Claude Profiles' });
+    expect(within(profilesTable).getByText('本地容器')).toBeTruthy();
+    expect(within(profilesTable).getByText('出口待核验')).toBeTruthy();
+    const zhProfCells = profilesTable.querySelectorAll('tbody tr:first-child td');
+    expect(zhProfCells[0]?.getAttribute('data-label')).toBe('设备指纹');
+    expect(zhProfCells[1]?.getAttribute('data-label')).toBe('出口与时区');
+    expect(zhProfCells[2]?.getAttribute('data-label')).toBe('项目挂载');
+    expect(zhProfCells[3]?.getAttribute('data-label')).toBe('状态与操作');
+
+    // 3. Check Chinese localized badges & data-label attributes in AccountPoolView
+    fireEvent.click(screen.getByRole('button', { name: /账号池与调度/i }));
+    const accountsTable = await screen.findByRole('region', { name: 'Claude Account Pool' });
+    expect(within(accountsTable).getByText('未设置方案')).toBeTruthy();
+    expect(within(accountsTable).getByText('空闲（0 个活跃会话）')).toBeTruthy();
+    const zhAcctCells = accountsTable.querySelectorAll('tbody tr:first-child td');
+    expect(zhAcctCells[0]?.getAttribute('data-label')).toBe('授权状态');
+    expect(zhAcctCells[1]?.getAttribute('data-label')).toBe('5h / 7d 额度水位');
+    expect(zhAcctCells[2]?.getAttribute('data-label')).toBe('出口与时区');
+    expect(zhAcctCells[3]?.getAttribute('data-label')).toBe('自动调度');
+    expect(zhAcctCells[4]?.getAttribute('data-label')).toBe('操作');
+
+    // 4. Switch to English -> data-labels & badges flip cleanly to English across AccountPoolView, ProfilesView, and SecurityGuardrailsView
+    const langSwitcher = screen.getByRole('group', { name: '界面语言' });
+    fireEvent.click(within(langSwitcher).getByRole('button', { name: 'EN' }));
+
+    const enAcctCells = accountsTable.querySelectorAll('tbody tr:first-child td');
+    expect(enAcctCells[0]?.getAttribute('data-label')).toBe('Authorization');
+    expect(enAcctCells[1]?.getAttribute('data-label')).toBe('5h / 7d Quota');
+    expect(enAcctCells[2]?.getAttribute('data-label')).toBe('Egress & Locale');
+    expect(enAcctCells[3]?.getAttribute('data-label')).toBe('Auto-Dispatch');
+    expect(enAcctCells[4]?.getAttribute('data-label')).toBe('Actions');
+    expect(within(accountsTable).getByText('Unspecified Plan')).toBeTruthy();
+
+    const primaryNav = screen.getByRole('navigation', { name: 'Primary Console Navigation' });
+    fireEvent.click(within(primaryNav).getByRole('button', { name: /Profiles/i }));
+    const profilesTableEn = await screen.findByRole('region', { name: 'Isolated Claude Profiles' });
+    const enProfCells = profilesTableEn.querySelectorAll('tbody tr:first-child td');
+    expect(enProfCells[0]?.getAttribute('data-label')).toBe('Fingerprint');
+    expect(enProfCells[1]?.getAttribute('data-label')).toBe('Egress & Locale');
+    expect(enProfCells[2]?.getAttribute('data-label')).toBe('Jailed Mounts');
+    expect(enProfCells[3]?.getAttribute('data-label')).toBe('Status & Actions');
+    expect(within(profilesTableEn).getByText('Local Container')).toBeTruthy();
+
+    fireEvent.click(within(primaryNav).getByRole('button', { name: /Guardrails/i }));
+    expect(await screen.findByRole('heading', { name: 'Security Guardrails' })).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText('Host Runtime Capabilities Matrix')).toBeTruthy();
+      expect(screen.getByText('Zero Host TZ / Env Leak')).toBeTruthy();
+    });
+  });
+
+  it('tracks rolled-back mount UUIDs across ProfileFormModal retries, reports accurate added count on duplicate quick-import, and resets expired 5h quota windows in AccountPoolView & mock-bridge', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Rollback Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u1:SecretPass1@198.51.100.10:6224#US-Rollback-Node',
+    });
+    const prof = await baseApi.createProfile({
+      name: 'Rollback-Retry-Profile',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [
+        { hostPath: '/workspace-host/orig-rollback-app', guestAlias: 'orig-app', readOnly: false },
+      ],
+    });
+    const originalMountId = prof.authorizedMounts[0]!.id;
+
+    // Set an EXPIRED quotaResetAt with high 98% fiveHourUsagePercent -> should display & dispatch as 0%
+    await baseApi.updateClaudeAccountMeta({
+      profileId: prof.id,
+      email: 'expired-window@example.com',
+      plan: 'Max 5x',
+      desktopAuthorized: true,
+      codeAuthorized: true,
+      autoDispatch: true,
+      fiveHourUsagePercent: 98,
+      sevenDayUsagePercent: 25,
+      quotaResetAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+    await baseApi.verifyProfileEgress(prof.id);
+
+    // 1. Expired quotaResetAt allows dispatchNextClaudeAccount even though stored fiveHourUsagePercent was 98%
+    const dispatched = await baseApi.dispatchNextClaudeAccount({
+      strategy: 'balanced',
+    });
+    expect(dispatched.selectedProfileId).toBe(prof.id);
+
+    // Fail ONLY the first addAuthorizedMount for '/workspace-host/bad-second-app' to trigger rollback of 'orig-app'
+    const realAddMount = baseApi.addAuthorizedMount.bind(baseApi);
+    let failNextBadAdd = true;
+    vi.spyOn(baseApi, 'addAuthorizedMount').mockImplementation(async (profileId, mount) => {
+      if (failNextBadAdd && mount.hostPath === '/workspace-host/bad-second-app') {
+        failNextBadAdd = false;
+        throw new Error('Simulated host mount permission failure');
+      }
+      return realAddMount(profileId, mount);
+    });
+    const removeMountSpy = vi.spyOn(baseApi, 'removeAuthorizedMount');
+    window.claudedeck = baseApi;
+
+    render(<App />);
+    await screen.findByText('Rollback-Retry-Profile');
+
+    // 2. Open Edit Modal -> delete orig-app + add bad-second-app -> Save #1 fails & rolls back orig-app under a NEW UUID!
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /编辑隔离环境 · Rollback-Retry-Profile/i });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Remove mount orig-app/i }));
+    const pathInput = within(dialog).getByLabelText(/宿主机项目路径/i);
+    fireEvent.change(pathInput, { target: { value: '/workspace-host/bad-second-app' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /保存修改/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert').textContent).toContain(
+        'Simulated host mount permission failure',
+      );
+    });
+
+    const rolledBackProfile = (await baseApi.listProfiles()).find((p) => p.id === prof.id)!;
+    expect(rolledBackProfile.authorizedMounts).toHaveLength(1);
+    const rolledBackNewId = rolledBackProfile.authorizedMounts[0]!.id;
+    expect(rolledBackNewId).not.toBe(originalMountId);
+
+    // Retry Save #2 directly inside the STILL-OPEN modal -> persistedMountsRef removes rolledBackNewId cleanly!
+    fireEvent.click(within(dialog).getByRole('button', { name: /保存修改/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    expect(removeMountSpy).toHaveBeenLastCalledWith(prof.id, rolledBackNewId);
+    const afterRetryProfile = (await baseApi.listProfiles()).find((p) => p.id === prof.id)!;
+    expect(afterRetryProfile.authorizedMounts.map((m) => m.hostPath)).toEqual([
+      '/workspace-host/bad-second-app',
+    ]);
+
+    // 3. AccountPoolView displays 0% (not 98%) for expired 5h quota window
+    fireEvent.click(screen.getByRole('button', { name: /账号池与调度/i }));
+    const accountsRegion = await screen.findByRole('region', { name: 'Claude Account Pool' });
+    expect(within(accountsRegion).getByText('0%')).toBeTruthy();
+    expect(within(accountsRegion).queryByText('98%')).toBeNull();
+
+    // 4. ProxyPoolView quick-importing an already-stored vault-backed node reports Added 0 (not false Added 1)
+    fireEvent.click(screen.getByRole('button', { name: /代理与链路/i }));
+    const pasteInput = await screen.findByLabelText('批量粘贴代理 IP');
+    fireEvent.change(pasteInput, {
+      target: { value: '198.51.100.10:6224:u1:SecretPass1' },
+    });
+    // Because getProxiesState() exposes dedupKey, ProxyPoolView already recognizes it as a duplicate or adds 0!
+    expect(screen.getByText('重复 1 条')).toBeTruthy();
   });
 });

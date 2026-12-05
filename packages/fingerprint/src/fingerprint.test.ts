@@ -5,7 +5,10 @@ import {
   FingerprintIdentitySchema,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
+  type FingerprintIdentity,
 } from '@claudedeck/shared';
+
+import * as randomMod from './random.js';
 
 import {
   AUDIO_MODELS_CATALOG,
@@ -285,6 +288,116 @@ describe('@claudedeck/fingerprint', () => {
       expect(() => generateFingerprint({ hostname: 'docker-worker1' })).toThrow();
       expect(() => generateFingerprint({ hostname: 'THIS-HOSTNAME-IS-TOO-LONG' })).toThrow();
       expect(() => generateFingerprint({ screenWidth: 640, screenHeight: 480 })).toThrow();
+    });
+
+    it('guarantees fleet-wide zero collision when passing existingFingerprints via 2nd argument or options', () => {
+      const fleet: FingerprintIdentity[] = [];
+      for (let i = 0; i < 120; i += 1) {
+        const next =
+          i % 2 === 0
+            ? generateFingerprint(undefined, fleet)
+            : generateFingerprint({ existingFingerprints: fleet });
+        fleet.push(next);
+      }
+
+      expect(new Set(fleet.map((f) => f.hostname.toLowerCase())).size).toBe(fleet.length);
+      expect(new Set(fleet.map((f) => f.machineId)).size).toBe(fleet.length);
+      expect(new Set(fleet.map((f) => f.hardwareUuid.toLowerCase())).size).toBe(fleet.length);
+      expect(new Set(fleet.flatMap((f) => [f.macAddress, f.gatewayMacAddress])).size).toBe(
+        fleet.length * 2,
+      );
+      expect(
+        new Set(
+          fleet.flatMap((f) => [
+            f.smbios.systemSerial,
+            f.smbios.boardSerial,
+            f.smbios.chassisSerial,
+          ]),
+        ).size,
+      ).toBe(fleet.length * 3);
+      expect(
+        new Set(fleet.flatMap((f) => [f.guestUsers.workspaceUser, f.guestUsers.browserUser])).size,
+      ).toBe(fleet.length * 2);
+      expect(new Set(fleet.map((f) => f.audioDevice.sinkName)).size).toBe(fleet.length);
+      expect(
+        new Set(
+          fleet.map((f) => f.audioDevice.sinkName.slice(f.audioDevice.sinkName.lastIndexOf('_') + 1)),
+        ).size,
+      ).toBe(fleet.length);
+      expect(new Set(fleet.map((f) => f.browserPolicy.extensionId)).size).toBe(fleet.length);
+
+      // Explicit colliding hostname override must fail closed
+      expect(() =>
+        generateFingerprint({ hostname: fleet[0]!.hostname.toLowerCase() }, fleet),
+      ).toThrow(/collides/i);
+
+      // Deterministically force first-choice RNG collisions on machineId, hardwareUuid, MAC, SMBIOS serial, audio suffix, and guestUsers
+      const seedFp = fleet[0]!;
+      const seedSuffix = seedFp.audioDevice.sinkName.slice(
+        seedFp.audioDevice.sinkName.lastIndexOf('_') + 1,
+      );
+      const macBytes = Buffer.from(
+        seedFp.macAddress.split(':').map((h) => Number.parseInt(h, 16)),
+      );
+
+      let hexCall = 0;
+      const realHex = randomMod.randomHexLower;
+      const hexSpy = vi.spyOn(randomMod, 'randomHexLower').mockImplementation((len) => {
+        hexCall += 1;
+        if (hexCall === 1) return seedFp.machineId;
+        return realHex(len);
+      });
+
+      let uuidCall = 0;
+      const realUuid = randomMod.randomUuidV4;
+      const uuidSpy = vi.spyOn(randomMod, 'randomUuidV4').mockImplementation(() => {
+        uuidCall += 1;
+        if (uuidCall === 1) return seedFp.hardwareUuid;
+        return realUuid();
+      });
+
+      let rawBytesCall = 0;
+      const realRawBytes = randomMod.randomRawBytes;
+      const rawBytesSpy = vi.spyOn(randomMod, 'randomRawBytes').mockImplementation((n) => {
+        rawBytesCall += 1;
+        if (rawBytesCall === 1 && n === 6) return Buffer.from(macBytes);
+        return realRawBytes(n);
+      });
+
+      let sawSerialCollision = false;
+      let sawAudioSuffixCollision = false;
+      const realStr = randomMod.randomStringFromAlphabet;
+      const strSpy = vi
+        .spyOn(randomMod, 'randomStringFromAlphabet')
+        .mockImplementation((length, alphabet) => {
+          if (length === 12 && !sawSerialCollision) {
+            sawSerialCollision = true;
+            return seedFp.smbios.systemSerial;
+          }
+          if (length === 4 && alphabet === randomMod.LOWER_ALPHANUM && !sawAudioSuffixCollision) {
+            sawAudioSuffixCollision = true;
+            return seedSuffix;
+          }
+          return realStr(length, alphabet);
+        });
+
+      try {
+        const collisionResolved = generateFingerprint(undefined, [seedFp]);
+        expect(collisionResolved.machineId).not.toBe(seedFp.machineId);
+        expect(collisionResolved.hardwareUuid).not.toBe(seedFp.hardwareUuid);
+        expect(collisionResolved.macAddress).not.toBe(seedFp.macAddress);
+        expect(collisionResolved.gatewayMacAddress).not.toBe(seedFp.macAddress);
+        expect(collisionResolved.smbios.systemSerial).not.toBe(seedFp.smbios.systemSerial);
+        const resolvedSuffix = collisionResolved.audioDevice.sinkName.slice(
+          collisionResolved.audioDevice.sinkName.lastIndexOf('_') + 1,
+        );
+        expect(resolvedSuffix).not.toBe(seedSuffix);
+      } finally {
+        hexSpy.mockRestore();
+        uuidSpy.mockRestore();
+        rawBytesSpy.mockRestore();
+        strSpy.mockRestore();
+      }
     });
   });
 

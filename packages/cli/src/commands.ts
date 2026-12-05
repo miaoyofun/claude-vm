@@ -205,6 +205,7 @@ export interface ParsedCliArgs {
   maxSevenDayPercent?: number;
   allowUnverifiedEgress: boolean;
   writeBundle: boolean;
+  force: boolean;
   help: boolean;
   version: boolean;
   errors: string[];
@@ -427,7 +428,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '                                             Export sanitized profiles into a v3 (.cdeck) encrypted backup (mode 0600, atomic write)',
     '  backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
     '                                             Read-only decrypt & schema verification of a v1/v2/v3 (.cdeck) backup file',
-    '  inspect <profileIdOrName> [--write-bundle] [--json]',
+    '  inspect <profileIdOrName> [--write-bundle [--force]] [--json]',
     '                                             Inspect isolation config (read-only by default; pass --write-bundle to write files)',
     '  dispatch [--strategy balanced|priority-order] [--json]',
     '                                             Run deterministic account eligibility & quota ranking',
@@ -442,6 +443,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '',
     'Inspect Options:',
     '  --write-bundle                             Explicitly materialize bundle files to disk (requires valid proxy, matching country, and fresh <=30m geo verification)',
+    '  --force                                    Overwrite an existing runtime bundle directory when combined with --write-bundle',
     '',
     'Verify Options:',
     '  --all                                      Verify all profiles in state.json (unbound profiles skipped; missing targets or mismatches exit 1)',
@@ -488,6 +490,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     profiles: [],
     allowUnverifiedEgress: false,
     writeBundle: false,
+    force: false,
     help: false,
     version: false,
     errors: [],
@@ -569,6 +572,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         break;
       case '--write-bundle':
         result.writeBundle = true;
+        break;
+      case '--force':
+        result.force = true;
         break;
       case '--concurrency': {
         const val = readFlagValue('--concurrency', inlineValue, indexRef);
@@ -1861,6 +1867,88 @@ async function verifySingleProfileForBatch(params: {
   }
 }
 
+interface VerifiedProfileGeoPatch {
+  resolvedExitIp: string | null;
+  resolvedCountryCode: string | null;
+  resolvedCity: string | null;
+  resolvedAsn: string | null;
+  resolvedTimezone: string;
+  resolvedLocale: Profile['geo']['resolvedLocale'];
+  resolvedBrowserLang: Profile['geo']['resolvedBrowserLang'];
+  lastVerifiedAt: string;
+}
+
+async function persistVerifiedGeoPatchesToStateFile(
+  stateFilePath: string,
+  patchesByProfileId: ReadonlyMap<string, VerifiedProfileGeoPatch>,
+): Promise<void> {
+  if (patchesByProfileId.size === 0 || !fs.existsSync(stateFilePath)) {
+    return;
+  }
+  const st = await fs.promises.lstat(stateFilePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Refusing to persist verified geo state to symlink or non-regular state file.');
+  }
+
+  const rawText = await fs.promises.readFile(stateFilePath, 'utf8');
+  const parsed: unknown = JSON.parse(rawText);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return;
+  }
+  const stateObj = parsed as Record<string, unknown>;
+  if (!Array.isArray(stateObj.profiles)) {
+    return;
+  }
+
+  let modified = false;
+  stateObj.profiles = stateObj.profiles.map((item: unknown) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return item;
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id : '';
+    const patch = patchesByProfileId.get(id);
+    if (!patch) {
+      return item;
+    }
+    const prevGeo =
+      typeof rec.geo === 'object' && rec.geo !== null && !Array.isArray(rec.geo)
+        ? (rec.geo as Record<string, unknown>)
+        : {};
+    modified = true;
+    return {
+      ...rec,
+      geo: {
+        ...prevGeo,
+        resolvedExitIp: patch.resolvedExitIp,
+        resolvedCountryCode: patch.resolvedCountryCode,
+        resolvedCity: patch.resolvedCity,
+        resolvedAsn: patch.resolvedAsn,
+        resolvedTimezone: patch.resolvedTimezone,
+        resolvedLocale: patch.resolvedLocale,
+        resolvedBrowserLang: patch.resolvedBrowserLang,
+        lastVerifiedAt: patch.lastVerifiedAt,
+      },
+      updatedAt: patch.lastVerifiedAt,
+    };
+  });
+
+  if (!modified) {
+    return;
+  }
+
+  const tmpPath = `${stateFilePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const serialized = `${JSON.stringify(stateObj, null, 2)}\n`;
+  try {
+    await fs.promises.writeFile(tmpPath, serialized, { mode: 0o600 });
+    await fs.promises.chmod(tmpPath, 0o600);
+    await fs.promises.rename(tmpPath, stateFilePath);
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 async function handleVerifyAllCommand(
   state: CliDeckState,
   args: ParsedCliArgs,
@@ -1907,6 +1995,34 @@ async function handleVerifyAllCommand(
     );
   }
   await Promise.all(workers);
+
+  if (state.exists) {
+    const patches = new Map<string, VerifiedProfileGeoPatch>();
+    for (const entry of results) {
+      if (
+        entry &&
+        entry.status === 'verified' &&
+        entry.egress &&
+        entry.timezone &&
+        entry.alignedLocale &&
+        entry.alignedBrowserLang
+      ) {
+        patches.set(entry.profileId, {
+          resolvedExitIp: entry.egress.exitIp ?? null,
+          resolvedCountryCode: entry.countryCode ?? entry.egress.countryCode ?? null,
+          resolvedCity: entry.egress.city ?? null,
+          resolvedAsn: entry.egress.asn ?? null,
+          resolvedTimezone: entry.timezone,
+          resolvedLocale: entry.alignedLocale as Profile['geo']['resolvedLocale'],
+          resolvedBrowserLang: entry.alignedBrowserLang as Profile['geo']['resolvedBrowserLang'],
+          lastVerifiedAt: entry.egress.checkedAt || checkedAt,
+        });
+      }
+    }
+    if (patches.size > 0) {
+      await persistVerifiedGeoPatchesToStateFile(state.stateFilePath, patches);
+    }
+  }
 
   const verifiedCount = results.filter((r) => r.status === 'verified').length;
   const failedCount = results.filter((r) => r.status === 'failed').length;
@@ -2055,7 +2171,7 @@ async function handleVerifyCommand(
   }
 
   const verifyFn = options.verifyExitFn ?? verifyExitThroughProxy;
-  const egress: EgressCheckResult = await verifyFn({
+  let egress: EgressCheckResult = await verifyFn({
     proxyHost,
     mixedPort: profile.proxy.dedicatedMixedPort,
     proxyProtocol: args.proxyProtocol ?? 'http',
@@ -2064,6 +2180,67 @@ async function handleVerifyCommand(
     timeoutMs: args.timeoutMs,
     endpointUrls: args.endpoint ? [args.endpoint] : undefined,
   });
+
+  if (egress.ok) {
+    const expectedCc = profile.proxy.expectedCountryCode?.trim().toUpperCase() ?? null;
+    const observedCc = egress.countryCode?.trim().toUpperCase() ?? null;
+    if (expectedCc && observedCc !== expectedCc) {
+      egress = {
+        ...egress,
+        ok: false,
+        alignedLocale: null,
+        alignedBrowserLang: null,
+        error: `Exit country mismatch: expected "${expectedCc}", but proxy exited in "${observedCc ?? 'UNKNOWN'}"${egress.exitIp ? ` (IP ${egress.exitIp})` : ''}.`,
+      };
+    } else {
+      try {
+        const aligned = resolveAlignedGeoLocale(
+          {
+            timezone: egress.timezone,
+            countryCode: observedCc,
+          },
+          profile.geo.localeMode,
+        );
+        const verifiedAt = egress.checkedAt || new Date().toISOString();
+        egress = {
+          ...egress,
+          ok: true,
+          countryCode: observedCc,
+          timezone: aligned.tz,
+          alignedLocale: aligned.posixLocale,
+          alignedBrowserLang: aligned.browserLang,
+          checkedAt: verifiedAt,
+          error: null,
+        };
+        if (state.exists) {
+          const patches = new Map<string, VerifiedProfileGeoPatch>([
+            [
+              profile.id,
+              {
+                resolvedExitIp: egress.exitIp ?? null,
+                resolvedCountryCode: observedCc,
+                resolvedCity: egress.city ?? null,
+                resolvedAsn: egress.asn ?? null,
+                resolvedTimezone: aligned.tz,
+                resolvedLocale: aligned.posixLocale,
+                resolvedBrowserLang: aligned.browserLang,
+                lastVerifiedAt: verifiedAt,
+              },
+            ],
+          ]);
+          await persistVerifiedGeoPatchesToStateFile(state.stateFilePath, patches);
+        }
+      } catch (err) {
+        egress = {
+          ...egress,
+          ok: false,
+          alignedLocale: null,
+          alignedBrowserLang: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
 
   const exitCode = egress.ok ? 0 : 1;
 
@@ -2128,7 +2305,7 @@ async function handleInspectCommand(
     return {
       exitCode: 2,
       stdout: '',
-      stderr: 'Usage: claudedeck inspect <profileIdOrName> [--write-bundle] [--json]\n',
+      stderr: 'Usage: claudedeck inspect <profileIdOrName> [--write-bundle [--force]] [--json]\n',
     };
   }
 
@@ -2240,13 +2417,18 @@ async function handleInspectCommand(
       const candidateEnv = buildIsolatedGuestEnv({
         tz: alignedGeo.tz,
         posixLocale: alignedGeo.posixLocale,
+        localeMode: profile.geo.localeMode,
         workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
         workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
         proxyHost: netAlloc.proxyGatewayIp,
         proxyPort: profile.proxy.dedicatedMixedPort,
         proxyScheme: 'socks5h',
       });
-      assertZeroHostEnvLeak(candidateEnv, { hostHomeDir, hostUsername });
+      assertZeroHostEnvLeak(candidateEnv, {
+        hostHomeDir,
+        hostUsername,
+        localeMode: profile.geo.localeMode,
+      });
       guestEnv = candidateEnv;
     } catch (err) {
       warnings.push(
@@ -2291,9 +2473,34 @@ async function handleInspectCommand(
       'Profile geo.lastVerifiedAt is missing or stale (> 30 minutes old); re-verify proxy egress before materializing bundle files with --write-bundle.',
     );
   }
+  const existingBootstrapEnvPath = path.join(bundleDir, 'bootstrap.env');
+  const hasExistingRuntimeBundle =
+    fs.existsSync(existingBootstrapEnvPath) ||
+    fs.existsSync(path.join(bundleDir, 'lima-base.yaml')) ||
+    fs.existsSync(path.join(bundleDir, 'launch-manifest.json')) ||
+    fs.existsSync(path.join(bundleDir, 'namespace.pid')) ||
+    fs.existsSync(path.join(bundleDir, 'nftables.conf'));
+
+  let preservedHostProxyUpstream: string | undefined;
+  if (fs.existsSync(existingBootstrapEnvPath)) {
+    try {
+      const bootRaw = fs.readFileSync(existingBootstrapEnvPath, 'utf8');
+      const upstreamMatch = /^HOST_PROXY_UPSTREAM=([^\r\n]+)$/m.exec(bootRaw);
+      if (upstreamMatch?.[1]) {
+        preservedHostProxyUpstream = upstreamMatch[1].trim();
+      }
+    } catch {
+      // ignore unreadable existing bootstrap.env
+    }
+  }
+
   if (profile.status === 'running') {
     warnings.push(
       'Profile runtime is currently running; skipping bundle file write to avoid mutating live runtime artifacts.',
+    );
+  } else if (args.writeBundle && hasExistingRuntimeBundle && !args.force) {
+    warnings.push(
+      `Existing runtime bundle directory detected at ${displayBundleDir}; refusing to clobber live/existing Lima runtime bundle without --force.`,
     );
   }
 
@@ -2304,7 +2511,7 @@ async function handleInspectCommand(
   let diskGuestEnv: Record<string, string> | null = guestEnv;
 
   // Strictly read-only by default: write bundle files to disk ONLY when --write-bundle is explicitly passed
-  // AND every fail-closed preflight invariant holds (bound non-missing proxy, country match, fresh <=30m geo, valid mounts, stopped profile).
+  // AND every fail-closed preflight invariant holds (bound non-missing proxy, country match, fresh <=30m geo, valid mounts, stopped profile, and --force when an existing bundle dir exists).
   if (
     args.writeBundle &&
     alignedGeo &&
@@ -2314,7 +2521,8 @@ async function handleInspectCommand(
     !boundProxy.missingTarget &&
     countryMatches &&
     geoVerificationFresh &&
-    profile.status !== 'running'
+    profile.status !== 'running' &&
+    (!hasExistingRuntimeBundle || args.force)
   ) {
     try {
       const materialized = await materializeProfileBundle(
@@ -2325,6 +2533,9 @@ async function handleInspectCommand(
         {
           hostHomeDir,
           buildChromiumArgs: buildChromiumFingerprintArgs,
+          ...(preservedHostProxyUpstream
+            ? { hostProxyUpstream: preservedHostProxyUpstream }
+            : {}),
         },
       );
       bundleMaterialized = true;
@@ -2334,7 +2545,11 @@ async function handleInspectCommand(
         fs.readFileSync(materialized.guestEnvPath, 'utf8'),
       );
       const parsedMaterializedEnv = parseStringRecordEnv(rawMaterializedEnv);
-      assertZeroHostEnvLeak(parsedMaterializedEnv, { hostHomeDir, hostUsername });
+      assertZeroHostEnvLeak(parsedMaterializedEnv, {
+        hostHomeDir,
+        hostUsername,
+        localeMode: profile.geo.localeMode,
+      });
       diskGuestEnv = parsedMaterializedEnv;
       chromiumFlagsObj = JSON.parse(
         fs.readFileSync(materialized.chromiumFlagsPath, 'utf8'),
@@ -2387,7 +2602,11 @@ async function handleInspectCommand(
       try {
         const rawDiskEnv: unknown = JSON.parse(fs.readFileSync(existingGuestEnvPath, 'utf8'));
         const parsedDiskEnv = parseStringRecordEnv(rawDiskEnv);
-        assertZeroHostEnvLeak(parsedDiskEnv, { hostHomeDir, hostUsername });
+        assertZeroHostEnvLeak(parsedDiskEnv, {
+          hostHomeDir,
+          hostUsername,
+          localeMode: profile.geo.localeMode,
+        });
         diskGuestEnv = parsedDiskEnv;
       } catch (err) {
         diskGuestEnv = null;

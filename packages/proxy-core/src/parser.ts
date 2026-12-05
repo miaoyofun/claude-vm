@@ -3,6 +3,7 @@ import YAML from 'yaml';
 import {
   AddManualProxyInputSchema,
   ProxyNodeSchema,
+  buildAutoProxyDedupKey,
   isSelfReferentialProxyLoopback,
   parseAutoProxyLine,
   type AddManualProxyInput,
@@ -174,6 +175,35 @@ const SAFE_MIHOMO_OUTBOUND_KEYS = new Set<string>([
   'host-key-algorithms',
 ]);
 
+function parseProxyNodeWithDedupKey(rawNode: {
+  id: string;
+  name: string;
+  sourceId: string;
+  protocol: ProxyProtocol;
+  server: string;
+  port: number;
+  tls: boolean;
+  sni?: string;
+  skipCertVerify: boolean;
+  transport: ProxyTransport;
+  outboundConfig: Record<string, unknown>;
+  secretRefId: string | null;
+  latencyMs: number | null;
+  lastError: string | null;
+}): ProxyNode {
+  return ProxyNodeSchema.parse({
+    ...rawNode,
+    dedupKey: buildAutoProxyDedupKey({
+      protocol: rawNode.protocol,
+      tls: rawNode.tls,
+      server: rawNode.server,
+      port: rawNode.port,
+      sni: rawNode.sni,
+      outboundConfig: rawNode.outboundConfig,
+    }),
+  });
+}
+
 function buildDeterministicNodeId(
   sourceId: string,
   index: number,
@@ -315,17 +345,12 @@ function splitProxyUri(rawUri: string): SplitUriParts | null {
     remainder = remainder.slice(0, hashIdx);
   }
 
-  let queryStr = '';
-  const qIdx = remainder.indexOf('?');
-  if (qIdx !== -1) {
-    queryStr = remainder.slice(qIdx + 1);
-    remainder = remainder.slice(0, qIdx);
-  }
-
   const allowPortHopping = scheme === 'hysteria2' || scheme === 'hy2';
 
-  // Split around '@' from right to left first so Base64 credentials containing '/'
-  // before '@' are not truncated, while '@' inside a trailing path is ignored.
+  // Split around '@' in the authority section BEFORE splitting '?query' so credentials
+  // containing '?' or '/' before '@' (e.g. `socks5://user:pa?ss@198.51.100.1:1080?tls=1`)
+  // are preserved intact, while '@' inside a trailing path or query is ignored.
+  let queryStr = '';
   let userInfo: string | null = null;
   let hp: { host: string; port: number; extraPortSpec?: string } | null = null;
   let searchEnd = remainder.length;
@@ -333,21 +358,28 @@ function splitProxyUri(rawUri: string): SplitUriParts | null {
     const atIdx = remainder.lastIndexOf('@', searchEnd - 1);
     if (atIdx === -1) break;
     const afterAt = remainder.slice(atIdx + 1);
+    const qIdxInAfter = afterAt.indexOf('?');
     const pathSlashIdx = afterAt.indexOf('/');
-    const candidateHostPort =
-      pathSlashIdx !== -1 ? afterAt.slice(0, pathSlashIdx) : afterAt;
+    let hostEnd = afterAt.length;
+    if (qIdxInAfter !== -1 && qIdxInAfter < hostEnd) hostEnd = qIdxInAfter;
+    if (pathSlashIdx !== -1 && pathSlashIdx < hostEnd) hostEnd = pathSlashIdx;
+    const candidateHostPort = afterAt.slice(0, hostEnd);
     const parsedHp = splitHostAndPort(candidateHostPort, { allowPortHopping });
     if (parsedHp !== null) {
       userInfo = remainder.slice(0, atIdx);
       hp = parsedHp;
+      queryStr = qIdxInAfter !== -1 ? afterAt.slice(qIdxInAfter + 1) : '';
       break;
     }
     searchEnd = atIdx;
   }
 
   if (!hp) {
-    const slashIdx = remainder.indexOf('/');
-    const authority = slashIdx !== -1 ? remainder.slice(0, slashIdx) : remainder;
+    const qIdx = remainder.indexOf('?');
+    const beforeQuery = qIdx !== -1 ? remainder.slice(0, qIdx) : remainder;
+    queryStr = qIdx !== -1 ? remainder.slice(qIdx + 1) : '';
+    const slashIdx = beforeQuery.indexOf('/');
+    const authority = slashIdx !== -1 ? beforeQuery.slice(0, slashIdx) : beforeQuery;
     const atIdx = authority.lastIndexOf('@');
     userInfo = atIdx !== -1 ? authority.slice(0, atIdx) : null;
     const hostPortPart = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
@@ -475,7 +507,7 @@ function parseVmessUri(
       if (typeof parsed.host === 'string' && parsed.host) synthParams.set('host', parsed.host);
       applyTransportOptsFromQuery(transport, synthParams, outboundConfig);
 
-      return ProxyNodeSchema.parse({
+      return parseProxyNodeWithDedupKey({
         id: buildDeterministicNodeId(sourceId, index, 'vmess', server, port, name),
         name,
         sourceId,
@@ -548,7 +580,7 @@ function parseVmessUri(
   };
   applyTransportOptsFromQuery(transport, params, outboundConfig);
 
-  return ProxyNodeSchema.parse({
+  return parseProxyNodeWithDedupKey({
     id: buildDeterministicNodeId(sourceId, index, 'vmess', hp.host, hp.port, name),
     name,
     sourceId,
@@ -581,10 +613,19 @@ function parseShadowsocksUri(
   }
 
   let queryStr = '';
-  const qIdx = remainder.indexOf('?');
-  if (qIdx !== -1) {
-    queryStr = remainder.slice(qIdx + 1);
-    remainder = remainder.slice(0, qIdx);
+  if (remainder.includes('@')) {
+    const lastAt = remainder.lastIndexOf('@');
+    const qAfterAt = remainder.indexOf('?', lastAt + 1);
+    if (qAfterAt !== -1) {
+      queryStr = remainder.slice(qAfterAt + 1);
+      remainder = remainder.slice(0, qAfterAt);
+    }
+  } else {
+    const qIdx = remainder.indexOf('?');
+    if (qIdx !== -1) {
+      queryStr = remainder.slice(qIdx + 1);
+      remainder = remainder.slice(0, qIdx);
+    }
   }
   remainder = remainder.replace(/\/+$/, '');
 
@@ -735,7 +776,7 @@ function parseShadowsocksUri(
     }
   }
 
-  return ProxyNodeSchema.parse({
+  return parseProxyNodeWithDedupKey({
     id: buildDeterministicNodeId(sourceId, index, 'ss', host, port, name),
     name,
     sourceId,
@@ -840,7 +881,7 @@ function parseSingleShareUri(
     applyTransportOptsFromQuery(transport, params, outboundConfig);
 
     const resolvedSni = sniParam ?? (tls ? params.get('host') ?? undefined : undefined);
-    return ProxyNodeSchema.parse({
+    return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'vless', parts.host, parts.port, name),
       name,
       sourceId,
@@ -884,7 +925,7 @@ function parseSingleShareUri(
     }
     applyTransportOptsFromQuery(transport, params, outboundConfig);
 
-    return ProxyNodeSchema.parse({
+    return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'trojan', parts.host, parts.port, name),
       name,
       sourceId,
@@ -926,7 +967,7 @@ function parseSingleShareUri(
     const pinSha256 = params.get('pinSHA256');
     if (pinSha256) outboundConfig.fingerprint = pinSha256;
 
-    return ProxyNodeSchema.parse({
+    return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'hysteria2', parts.host, parts.port, name),
       name,
       sourceId,
@@ -971,7 +1012,7 @@ function parseSingleShareUri(
     if (udpRelayMode) outboundConfig['udp-relay-mode'] = udpRelayMode;
     if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
 
-    return ProxyNodeSchema.parse({
+    return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'tuic', parts.host, parts.port, name),
       name,
       sourceId,
@@ -1002,7 +1043,7 @@ function parseSingleShareUri(
     if (fp) outboundConfig['client-fingerprint'] = fp;
     if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
 
-    return ProxyNodeSchema.parse({
+    return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'anytls', parts.host, parts.port, name),
       name,
       sourceId,
@@ -1047,7 +1088,7 @@ function parseSingleShareUri(
 
   const tls = parts.scheme === 'https' || parseTruthyFlag(params.get('tls'));
 
-  return ProxyNodeSchema.parse({
+  return parseProxyNodeWithDedupKey({
     id: buildDeterministicNodeId(sourceId, index, protocol, parts.host, parts.port, name),
     name,
     sourceId,
@@ -1123,7 +1164,7 @@ function buildProxyNodeFromAutoLine(
     outboundConfig.udp = true;
   }
 
-  return ProxyNodeSchema.parse({
+  return parseProxyNodeWithDedupKey({
     id: buildDeterministicNodeId(sourceId, index, parsed.protocol, parsed.server, parsed.port, name),
     name,
     sourceId,
@@ -1309,7 +1350,7 @@ function parseYamlProxyEntries(
     }
 
     nodes.push(
-      ProxyNodeSchema.parse({
+      parseProxyNodeWithDedupKey({
         id: buildDeterministicNodeId(sourceId, i, protocol, server, port, rawName),
         name: rawName,
         sourceId,
@@ -1573,7 +1614,7 @@ export function createManualProxyNode(
     }
   }
 
-  return ProxyNodeSchema.parse({
+  return parseProxyNodeWithDedupKey({
     id: `manual-${randomUUID()}`,
     name: input.name.trim(),
     sourceId,

@@ -206,48 +206,55 @@ export function SecurityGuardrailsView({
       return {
         className: 'badge badge--err',
         icon: 'alert' as const,
-        label: 'Fleet Audit Error',
+        zh: '全队列审计异常',
+        en: 'Fleet Audit Error',
       };
     }
     if (hasCriticalAuditFinding) {
       return {
         className: 'badge badge--err',
         icon: 'shield-alert' as const,
-        label: `Critical Guardrail Alert (${criticalAuditCount} Critical)`,
+        zh: `严重安全告警 (${criticalAuditCount} 项高危)`,
+        en: `Critical Guardrail Alert (${criticalAuditCount} Critical)`,
       };
     }
     if (warningAuditCount > 0 || totalAuditFindings > 0) {
       return {
         className: 'badge badge--warn',
         icon: 'alert' as const,
-        label: `Guardrail Warnings (${totalAuditFindings} ${totalAuditFindings === 1 ? 'Issue' : 'Issues'})`,
+        zh: `安全基线待处理 (${totalAuditFindings} 项)`,
+        en: `Guardrail Warnings (${totalAuditFindings} ${totalAuditFindings === 1 ? 'Issue' : 'Issues'})`,
       };
     }
     if (api?.runFleetIsolationAudit && !auditReport) {
       return {
         className: 'badge badge--cyan',
         icon: 'refresh' as const,
-        label: 'Auditing Guardrails...',
+        zh: '正在审计安全基线...',
+        en: 'Auditing Guardrails...',
       };
     }
     if (!api?.runFleetIsolationAudit && hasBlockedOrError) {
       return {
         className: 'badge badge--err',
         icon: 'shield-alert' as const,
-        label: 'Guardrail Issues Detected',
+        zh: '检测到安全基线异常',
+        en: 'Guardrail Issues Detected',
       };
     }
     if (!api?.runFleetIsolationAudit && profiles.length > 0 && verifiedCount < profiles.length) {
       return {
         className: 'badge badge--warn',
         icon: 'alert' as const,
-        label: 'Guardrail Warnings (Unverified Egress)',
+        zh: '安全基线提醒（出口待核验）',
+        en: 'Guardrail Warnings (Unverified Egress)',
       };
     }
     return {
       className: 'badge badge--ok',
       icon: 'shield-check' as const,
-      label: 'All Guardrails Enforced',
+      zh: '全部安全基线已生效',
+      en: 'All Guardrails Enforced',
     };
   })();
 
@@ -284,7 +291,14 @@ export function SecurityGuardrailsView({
           ) : (
             <ShieldCheck size={13} aria-hidden="true" />
           )}{' '}
-          {headerBadge.label}
+          {isEn ? (
+            headerBadge.en
+          ) : (
+            <>
+              {headerBadge.zh}
+              <span className="sr-only"> ({headerBadge.en})</span>
+            </>
+          )}
         </span>
       </header>
 
@@ -336,10 +350,17 @@ export function SecurityGuardrailsView({
           {hostCaps ? (
             <div className="badge-row">
               <span className="badge badge--cyan mono">
-                OS/Arch: {hostCaps.platform}/{hostCaps.arch}
+                {isEn ? (
+                  `OS/Arch: ${hostCaps.platform}/${hostCaps.arch}`
+                ) : (
+                  <>
+                    系统架构: {hostCaps.platform}/{hostCaps.arch}
+                    <span className="sr-only">OS/Arch: {hostCaps.platform}/{hostCaps.arch}</span>
+                  </>
+                )}
               </span>
               <span className="badge badge--ok">
-                Recommended: {hostCaps.recommendedMode}
+                {t(`推荐模式: ${hostCaps.recommendedMode}`, `Recommended: ${hostCaps.recommendedMode}`)}
               </span>
             </div>
           ) : null}
@@ -348,67 +369,135 @@ export function SecurityGuardrailsView({
         {hostCaps ? (
           <div className="grid-4">
             <div className="kv-item">
-              <span className="kv-item__key">Native Isolated Anti-Detect Window</span>
+              <span className="kv-item__key">
+                {isEn ? (
+                  'Native Isolated Anti-Detect Window'
+                ) : (
+                  <>
+                    原生独立反关联窗口
+                    <span className="sr-only">Native Isolated Anti-Detect Window</span>
+                  </>
+                )}
+              </span>
               <span className="kv-item__val">
                 <span
                   className={
                     hostCaps.supportsNativeIsolatedWindow ? 'badge badge--ok' : 'badge badge--err'
                   }
                 >
-                  {hostCaps.supportsNativeIsolatedWindow ? 'Ready' : 'Unavailable'}
+                  {hostCaps.supportsNativeIsolatedWindow
+                    ? t('已就绪', 'Ready')
+                    : t('不可用', 'Unavailable')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Lima Linux VM (limactl)</span>
+              <span className="kv-item__key">
+                {isEn ? (
+                  'Lima Linux VM (limactl)'
+                ) : (
+                  <>
+                    Lima 虚拟机引擎 (limactl)
+                    <span className="sr-only">Lima Linux VM (limactl)</span>
+                  </>
+                )}
+              </span>
               <span className="kv-item__val" title={hostCaps.limactlPath ?? undefined}>
                 <span className={hostCaps.hasLimactl ? 'badge badge--ok' : 'badge'}>
-                  {hostCaps.hasLimactl ? `Ready · ${hostCaps.limactlPath ?? 'limactl'}` : 'Not Installed'}
+                  {hostCaps.hasLimactl
+                    ? t(
+                        `已就绪 · ${hostCaps.limactlPath ?? 'limactl'}`,
+                        `Ready · ${hostCaps.limactlPath ?? 'limactl'}`,
+                      )
+                    : t('未安装', 'Not Installed')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Docker Container Engine</span>
+              <span className="kv-item__key">
+                {isEn ? (
+                  'Docker Container Engine'
+                ) : (
+                  <>
+                    Docker 容器引擎
+                    <span className="sr-only">Docker Container Engine</span>
+                  </>
+                )}
+              </span>
               <span className="kv-item__val" title={hostCaps.dockerPath ?? undefined}>
                 <span className={hostCaps.hasDocker ? 'badge badge--ok' : 'badge'}>
-                  {hostCaps.hasDocker ? `Ready · ${hostCaps.dockerPath ?? 'docker'}` : 'Not Installed'}
+                  {hostCaps.hasDocker
+                    ? t(
+                        `已就绪 · ${hostCaps.dockerPath ?? 'docker'}`,
+                        `Ready · ${hostCaps.dockerPath ?? 'docker'}`,
+                      )
+                    : t('未安装', 'Not Installed')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Mihomo Proxy Core</span>
+              <span className="kv-item__key">{t('Mihomo 代理内核', 'Mihomo Proxy Core')}</span>
               <span className="kv-item__val" title={hostCaps.mihomoPath ?? undefined}>
                 <span className={hostCaps.hasMihomo ? 'badge badge--ok' : 'badge badge--cyan'}>
                   {hostCaps.hasMihomo
-                    ? `Installed · ${hostCaps.mihomoPath ?? 'mihomo'}`
-                    : 'Pure-Node Fallback'}
+                    ? t(
+                        `已安装 · ${hostCaps.mihomoPath ?? 'mihomo'}`,
+                        `Installed · ${hostCaps.mihomoPath ?? 'mihomo'}`,
+                      )
+                    : t('Pure-Node 回退引擎', 'Pure-Node Fallback')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Native Linux NetNS</span>
+              <span className="kv-item__key">
+                {isEn ? (
+                  'Native Linux NetNS'
+                ) : (
+                  <>
+                    原生 Linux 网络命名空间 (NetNS)
+                    <span className="sr-only">Native Linux NetNS</span>
+                  </>
+                )}
+              </span>
               <span className="kv-item__val">
                 <span className={hostCaps.hasNativeNetns ? 'badge badge--ok' : 'badge'}>
-                  {hostCaps.hasNativeNetns ? 'Available' : 'Linux Host Only'}
+                  {hostCaps.hasNativeNetns
+                    ? t('可用', 'Available')
+                    : t('仅限 Linux 宿主机', 'Linux Host Only')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Windows WSL2</span>
+              <span className="kv-item__key">
+                {isEn ? (
+                  'Windows WSL2'
+                ) : (
+                  <>
+                    Windows WSL2 子系统
+                    <span className="sr-only">Windows WSL2</span>
+                  </>
+                )}
+              </span>
               <span className="kv-item__val">
                 <span className={hostCaps.hasWsl ? 'badge badge--ok' : 'badge'}>
-                  {hostCaps.hasWsl ? 'Available' : 'Windows Host Only'}
+                  {hostCaps.hasWsl
+                    ? t('可用', 'Available')
+                    : t('仅限 Windows 宿主机', 'Windows Host Only')}
                 </span>
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Host Platform / Arch</span>
+              <span className="kv-item__key">
+                {t('宿主机平台 / 架构', 'Host Platform / Arch')}
+              </span>
               <span className="kv-item__val">
                 {hostCaps.platform} ({hostCaps.arch})
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Recommended Isolation Mode</span>
+              <span className="kv-item__key">
+                {t('推荐隔离运行模式', 'Recommended Isolation Mode')}
+              </span>
               <span className="kv-item__val">{hostCaps.recommendedMode}</span>
             </div>
           </div>
@@ -447,7 +536,18 @@ export function SecurityGuardrailsView({
           <div className="toolbar-group">
             {auditReport ? (
               <span className={`${auditScoreClass} audit-score`} data-testid="fleet-audit-score">
-                {auditReport.scorePercent}% · {auditReport.passedChecks} / {auditReport.totalChecks} Checks
+                {isEn ? (
+                  `${auditReport.scorePercent}% · ${auditReport.passedChecks} / ${auditReport.totalChecks} Checks`
+                ) : (
+                  <>
+                    {auditReport.scorePercent}% · 通过 {auditReport.passedChecks} /{' '}
+                    {auditReport.totalChecks} 项
+                    <span className="sr-only">
+                      {' '}
+                      ({auditReport.passedChecks} / {auditReport.totalChecks} Checks)
+                    </span>
+                  </>
+                )}
               </span>
             ) : null}
             <button
@@ -617,10 +717,17 @@ export function SecurityGuardrailsView({
           </p>
           <div className="badge-row">
             <span className="badge badge--cyan">
-              Mihomo Running: {proxiesState.mihomoRunning ? 'YES' : 'ON-DEMAND'}
+              {t(
+                `Mihomo 状态: ${proxiesState.mihomoRunning ? '运行中' : '按需唤起'}`,
+                `Mihomo Running: ${proxiesState.mihomoRunning ? 'YES' : 'ON-DEMAND'}`,
+              )}
             </span>
-            <span className="badge">Nodes: {proxiesState.nodes.length}</span>
-            <span className="badge">Chains: {proxiesState.chains.length}</span>
+            <span className="badge">
+              {t(`节点: ${proxiesState.nodes.length}`, `Nodes: ${proxiesState.nodes.length}`)}
+            </span>
+            <span className="badge">
+              {t(`代理链: ${proxiesState.chains.length}`, `Chains: ${proxiesState.chains.length}`)}
+            </span>
           </div>
         </div>
 
@@ -633,7 +740,9 @@ export function SecurityGuardrailsView({
                 '2. Exit Timezone Alignment & Explicit Locale Lock',
               )}
             </h2>
-            <span className="badge badge--cyan">Zero Host TZ / Env Leak</span>
+            <span className="badge badge--cyan">
+              {t('零宿主机时区/变量泄漏', 'Zero Host TZ / Env Leak')}
+            </span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
             {isEn ? (
@@ -657,9 +766,20 @@ export function SecurityGuardrailsView({
           </p>
           <div className="badge-row">
             <span className={verifiedBadgeClass}>
-              Verified Profiles: {verifiedCount} / {profiles.length}
+              {isEn ? (
+                `Verified Profiles: ${verifiedCount} / ${profiles.length}`
+              ) : (
+                <>
+                  已核验环境: {verifiedCount} / {profiles.length}
+                  <span className="sr-only">
+                    Verified Profiles: {verifiedCount} / {profiles.length}
+                  </span>
+                </>
+              )}
             </span>
-            <span className="badge">Default Locale: en_US.UTF-8</span>
+            <span className="badge">
+              {t('默认语言: en_US.UTF-8', 'Default Locale: en_US.UTF-8')}
+            </span>
           </div>
         </div>
 
@@ -672,7 +792,9 @@ export function SecurityGuardrailsView({
                 '3. Jailed Project Mounts & Cert-Pinned WSS Tunnel',
               )}
             </h2>
-            <span className="badge badge--ok">Canonical realpath Guard</span>
+            <span className="badge badge--ok">
+              {t('真实路径逃逸守卫', 'Canonical realpath Guard')}
+            </span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
             {isEn ? (
@@ -705,7 +827,9 @@ export function SecurityGuardrailsView({
                 '4. Anti-Correlation Fingerprints & Clean-Room Env',
               )}
             </h2>
-            <span className="badge badge--ok">Crypto Rejection Sampled</span>
+            <span className="badge badge--ok">
+              {t('密码学无偏采样', 'Crypto Rejection Sampled')}
+            </span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
             {isEn ? (
@@ -793,15 +917,52 @@ export function SecurityGuardrailsView({
                             : 'badge badge--warn'
                       }
                     >
-                      {isGreen
-                        ? `Egress Verified (${p.geo.resolvedExitIp})`
-                        : !p.proxy.targetId
-                          ? 'Unbound · Blocked'
-                          : countryMismatch
-                            ? 'Egress Error (Country Mismatch)'
-                            : isRed
-                              ? 'Egress Error'
-                              : 'Unverified Egress'}
+                      {isGreen ? (
+                        isEn ? (
+                          `Egress Verified (${p.geo.resolvedExitIp})`
+                        ) : (
+                          <>
+                            出口已核验 ({p.geo.resolvedExitIp})
+                            <span className="sr-only">
+                              Egress Verified ({p.geo.resolvedExitIp})
+                            </span>
+                          </>
+                        )
+                      ) : !p.proxy.targetId ? (
+                        isEn ? (
+                          'Unbound · Blocked'
+                        ) : (
+                          <>
+                            未绑代理 · 已阻断
+                            <span className="sr-only">Unbound · Blocked</span>
+                          </>
+                        )
+                      ) : countryMismatch ? (
+                        isEn ? (
+                          'Egress Error (Country Mismatch)'
+                        ) : (
+                          <>
+                            出口异常（国家不匹配）
+                            <span className="sr-only">Egress Error (Country Mismatch)</span>
+                          </>
+                        )
+                      ) : isRed ? (
+                        isEn ? (
+                          'Egress Error'
+                        ) : (
+                          <>
+                            出口异常
+                            <span className="sr-only">Egress Error</span>
+                          </>
+                        )
+                      ) : isEn ? (
+                        'Unverified Egress'
+                      ) : (
+                        <>
+                          待核验出口
+                          <span className="sr-only">Unverified Egress</span>
+                        </>
+                      )}
                     </span>
                     <span
                       className={
@@ -812,10 +973,15 @@ export function SecurityGuardrailsView({
                             : 'badge badge--warn'
                       }
                     >
-                      TZ: {p.geo.resolvedTimezone ?? 'Pending Preflight'}
+                      TZ: {p.geo.resolvedTimezone ?? t('待预检', 'Pending Preflight')}
                     </span>
                     <span className="badge badge--cyan">LANG: {p.geo.resolvedLocale}</span>
-                    <span className="badge">Mounts: {p.authorizedMounts.length}</span>
+                    <span className="badge">
+                      {t(
+                        `挂载: ${p.authorizedMounts.length}`,
+                        `Mounts: ${p.authorizedMounts.length}`,
+                      )}
+                    </span>
                   </div>
                 </div>
               );

@@ -1,5 +1,10 @@
 import YAML from 'yaml';
-import type { ProxyBinding, ProxyChain, ProxyNode } from '@claudedeck/shared';
+import {
+  computeProfileSubnetSlot,
+  type ProxyBinding,
+  type ProxyChain,
+  type ProxyNode,
+} from '@claudedeck/shared';
 
 export interface CompileMihomoParams {
   nodes: readonly ProxyNode[];
@@ -37,15 +42,25 @@ export function allocateDedicatedPorts(
 ): { dedicatedMixedPort: number; dedicatedDnsPort: number } {
   const usedMixed = new Set<number>();
   const usedDns = new Set<number>();
+  const usedSlots = new Set<number>();
 
   for (const b of existingBindings) {
     usedMixed.add(b.dedicatedMixedPort);
     usedDns.add(b.dedicatedDnsPort);
+    usedSlots.add(computeProfileSubnetSlot(b.dedicatedMixedPort));
+  }
+
+  if (usedSlots.size >= 250) {
+    throw new Error('Exhausted isolated /30 subnet slots (max 250 concurrent profiles)');
   }
 
   let dedicatedMixedPort = -1;
   for (let p = MIXED_PORT_START; p <= MIXED_PORT_END; p++) {
-    if (!usedMixed.has(p)) {
+    if (
+      !usedMixed.has(p) &&
+      !usedDns.has(p) &&
+      !usedSlots.has(computeProfileSubnetSlot(p))
+    ) {
       dedicatedMixedPort = p;
       break;
     }
@@ -58,7 +73,7 @@ export function allocateDedicatedPorts(
 
   let dedicatedDnsPort = -1;
   for (let p = DNS_PORT_START; p <= DNS_PORT_END; p++) {
-    if (!usedDns.has(p)) {
+    if (!usedDns.has(p) && !usedMixed.has(p) && p !== dedicatedMixedPort) {
       dedicatedDnsPort = p;
       break;
     }
@@ -201,6 +216,10 @@ function buildMihomoProxyObject(
     if (entry.network === undefined) {
       entry.network = node.transport;
     }
+  }
+
+  if (entry.udp === undefined && node.protocol !== 'http' && node.protocol !== 'ssh') {
+    entry.udp = true;
   }
 
   if (dialerProxy) {
@@ -363,22 +382,16 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
 
     listeners.push({
       name: dnsListenerName,
-      type: 'dns',
+      type: 'tunnel',
       port: binding.dedicatedDnsPort,
       listen: effectiveListenAddress,
+      network: ['tcp', 'udp'],
+      target: '1.1.1.1:53',
       proxy: resolvedTarget,
     });
   }
 
   const hasActiveBindings = params.profileBindings.length > 0;
-  const firstBindingListenAddress =
-    params.profileBindings[0]?.listenAddress?.trim() || defaultListenAddress;
-  const dnsListen = hasActiveBindings
-    ? formatListenHostPort(
-        firstBindingListenAddress,
-        params.profileBindings[0]!.binding.dedicatedDnsPort,
-      )
-    : formatListenHostPort(defaultListenAddress, 0);
 
   const configObject: Record<string, unknown> = {
     'allow-lan': false,
@@ -395,7 +408,6 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
     dns: {
       enable: hasActiveBindings,
       ipv6: false,
-      listen: dnsListen,
       'enhanced-mode': 'fake-ip',
       'fake-ip-range': '198.18.0.1/16',
       'use-hosts': false,

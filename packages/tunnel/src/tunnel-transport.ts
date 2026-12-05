@@ -40,9 +40,14 @@ import {
 } from './protocol.js';
 
 export class TunnelAuthError extends Error {
-  constructor(message: string) {
+  public readonly statusCode?: number;
+  public readonly retryable: boolean;
+
+  constructor(message: string, options?: { statusCode?: number; retryable?: boolean }) {
     super(message);
     this.name = 'TunnelAuthError';
+    this.statusCode = options?.statusCode;
+    this.retryable = options?.retryable ?? false;
   }
 }
 
@@ -1038,6 +1043,7 @@ export interface TunnelClientOptions {
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onReconnected?: (attempt: number) => void;
   onReconnectFailed?: (reason: string) => void;
+  onReconnectExhausted?: (err: Error) => void;
 }
 
 /**
@@ -1062,6 +1068,7 @@ export class TunnelClient {
   private readonly onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   private readonly onReconnected?: (attempt: number) => void;
   private readonly onReconnectFailed?: (reason: string) => void;
+  private readonly onReconnectExhausted?: (err: Error) => void;
 
   private ws: WebSocket | null = null;
   private inFlightConnectPromise: Promise<void> | null = null;
@@ -1142,6 +1149,7 @@ export class TunnelClient {
     this.onReconnecting = options.onReconnecting;
     this.onReconnected = options.onReconnected;
     this.onReconnectFailed = options.onReconnectFailed;
+    this.onReconnectExhausted = options.onReconnectExhausted;
   }
 
   public getSessionId(): string {
@@ -1285,10 +1293,13 @@ export class TunnelClient {
       this.reconnecting = false;
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
+      const exhaustedMessage = `Reconnect aborted after ${this.maxReconnectAttempts} attempts: ${reason}`;
+      const exhaustedError = new Error(exhaustedMessage);
       this.safeCallback(() => {
-        this.onReconnectFailed?.(
-          `Reconnect aborted after ${this.maxReconnectAttempts} attempts: ${reason}`,
-        );
+        this.onReconnectFailed?.(exhaustedMessage);
+      });
+      this.safeCallback(() => {
+        this.onReconnectExhausted?.(exhaustedError);
       });
       return;
     }
@@ -1349,8 +1360,12 @@ export class TunnelClient {
         return;
       }
 
-      // Hard Invariant #4: Fail closed immediately on TLS pin mismatch or auth rejection (401/403/429/4001)
-      if (err instanceof TunnelTlsPinError || err instanceof TunnelAuthError) {
+      // Hard Invariant #4: Fail closed immediately on TLS pin mismatch or permanent auth rejection (401/403/4001).
+      // HTTP 429 (Too Many Requests) is transient rate-limiting (`err.retryable === true`) and retries with backoff.
+      if (
+        err instanceof TunnelTlsPinError ||
+        (err instanceof TunnelAuthError && !err.retryable)
+      ) {
         this.reconnecting = false;
         this.reconnectAttempt = 0;
         this.clearReconnectTimer();
@@ -1564,8 +1579,20 @@ export class TunnelClient {
           } catch {
             // ignore
           }
-          if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
-            reject(new TunnelAuthError(`Tunnel authentication rejected (HTTP ${res.statusCode}).`));
+          if (res.statusCode === 401 || res.statusCode === 403) {
+            reject(
+              new TunnelAuthError(`Tunnel authentication rejected (HTTP ${res.statusCode}).`, {
+                statusCode: res.statusCode,
+                retryable: false,
+              }),
+            );
+          } else if (res.statusCode === 429) {
+            reject(
+              new TunnelAuthError('Tunnel rate limited (HTTP 429 Too Many Requests).', {
+                statusCode: 429,
+                retryable: true,
+              }),
+            );
           } else {
             reject(new Error(`Unexpected HTTP status during WSS upgrade: ${res.statusCode}`));
           }

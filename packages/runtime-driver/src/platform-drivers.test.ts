@@ -638,6 +638,277 @@ describe('platform-drivers & guest provisioning', () => {
     const stopScript = stopSpec.args.find((a) => a.includes('STOP') || a.includes('socat-proxy.pid')) ?? '';
     expect(stopScript).toContain('/run/claudedeck/${PROFILE_ID}');
     expect(stopScript).toContain('socat-proxy.pid');
+    expect(stopScript).toContain('socat-dns-udp.pid');
+    expect(stopScript).toContain('socat-dns-tcp.pid');
     expect(stopScript).toContain('socat-vnc.pid');
+  });
+
+  it('enforces fail-closed claudedeck-code-shell --pid entry, :53 DNS socat forwarders, lossless per-profile homes, /etc/passwd+/etc/group filtering, and /var/lib/claudedeck+/opt/claudedeck masking', async () => {
+    const netnsInitPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const nftTmplPath = path.resolve(__dirname, '../../../guest/nftables-failclosed.nft.tmpl');
+    const [netnsInit, nftTmpl] = await Promise.all([
+      fs.promises.readFile(netnsInitPath, 'utf8'),
+      fs.promises.readFile(nftTmplPath, 'utf8'),
+    ]);
+
+    // 1. nftables-failclosed.nft.tmpl synced with bundle-generator.ts
+    expect(nftTmpl).toContain('iifname "lo" tcp dport {{VNC_PORT}} accept');
+    expect(nftTmpl).toContain('tcp dport { {{VNC_PORT}}, ${BROWSER_VNC_PORT} } ct state new accept');
+
+    // 2. Native :53 DNS UDP + TCP socat forwarders & teardown
+    expect(netnsInit).toContain('"UDP4-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork"');
+    expect(netnsInit).toContain('"UDP4:${HOST_PROXY_UPSTREAM}:${DNS_PORT}"');
+    expect(netnsInit).toContain('"TCP-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork"');
+    expect(netnsInit).toContain('"TCP:${HOST_PROXY_UPSTREAM}:${DNS_PORT}"');
+    expect(netnsInit).toContain('socat-dns-udp.pid');
+    expect(netnsInit).toContain('socat-dns-tcp.pid');
+
+    // 3. Lossless per-profile homes + stale UID wipe + legacy migration + clean /home tmpfs + /usr/local/libexec/desktop-helpers + masking
+    expect(netnsInit).toContain('install -d -m 0700 -o root -g root "${PROFILE_BIN_DIR}"');
+    expect(netnsInit).toContain('chmod 0700 "${CODE_WRAPPER_PATH}"');
+    expect(netnsInit).toContain('if [[ -d /var/lib/claudedeck ]]; then');
+    expect(netnsInit).toContain('options edns0 trust-ad single-request use-vc');
+    expect(netnsInit).toContain('PROFILE_AUTH_DIR="${PROFILE_AUTH_DIR}"');
+    expect(netnsInit).toContain('PROFILE_AUTH_DIR="${PROFILE_AUTH_DIR:-${PROFILE_STATE_DIR}/auth}"');
+    expect(netnsInit).toContain('rm -rf --one-file-system -- "${WS_PERSIST_HOME}"');
+    expect(netnsInit).toContain('rm -rf --one-file-system -- "${BR_PERSIST_HOME}"');
+    expect(netnsInit).toContain('WS_PERSIST_HOME="${PROFILE_HOMES_DIR}/ws"');
+    expect(netnsInit).toContain('BR_PERSIST_HOME="${PROFILE_HOMES_DIR}/br"');
+    expect(netnsInit).toContain('.claudedeck-migrated-profile');
+    expect(netnsInit).toContain('mount -t tmpfs -o mode=0755,size=64m tmpfs /home');
+    expect(netnsInit).toContain('mount --bind "${PROFILE_STATE_DIR}/homes/ws" "/home/${WORKSPACE_USER}"');
+    expect(netnsInit).toContain('mount --bind "${PROFILE_STATE_DIR}/homes/br" "/home/${BROWSER_USER}"');
+    expect(netnsInit).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/passwd" /etc/passwd');
+    expect(netnsInit).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/group" /etc/group');
+    expect(netnsInit).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/subuid" /etc/subuid');
+    expect(netnsInit).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/subgid" /etc/subgid');
+    expect(netnsInit).toContain('MOUNTS_MANIFEST_PATH="${PROFILE_STATE_DIR}/mounts.manifest"');
+    expect(netnsInit).toContain('local mount_src="${SESSION_RUN_DIR}/mnt-src/${alias_name}"');
+    expect(netnsInit).toContain('fsname=projectfs');
+    expect(netnsInit).toContain('umount -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src"');
+    expect(netnsInit).toContain('--perms=a-w');
+    expect(netnsInit).toContain('mount -o remount,bind,ro "/workspace/projects/${alias_name}"');
+    expect(netnsInit).toContain('GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"');
+    expect(netnsInit).toContain('--user-data-dir="${WORKSPACE_HOME}/.config/chromium-oauth"');
+    expect(netnsInit).toContain('chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}"');
+    expect(netnsInit).toContain('mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /var/lib/claudedeck');
+    expect(netnsInit).toContain('mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /opt/claudedeck');
+    expect(netnsInit).toContain('TARGET_PID="\\${CHILD_PID}"');
+    expect(netnsInit).toContain('EXPECTED_NETNS="\\$(readlink "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"');
+    expect(netnsInit).toContain('TARGET_NETNS="\\$(readlink "/proc/\\${CHILD_PID}/ns/net" 2>/dev/null || true)"');
+    expect(netnsInit).toContain('exec nsenter --target "\\${CHILD_PID}" --mount --uts --net --pid --');
+
+    // Stage bundle command preserves ${PREV_TARGET}/homes across restarts
+    const stageSpecs = buildStageBundleToLimaCommand(
+      'claudedeck-base',
+      '/tmp/bundle',
+      '12345678-1234-4234-8234-123456789abc',
+    );
+    const stageScript = stageSpecs[2]!.args[stageSpecs[2]!.args.indexOf('-c') + 1] ?? '';
+    expect(stageScript).toContain('mv "${PREV_TARGET}/homes" "${TMP_TARGET}/homes"');
+
+    // 4. Live execution test of claudedeck-code-shell fail-closed root -> namespace entry
+    const wrapperMatch = /cat > "\$\{CODE_WRAPPER_PATH\}" <<WRAPPER_EOF\n([\s\S]*?)\nWRAPPER_EOF/.exec(
+      netnsInit,
+    );
+    expect(wrapperMatch?.[1]).toBeTruthy();
+    const stateDirSim = path.join(tempRoot, 'sim-state');
+    const fakeBinDir = path.join(tempRoot, 'fake-root-bins');
+    const runuserCanary = path.join(tempRoot, 'FAIL_OPEN_RUNUSER_EXECUTED');
+    const nsenterInvokedMarker = path.join(tempRoot, 'NSENTER_INVOKED');
+    const mockChildPidFile = path.join(tempRoot, 'mock-child-pid');
+    const mockTargetNetnsFile = path.join(tempRoot, 'mock-target-netns');
+    await Promise.all([
+      fs.promises.mkdir(stateDirSim, { recursive: true }),
+      fs.promises.mkdir(fakeBinDir, { recursive: true }),
+    ]);
+
+    // Simulate id -u == 0, ps --ppid, readlink netns check, and a canary runuser
+    await fs.promises.writeFile(path.join(fakeBinDir, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
+    await fs.promises.writeFile(
+      path.join(fakeBinDir, 'ps'),
+      `#!/bin/sh\nif [ -f "${mockChildPidFile}" ]; then cat "${mockChildPidFile}"; fi\n`,
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBinDir, 'readlink'),
+      `#!/bin/sh
+case "$1" in
+  /run/netns/cd_prof_12345678) echo "net:[4026532500]" ;;
+  /proc/*/ns/net) if [ -f "${mockTargetNetnsFile}" ]; then cat "${mockTargetNetnsFile}"; fi ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBinDir, 'runuser'),
+      `#!/bin/sh\ntouch "${runuserCanary}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBinDir, 'nsenter'),
+      `#!/bin/sh\ntouch "${nsenterInvokedMarker}"\necho "simulated nsenter setns failure" >&2\nexit 1\n`,
+      { mode: 0o755 },
+    );
+
+    const renderedWrapper = wrapperMatch![1]!
+      .replace(/\\\$/g, '$')
+      .replaceAll('${PROFILE_STATE_DIR}', stateDirSim)
+      .replaceAll('${NETNS_NAME}', 'cd_prof_12345678')
+      .replaceAll('${GUEST_HELPERS_DIR}', '/usr/local/libexec/desktop-helpers');
+    const wrapperPath = path.join(tempRoot, 'claudedeck-code-shell');
+    await fs.promises.writeFile(wrapperPath, renderedWrapper, { mode: 0o700 });
+
+    const testEnv = { PATH: `${fakeBinDir}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+
+    // (a0) Non-root caller -> fail-closed exit 1 unconditionally (even if CLAUDEVM_IN_NS=1)
+    await fs.promises.writeFile(path.join(fakeBinDir, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
+    await expect(
+      execFileAsync('bash', [wrapperPath], { env: { ...testEnv, CLAUDEVM_IN_NS: '1' } }),
+    ).rejects.toMatchObject({ code: 1 });
+    await fs.promises.writeFile(path.join(fakeBinDir, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
+
+    // (a) Missing namespace.pid -> fail-closed exit 1 with exact error message
+    await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(
+        'Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace.',
+      ),
+    });
+    expect(fs.existsSync(runuserCanary)).toBe(false);
+
+    // (b) Live PARENT_PID in namespace.pid with NO child PID -> NEVER falls back to PARENT_PID, exits 1
+    await fs.promises.writeFile(
+      path.join(stateDirSim, 'namespace.pid'),
+      `${process.pid}\n`,
+      'utf8',
+    );
+    await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining(
+        'Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace.',
+      ),
+    });
+    expect(fs.existsSync(nsenterInvokedMarker)).toBe(false);
+    expect(fs.existsSync(runuserCanary)).toBe(false);
+
+    // (c) Live CHILD_PID, but /proc/<CHILD_PID>/ns/net does not match /run/netns/<NETNS_NAME> -> exits 1 before nsenter
+    await fs.promises.writeFile(mockChildPidFile, `${process.pid}\n`, 'utf8');
+    await fs.promises.writeFile(mockTargetNetnsFile, 'net:[4026531992]\n', 'utf8');
+    await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('netns verification failed'),
+    });
+    expect(fs.existsSync(nsenterInvokedMarker)).toBe(false);
+    expect(fs.existsSync(runuserCanary)).toBe(false);
+
+    // (d) Live CHILD_PID with verified matching netns, but nsenter fails -> exits 1 immediately, NEVER falls open to runuser!
+    await fs.promises.writeFile(mockTargetNetnsFile, 'net:[4026532500]\n', 'utf8');
+    await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
+      code: 1,
+    });
+    expect(fs.existsSync(nsenterInvokedMarker)).toBe(true);
+    expect(fs.existsSync(runuserCanary)).toBe(false);
+
+    // 5. Live awk test of /etc/passwd and /etc/group filtering (strips macOS UID 501 Lima user & other profiles)
+    const samplePasswd = [
+      'root:x:0:0:root:/root:/bin/bash',
+      'daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin',
+      'messagebus:x:104:110::/nonexistent:/usr/sbin/nologin',
+      'hostuser:x:501:1000:hostuser:/home/hostuser.linux:/bin/bash',
+      'lima:x:1000:1000:lima:/home/lima:/bin/bash',
+      'ops_kai:x:1001:1001::/home/ops_kai:/bin/bash',
+      'web_kai:x:1002:1002::/home/web_kai:/bin/bash',
+      'dev_other:x:1003:1003::/home/dev_other:/bin/bash',
+      'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin',
+    ].join('\n') + '\n';
+    const sampleGroup = [
+      'root:x:0:',
+      'sudo:x:27:hostuser,lima,dev_other',
+      'messagebus:x:110:',
+      'hostuser:x:501:',
+      'lima:x:1000:',
+      'ops_kai:x:1001:',
+      'web_kai:x:1002:',
+      'dev_other:x:1003:',
+      'nogroup:x:65534:',
+    ].join('\n') + '\n';
+
+    const srcPasswdPath = path.join(tempRoot, 'passwd.src');
+    const srcGroupPath = path.join(tempRoot, 'group.src');
+    const outPasswdPath = path.join(tempRoot, 'passwd.out');
+    await Promise.all([
+      fs.promises.writeFile(srcPasswdPath, samplePasswd, 'utf8'),
+      fs.promises.writeFile(srcGroupPath, sampleGroup, 'utf8'),
+    ]);
+
+    const { stdout: filteredPasswd } = await execFileAsync('awk', [
+      '-F:',
+      '-v',
+      'ws=ops_kai',
+      '-v',
+      'br=web_kai',
+      '$1 == ws || $1 == br { print; next } $1 == "nobody" || ($3 + 0) == 65534 { print; next } ($3 + 0) < 1000 && $6 !~ /^\\/home\\// && $1 != "lima" { print; next }',
+      srcPasswdPath,
+    ]);
+    await fs.promises.writeFile(outPasswdPath, filteredPasswd, 'utf8');
+
+    const { stdout: filteredGroup } = await execFileAsync('awk', [
+      '-F:',
+      '-v',
+      'ws=ops_kai',
+      '-v',
+      'br=web_kai',
+      '-v',
+      'wsg=1001',
+      '-v',
+      'brg=1002',
+      'FILENAME == ARGV[1] { allowed[$1] = 1; next } FILENAME == ARGV[2] { all_passwd[$1] = 1; next } { gid = $3 + 0; keep = 0; if ($1 == ws || $1 == br || gid == (wsg + 0) || gid == (brg + 0)) keep = 1; else if ($1 == "nogroup" || gid == 65534) keep = 1; else if (gid < 1000 && $1 != "lima" && !(($1 in all_passwd) && !($1 in allowed))) keep = 1; if (!keep) next; n = split($4, members, ","); out_m = ""; for (i = 1; i <= n; i++) { m = members[i]; if (m != "" && (m in allowed)) out_m = (out_m == "" ? m : out_m "," m); } print $1 ":" $2 ":" $3 ":" out_m }',
+      outPasswdPath,
+      srcPasswdPath,
+      srcGroupPath,
+    ]);
+
+    expect(filteredPasswd).toContain('root:x:0:0:');
+    expect(filteredPasswd).toContain('messagebus:x:104:110:');
+    expect(filteredPasswd).toContain('ops_kai:x:1001:1001:');
+    expect(filteredPasswd).toContain('web_kai:x:1002:1002:');
+    expect(filteredPasswd).toContain('nobody:x:65534:65534:');
+    expect(filteredPasswd).not.toContain('hostuser');
+    expect(filteredPasswd).not.toContain('lima');
+    expect(filteredPasswd).not.toContain('dev_other');
+
+    expect(filteredGroup).toContain('sudo:x:27:\n');
+    expect(filteredGroup).toContain('ops_kai:x:1001:\n');
+    expect(filteredGroup).toContain('web_kai:x:1002:\n');
+    expect(filteredGroup).toContain('nogroup:x:65534:\n');
+    expect(filteredGroup).not.toContain('hostuser');
+    expect(filteredGroup).not.toContain('lima');
+    expect(filteredGroup).not.toContain('dev_other');
+
+    // 6. Live awk test of /etc/subuid and /etc/subgid filtering
+    const sampleSubuid = [
+      'hostuser:100000:65536',
+      'lima:165536:65536',
+      'ops_kai:231072:65536',
+      'web_kai:296608:65536',
+      'dev_other:362144:65536',
+    ].join('\n') + '\n';
+    const srcSubuidPath = path.join(tempRoot, 'subuid.src');
+    await fs.promises.writeFile(srcSubuidPath, sampleSubuid, 'utf8');
+    const { stdout: filteredSubuid } = await execFileAsync('awk', [
+      '-F:',
+      '-v',
+      'ws=ops_kai',
+      '-v',
+      'br=web_kai',
+      '$1 == ws || $1 == br { print }',
+      srcSubuidPath,
+    ]);
+    expect(filteredSubuid).toBe('ops_kai:231072:65536\nweb_kai:296608:65536\n');
+    expect(filteredSubuid).not.toContain('hostuser');
+    expect(filteredSubuid).not.toContain('lima');
+    expect(filteredSubuid).not.toContain('dev_other');
   });
 });

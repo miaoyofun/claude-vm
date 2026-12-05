@@ -177,10 +177,7 @@ export class SecretVault {
     }
 
     const freshKey = crypto.randomBytes(32);
-    const tmpKeyPath = `${this.keyFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmpKeyPath, freshKey, { mode: 0o600 });
-    fs.chmodSync(tmpKeyPath, 0o600);
-    fs.renameSync(tmpKeyPath, this.keyFilePath);
+    this.writeAtomicWithFsync(this.keyFilePath, freshKey);
     this.cachedFallbackKey = freshKey;
     return freshKey;
   }
@@ -211,15 +208,45 @@ export class SecretVault {
     this.records = cleanRecords;
   }
 
+  private writeAtomicWithFsync(targetPath: string, data: string | Buffer): void {
+    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpPath, 'w', 0o600);
+      if (typeof data === 'string') {
+        fs.writeFileSync(fd, data, 'utf8');
+      } else {
+        fs.writeFileSync(fd, data);
+      }
+      fs.fchmodSync(fd, 0o600);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.chmodSync(tmpPath, 0o600);
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error during cleanup
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore rm error during cleanup
+      }
+      throw err;
+    }
+  }
+
   private persistAtomically(): void {
     const envelope: SecretsEnvelopeFile = {
       version: 1,
       records: this.records,
     };
     const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
-    const tmpPath = `${this.vaultFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-    fs.chmodSync(tmpPath, 0o600);
-    fs.renameSync(tmpPath, this.vaultFilePath);
+    this.writeAtomicWithFsync(this.vaultFilePath, serialized);
   }
 }

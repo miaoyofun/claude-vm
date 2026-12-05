@@ -923,4 +923,97 @@ describe('WsVncBridge', () => {
     expect(binaryFramesReceived).toBeGreaterThan(0);
     expect(textFramesReceived).toBe(0);
   });
+
+  it('prevents TCP backpressure deadlock by resuming tcp on WebSocket net.Socket drain and 50ms safety check', async () => {
+    const rfb = await startMockRfbServer();
+    servers.push(rfb);
+
+    const bridge = new WsVncBridge({
+      targetPort: rfb.port,
+      wsHighWaterMarkBytes: 2048,
+      maxConnections: 2,
+    });
+    bridges.push(bridge);
+    const endpoint = await bridge.start();
+
+    let pauseCount = 0;
+    let resumeCount = 0;
+    const fakeTcp = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writable: true,
+      setNoDelay: () => fakeTcp,
+      pause: () => {
+        pauseCount += 1;
+        return fakeTcp;
+      },
+      resume: () => {
+        resumeCount += 1;
+        return fakeTcp;
+      },
+      write: () => true,
+      destroy: () => {
+        if (!fakeTcp.destroyed) {
+          fakeTcp.destroyed = true;
+          fakeTcp.emit('close');
+        }
+        return fakeTcp;
+      },
+    });
+
+    const createConnSpy = vi
+      .spyOn(net, 'createConnection')
+      .mockReturnValueOnce(fakeTcp as unknown as net.Socket);
+
+    try {
+      const ws = new WebSocket(endpoint.wsUrl, {
+        headers: { Authorization: `Bearer ${endpoint.token}` },
+      });
+      openSockets.push(ws);
+
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      fakeTcp.emit('connect');
+
+      // Find the server-side WebSocket and simulate high writableLength AFTER ws.send's callback has already fired
+      const serverWss = (bridge as unknown as { wss: { clients: Set<WebSocket> } }).wss;
+      const serverWs = Array.from(serverWss.clients)[0]!;
+      expect(serverWs).toBeTruthy();
+
+      const rawWsSocket = (serverWs as unknown as { _socket: net.Socket })._socket;
+      let simulatedWritableLength = 8192;
+      Object.defineProperty(rawWsSocket, 'writableLength', {
+        configurable: true,
+        get: () => simulatedWritableLength,
+      });
+
+      // Emit a TCP chunk: ws.send callback fires while simulatedWritableLength (8192) > lowWaterMark (1024),
+      // so without the drain / 50ms timer fix, tcp would stay paused forever!
+      fakeTcp.emit('data', Buffer.alloc(64, 0x41));
+      expect(pauseCount).toBe(1);
+      expect(resumeCount).toBe(0);
+
+      // Case 1: Drop writableLength below low-water mark and emit 'drain' on rawWsSocket -> immediate resume!
+      simulatedWritableLength = 0;
+      rawWsSocket.emit('drain');
+      expect(resumeCount).toBe(1);
+
+      // Case 2: Pause again, drop writableLength to 0 WITHOUT emitting 'drain' -> 50ms safety timer resumes tcp!
+      simulatedWritableLength = 8192;
+      fakeTcp.emit('data', Buffer.alloc(64, 0x42));
+      expect(pauseCount).toBe(2);
+      expect(resumeCount).toBe(1);
+
+      simulatedWritableLength = 0;
+      await waitForCondition(() => resumeCount === 2, 1_000);
+      expect(resumeCount).toBe(2);
+
+      // Closing cleans up drain listener and safety timer cleanly
+      ws.close();
+      await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+    } finally {
+      createConnSpy.mockRestore();
+    }
+  });
 });

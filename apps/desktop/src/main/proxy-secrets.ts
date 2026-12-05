@@ -295,15 +295,36 @@ export function deepMergeOutboundRecords(
   return merged;
 }
 
+export interface RehydrateProxyNodeOptions {
+  strict?: boolean;
+}
+
 export function rehydrateProxyNode(
   node: ProxyNode,
   getSecret: (secretRefId: string) => string | null,
+  options?: RehydrateProxyNodeOptions,
 ): ProxyNode {
   if (!node.secretRefId) {
     return node;
   }
-  const rawSecret = getSecret(node.secretRefId);
+  const strict = options?.strict === true;
+  let rawSecret: string | null;
+  try {
+    rawSecret = getSecret(node.secretRefId);
+  } catch {
+    if (strict) {
+      throw new Error(
+        `Proxy credentials for node "${node.name}" could not be decrypted from SecretVault; re-import the proxy node.`,
+      );
+    }
+    return node;
+  }
   if (!rawSecret) {
+    if (strict) {
+      throw new Error(
+        `Proxy credentials for node "${node.name}" could not be decrypted from SecretVault; re-import the proxy node.`,
+      );
+    }
     return node;
   }
   try {
@@ -316,7 +337,12 @@ export function rehydrateProxyNode(
       };
     }
   } catch {
-    // Ignore malformed secret payload
+    // Handled below based on strict mode
+  }
+  if (strict) {
+    throw new Error(
+      `Proxy credentials for node "${node.name}" could not be decrypted from SecretVault; re-import the proxy node.`,
+    );
   }
   return node;
 }

@@ -88,6 +88,17 @@ function expandIpv6Groups(rawIp: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
+/**
+ * Validates a strict RFC 4291 IPv6 literal (without brackets or `%zone` suffix).
+ * Pure TypeScript (zero Node built-ins) so `@claudedeck/shared` stays 100% browser-safe.
+ */
+export function isValidIpv6Address(rawIp: string): boolean {
+  if (!rawIp || rawIp.includes('%') || rawIp.includes(':::') || /\s/.test(rawIp)) {
+    return false;
+  }
+  return expandIpv6Groups(rawIp) !== null;
+}
+
 function detectIpVersion(cleaned: string): 0 | 4 | 6 {
   if (parseIpv4Octets(cleaned) !== null) return 4;
   if (expandIpv6Groups(cleaned) !== null) return 6;
@@ -302,7 +313,5 @@ export function isSelfReferentialProxyLoopback(server: string, port: number): bo
  * `/30` subnet slot in `1..250` for `10.200.<slot>.1/30` <-> `10.200.<slot>.2/30`.
  */
 export function computeProfileSubnetSlot(dedicatedMixedPort: number): number {
-  const offset = dedicatedMixedPort - 24100;
-  const normalized = ((offset % 250) + 250) % 250;
-  return normalized + 1;
+  return ((((Math.trunc(dedicatedMixedPort) - 24100) % 250) + 250) % 250) + 1;
 }

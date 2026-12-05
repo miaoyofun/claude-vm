@@ -45,6 +45,7 @@ export type VncConnectionStatus = 'Disconnected' | 'Connecting' | 'Connected' | 
 export type VncScaleMode = 'fit' | '1:1';
 
 export interface VncCanvasViewerProps {
+  profileId?: string;
   endpoint: string | null;
   wsEndpoint?: string | null;
   wsToken?: string | null;
@@ -181,16 +182,75 @@ function extractBinaryChunk(payload: unknown): Uint8Array | null {
 function getCanvasContextSafe(canvas: HTMLCanvasElement | null): CanvasRenderingContext2D | null {
   if (!canvas) return null;
   try {
-    return canvas.getContext('2d');
+    return canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
   } catch {
-    return null;
+    try {
+      return canvas.getContext('2d');
+    } catch {
+      return null;
+    }
   }
 }
 
 const TELEMETRY_THROTTLE_MS = 200;
+const PASTE_CTRL_V_LEAD_DELAY_MS = 40;
+const PASTE_POST_PROVIDE_SETTLE_MS = 25;
+const PASTE_PROVIDE_FALLBACK_TIMEOUT_MS = 180;
+const CLIPBOARD_RESTORE_DELAY_MS = 160;
+const TRANSIENT_IME_ECHO_TTL_MS = 2500;
+const TRANSIENT_IME_MAX_ENTRIES = 32;
 const X11_KEYSYM_CONTROL_L = 0xffe3;
 const X11_KEYSYM_SHIFT_L = 0xffe1;
 const X11_KEYSYM_SPACE = 0x0020;
+
+const MODIFIER_KEYSYMS = new Set([
+  0xffe1,
+  0xffe2, // Shift_L, Shift_R
+  0xffe3,
+  0xffe4, // Control_L, Control_R
+  0xffe5, // Caps_Lock
+  0xffe7,
+  0xffe8, // Meta_L, Meta_R
+  0xffe9,
+  0xffea, // Alt_L, Alt_R
+  0xffeb,
+  0xffec, // Super_L, Super_R
+]);
+
+type QueuedInputItem =
+  | {
+      kind: 'paste';
+      text: string;
+      restorePrevious?: boolean;
+      readFromHost?: boolean;
+    }
+  | { kind: 'key'; down: boolean; keysym: number };
+
+interface BilingualStatusDetail {
+  zh: string;
+  en: string;
+}
+
+const IS_LITTLE_ENDIAN = (() => {
+  const probe = new Uint16Array([0x00ff]);
+  return new Uint8Array(probe.buffer)[0] === 0xff;
+})();
+
+function fillOpaqueImageDataAlpha(rgba: Uint8ClampedArray): void {
+  const byteLen = rgba.byteLength;
+  if (byteLen === 0) return;
+  if ((rgba.byteOffset & 3) === 0 && (byteLen & 3) === 0) {
+    const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, byteLen >>> 2);
+    const alphaMask = IS_LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
+    for (let i = 0; i < u32.length; i += 1) {
+      u32[i] = u32[i]! | alphaMask;
+    }
+    return;
+  }
+  for (let i = 3; i < byteLen; i += 4) {
+    rgba[i] = 255;
+  }
+}
 
 const MAC_CMD_TO_CTRL_KEYS = new Set([
   'a',
@@ -207,10 +267,17 @@ const MAC_CMD_TO_CTRL_KEYS = new Set([
   'z',
 ]);
 
-async function readHostClipboardText(): Promise<string | null> {
+async function readHostClipboardText(options?: {
+  userInitiated?: boolean;
+  profileId?: string;
+}): Promise<string | null> {
   if (typeof window !== 'undefined' && typeof window.claudedeck?.readClipboardText === 'function') {
     try {
-      return await window.claudedeck.readClipboardText();
+      const payload = {
+        userInitiated: Boolean(options?.userInitiated),
+        ...(options?.profileId ? { profileId: options.profileId } : {}),
+      };
+      return await window.claudedeck.readClipboardText(payload);
     } catch {
       // Fall through to Web Clipboard API
     }
@@ -225,10 +292,17 @@ async function readHostClipboardText(): Promise<string | null> {
   return null;
 }
 
-async function writeHostClipboardText(text: string): Promise<boolean> {
+async function writeHostClipboardText(
+  text: string,
+  options?: { profileId?: string },
+): Promise<boolean> {
   if (typeof window !== 'undefined' && typeof window.claudedeck?.writeClipboardText === 'function') {
     try {
-      await window.claudedeck.writeClipboardText(text);
+      if (options?.profileId) {
+        await window.claudedeck.writeClipboardText(text, { profileId: options.profileId });
+      } else {
+        await window.claudedeck.writeClipboardText(text);
+      }
       return true;
     } catch {
       // Fall through to Web Clipboard API
@@ -258,6 +332,7 @@ function createImageDataSafe(
   width: number,
   height: number,
 ): ImageData | null {
+  fillOpaqueImageDataAlpha(rgba);
   if (typeof ImageData !== 'undefined') {
     return new ImageData(rgba, width, height);
   }
@@ -269,7 +344,21 @@ function createImageDataSafe(
   return null;
 }
 
+function getLocalizedStatusLabel(status: VncConnectionStatus): string {
+  switch (status) {
+    case 'Connected':
+      return '已连接';
+    case 'Connecting':
+      return '连接中';
+    case 'Preview Ready':
+      return '预览就绪';
+    case 'Disconnected':
+      return '未连接';
+  }
+}
+
 export function VncCanvasViewer({
+  profileId,
   endpoint,
   wsEndpoint = null,
   wsToken = null,
@@ -297,12 +386,21 @@ export function VncCanvasViewer({
   const [status, setStatus] = useState<VncConnectionStatus>(() =>
     isRunning && hasRuntimeEndpoint ? 'Preview Ready' : 'Disconnected',
   );
-  const [statusDetail, setStatusDetail] = useState<string>(() =>
+  const [statusDetail, setStatusDetail] = useState<BilingualStatusDetail>(() =>
     isRunning && hasRuntimeEndpoint
       ? effectiveEndpoint.startsWith('vnc://')
-        ? 'Hypervisor / Guest Xvnc bundle ready. Switch endpoint to ws://127.0.0.1:<port> for live RFB streaming.'
-        : 'RFB 3.8 WebSocket bridge ready. Click Connect to stream live isolated Linux desktop.'
-      : 'Runtime standby. Start this isolated profile or enter a local ws://127.0.0.1:<port> or remote wss:// RFB endpoint to connect.',
+        ? {
+            zh: '虚拟机 / Guest Xvnc 预览就绪，请切换到 ws://127.0.0.1:<端口> 以启用实时 RFB 桌面流。',
+            en: 'Hypervisor / Guest Xvnc bundle ready. Switch endpoint to ws://127.0.0.1:<port> for live RFB streaming.',
+          }
+        : {
+            zh: 'RFB 3.8 WebSocket 桥接就绪，点击「连接 VNC」即可实时串流隔离 Linux 桌面。',
+            en: 'RFB 3.8 WebSocket bridge ready. Click Connect to stream live isolated Linux desktop.',
+          }
+      : {
+          zh: '运行环境待命。请先启动当前隔离环境，或输入本地 ws://127.0.0.1:<端口> / 远程 wss:// RFB 端点进行连接。',
+          en: 'Runtime standby. Start this isolated profile or enter a local ws://127.0.0.1:<port> or remote wss:// RFB endpoint to connect.',
+        },
   );
   const [frameCount, setFrameCount] = useState(0);
   const [rectCount, setRectCount] = useState(0);
@@ -329,14 +427,20 @@ export function VncCanvasViewer({
   autoWsTokenRef.current = wsToken;
   const autoVncPasswordRef = useRef<string | null>(autoVncPassword);
   autoVncPasswordRef.current = autoVncPassword;
+  const profileIdRef = useRef<string | undefined>(profileId);
+  profileIdRef.current = profileId;
   const autoClipboardSyncRef = useRef(autoClipboardSync);
   autoClipboardSyncRef.current = autoClipboardSync;
   const lastHostClipboardRef = useRef<string | null>(null);
+  const guestClipboardRef = useRef(guestClipboard);
+  guestClipboardRef.current = guestClipboard;
   const isComposingRef = useRef(false);
   const recentCompositionCommitRef = useRef<{ text: string; at: number } | null>(null);
-  const pasteQueueRef = useRef<Array<{ text: string; restorePrevious: boolean }>>([]);
+  const inputQueueRef = useRef<QueuedInputItem[]>([]);
   const pasteDrainingRef = useRef(false);
-  const savedBeforeImeClipboardRef = useRef<string | null | undefined>(undefined);
+  const activePasteProvidedHandlerRef = useRef<(() => void) | null>(null);
+  const savedBeforeImeClipboardRef = useRef<string | undefined>(undefined);
+  const recentTransientImeTextsRef = useRef<Map<string, number>>(new Map());
   const pasteDispatchTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const restoreClipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeButtonsMaskRef = useRef(0);
@@ -474,6 +578,36 @@ export function VncCanvasViewer({
     }
   }, []);
 
+  const recordTransientImeText = useCallback((normalizedText: string) => {
+    if (!normalizedText) return;
+    const now = Date.now();
+    const map = recentTransientImeTextsRef.current;
+    for (const [k, exp] of map) {
+      if (exp <= now) {
+        map.delete(k);
+      }
+    }
+    map.delete(normalizedText);
+    map.set(normalizedText, now + TRANSIENT_IME_ECHO_TTL_MS);
+    while (map.size > TRANSIENT_IME_MAX_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }, []);
+
+  const isRecentTransientImeText = useCallback((normalizedText: string): boolean => {
+    if (!normalizedText) return false;
+    const map = recentTransientImeTextsRef.current;
+    const exp = map.get(normalizedText);
+    if (exp === undefined) return false;
+    if (exp <= Date.now()) {
+      map.delete(normalizedText);
+      return false;
+    }
+    return true;
+  }, []);
+
   const clearClipboardTimers = useCallback(() => {
     for (const timer of pasteDispatchTimersRef.current) {
       globalThis.clearTimeout(timer);
@@ -483,8 +617,9 @@ export function VncCanvasViewer({
       globalThis.clearTimeout(restoreClipboardTimerRef.current);
       restoreClipboardTimerRef.current = null;
     }
-    pasteQueueRef.current = [];
+    inputQueueRef.current = [];
     pasteDrainingRef.current = false;
+    activePasteProvidedHandlerRef.current = null;
     savedBeforeImeClipboardRef.current = undefined;
   }, []);
 
@@ -493,9 +628,11 @@ export function VncCanvasViewer({
     clearTelemetryTimers();
     clearClipboardFeedbackTimer();
     clearClipboardTimers();
+    recentTransientImeTextsRef.current.clear();
     rfbReadyRef.current = false;
     isComposingRef.current = false;
     lastHostClipboardRef.current = null;
+    guestClipboardRef.current = '';
     pendingBlobCountRef.current = 0;
     blobQueueRef.current = Promise.resolve();
 
@@ -543,14 +680,21 @@ export function VncCanvasViewer({
       setStatus('Preview Ready');
       setStatusDetail(
         effectiveEndpoint.startsWith('vnc://')
-          ? 'Hypervisor VM / Container Xvnc bundle-preview mode active. Point to local websockify ws://127.0.0.1:<port> for live browser RFB stream.'
-          : 'RFB 3.8 WebSocket endpoint ready. Click Connect to stream isolated Linux desktop.',
+          ? {
+              zh: '虚拟机 / 容器 Xvnc 预览模式已激活，请指向本地 websockify ws://127.0.0.1:<端口> 以开启实时 RFB 串流。',
+              en: 'Hypervisor VM / Container Xvnc bundle-preview mode active. Point to local websockify ws://127.0.0.1:<port> for live browser RFB stream.',
+            }
+          : {
+              zh: 'RFB 3.8 WebSocket 端点就绪，点击「连接 VNC」即可实时访问隔离 Linux 桌面。',
+              en: 'RFB 3.8 WebSocket endpoint ready. Click Connect to stream isolated Linux desktop.',
+            },
       );
     } else {
       setStatus('Disconnected');
-      setStatusDetail(
-        'Isolated desktop stream disconnected. Launch the profile runtime or connect to a WebSocket RFB bridge.',
-      );
+      setStatusDetail({
+        zh: '隔离桌面流未连接。请启动当前环境运行时，或连接到 WebSocket RFB 桥接端点。',
+        en: 'Isolated desktop stream disconnected. Launch the profile runtime or connect to a WebSocket RFB bridge.',
+      });
     }
   }, [
     effectiveEndpoint,
@@ -640,12 +784,19 @@ export function VncCanvasViewer({
     }
   }, [screenWidth, screenHeight, status, rfbReady]);
 
-  const handleConnect = () => {
+  const handleConnect = (overrideUrl?: string) => {
     closeActiveSocket();
-    const trimmed = targetUrl.trim();
+    const rawCandidateUrl = typeof overrideUrl === 'string' ? overrideUrl : targetUrl;
+    if (typeof overrideUrl === 'string' && overrideUrl !== targetUrl) {
+      setTargetUrl(overrideUrl);
+    }
+    const trimmed = rawCandidateUrl.trim();
     if (!trimmed) {
       setStatus('Disconnected');
-      setStatusDetail('Target RFB / WebSocket endpoint is required.');
+      setStatusDetail({
+        zh: '请输入目标 RFB / WebSocket 端点地址。',
+        en: 'Target RFB / WebSocket endpoint is required.',
+      });
       return;
     }
 
@@ -654,40 +805,47 @@ export function VncCanvasViewer({
       parsed = new URL(trimmed);
     } catch {
       setStatus('Disconnected');
-      setStatusDetail(
-        'Invalid RFB / WebSocket endpoint URL. Use ws://127.0.0.1:<port>/..., wss://<host>/..., or vnc://...',
-      );
+      setStatusDetail({
+        zh: '无效的 RFB / WebSocket 端点 URL，请使用 ws://127.0.0.1:<端口>/...、wss://<主机>/... 或 vnc://...',
+        en: 'Invalid RFB / WebSocket endpoint URL. Use ws://127.0.0.1:<port>/..., wss://<host>/..., or vnc://...',
+      });
       return;
     }
 
     if (parsed.protocol === 'vnc:') {
       setStatus('Preview Ready');
-      setStatusDetail(
-        'Raw vnc:// endpoint detected in bundle-preview mode. Native browser RFB requires a local ws://127.0.0.1:<port> or remote wss:// websockify bridge.',
-      );
+      setStatusDetail({
+        zh: '检测到原生 vnc:// 端点（预览模式）。浏览器内嵌 RFB 需要本地 ws://127.0.0.1:<端口> 或远程 wss:// websockify 桥接。',
+        en: 'Raw vnc:// endpoint detected in bundle-preview mode. Native browser RFB requires a local ws://127.0.0.1:<port> or remote wss:// websockify bridge.',
+      });
       return;
     }
 
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
       setStatus('Disconnected');
-      setStatusDetail(
-        `Unsupported scheme "${parsed.protocol}": use ws://127.0.0.1:... , wss://... , or vnc://...`,
-      );
+      setStatusDetail({
+        zh: `不支持的协议 "${parsed.protocol}"：请使用 ws://127.0.0.1:...、wss://... 或 vnc://...`,
+        en: `Unsupported scheme "${parsed.protocol}": use ws://127.0.0.1:... , wss://... , or vnc://...`,
+      });
       return;
     }
 
     const loopback = isLoopbackHost(parsed.hostname);
     if (parsed.protocol === 'ws:' && !loopback) {
       setStatus('Disconnected');
-      setStatusDetail(
-        'Security policy blocked cleartext ws:// to a non-loopback or unsupported IPv6 host. Remote VNC streams require encrypted wss:// (cleartext ws:// is allowed only for 127.0.0.1 or localhost per CSP).',
-      );
+      setStatusDetail({
+        zh: '安全策略已拦截指向非回环或不支持的 IPv6 主机的明文 ws:// 连接；远程 VNC 流必须使用加密 wss://（CSP 仅允许 127.0.0.1 或 localhost 使用明文 ws://）。(Security policy blocked cleartext ws:// to a non-loopback or unsupported IPv6 host.)',
+        en: 'Security policy blocked cleartext ws:// to a non-loopback or unsupported IPv6 host. Remote VNC streams require encrypted wss:// (cleartext ws:// is allowed only for 127.0.0.1 or localhost per CSP).',
+      });
       return;
     }
 
     if (typeof WebSocket === 'undefined') {
       setStatus('Preview Ready');
-      setStatusDetail('WebSocket client unavailable in this environment.');
+      setStatusDetail({
+        zh: '当前运行环境不支持 WebSocket 客户端。',
+        en: 'WebSocket client unavailable in this environment.',
+      });
       return;
     }
 
@@ -720,12 +878,19 @@ export function VncCanvasViewer({
     setStatus('Connecting');
     setStatusDetail(
       remoteOverrideIgnored
-        ? 'Opening remote wss:// RFB session (override token omitted from remote query string; authenticate via TLS/tunnel)...'
-        : 'Opening isolated RFB WebSocket session...',
+        ? {
+            zh: '正在建立远程加密 wss:// RFB 会话（安全保护已忽略远程 URL 查询参数令牌，请通过 TLS/隧道认证）...',
+            en: 'Opening remote wss:// RFB session (override token omitted from remote query string; authenticate via TLS/tunnel)...',
+          }
+        : {
+            zh: '正在建立隔离 RFB WebSocket 会话...',
+            en: 'Opening isolated RFB WebSocket session...',
+          },
     );
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
+    guestClipboardRef.current = '';
     setGuestClipboard('');
     setOutgoingClipboard('');
     setClipboardFeedback('');
@@ -762,52 +927,89 @@ export function VncCanvasViewer({
           if (wsRef.current !== ws) return;
           const canvas = canvasRef.current;
           if (canvas) {
-            canvas.width = width;
-            canvas.height = height;
+            if (canvas.width !== width) {
+              canvas.width = width;
+            }
+            if (canvas.height !== height) {
+              canvas.height = height;
+            }
           }
           rfbReadyRef.current = true;
           setFbSize({ width, height });
           setDesktopName(name || null);
           setRfbReady(true);
           setStatus('Connected');
-          setStatusDetail(
-            `RFB 3.8 handshake complete (${width}x${height}${name ? ` · ${name}` : ''}). Interactive pointer & keyboard forwarding active.`,
-          );
+          setStatusDetail({
+            zh: `RFB 3.8 握手完成 (${width}x${height}${name ? ` · ${name}` : ''})，鼠标与键盘实时交互已激活。`,
+            en: `RFB 3.8 handshake complete (${width}x${height}${name ? ` · ${name}` : ''}). Interactive pointer & keyboard forwarding active.`,
+          });
         },
         onDesktopResize: (width, height) => {
           if (wsRef.current !== ws) return;
           const canvas = canvasRef.current;
           if (canvas) {
-            canvas.width = width;
-            canvas.height = height;
+            if (canvas.width !== width) {
+              canvas.width = width;
+            }
+            if (canvas.height !== height) {
+              canvas.height = height;
+            }
           }
-          setFbSize({ width, height });
-          setStatusDetail(
-            `RFB 3.8 desktop dynamically resized to ${width}x${height}. Interactive session active.`,
+          setFbSize((prev) =>
+            prev && prev.width === width && prev.height === height ? prev : { width, height },
           );
+          setStatusDetail({
+            zh: `RFB 3.8 远程桌面分辨率已动态调整为 ${width}x${height}，实时交互保持激活。`,
+            en: `RFB 3.8 desktop dynamically resized to ${width}x${height}. Interactive session active.`,
+          });
         },
         onServerCutText: (text) => {
           if (wsRef.current !== ws) return;
+          const normalized = normalizeClipboardLineEndings(text);
+          if (
+            pasteDrainingRef.current ||
+            restoreClipboardTimerRef.current !== null ||
+            isRecentTransientImeText(normalized)
+          ) {
+            return;
+          }
+          guestClipboardRef.current = text;
           setGuestClipboard(text);
           if (autoClipboardSyncRef.current && text.length > 0) {
-            const normalized = normalizeClipboardLineEndings(text);
             if (normalized !== lastHostClipboardRef.current) {
               lastHostClipboardRef.current = normalized;
-              void writeHostClipboardText(text);
+              void writeHostClipboardText(
+                text,
+                profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
+              );
             }
           }
+        },
+        onClipboardProvided: () => {
+          if (wsRef.current !== ws) return;
+          activePasteProvidedHandlerRef.current?.();
         },
         onExtendedClipboardReady: (supported) => {
           if (wsRef.current !== ws) return;
           setExtClipboardReady(supported);
           if (supported && autoClipboardSyncRef.current) {
-            void readHostClipboardText().then((hostText) => {
+            void readHostClipboardText(
+              profileIdRef.current
+                ? { userInitiated: false, profileId: profileIdRef.current }
+                : { userInitiated: false },
+            ).then((hostText) => {
               if (
                 wsRef.current !== ws ||
                 rfbRef.current !== rfb ||
                 !rfbReadyRef.current ||
-                !hostText
+                hostText === null
               ) {
+                return;
+              }
+              if (hostText.length === 0) {
+                if (lastHostClipboardRef.current === null) {
+                  lastHostClipboardRef.current = '';
+                }
                 return;
               }
               const normalized = normalizeClipboardLineEndings(hostText);
@@ -842,7 +1044,10 @@ export function VncCanvasViewer({
           rfbReadyRef.current = false;
           setRfbReady(false);
           setStatus('Disconnected');
-          setStatusDetail(`RFB 3.8 protocol error: ${err.message}`);
+          setStatusDetail({
+            zh: `RFB 3.8 协议错误: ${err.message}`,
+            en: `RFB 3.8 protocol error: ${err.message}`,
+          });
           closeActiveSocket();
         },
       });
@@ -853,8 +1058,14 @@ export function VncCanvasViewer({
         setStatus('Connected');
         setStatusDetail(
           remoteOverrideIgnored
-            ? 'Remote wss:// RFB stream established (override token not appended to remote URL; authenticate via TLS/tunnel).'
-            : 'RFB WebSocket stream established (raw binary RFB 3.8 stream · credentials kept out of DOM & logs).',
+            ? {
+                zh: '远程 wss:// RFB 流已建立（覆盖令牌未附加到远程 URL，请通过 TLS/隧道认证）。',
+                en: 'Remote wss:// RFB stream established (override token not appended to remote URL; authenticate via TLS/tunnel).',
+              }
+            : {
+                zh: 'RFB WebSocket 二进制流已建立（原生 RFB 3.8 协议 · 凭据全程隔离在内存中）。',
+                en: 'RFB WebSocket stream established (raw binary RFB 3.8 stream · credentials kept out of DOM & logs).',
+              },
         );
       };
 
@@ -901,9 +1112,11 @@ export function VncCanvasViewer({
               rfbReadyRef.current = false;
               setRfbReady(false);
               setStatus('Disconnected');
-              setStatusDetail(
-                `RFB binary frame decode failed: ${err instanceof Error ? err.message : String(err)}`,
-              );
+              const reason = err instanceof Error ? err.message : String(err);
+              setStatusDetail({
+                zh: `RFB 二进制帧解码失败: ${reason}`,
+                en: `RFB binary frame decode failed: ${reason}`,
+              });
               closeActiveSocket();
             })
             .finally(() => {
@@ -922,13 +1135,17 @@ export function VncCanvasViewer({
         rfbReadyRef.current = false;
         setRfbReady(false);
         setStatus('Disconnected');
-        setStatusDetail('RFB WebSocket connection failed or was refused by target endpoint.');
+        setStatusDetail({
+          zh: 'RFB WebSocket 连接失败或被目标端点拒绝 (RFB WebSocket connection failed or was refused by target endpoint).',
+          en: 'RFB WebSocket connection failed or was refused by target endpoint.',
+        });
       };
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
         releaseAllHeldKeys(true);
         clearTelemetryTimers();
+        clearClipboardTimers();
         pendingBlobCountRef.current = 0;
         blobQueueRef.current = Promise.resolve();
         wsRef.current = null;
@@ -945,14 +1162,20 @@ export function VncCanvasViewer({
         if (!hadError) {
           const codeSuffix =
             ev && typeof ev.code === 'number' && ev.code !== 1000 ? ` (code ${ev.code})` : '';
-          setStatusDetail(`RFB WebSocket session closed${codeSuffix}.`);
+          setStatusDetail({
+            zh: `RFB WebSocket 会话已关闭${codeSuffix}。`,
+            en: `RFB WebSocket session closed${codeSuffix}.`,
+          });
         }
       };
     } catch {
       closeActiveSocket();
       setRfbReady(false);
       setStatus('Disconnected');
-      setStatusDetail('Failed to initialize RFB WebSocket connection.');
+      setStatusDetail({
+        zh: '初始化 RFB WebSocket 连接失败。',
+        en: 'Failed to initialize RFB WebSocket connection.',
+      });
     }
   };
 
@@ -960,10 +1183,14 @@ export function VncCanvasViewer({
     closeActiveSocket();
     resetTelemetryCounters();
     setStatus('Disconnected');
-    setStatusDetail('RFB session manually disconnected.');
+    setStatusDetail({
+      zh: 'RFB 会话已手动断开连接。',
+      en: 'RFB session manually disconnected.',
+    });
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
+    guestClipboardRef.current = '';
     setGuestClipboard('');
     setOutgoingClipboard('');
     setClipboardFeedback('');
@@ -971,9 +1198,20 @@ export function VncCanvasViewer({
     setExtClipboardReady(false);
   };
 
+  const handleOpenPopout = () => {
+    if (!onOpenPopout) return;
+    if (status === 'Connected' || status === 'Connecting' || wsRef.current !== null) {
+      handleDisconnect();
+    }
+    onOpenPopout();
+  };
+
   const handleCopyGuestClipboard = async () => {
     if (!guestClipboard) return;
-    const ok = await writeHostClipboardText(guestClipboard);
+    const ok = await writeHostClipboardText(
+      guestClipboard,
+      profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
+    );
     if (ok) {
       lastHostClipboardRef.current = normalizeClipboardLineEndings(guestClipboard);
       announceClipboardFeedback(
@@ -997,7 +1235,9 @@ export function VncCanvasViewer({
   const handleSendClipboardToGuest = () => {
     if (!rfbReady || !rfbRef.current || outgoingClipboard.length === 0) return;
     const payload = outgoingClipboard;
-    lastHostClipboardRef.current = normalizeClipboardLineEndings(payload);
+    const normalized = normalizeClipboardLineEndings(payload);
+    lastHostClipboardRef.current = normalized;
+    recentTransientImeTextsRef.current.delete(normalized);
     rfbRef.current.sendCutText(payload);
     setOutgoingClipboard('');
     announceClipboardFeedback(
@@ -1009,7 +1249,7 @@ export function VncCanvasViewer({
     );
   };
 
-  const sendCtrlComboToGuest = useCallback((lowerKey: string, withShift = false) => {
+  const sendCtrlComboImmediate = useCallback((lowerKey: string, withShift = false) => {
     const rfb = rfbRef.current;
     if (!rfbReadyRef.current || !rfb) return;
     const keysym = mapDomKeyToX11Keysym(withShift ? lowerKey.toUpperCase() : lowerKey);
@@ -1026,76 +1266,228 @@ export function VncCanvasViewer({
     rfb.sendKeyEvent(false, X11_KEYSYM_CONTROL_L);
   }, []);
 
-  const sendUnicodeKeysymsToGuest = useCallback((text: string) => {
-    const rfb = rfbRef.current;
-    if (!rfbReadyRef.current || !rfb) return;
-    for (const ch of text) {
-      if (ch === '\n' || ch === '\r') {
-        rfb.sendKeyEvent(true, 0xff0d);
-        rfb.sendKeyEvent(false, 0xff0d);
-        continue;
-      }
-      const ks = mapDomKeyToX11Keysym(ch);
-      if (ks !== null) {
-        rfb.sendKeyEvent(true, ks);
-        rfb.sendKeyEvent(false, ks);
-      }
-    }
-  }, []);
-
-  const drainPasteQueue = useCallback(() => {
+  const drainInputQueue = useCallback(() => {
     if (pasteDrainingRef.current) return;
     const rfb = rfbRef.current;
     if (!rfbReadyRef.current || !rfb) {
-      pasteQueueRef.current = [];
+      inputQueueRef.current = [];
+      activePasteProvidedHandlerRef.current = null;
       savedBeforeImeClipboardRef.current = undefined;
       return;
     }
-    const nextItem = pasteQueueRef.current.shift();
-    if (!nextItem) {
+
+    while (inputQueueRef.current.length > 0 && inputQueueRef.current[0]!.kind === 'key') {
+      const keyItem = inputQueueRef.current.shift() as {
+        kind: 'key';
+        down: boolean;
+        keysym: number;
+      };
+      rfb.sendKeyEvent(keyItem.down, keyItem.keysym);
+    }
+
+    const nextItem = inputQueueRef.current.shift();
+    if (!nextItem || nextItem.kind !== 'paste') {
       const saved = savedBeforeImeClipboardRef.current;
       savedBeforeImeClipboardRef.current = undefined;
-      if (saved !== undefined && saved !== null) {
+      if (saved !== undefined) {
+        if (restoreClipboardTimerRef.current !== null) {
+          globalThis.clearTimeout(restoreClipboardTimerRef.current);
+        }
         restoreClipboardTimerRef.current = globalThis.setTimeout(() => {
           restoreClipboardTimerRef.current = null;
           if (!rfbReadyRef.current || rfbRef.current !== rfb) return;
           rfb.sendCutText(saved);
-        }, 160);
+        }, CLIPBOARD_RESTORE_DELAY_MS);
       }
       return;
     }
 
     pasteDrainingRef.current = true;
-    if (!nextItem.restorePrevious) {
-      lastHostClipboardRef.current = nextItem.text;
-      savedBeforeImeClipboardRef.current = undefined;
-    } else if (savedBeforeImeClipboardRef.current === undefined) {
-      savedBeforeImeClipboardRef.current = lastHostClipboardRef.current;
-    }
 
-    rfb.sendCutText(nextItem.text);
-
-    const sendPasteTimer = globalThis.setTimeout(() => {
-      pasteDispatchTimersRef.current.delete(sendPasteTimer);
+    const runPastePayload = (normalizedText: string, restorePrevious: boolean) => {
       if (!rfbReadyRef.current || rfbRef.current !== rfb) {
         pasteDrainingRef.current = false;
-        pasteQueueRef.current = [];
+        activePasteProvidedHandlerRef.current = null;
+        inputQueueRef.current = [];
         savedBeforeImeClipboardRef.current = undefined;
         return;
       }
-      sendCtrlComboToGuest('v');
 
-      // Wait briefly so guest X11 completes SelectionRequest -> ACTION_REQUEST -> PROVIDE
-      // before advancing to the next queued IME commit or restoring prior clipboard.
-      const settleTimer = globalThis.setTimeout(() => {
-        pasteDispatchTimersRef.current.delete(settleTimer);
+      if (restoreClipboardTimerRef.current !== null) {
+        globalThis.clearTimeout(restoreClipboardTimerRef.current);
+        restoreClipboardTimerRef.current = null;
+      }
+
+      if (!restorePrevious) {
+        lastHostClipboardRef.current = normalizedText;
+        recentTransientImeTextsRef.current.delete(normalizedText);
+        savedBeforeImeClipboardRef.current = undefined;
+      } else {
+        recordTransientImeText(normalizedText);
+        if (savedBeforeImeClipboardRef.current === undefined) {
+          savedBeforeImeClipboardRef.current =
+            lastHostClipboardRef.current ?? guestClipboardRef.current ?? '';
+        }
+      }
+
+      let ctrlVSent = false;
+      let clipboardProvided = false;
+      let completed = false;
+      let postProvideTimer: ReturnType<typeof setTimeout> | null = null;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finishPasteStep = () => {
+        if (completed) return;
+        completed = true;
+        if (postProvideTimer !== null) {
+          globalThis.clearTimeout(postProvideTimer);
+          pasteDispatchTimersRef.current.delete(postProvideTimer);
+          postProvideTimer = null;
+        }
+        if (fallbackTimer !== null) {
+          globalThis.clearTimeout(fallbackTimer);
+          pasteDispatchTimersRef.current.delete(fallbackTimer);
+          fallbackTimer = null;
+        }
+        if (activePasteProvidedHandlerRef.current === onProvided) {
+          activePasteProvidedHandlerRef.current = null;
+        }
         pasteDrainingRef.current = false;
-        drainPasteQueue();
-      }, 55);
-      pasteDispatchTimersRef.current.add(settleTimer);
-    }, 40);
-    pasteDispatchTimersRef.current.add(sendPasteTimer);
-  }, [sendCtrlComboToGuest]);
+        drainInputQueue();
+      };
+
+      const schedulePostProvideSettle = () => {
+        if (completed || !ctrlVSent || !clipboardProvided || postProvideTimer !== null) {
+          return;
+        }
+        postProvideTimer = globalThis.setTimeout(() => {
+          if (postProvideTimer !== null) {
+            pasteDispatchTimersRef.current.delete(postProvideTimer);
+            postProvideTimer = null;
+          }
+          finishPasteStep();
+        }, PASTE_POST_PROVIDE_SETTLE_MS);
+        pasteDispatchTimersRef.current.add(postProvideTimer);
+      };
+
+      const onProvided = () => {
+        if (completed) return;
+        clipboardProvided = true;
+        schedulePostProvideSettle();
+      };
+      activePasteProvidedHandlerRef.current = onProvided;
+
+      rfb.sendCutText(normalizedText);
+
+      const sendPasteTimer = globalThis.setTimeout(() => {
+        pasteDispatchTimersRef.current.delete(sendPasteTimer);
+        if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+          finishPasteStep();
+          return;
+        }
+        sendCtrlComboImmediate('v');
+        ctrlVSent = true;
+        schedulePostProvideSettle();
+        if (!completed && postProvideTimer === null) {
+          fallbackTimer = globalThis.setTimeout(() => {
+            if (fallbackTimer !== null) {
+              pasteDispatchTimersRef.current.delete(fallbackTimer);
+              fallbackTimer = null;
+            }
+            finishPasteStep();
+          }, PASTE_PROVIDE_FALLBACK_TIMEOUT_MS);
+          pasteDispatchTimersRef.current.add(fallbackTimer);
+        }
+      }, PASTE_CTRL_V_LEAD_DELAY_MS);
+      pasteDispatchTimersRef.current.add(sendPasteTimer);
+    };
+
+    if (nextItem.readFromHost) {
+      void readHostClipboardText(
+        profileIdRef.current
+          ? { userInitiated: true, profileId: profileIdRef.current }
+          : { userInitiated: true },
+      ).then((hostText) => {
+        if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+          pasteDrainingRef.current = false;
+          activePasteProvidedHandlerRef.current = null;
+          inputQueueRef.current = [];
+          savedBeforeImeClipboardRef.current = undefined;
+          return;
+        }
+        if (hostText && hostText.length > 0) {
+          runPastePayload(normalizeClipboardLineEndings(hostText), false);
+        } else {
+          sendCtrlComboImmediate('v');
+          pasteDrainingRef.current = false;
+          drainInputQueue();
+        }
+      });
+      return;
+    }
+
+    runPastePayload(nextItem.text, Boolean(nextItem.restorePrevious));
+  }, [recordTransientImeText, sendCtrlComboImmediate]);
+
+  const sendOrEnqueueKeyEvent = useCallback(
+    (down: boolean, keysym: number) => {
+      if (!rfbReadyRef.current || !rfbRef.current) return;
+      if (pasteDrainingRef.current || inputQueueRef.current.length > 0) {
+        inputQueueRef.current.push({ kind: 'key', down, keysym });
+        drainInputQueue();
+        return;
+      }
+      rfbRef.current.sendKeyEvent(down, keysym);
+    },
+    [drainInputQueue],
+  );
+
+  const releaseHeldKeysOrdered = useCallback(() => {
+    if (pressedKeysRef.current.size === 0) return;
+    const heldKeysyms = Array.from(pressedKeysRef.current.values());
+    pressedKeysRef.current.clear();
+    for (const keysym of heldKeysyms) {
+      sendOrEnqueueKeyEvent(false, keysym);
+    }
+  }, [sendOrEnqueueKeyEvent]);
+
+  const sendCtrlComboToGuest = useCallback(
+    (lowerKey: string, withShift = false) => {
+      if (!rfbReadyRef.current || !rfbRef.current) return;
+      const keysym = mapDomKeyToX11Keysym(withShift ? lowerKey.toUpperCase() : lowerKey);
+      if (keysym === null) return;
+      sendOrEnqueueKeyEvent(true, X11_KEYSYM_CONTROL_L);
+      if (withShift) {
+        sendOrEnqueueKeyEvent(true, X11_KEYSYM_SHIFT_L);
+      }
+      sendOrEnqueueKeyEvent(true, keysym);
+      sendOrEnqueueKeyEvent(false, keysym);
+      if (withShift) {
+        sendOrEnqueueKeyEvent(false, X11_KEYSYM_SHIFT_L);
+      }
+      sendOrEnqueueKeyEvent(false, X11_KEYSYM_CONTROL_L);
+    },
+    [sendOrEnqueueKeyEvent],
+  );
+
+  const sendUnicodeKeysymsToGuest = useCallback(
+    (text: string) => {
+      if (!rfbReadyRef.current || !rfbRef.current) return;
+      for (const ch of text) {
+        if (ch === '\n' || ch === '\r') {
+          sendOrEnqueueKeyEvent(true, 0xff0d);
+          sendOrEnqueueKeyEvent(false, 0xff0d);
+          continue;
+        }
+        const ks = mapDomKeyToX11Keysym(ch);
+        if (ks !== null) {
+          sendOrEnqueueKeyEvent(true, ks);
+          sendOrEnqueueKeyEvent(false, ks);
+        }
+      }
+    },
+    [sendOrEnqueueKeyEvent],
+  );
 
   const pasteTextIntoGuest = useCallback(
     (rawText: string, restorePreviousClipboard: boolean) => {
@@ -1108,31 +1500,43 @@ export function VncCanvasViewer({
         return;
       }
 
+      if (restorePreviousClipboard) {
+        recordTransientImeText(normalized);
+        if (savedBeforeImeClipboardRef.current === undefined) {
+          savedBeforeImeClipboardRef.current =
+            lastHostClipboardRef.current ?? guestClipboardRef.current ?? '';
+        }
+      }
+
       if (restoreClipboardTimerRef.current !== null) {
         globalThis.clearTimeout(restoreClipboardTimerRef.current);
         restoreClipboardTimerRef.current = null;
       }
 
-      pasteQueueRef.current.push({
+      inputQueueRef.current.push({
+        kind: 'paste',
         text: normalized,
         restorePrevious: restorePreviousClipboard,
       });
-      drainPasteQueue();
+      drainInputQueue();
     },
-    [drainPasteQueue, sendUnicodeKeysymsToGuest],
+    [drainInputQueue, recordTransientImeText, sendUnicodeKeysymsToGuest],
   );
 
   const handlePasteFromHostToGuest = useCallback(() => {
     if (!rfbReadyRef.current || !rfbRef.current) return;
-    void readHostClipboardText().then((hostText) => {
-      if (!rfbReadyRef.current || !rfbRef.current) return;
-      if (hostText && hostText.length > 0) {
-        pasteTextIntoGuest(hostText, false);
-      } else {
-        sendCtrlComboToGuest('v');
-      }
+    if (restoreClipboardTimerRef.current !== null) {
+      globalThis.clearTimeout(restoreClipboardTimerRef.current);
+      restoreClipboardTimerRef.current = null;
+    }
+    inputQueueRef.current.push({
+      kind: 'paste',
+      text: '',
+      restorePrevious: false,
+      readFromHost: true,
     });
-  }, [pasteTextIntoGuest, sendCtrlComboToGuest]);
+    drainInputQueue();
+  }, [drainInputQueue]);
 
   const handleToggleGuestIme = () => {
     if (!rfbReady || !rfbRef.current) return;
@@ -1168,18 +1572,32 @@ export function VncCanvasViewer({
       !rfbRef.current ||
       !autoClipboardSyncRef.current ||
       pasteDrainingRef.current ||
+      inputQueueRef.current.length > 0 ||
+      restoreClipboardTimerRef.current !== null ||
       !hasHostClipboardReadSupport()
     ) {
       return;
     }
     const activeRfb = rfbRef.current;
-    void readHostClipboardText().then((hostText) => {
+    void readHostClipboardText(
+      profileIdRef.current
+        ? { userInitiated: false, profileId: profileIdRef.current }
+        : { userInitiated: false },
+    ).then((hostText) => {
       if (
         !rfbReadyRef.current ||
         rfbRef.current !== activeRfb ||
         pasteDrainingRef.current ||
-        !hostText
+        inputQueueRef.current.length > 0 ||
+        restoreClipboardTimerRef.current !== null ||
+        hostText === null
       ) {
+        return;
+      }
+      if (hostText.length === 0) {
+        if (lastHostClipboardRef.current === null) {
+          lastHostClipboardRef.current = '';
+        }
         return;
       }
       const normalized = normalizeClipboardLineEndings(hostText);
@@ -1204,7 +1622,7 @@ export function VncCanvasViewer({
     const onVncEditAction = (ev: Event) => {
       if (!rfbReadyRef.current || !rfbRef.current) return;
       const action = (ev as CustomEvent<string>).detail;
-      releaseAllHeldKeys(true);
+      releaseHeldKeysOrdered();
       switch (action) {
         case 'paste':
           handlePasteFromHostToGuest();
@@ -1230,7 +1648,7 @@ export function VncCanvasViewer({
     };
     rootEl.addEventListener('claudedeck-vnc-edit', onVncEditAction);
     return () => rootEl.removeEventListener('claudedeck-vnc-edit', onVncEditAction);
-  }, [handlePasteFromHostToGuest, releaseAllHeldKeys, sendCtrlComboToGuest]);
+  }, [handlePasteFromHostToGuest, releaseHeldKeysOrdered, sendCtrlComboToGuest]);
 
   const getCanvasCoords = useCallback(
     (point: { clientX: number; clientY: number }): { x: number; y: number } => {
@@ -1255,10 +1673,18 @@ export function VncCanvasViewer({
     if (!canvas) return;
 
     const handleNativeWheel = (e: globalThis.WheelEvent) => {
-      if (!rfbReadyRef.current || e.deltaY === 0) return;
+      if (!rfbReadyRef.current || (e.deltaX === 0 && e.deltaY === 0)) return;
+      const useHorizontal =
+        Math.abs(e.deltaX) > Math.abs(e.deltaY) || (e.deltaY === 0 && e.deltaX !== 0);
+      const wheelBit = useHorizontal
+        ? e.deltaX < 0
+          ? 32 // X11 button 6 (wheel left)
+          : 64 // X11 button 7 (wheel right)
+        : e.deltaY < 0
+          ? 8 // X11 button 4 (wheel up)
+          : 16; // X11 button 5 (wheel down)
       e.preventDefault();
       const { x, y } = getCanvasCoords(e);
-      const wheelBit = e.deltaY < 0 ? 8 : 16;
       const baseMask = domButtonsToRfbMask(e.buttons);
       activeButtonsMaskRef.current = baseMask;
       lastPointerPosRef.current = { x, y };
@@ -1278,17 +1704,58 @@ export function VncCanvasViewer({
     };
   }, [getCanvasCoords]);
 
-  const sendBinaryFrame = (frame: Uint8Array) => {
-    const ws = wsRef.current;
-    if (!rfbReady || !ws || ws.readyState !== WebSocket.OPEN) {
-      return;
-    }
-    try {
-      ws.send(frame);
-    } catch {
-      // Ignore send errors during teardown
-    }
-  };
+  // Track pointer drags that leave <canvas> so releasing mouseup outside <canvas> never sticks X11 buttons
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handleWindowMouseMove = (e: globalThis.MouseEvent) => {
+      if (
+        !rfbReadyRef.current ||
+        activeButtonsMaskRef.current === 0 ||
+        e.target === canvasRef.current
+      ) {
+        return;
+      }
+      const { x, y } = getCanvasCoords(e);
+      const mask = domButtonsToRfbMask(e.buttons);
+      activeButtonsMaskRef.current = mask;
+      lastPointerPosRef.current = { x, y };
+      rfbRef.current?.sendPointerEvent(mask, x, y);
+    };
+
+    const handleWindowMouseUp = (e: globalThis.MouseEvent) => {
+      if (
+        !rfbReadyRef.current ||
+        activeButtonsMaskRef.current === 0 ||
+        e.target === canvasRef.current
+      ) {
+        return;
+      }
+      const { x, y } = getCanvasCoords(e);
+      activeButtonsMaskRef.current = 0;
+      lastPointerPosRef.current = { x, y };
+      rfbRef.current?.sendPointerEvent(0, x, y);
+    };
+
+    const handleWindowBlur = () => {
+      if (!rfbReadyRef.current) return;
+      if (activeButtonsMaskRef.current !== 0) {
+        activeButtonsMaskRef.current = 0;
+        const { x, y } = lastPointerPosRef.current;
+        rfbRef.current?.sendPointerEvent(0, x, y);
+      }
+      releaseAllHeldKeys(true);
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [getCanvasCoords, releaseAllHeldKeys]);
 
   const handleCanvasMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!rfbReady) return;
@@ -1296,7 +1763,7 @@ export function VncCanvasViewer({
     const mask = domButtonsToRfbMask(e.buttons);
     activeButtonsMaskRef.current = mask;
     lastPointerPosRef.current = { x, y };
-    sendBinaryFrame(encodePointerEvent(mask, x, y));
+    rfbRef.current?.sendPointerEvent(mask, x, y);
   };
 
   const handleCanvasMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -1307,10 +1774,18 @@ export function VncCanvasViewer({
     const stageEl = stageRef.current;
     if (stageEl) {
       const stageRect = stageEl.getBoundingClientRect();
-      const maxLeft = Math.max(8, stageRect.width - 248);
-      const maxTop = Math.max(8, stageRect.height - 32);
-      const nextLeft = Math.max(8, Math.min(maxLeft, Math.round(e.clientX - stageRect.left)));
-      const nextTop = Math.max(8, Math.min(maxTop, Math.round(e.clientY - stageRect.top)));
+      const scrollLeft = stageEl.scrollLeft || 0;
+      const scrollTop = stageEl.scrollTop || 0;
+      const viewportWidth = stageEl.clientWidth > 0 ? stageEl.clientWidth : stageRect.width;
+      const viewportHeight = stageEl.clientHeight > 0 ? stageEl.clientHeight : stageRect.height;
+      const minLeft = scrollLeft + 8;
+      const maxLeft = scrollLeft + Math.max(8, viewportWidth - 248);
+      const minTop = scrollTop + 8;
+      const maxTop = scrollTop + Math.max(8, viewportHeight - 32);
+      const relX = Math.round(e.clientX - stageRect.left + scrollLeft);
+      const relY = Math.round(e.clientY - stageRect.top + scrollTop);
+      const nextLeft = Math.max(minLeft, Math.min(maxLeft, relX));
+      const nextTop = Math.max(minTop, Math.min(maxTop, relY));
       setImeAnchor({ left: nextLeft, top: nextTop });
     }
     if (imeInputRef.current) {
@@ -1325,7 +1800,7 @@ export function VncCanvasViewer({
     const nextMask = domButtonsToRfbMask(e.buttons) | bit;
     activeButtonsMaskRef.current = nextMask;
     lastPointerPosRef.current = { x, y };
-    sendBinaryFrame(encodePointerEvent(nextMask, x, y));
+    rfbRef.current?.sendPointerEvent(nextMask, x, y);
   };
 
   const handleCanvasMouseUp = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -1335,7 +1810,7 @@ export function VncCanvasViewer({
     const nextMask = domButtonsToRfbMask(e.buttons) & ~bit;
     activeButtonsMaskRef.current = nextMask;
     lastPointerPosRef.current = { x, y };
-    sendBinaryFrame(encodePointerEvent(nextMask, x, y));
+    rfbRef.current?.sendPointerEvent(nextMask, x, y);
   };
 
   const handleSurfaceBlur = (e: FocusEvent<HTMLElement>) => {
@@ -1348,9 +1823,9 @@ export function VncCanvasViewer({
     if (activeButtonsMaskRef.current !== 0) {
       activeButtonsMaskRef.current = 0;
       const { x, y } = lastPointerPosRef.current;
-      sendBinaryFrame(encodePointerEvent(0, x, y));
+      rfbRef.current?.sendPointerEvent(0, x, y);
     }
-    releaseAllHeldKeys(true);
+    releaseHeldKeysOrdered();
   };
 
   const handleCanvasContextMenu = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -1379,15 +1854,15 @@ export function VncCanvasViewer({
 
   const handleImeCompositionStart = () => {
     isComposingRef.current = true;
-    releaseAllHeldKeys(true);
+    releaseHeldKeysOrdered();
   };
 
   const handleImeCompositionEnd = (e: CompositionEvent<HTMLTextAreaElement>) => {
     isComposingRef.current = false;
     const committed = e.data || e.currentTarget.value;
     e.currentTarget.value = '';
-    if (!committed) return;
     recentCompositionCommitRef.current = { text: committed, at: Date.now() };
+    if (!committed) return;
     deliverCommittedImeText(committed);
   };
 
@@ -1433,7 +1908,7 @@ export function VncCanvasViewer({
       const lower = e.key.toLowerCase();
       if (MAC_CMD_TO_CTRL_KEYS.has(lower)) {
         e.preventDefault();
-        releaseAllHeldKeys(true);
+        releaseHeldKeysOrdered();
         if (lower === 'v' && !e.shiftKey) {
           handlePasteFromHostToGuest();
         } else {
@@ -1454,7 +1929,7 @@ export function VncCanvasViewer({
       hasHostClipboardReadSupport()
     ) {
       e.preventDefault();
-      releaseAllHeldKeys(true);
+      releaseHeldKeysOrdered();
       handlePasteFromHostToGuest();
       return;
     }
@@ -1484,41 +1959,53 @@ export function VncCanvasViewer({
     const keyId = e.code || e.key;
     const prevKeysym = pressedKeysRef.current.get(keyId);
     if (prevKeysym !== undefined && prevKeysym !== keysym) {
-      sendBinaryFrame(encodeKeyEvent(false, prevKeysym));
+      sendOrEnqueueKeyEvent(false, prevKeysym);
     }
     pressedKeysRef.current.set(keyId, keysym);
-    sendBinaryFrame(encodeKeyEvent(true, keysym));
+    sendOrEnqueueKeyEvent(true, keysym);
   };
 
   const handleSurfaceKeyUp = (e: KeyboardEvent<HTMLElement>) => {
     if (!rfbReady) return;
-    if (isComposingRef.current || e.nativeEvent.isComposing || e.key === 'Process' || e.keyCode === 229) {
+    if (
+      isComposingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.key === 'Process' ||
+      e.keyCode === 229
+    ) {
       return;
     }
+    const isMetaRelease =
+      e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight';
     const keyId = e.code || e.key;
     const trackedKeysym = pressedKeysRef.current.get(keyId);
+
+    if (isMetaRelease) {
+      let releasedAny = false;
+      if (trackedKeysym !== undefined) {
+        pressedKeysRef.current.delete(keyId);
+        sendOrEnqueueKeyEvent(false, trackedKeysym);
+        releasedAny = true;
+      }
+      // macOS Chromium suppresses keyup for non-modifier keys released while Command (Meta) is held
+      for (const [heldId, heldKeysym] of Array.from(pressedKeysRef.current.entries())) {
+        if (!MODIFIER_KEYSYMS.has(heldKeysym)) {
+          pressedKeysRef.current.delete(heldId);
+          sendOrEnqueueKeyEvent(false, heldKeysym);
+          releasedAny = true;
+        }
+      }
+      if (releasedAny) {
+        e.preventDefault();
+      }
+      return;
+    }
+
     if (trackedKeysym !== undefined) {
       pressedKeysRef.current.delete(keyId);
       e.preventDefault();
-      sendBinaryFrame(encodeKeyEvent(false, trackedKeysym));
-      return;
+      sendOrEnqueueKeyEvent(false, trackedKeysym);
     }
-    // Suppress stray Space/Enter/number keyup immediately after macOS IME commits a Chinese phrase
-    const recentCommit = recentCompositionCommitRef.current;
-    if (recentCommit && Date.now() - recentCommit.at < 120) {
-      return;
-    }
-    // Suppress untracked non-ASCII keyup (handled via Extended Clipboard UTF-8 on keydown)
-    if (e.key.length > 0 && e.key.length <= 2 && rfbRef.current?.supportsExtendedClipboard()) {
-      const cp = e.key.codePointAt(0);
-      if (cp !== undefined && cp > 0xff) {
-        return;
-      }
-    }
-    const keysym = mapDomKeyToX11Keysym(e.key);
-    if (keysym === null) return;
-    e.preventDefault();
-    sendBinaryFrame(encodeKeyEvent(false, keysym));
   };
 
   // Auto-focus macOS IME proxy when dedicated pop-out window finishes RFB handshake
@@ -1536,12 +2023,16 @@ export function VncCanvasViewer({
     if (!autoConnect || !isRunning || !wsEndpoint) {
       return;
     }
+    const cleanUrl = sanitizeVncDisplayUrl(wsEndpoint);
+    if (!cleanUrl) {
+      return;
+    }
     const connectKey = `${wsEndpoint}|${wsToken ?? ''}`;
     if (autoConnectTriggeredRef.current === connectKey) {
       return;
     }
     autoConnectTriggeredRef.current = connectKey;
-    handleConnectRef.current();
+    handleConnectRef.current(cleanUrl);
   }, [autoConnect, isRunning, wsEndpoint, wsToken]);
 
   const isActiveSocket = status === 'Connected' || status === 'Connecting';
@@ -1564,22 +2055,39 @@ export function VncCanvasViewer({
           ? 'badge badge--warn'
           : 'badge';
 
+  const localizedStatus = getLocalizedStatusLabel(status);
+
   return (
     <div
       ref={viewerRootRef}
       className={popoutMode ? 'vnc-viewer vnc-viewer--popout' : 'vnc-viewer'}
-      aria-label="RFB VNC Remote Desktop Viewport"
+      aria-label={t('RFB VNC 远程桌面视口 (RFB VNC Remote Desktop Viewport)', 'RFB VNC Remote Desktop Viewport')}
     >
       <div className={popoutMode ? 'vnc-viewer__toolbar vnc-viewer__toolbar--popout' : 'vnc-viewer__toolbar'}>
         <div className="badge-row">
           <Monitor size={14} aria-hidden="true" />
           <strong className="vnc-viewer__heading">
-            {popoutMode && profileName
-              ? `${profileName} · Claude Desktop`
-              : 'Linux Guest RFB / VNC Viewport'}
+            {popoutMode && profileName ? (
+              `${profileName} · Claude Desktop`
+            ) : isEn ? (
+              'Linux Guest RFB / VNC Viewport'
+            ) : (
+              <>
+                Linux 虚拟机远程桌面视口
+                <span className="sr-only">Linux Guest RFB / VNC Viewport</span>
+              </>
+            )}
           </strong>
           <span className={statusBadgeClass} data-testid="vnc-status-badge">
-            ● {status}
+            ●{' '}
+            {isEn ? (
+              status
+            ) : (
+              <>
+                {localizedStatus}
+                <span className="sr-only"> ({status})</span>
+              </>
+            )}
           </span>
           <span className="badge mono">
             {activeWidth}×{activeHeight}
@@ -1594,19 +2102,32 @@ export function VncCanvasViewer({
               RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
             </span>
           ) : status === 'Connected' ? (
-            <span className="badge badge--ok mono">Frames: {frameCount}</span>
+            <span className="badge badge--ok mono">
+              {t(`帧数: ${frameCount}`, `Frames: ${frameCount}`)}
+            </span>
           ) : null}
         </div>
 
         <div className="toolbar-group">
-          <div className="toolbar-group" role="group" aria-label="Viewport scale mode">
+          <div
+            className="toolbar-group"
+            role="group"
+            aria-label={t('视口缩放模式 (Viewport scale mode)', 'Viewport scale mode')}
+          >
             <button
               type="button"
               className="pill-btn"
               aria-pressed={scaleMode === 'fit'}
               onClick={() => setScaleMode('fit')}
             >
-              <Minimize2 size={11} aria-hidden="true" /> Fit
+              <Minimize2 size={11} aria-hidden="true" />{' '}
+              {isEn ? (
+                'Fit'
+              ) : (
+                <>
+                  自适应<span className="sr-only"> (Fit)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1622,7 +2143,7 @@ export function VncCanvasViewer({
             <button
               type="button"
               className="btn btn--sm btn--primary"
-              onClick={onOpenPopout}
+              onClick={handleOpenPopout}
               title={t('打开独立大窗口并自动连接 Claude Desktop', 'Open dedicated large window and auto-connect Claude Desktop')}
             >
               <ExternalLink size={12} aria-hidden="true" />
@@ -1669,7 +2190,7 @@ export function VncCanvasViewer({
             <button
               type="button"
               className={popoutMode || !onOpenPopout ? 'btn btn--sm btn--primary' : 'btn btn--sm'}
-              onClick={handleConnect}
+              onClick={() => handleConnect()}
             >
               <Plug size={12} aria-hidden="true" />
               {isEn ? (
@@ -1893,12 +2414,19 @@ export function VncCanvasViewer({
 
       {isRemoteWssWithOverrideToken ? (
         <div role="status" className="alert alert--info" data-testid="vnc-remote-token-notice">
-          <span>
-            Override tokens are never appended to remote <code>wss://</code> URL query strings.
-            Tokens are attached only for local loopback bridges (<code>127.0.0.1</code>,{' '}
-            <code>localhost</code>); authenticate remote endpoints via TLS client cert or encrypted
-            tunnel instead.
-          </span>
+          {isEn ? (
+            <span>
+              Override tokens are never appended to remote <code>wss://</code> URL query strings.
+              Tokens are attached only for local loopback bridges (<code>127.0.0.1</code>,{' '}
+              <code>localhost</code>); authenticate remote endpoints via TLS client cert or
+              encrypted tunnel instead.
+            </span>
+          ) : (
+            <span>
+              覆盖令牌绝不会附加到远程 <code>wss://</code> URL 查询字符串中；令牌仅用于本地回环桥接（
+              <code>127.0.0.1</code>、<code>localhost</code>），远程端点请改用 TLS 客户端证书或加密隧道认证。
+            </span>
+          )}
         </div>
       ) : null}
 
@@ -1954,14 +2482,30 @@ export function VncCanvasViewer({
 
         {status !== 'Connected' ? (
           <div className="vnc-viewer__overlay" role="status">
-            <span className={statusBadgeClass}>{status}</span>
+            <span className={statusBadgeClass}>
+              {isEn ? (
+                status
+              ) : (
+                <>
+                  {localizedStatus}
+                  <span className="sr-only"> ({status})</span>
+                </>
+              )}
+            </span>
             <p className="vnc-viewer__overlay-title mono">
               {hostname} · {displayTargetUrl}
             </p>
-            <p className="vnc-viewer__overlay-desc">{statusDetail}</p>
+            <p className="vnc-viewer__overlay-desc">
+              {isEn ? statusDetail.en : statusDetail.zh}
+            </p>
             <div className="badge-row" style={{ justifyContent: 'center' }}>
-              <span className="badge">Scale: {scaleMode === 'fit' ? 'Fit Viewport' : '1:1 Pixel'}</span>
-              <span className="badge">Zero Secret Echo</span>
+              <span className="badge">
+                {t(
+                  `缩放：${scaleMode === 'fit' ? '自适应视口' : '1:1 原始像素'}`,
+                  `Scale: ${scaleMode === 'fit' ? 'Fit Viewport' : '1:1 Pixel'}`,
+                )}
+              </span>
+              <span className="badge">{t('密钥零回显保护', 'Zero Secret Echo')}</span>
             </div>
           </div>
         ) : null}

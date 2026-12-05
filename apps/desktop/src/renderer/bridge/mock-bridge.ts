@@ -1,5 +1,6 @@
 import {
   buildAutoProxyDedupKey,
+  computeProfileSubnetSlot,
   getDefaultLocaleForMode,
   isAllowedPosixLocaleForMode,
   parseAutoProxyInput,
@@ -46,11 +47,12 @@ import {
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 
-const FORBIDDEN_MOUNT_EXACT = new Set([
+const FORBIDDEN_MOUNT_EXACT_LOWER = new Set([
   '/',
   '~',
-  '$HOME',
-  '/Users',
+  '$home',
+  '%userprofile%',
+  '/users',
   '/home',
   '/root',
   '/etc',
@@ -59,19 +61,28 @@ const FORBIDDEN_MOUNT_EXACT = new Set([
   '/private/var',
   '/tmp',
   '/private/tmp',
-  '/System',
-  '/Library',
-  '/Applications',
+  '/system',
+  '/library',
+  '/applications',
   '/usr',
   '/bin',
   '/sbin',
   '/opt',
+  'c:',
+  'c:\\',
+  'c:\\users',
+  'c:\\windows',
+  'c:\\program files',
+  'c:\\program files (x86)',
+  'c:\\programdata',
 ]);
 
 /**
  * Synchronous client-side pre-validation helper so the Create/Edit Profile Modal
  * shows an instant error banner when a user enters `/`, `$HOME`, `~/.ssh`, `~/.claude`,
  * system folders, or dot-directories (backed up by canonical `validateAuthorizedMount` in Main).
+ * Normalizes paths case-insensitively so macOS/Windows variants like `/Users/alice/.SSH`,
+ * `/Users/alice/.Claude`, or `/Users/alice/LIBRARY` are strictly rejected client-side.
  */
 export function validateMountPathClientPreview(
   rawHostPath: string,
@@ -86,38 +97,48 @@ export function validateMountPathClientPreview(
   }
 
   const normalized = trimmedPath === '/' ? '/' : trimmedPath.replace(/[\\/]+$/, '');
-  if (FORBIDDEN_MOUNT_EXACT.has(normalized)) {
+  const normalizedLower = normalized.toLowerCase();
+  if (FORBIDDEN_MOUNT_EXACT_LOWER.has(normalizedLower)) {
     return `Mounting "${normalized}" (root, $HOME, or OS system root) is strictly forbidden.`;
   }
 
-  if (/^~\/?$/.test(normalized) || /^\$HOME\/?$/i.test(normalized)) {
+  if (
+    /^~\/?$/.test(normalizedLower) ||
+    /^\$home\/?$/.test(normalizedLower) ||
+    /^%userprofile%[\\/]?$/.test(normalizedLower)
+  ) {
     return 'Mounting $HOME directly is strictly forbidden; select a specific project directory.';
   }
 
-  // Detect /Users/<username> or /home/<username> directly (which IS $HOME!)
-  if (/^\/Users\/[^/]+$/.test(normalized) || /^\/home\/[^/]+$/.test(normalized)) {
+  // Detect /Users/<username>, /home/<username>, or C:\Users\<username> directly (case-insensitive)
+  if (
+    /^\/users\/[^/]+$/.test(normalizedLower) ||
+    /^\/home\/[^/]+$/.test(normalizedLower) ||
+    /^[a-z]:\\users\\[^\\]+$/.test(normalizedLower)
+  ) {
     return `Mounting host home directory "${normalized}" directly is strictly forbidden.`;
   }
 
-  // Detect $HOME/Library, $HOME/AppData, $HOME/Applications
+  // Detect $HOME/Library, $HOME/AppData, $HOME/Applications (case-insensitive)
   if (
-    /^(\/Users\/[^/]+|\/home\/[^/]+|~|\$HOME)\/(Library|AppData|Applications)(\/|$)/.test(
-      normalized,
+    /^(\/users\/[^/]+|\/home\/[^/]+|~|\$home|%userprofile%|[a-z]:\\users\\[^\\]+)[\\/](library|appdata|applications)(\/|$|\\)/.test(
+      normalizedLower,
     )
   ) {
     return 'Mounting $HOME/Library, AppData, or Applications is strictly forbidden.';
   }
 
-  // Detect ANY dot-directory segment such as ~/.ssh, ~/.claude, ~/.config, /Users/x/.ssh
-  const segments = normalized.split(/[\\/]+/).filter(Boolean);
+  // Detect ANY dot-directory segment case-insensitively such as ~/.ssh, ~/.SSH, ~/.claude, ~/.Claude, ~/.config
+  const segments = normalizedLower.split(/[\\/]+/).filter(Boolean);
   if (segments.some((seg) => seg.startsWith('.') && seg !== '.')) {
     return 'Mounting hidden dot-directories (such as ~/.ssh, ~/.claude, ~/.config, ~/.aws) is strictly forbidden.';
   }
 
   if (
-    /^\/(System|Library|etc|private\/etc|usr|bin|sbin|opt|Applications|proc|sys|dev)(\/|$)/.test(
-      normalized,
-    )
+    /^\/(system|library|etc|private\/etc|var|private\/var|tmp|private\/tmp|usr|bin|sbin|opt|applications|proc|sys|dev|root)(\/|$)/.test(
+      normalizedLower,
+    ) ||
+    /^[a-z]:\\(windows|program files|program files \(x86\)|programdata)(\\|$)/.test(normalizedLower)
   ) {
     return `Mounting OS system path "${normalized}" is strictly forbidden.`;
   }
@@ -126,15 +147,20 @@ export function validateMountPathClientPreview(
     return 'Guest alias must start with alphanumeric and contain only letters, digits, ".", "_", or "-".';
   }
 
+  const candidateSlashLower = normalizedLower.replace(/\\/g, '/');
   for (const m of existingMounts) {
     if (m.guestAlias.toLowerCase() === trimmedAlias.toLowerCase()) {
       return `Duplicate guest alias "${trimmedAlias}" in this profile.`;
     }
-    const existingNorm = m.hostPath.replace(/[\\/]+$/, '');
+    const existingSlashLower = m.hostPath
+      .trim()
+      .replace(/[\\/]+$/, '')
+      .replace(/\\/g, '/')
+      .toLowerCase();
     if (
-      existingNorm === normalized ||
-      normalized.startsWith(`${existingNorm}/`) ||
-      existingNorm.startsWith(`${normalized}/`)
+      existingSlashLower === candidateSlashLower ||
+      candidateSlashLower.startsWith(`${existingSlashLower}/`) ||
+      existingSlashLower.startsWith(`${candidateSlashLower}/`)
     ) {
       return `Overlapping mount path with existing project "${m.guestAlias}".`;
     }
@@ -572,11 +598,25 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
-function computeMockBalancedLoadScore(profile: Profile): number {
-  const { fiveHourUsagePercent, sevenDayUsagePercent, activeSessionCount, priority } =
-    profile.claudeAccount;
+function getEffectiveMockFiveHourUsagePercent(
+  profile: Profile,
+  nowMs: number = Date.now(),
+): number {
+  const { quotaResetAt, fiveHourUsagePercent } = profile.claudeAccount;
+  if (quotaResetAt !== null && quotaResetAt !== undefined) {
+    const resetMs = Date.parse(quotaResetAt);
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+      return 0;
+    }
+  }
+  return fiveHourUsagePercent;
+}
+
+function computeMockBalancedLoadScore(profile: Profile, nowMs: number = Date.now()): number {
+  const effectiveFiveHour = getEffectiveMockFiveHourUsagePercent(profile, nowMs);
+  const { sevenDayUsagePercent, activeSessionCount, priority } = profile.claudeAccount;
   const rawScore =
-    fiveHourUsagePercent * 1.0 +
+    effectiveFiveHour * 1.0 +
     sevenDayUsagePercent * 0.4 +
     activeSessionCount * 12 +
     (priority - 100) * 0.05;
@@ -999,6 +1039,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         const existingDedupKeys = shouldDeduplicate
           ? new Set<string>(
               nodes.map((n) => {
+                if (n.dedupKey) {
+                  return n.dedupKey;
+                }
                 const rawUser = n.outboundConfig?.username;
                 const username =
                   typeof rawUser === 'string' && rawUser.length > 0 ? rawUser : undefined;
@@ -1008,6 +1051,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                   server: n.server,
                   port: n.port,
                   username,
+                  sni: n.sni,
+                  outboundConfig: n.outboundConfig,
                 });
               }),
             )
@@ -1061,6 +1106,18 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             transport,
             skipCertVerify: false,
             outboundConfig,
+            dedupKey:
+              item.dedupKey ??
+              buildAutoProxyDedupKey({
+                protocol,
+                tls,
+                server,
+                port,
+                username: item.username,
+                password: item.password,
+                sni,
+                outboundConfig,
+              }),
             secretRefId: `sec_${randomHex(8)}`,
             latencyMs: 38 + ((parsedNodes.length * 17) % 90),
             lastError: null,
@@ -1093,6 +1150,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               ) as ProxyNode['protocol'];
               const server = surgeMatch[3]!.trim();
               const port = Number.parseInt(surgeMatch[4]!, 10);
+              const tls = rawProto === 'https' || rawProto === 'trojan' || line.includes('tls=true');
+              const userMatch = /(?:^|,)\s*username\s*=\s*([^,\s]+)/i.exec(line);
+              const passMatch = /(?:^|,)\s*password\s*=\s*([^,\s]+)/i.exec(line);
+              const sniMatch = /(?:^|,)\s*sni\s*=\s*([^,\s]+)/i.exec(line);
+              const surgeUsername = userMatch?.[1]?.trim() || undefined;
+              const surgePassword = passMatch?.[1]?.trim() || undefined;
+              const surgeSni = sniMatch?.[1]?.trim() || undefined;
               parsedNodes.push({
                 id: `node_${randomHex(8)}`,
                 name,
@@ -1100,10 +1164,25 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                 protocol,
                 server,
                 port,
-                tls: rawProto === 'https' || rawProto === 'trojan' || line.includes('tls=true'),
+                tls,
+                ...(surgeSni ? { sni: surgeSni } : {}),
                 transport: 'tcp',
                 skipCertVerify: false,
-                outboundConfig: { type: protocol, server, port },
+                outboundConfig: {
+                  type: protocol,
+                  server,
+                  port,
+                  ...(surgeUsername ? { username: surgeUsername } : {}),
+                },
+                dedupKey: buildAutoProxyDedupKey({
+                  protocol,
+                  tls,
+                  server,
+                  port,
+                  username: surgeUsername,
+                  password: surgePassword,
+                  sni: surgeSni,
+                }),
                 secretRefId: `sec_${randomHex(8)}`,
                 latencyMs: 34 + ((parsedNodes.length * 13) % 70),
                 lastError: null,
@@ -1121,6 +1200,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             const server = uriMatch[2]!;
             const port = Number.parseInt(uriMatch[3]!, 10);
             const name = decodeURIComponent(uriMatch[4] ?? `${protocol.toUpperCase()}-${server}`);
+            const tls = ['vless', 'trojan', 'hysteria2'].includes(protocol);
             parsedNodes.push({
               id: `node_${randomHex(8)}`,
               name,
@@ -1128,10 +1208,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               protocol,
               server,
               port,
-              tls: ['vless', 'trojan', 'hysteria2'].includes(protocol),
+              tls,
               transport: line.includes('type=ws') ? 'ws' : 'tcp',
               skipCertVerify: false,
               outboundConfig: { type: protocol, server, port },
+              dedupKey: buildAutoProxyDedupKey({ protocol, tls, server, port }),
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 38 + ((parsedNodes.length * 17) % 90),
               lastError: null,
@@ -1154,6 +1235,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               transport: 'tcp',
               skipCertVerify: false,
               outboundConfig: { type: 'vless' },
+              dedupKey: buildAutoProxyDedupKey({
+                protocol: 'vless',
+                tls: true,
+                server: 'us-sjc.isp-egress.example.net',
+                port: 443,
+                sni: 'www.cloudflare.com',
+              }),
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 42,
               lastError: null,
@@ -1169,6 +1257,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               transport: 'udp',
               skipCertVerify: false,
               outboundConfig: { type: 'hysteria2' },
+              dedupKey: buildAutoProxyDedupKey({
+                protocol: 'hysteria2',
+                tls: true,
+                server: 'sg-relay.edge-transit.example.net',
+                port: 8443,
+              }),
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 29,
               lastError: null,
@@ -1205,19 +1299,44 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         };
         sources = [...sources, manualSrc];
       }
+      const trimmedServer = input.server.trim();
+      const trimmedUser = input.username?.trim() || undefined;
+      const trimmedSni = input.sni?.trim() || undefined;
+      const trimmedPrivateKey =
+        input.protocol === 'ssh' && input.privateKeyPem?.trim()
+          ? input.privateKeyPem.trim()
+          : undefined;
       const newNode: ProxyNode = {
         id: `node_${randomHex(8)}`,
         name: input.name.trim(),
         sourceId: manualSrc.id,
         protocol: input.protocol,
-        server: input.server.trim(),
+        server: trimmedServer,
         port: input.port,
         tls: Boolean(input.tls),
-        sni: input.sni,
+        sni: trimmedSni,
         skipCertVerify: false,
         transport: 'tcp',
-        outboundConfig: { type: input.protocol, server: input.server, port: input.port },
-        secretRefId: input.password ? `sec_${randomHex(8)}` : null,
+        outboundConfig: {
+          type: input.protocol,
+          server: trimmedServer,
+          port: input.port,
+          ...(trimmedUser && input.protocol !== 'vless' ? { username: trimmedUser } : {}),
+        },
+        dedupKey: buildAutoProxyDedupKey({
+          protocol: input.protocol,
+          tls: Boolean(input.tls),
+          server: trimmedServer,
+          port: input.port,
+          username: input.protocol === 'vless' ? undefined : trimmedUser,
+          uuid: input.protocol === 'vless' ? trimmedUser : undefined,
+          password: input.password || undefined,
+          privateKey: trimmedPrivateKey,
+          sni: trimmedSni,
+        }),
+        secretRefId: input.password || trimmedPrivateKey || (input.protocol === 'vless' && trimmedUser)
+          ? `sec_${randomHex(8)}`
+          : null,
         latencyMs: 24,
         lastError: null,
       };
@@ -1526,6 +1645,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         skipCertVerify: false,
         transport: tpl.transport,
         outboundConfig: { type: tpl.protocol, server: tpl.server, port: tpl.port },
+        dedupKey: buildAutoProxyDedupKey({
+          protocol: tpl.protocol,
+          tls: tpl.tls,
+          server: tpl.server,
+          port: tpl.port,
+          sni: tpl.tls ? 'cdn.example.net' : undefined,
+        }),
         secretRefId: `sec_${randomHex(8)}`,
         latencyMs: tpl.latencyMs,
         lastError: null,
@@ -1875,6 +2001,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         skipCertVerify: false,
         transport: 'tcp',
         outboundConfig: { type: tpl.protocol, server: tpl.server, port: tpl.port },
+        dedupKey: buildAutoProxyDedupKey({
+          protocol: tpl.protocol,
+          tls: tpl.tls,
+          server: tpl.server,
+          port: tpl.port,
+          sni: tpl.tls ? 'cdn.example.net' : undefined,
+        }),
         secretRefId: `sec_${randomHex(8)}`,
         latencyMs: 28 + idx * 14,
         lastError: null,
@@ -2263,7 +2396,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         'network-collision',
         '/30 virtual subnet slot',
         'Re-assign dedicatedMixedPort values so virtual subnet slots are unique per profile.',
-        (p) => [`10.200.${Math.max(1, ((p.proxy.dedicatedMixedPort - 24100) % 250) + 1)}.0/30`],
+        (p) => [`10.200.${computeProfileSubnetSlot(p.proxy.dedicatedMixedPort)}.0/30`],
       );
 
       for (const p of profiles) {
@@ -2673,12 +2806,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const maxFiveHourPercent = Math.min(100, Math.max(1, rawInput?.maxFiveHourPercent ?? 90));
       const maxSevenDayPercent = Math.min(100, Math.max(1, rawInput?.maxSevenDayPercent ?? 95));
       const excludeSet = new Set(rawInput?.excludeProfileIds ?? []);
-      const decidedAt = new Date().toISOString();
+      const nowMs = Date.now();
+      const decidedAt = new Date(nowMs).toISOString();
 
       const skippedProfiles: AccountDispatchDecision['skippedProfiles'] = [];
       const eligible: Array<{
         profile: Profile;
         score: number;
+        effectiveFiveHour: number;
       }> = [];
 
       for (const p of profiles) {
@@ -2782,11 +2917,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         }
 
         // 7. Rolling 5h and weekly 7d quota guardrails
-        if (p.claudeAccount.fiveHourUsagePercent >= maxFiveHourPercent) {
+        const effectiveFiveHour = getEffectiveMockFiveHourUsagePercent(p, nowMs);
+        if (effectiveFiveHour >= maxFiveHourPercent) {
           skippedProfiles.push({
             profileId: p.id,
             profileName: p.name,
-            reason: `5h rolling quota reached limit (${p.claudeAccount.fiveHourUsagePercent}% >= ${maxFiveHourPercent}%)`,
+            reason: `5h rolling quota reached limit (${effectiveFiveHour}% >= ${maxFiveHourPercent}%)`,
           });
           continue;
         }
@@ -2814,7 +2950,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
         eligible.push({
           profile: p,
-          score: computeMockBalancedLoadScore(p),
+          score: computeMockBalancedLoadScore(p, nowMs),
+          effectiveFiveHour,
         });
       }
 
@@ -2830,14 +2967,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           if (a.profile.claudeAccount.priority !== b.profile.claudeAccount.priority) {
             return a.profile.claudeAccount.priority - b.profile.claudeAccount.priority;
           }
-          if (
-            a.profile.claudeAccount.fiveHourUsagePercent !==
-            b.profile.claudeAccount.fiveHourUsagePercent
-          ) {
-            return (
-              a.profile.claudeAccount.fiveHourUsagePercent -
-              b.profile.claudeAccount.fiveHourUsagePercent
-            );
+          if (a.effectiveFiveHour !== b.effectiveFiveHour) {
+            return a.effectiveFiveHour - b.effectiveFiveHour;
           }
           if (
             a.profile.claudeAccount.activeSessionCount !==
@@ -2853,11 +2984,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       }
 
       const rankedCandidates: AccountDispatchDecision['rankedCandidates'] = eligible.map(
-        ({ profile, score }) => ({
+        ({ profile, score, effectiveFiveHour }) => ({
           profileId: profile.id,
           profileName: profile.name,
           score,
-          fiveHourUsagePercent: profile.claudeAccount.fiveHourUsagePercent,
+          fiveHourUsagePercent: effectiveFiveHour,
           sevenDayUsagePercent: profile.claudeAccount.sevenDayUsagePercent,
           priority: profile.claudeAccount.priority,
           exitIp: profile.geo.resolvedExitIp,

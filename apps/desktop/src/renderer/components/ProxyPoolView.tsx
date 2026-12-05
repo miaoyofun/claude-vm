@@ -278,6 +278,10 @@ export function ProxyPoolView({
   const existingDedupKeys = useMemo(() => {
     const keys = new Set<string>();
     for (const node of proxiesState.nodes) {
+      if (node.dedupKey) {
+        keys.add(node.dedupKey);
+        continue;
+      }
       const rawUsername = node.outboundConfig?.username;
       const username =
         typeof rawUsername === 'string' && rawUsername.length > 0 ? rawUsername : undefined;
@@ -288,6 +292,8 @@ export function ProxyPoolView({
           server: node.server,
           port: node.port,
           username,
+          sni: node.sni,
+          outboundConfig: node.outboundConfig,
         }),
       );
     }
@@ -371,7 +377,7 @@ export function ProxyPoolView({
   const handleQuickImportSubmit = async () => {
     if (quickImportingRef.current || !canQuickImport) return;
     const targetSourceName = resolvedQuickSourceName.trim() || t('代理池', 'Proxy Pool');
-    const expectedAdded = quickSummary.validLines.length;
+    const prevNodeCount = proxiesState.nodes.length;
     const detectedKind = quickSummary.detectedKind;
 
     quickImportingRef.current = true;
@@ -387,14 +393,15 @@ export function ProxyPoolView({
         defaultProtocol: quickDefaultProtocol,
         deduplicate: quickDedup,
       });
+      const actualAdded = Math.max(0, next.nodes.length - prevNodeCount);
       onProxiesUpdated(next);
       setQuickInputText('');
       setQuickLoadedFileName(null);
       setViewInfo(
         detectedKind === 'proxy-lines'
           ? t(
-              `已添加 ${expectedAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
-              `Added ${expectedAdded} proxy node(s) to "${targetSourceName}" (${next.nodes.length} total in pool).`,
+              `已添加 ${actualAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+              `Added ${actualAdded} proxy node(s) to "${targetSourceName}" (${next.nodes.length} total in pool).`,
             )
           : t(
               `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
@@ -1249,13 +1256,33 @@ export function ProxyPoolView({
                       {line.status === 'valid' ? (
                         <span className="badge badge--ok">{t('有效', 'Valid')}</span>
                       ) : line.status === 'duplicate' ? (
-                        <span className="badge badge--warn" title={line.reason}>
-                          {t('重复', 'Duplicate')}
-                        </span>
+                        <div className="badge-row">
+                          <span
+                            className="badge badge--warn"
+                            title={isEn ? (line.reasonEn ?? line.reason) : line.reason}
+                          >
+                            {t('重复', 'Duplicate')}
+                          </span>
+                          {(isEn ? (line.reasonEn ?? line.reason) : line.reason) ? (
+                            <span className="field__hint">
+                              {isEn ? (line.reasonEn ?? line.reason) : line.reason}
+                            </span>
+                          ) : null}
+                        </div>
                       ) : (
-                        <span className="badge badge--err" title={line.reason}>
-                          {t('无效', 'Invalid')}
-                        </span>
+                        <div className="badge-row">
+                          <span
+                            className="badge badge--err"
+                            title={isEn ? (line.reasonEn ?? line.reason) : line.reason}
+                          >
+                            {t('无效', 'Invalid')}
+                          </span>
+                          {(isEn ? (line.reasonEn ?? line.reason) : line.reason) ? (
+                            <span className="field__hint">
+                              {isEn ? (line.reasonEn ?? line.reason) : line.reason}
+                            </span>
+                          ) : null}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1546,7 +1573,7 @@ export function ProxyPoolView({
                             {node.sni ? ` · ${node.sni}` : ''}
                           </span>
                         ) : (
-                          <span className="badge">Plain</span>
+                          <span className="badge">{t('明文', 'Plain')}</span>
                         )}
                       </div>
                     </td>
@@ -1560,9 +1587,9 @@ export function ProxyPoolView({
                           {node.latencyMs} ms
                         </span>
                       ) : node.lastError ? (
-                        <span className="badge badge--err">Timeout</span>
+                        <span className="badge badge--err">{t('超时', 'Timeout')}</span>
                       ) : (
-                        <span className="badge">Unprobed</span>
+                        <span className="badge">{t('未测速', 'Unprobed')}</span>
                       )}
                     </td>
                   </tr>
@@ -1594,7 +1621,12 @@ export function ProxyPoolView({
                 )}
               </span>
             </span>
-            <span className="badge badge--cyan">{proxiesState.chains.length} Active Chains</span>
+            <span className="badge badge--cyan">
+              {t(
+                `${proxiesState.chains.length} 条生效链路`,
+                `${proxiesState.chains.length} Active Chains`,
+              )}
+            </span>
           </summary>
 
           <div className="deck-disclosure__body">
@@ -1824,7 +1856,10 @@ export function ProxyPoolView({
                           <span className="badge mono">{client.format}</span>
                           {client.importable ? (
                             <span className="badge badge--ok">
-                              ~{client.estimatedNodeCount} Nodes
+                              {t(
+                                `~${client.estimatedNodeCount} 个节点`,
+                                `~${client.estimatedNodeCount} Nodes`,
+                              )}
                             </span>
                           ) : null}
                         </div>

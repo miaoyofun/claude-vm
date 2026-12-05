@@ -62,12 +62,39 @@ export interface ProfilesViewProps {
   onProfilesImported: (imported: Profile[]) => void;
 }
 
-const RUNTIME_LABELS: Readonly<Record<RuntimeMode, string>> = {
+const RUNTIME_LABELS_ZH: Readonly<Record<RuntimeMode, string>> = {
+  'local-container': '本地容器',
+  'local-vm': '本地虚拟机',
+  'remote-vps': '远程 VPS',
+  'preview-sandbox': '预览沙箱',
+};
+
+const RUNTIME_LABELS_EN: Readonly<Record<RuntimeMode, string>> = {
   'local-container': 'Local Container',
   'local-vm': 'Local VM',
   'remote-vps': 'Remote VPS',
   'preview-sandbox': 'Sandbox',
 };
+
+function formatProfileStatusLabel(status: Profile['status'], isEn: boolean): string {
+  if (isEn) return status.toUpperCase();
+  switch (status) {
+    case 'running':
+      return '运行中';
+    case 'stopped':
+      return '已停止';
+    case 'error':
+      return '异常';
+    case 'verifying_egress':
+      return '核验出口中';
+    case 'provisioning':
+      return '初始化中';
+    case 'stopping':
+      return '停止中';
+    default:
+      return String(status).toUpperCase();
+  }
+}
 
 type ProfileStatusFilter = 'all' | 'running' | 'verified' | 'pending';
 
@@ -309,12 +336,14 @@ export function ProfilesView({
     if (!profile.proxy.targetId) return null;
     if (profile.proxy.mode === 'node') {
       const node = proxyNodes.find((n) => n.id === profile.proxy.targetId);
-      return node ? { name: node.name, missing: false } : { name: 'Missing Node', missing: true };
+      return node
+        ? { name: node.name, missing: false }
+        : { name: t('节点已失效', 'Missing Node'), missing: true };
     }
     const chain = proxyChains.find((c) => c.id === profile.proxy.targetId);
     return chain
       ? { name: chain.name, missing: false }
-      : { name: 'Missing Chain', missing: true };
+      : { name: t('代理链已失效', 'Missing Chain'), missing: true };
   };
 
   const openExportBackupModal = () => {
@@ -825,8 +854,14 @@ export function ProfilesView({
               disabled={activeSelectedIds.length !== 2 || anySelectedBusy}
               title={
                 activeSelectedIds.length === 2
-                  ? 'Open both selected profiles side-by-side in isolated anti-detect windows'
-                  : 'Select exactly 2 profiles to tile side-by-side'
+                  ? t(
+                      '将所选 2 个环境并排打开独立反关联隔离窗口',
+                      'Open both selected profiles side-by-side in isolated anti-detect windows',
+                    )
+                  : t(
+                      '请勾选恰好 2 个环境以并排双开窗口',
+                      'Select exactly 2 profiles to tile side-by-side',
+                    )
               }
               onClick={() => {
                 if (activeSelectedIds.length === 2) {
@@ -1057,14 +1092,14 @@ export function ProfilesView({
                         <div className="badge-row">
                           <span className="badge">{profile.group}</span>
                           <span className="badge badge--cyan">
-                            {RUNTIME_LABELS[profile.runtimeMode]}
+                            {(isEn ? RUNTIME_LABELS_EN : RUNTIME_LABELS_ZH)[profile.runtimeMode]}
                           </span>
                         </div>
                         {profile.tags.length > 0 ? (
                           <div className="badge-row">
-                            {profile.tags.map((t) => (
-                              <span key={t} className="badge">
-                                #{t}
+                            {profile.tags.map((tag) => (
+                              <span key={tag} className="badge">
+                                #{tag}
                               </span>
                             ))}
                           </div>
@@ -1072,7 +1107,7 @@ export function ProfilesView({
                       </div>
                     </th>
 
-                    <td>
+                    <td data-label={t('设备指纹', 'Fingerprint')}>
                       <div className="cell-stack">
                         <div className="badge-row">
                           <span className="badge mono">{profile.fingerprint.hostname}</span>
@@ -1101,7 +1136,7 @@ export function ProfilesView({
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('出口与时区', 'Egress & Locale')}>
                       <div className="cell-stack">
                         <div className="badge-row">
                           {boundProxy ? (
@@ -1114,7 +1149,9 @@ export function ProfilesView({
                               {boundProxy.name}
                             </span>
                           ) : (
-                            <span className="badge badge--err">Unbound (Fail-Closed)</span>
+                            <span className="badge badge--err">
+                              {t('未绑代理（门禁阻断）', 'Unbound (Fail-Closed)')}
+                            </span>
                           )}
                           <span className="badge mono">:{profile.proxy.dedicatedMixedPort}</span>
                         </div>
@@ -1130,7 +1167,9 @@ export function ProfilesView({
                               {profile.geo.resolvedCountryCode ?? '??'})
                             </span>
                           ) : (
-                            <span className="badge badge--warn">Exit Unverified</span>
+                            <span className="badge badge--warn">
+                              {t('出口待核验', 'Exit Unverified')}
+                            </span>
                           )}
                         </div>
 
@@ -1140,7 +1179,7 @@ export function ProfilesView({
                               profile.geo.resolvedTimezone ? 'badge badge--ok' : 'badge badge--warn'
                             }
                           >
-                            TZ: {profile.geo.resolvedTimezone ?? 'Auto-from-Proxy'}
+                            TZ: {profile.geo.resolvedTimezone ?? t('按代理自动对齐', 'Auto-from-Proxy')}
                           </span>
                           <span className="badge badge--cyan">
                             LOCK: {profile.geo.resolvedLocale}
@@ -1149,17 +1188,21 @@ export function ProfilesView({
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('项目挂载', 'Jailed Mounts')}>
                       <div className="cell-stack">
                         {profile.authorizedMounts.length === 0 ? (
                           <span className="badge">
-                            <FolderLock size={11} aria-hidden="true" /> 0 Mounts (Zero Host FS)
+                            <FolderLock size={11} aria-hidden="true" />{' '}
+                            {t('0 挂载（零宿主机暴露）', '0 Mounts (Zero Host FS)')}
                           </span>
                         ) : (
                           <>
                             <span className="badge badge--cyan">
                               <FolderLock size={11} aria-hidden="true" />{' '}
-                              {profile.authorizedMounts.length} Jailed Project(s)
+                              {t(
+                                `${profile.authorizedMounts.length} 个沙箱挂载`,
+                                `${profile.authorizedMounts.length} Jailed Project(s)`,
+                              )}
                             </span>
                             <div className="badge-row">
                               {profile.authorizedMounts.map((m) => (
@@ -1174,7 +1217,7 @@ export function ProfilesView({
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('状态与操作', 'Status & Actions')}>
                       <div className="cell-stack">
                         <div className="badge-row">
                           <span
@@ -1186,7 +1229,7 @@ export function ProfilesView({
                                   : 'badge'
                             }
                           >
-                            ● {profile.status.toUpperCase()}
+                            ● {formatProfileStatusLabel(profile.status, isEn)}
                           </span>
                           {profile.lastError ? (
                             <span className="badge badge--err" title={profile.lastError}>
@@ -1267,7 +1310,10 @@ export function ProfilesView({
                             type="button"
                             className="btn btn--sm"
                             disabled={isBusy}
-                            title="Open isolated anti-detect Claude.ai window for this profile"
+                            title={t(
+                              '打开该环境的独立反关联 Claude.ai 隔离窗口',
+                              'Open isolated anti-detect Claude.ai window for this profile',
+                            )}
                             onClick={() => onOpenIsolatedWindow(profile.id, 'claude-web')}
                           >
                             <AppWindow size={12} aria-hidden="true" />
@@ -1284,7 +1330,10 @@ export function ProfilesView({
                             type="button"
                             className="btn btn--sm"
                             disabled={isBusy}
-                            title="Open offline fingerprint / TZ / WebRTC self-test window"
+                            title={t(
+                              '打开离线硬件指纹 / 时区 / WebRTC 防泄漏自检页',
+                              'Open offline fingerprint / TZ / WebRTC self-test window',
+                            )}
                             onClick={() => onOpenIsolatedWindow(profile.id, 'self-test')}
                           >
                             <ShieldCheck size={12} aria-hidden="true" />
@@ -1318,7 +1367,10 @@ export function ProfilesView({
                             type="button"
                             className="btn btn--sm"
                             disabled={isBusy}
-                            title="Rotate hardware/MAC/SMBIOS while keeping guest accounts"
+                            title={t(
+                              '轮换主机名 / MAC / SMBIOS 指纹，保留容器访客账户',
+                              'Rotate hardware/MAC/SMBIOS while keeping guest accounts',
+                            )}
                             onClick={() => onResetIdentity(profile.id, 'quick')}
                           >
                             <RotateCcw size={12} aria-hidden="true" />
@@ -1334,7 +1386,10 @@ export function ProfilesView({
                             type="button"
                             className="btn btn--sm"
                             disabled={isBusy}
-                            title="Full clean-room identity reset including fresh Linux users"
+                            title={t(
+                              '全量净室身份重置（含全新 Linux 访客账户与登录态清理）',
+                              'Full clean-room identity reset including fresh Linux users',
+                            )}
                             onClick={() => onResetIdentity(profile.id, 'full')}
                           >
                             {isEn ? (
@@ -1450,7 +1505,9 @@ export function ProfilesView({
               `Exporting ${activeSelectedIds.length} Profile(s)`,
             )}
           </span>
-          <span className="badge">Cipher: scrypt + AES-256-GCM</span>
+          <span className="badge">
+            {t('加密算法: scrypt + AES-256-GCM', 'Cipher: scrypt + AES-256-GCM')}
+          </span>
         </div>
 
         {exportError ? (

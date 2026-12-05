@@ -15,6 +15,7 @@ const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
 const MAX_TRACKED_AUTH_IPS = 4096;
 const REJECTION_DESTROY_FALLBACK_MS = 250;
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
+const BACKPRESSURE_SAFETY_CHECK_INTERVAL_MS = 50;
 
 export interface WsVncBridgeOptions {
   targetHost?: string;
@@ -462,6 +463,74 @@ export class WsVncBridge {
     let tcpPaused = false;
     let wsPaused = false;
     let connectTimer: NodeJS.Timeout | null = null;
+    let backpressureSafetyTimer: NodeJS.Timeout | null = null;
+    let attachedDrainSocket: net.Socket | null = null;
+
+    const getUnderlyingWsSocket = (): net.Socket | null => {
+      const candidate = (ws as unknown as { _socket?: net.Socket | null })._socket;
+      return candidate ?? null;
+    };
+
+    const getWsBufferedBytes = (): number => {
+      const wsSocket = getUnderlyingWsSocket();
+      const socketWritable = wsSocket ? wsSocket.writableLength : 0;
+      return Math.max(ws.bufferedAmount, socketWritable);
+    };
+
+    const clearBackpressureWatchers = (): void => {
+      if (backpressureSafetyTimer !== null) {
+        clearInterval(backpressureSafetyTimer);
+        backpressureSafetyTimer = null;
+      }
+      if (attachedDrainSocket !== null) {
+        attachedDrainSocket.off('drain', onWsSocketDrain);
+        attachedDrainSocket = null;
+      }
+    };
+
+    const tryResumeTcp = (): void => {
+      if (closed || tcp.destroyed) {
+        clearBackpressureWatchers();
+        return;
+      }
+      if (!tcpPaused) {
+        clearBackpressureWatchers();
+        return;
+      }
+      if (getWsBufferedBytes() <= this.wsLowWaterMarkBytes) {
+        tcpPaused = false;
+        clearBackpressureWatchers();
+        tcp.resume();
+      }
+    };
+
+    function onWsSocketDrain(): void {
+      tryResumeTcp();
+    }
+
+    const pauseTcpForBackpressure = (): void => {
+      if (closed || tcpPaused || tcp.destroyed) {
+        return;
+      }
+      tcpPaused = true;
+      tcp.pause();
+
+      const wsSocket = getUnderlyingWsSocket();
+      if (wsSocket && attachedDrainSocket !== wsSocket) {
+        if (attachedDrainSocket !== null) {
+          attachedDrainSocket.off('drain', onWsSocketDrain);
+        }
+        attachedDrainSocket = wsSocket;
+        wsSocket.on('drain', onWsSocketDrain);
+      }
+
+      if (backpressureSafetyTimer === null) {
+        backpressureSafetyTimer = setInterval(() => {
+          tryResumeTcp();
+        }, BACKPRESSURE_SAFETY_CHECK_INTERVAL_MS);
+        backpressureSafetyTimer.unref?.();
+      }
+    };
 
     const session: ActiveBridgeSession = {
       ws,
@@ -469,6 +538,7 @@ export class WsVncBridge {
       cleanup: (isError: boolean) => {
         if (closed) return;
         closed = true;
+        clearBackpressureWatchers();
         if (connectTimer) {
           clearTimeout(connectTimer);
           connectTimer = null;
@@ -537,24 +607,15 @@ export class WsVncBridge {
             session.cleanup(true);
             return;
           }
-          if (
-            tcpPaused &&
-            !closed &&
-            !tcp.destroyed &&
-            ws.bufferedAmount <= this.wsLowWaterMarkBytes
-          ) {
-            tcpPaused = false;
-            tcp.resume();
-          }
+          tryResumeTcp();
         });
       } catch {
         session.cleanup(true);
         return;
       }
 
-      if (!closed && !tcpPaused && ws.bufferedAmount > this.wsHighWaterMarkBytes) {
-        tcpPaused = true;
-        tcp.pause();
+      if (!closed && !tcpPaused && getWsBufferedBytes() > this.wsHighWaterMarkBytes) {
+        pauseTcpForBackpressure();
       }
     });
 

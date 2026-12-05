@@ -111,6 +111,20 @@ interface AccountEditFormState {
   activeSessionCount: string;
 }
 
+export function getEffectiveFiveHourUsagePercent(
+  profile: Profile,
+  nowMs: number = Date.now(),
+): number {
+  const { quotaResetAt, fiveHourUsagePercent } = profile.claudeAccount;
+  if (quotaResetAt !== null && quotaResetAt !== undefined) {
+    const resetMs = Date.parse(quotaResetAt);
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+      return 0;
+    }
+  }
+  return fiveHourUsagePercent;
+}
+
 function profileToFormState(profile: Profile): AccountEditFormState {
   return {
     email: profile.claudeAccount.email ?? '',
@@ -119,7 +133,7 @@ function profileToFormState(profile: Profile): AccountEditFormState {
     codeAuthorized: profile.claudeAccount.codeAuthorized,
     autoDispatch: profile.claudeAccount.autoDispatch,
     priority: String(profile.claudeAccount.priority),
-    fiveHourUsagePercent: String(profile.claudeAccount.fiveHourUsagePercent),
+    fiveHourUsagePercent: String(getEffectiveFiveHourUsagePercent(profile)),
     sevenDayUsagePercent: String(profile.claudeAccount.sevenDayUsagePercent),
     activeSessionCount: String(profile.claudeAccount.activeSessionCount),
   };
@@ -192,10 +206,12 @@ export function AccountPoolView({
     let autoDispatchCount = 0;
     let verifiedCount = 0;
     let highQuotaCount = 0;
+    const nowMs = Date.now();
     for (const p of profiles) {
       if (p.claudeAccount.autoDispatch) autoDispatchCount += 1;
       if (p.geo.resolvedExitIp && p.geo.resolvedTimezone) verifiedCount += 1;
-      if (p.claudeAccount.fiveHourUsagePercent >= 90 || p.claudeAccount.sevenDayUsagePercent >= 90) {
+      const effectiveFiveHour = getEffectiveFiveHourUsagePercent(p, nowMs);
+      if (effectiveFiveHour >= 90 || p.claudeAccount.sevenDayUsagePercent >= 90) {
         highQuotaCount += 1;
       }
     }
@@ -356,6 +372,10 @@ export function AccountPoolView({
     setSavingAccount(true);
     setEditError(null);
     try {
+      const resetExpired =
+        editingProfile.claudeAccount.quotaResetAt !== null &&
+        editingProfile.claudeAccount.quotaResetAt !== undefined &&
+        Date.parse(editingProfile.claudeAccount.quotaResetAt) <= Date.now();
       await api.updateClaudeAccountMeta({
         profileId: editingProfile.id,
         email: trimmedEmail || null,
@@ -366,6 +386,7 @@ export function AccountPoolView({
         priority: parsedPriority,
         fiveHourUsagePercent: parsed5h,
         sevenDayUsagePercent: parsed7d,
+        ...(resetExpired ? { quotaResetAt: null } : {}),
         activeSessionCount: parsedSessions,
       });
       await onProfilesChanged();
@@ -665,8 +686,8 @@ export function AccountPoolView({
                     </strong>
                     <span className="badge badge--ok">
                       {dispatchDecision.strategy === 'balanced'
-                        ? 'Balanced'
-                        : 'Priority Order'}
+                        ? t('均衡分配', 'Balanced')
+                        : t('按优先级顺序', 'Priority Order')}
                     </span>
                     {winnerProfile?.claudeAccount.plan ? (
                       <span className={getPlanBadgeClass(winnerProfile.claudeAccount.plan)}>
@@ -675,8 +696,10 @@ export function AccountPoolView({
                     ) : null}
                     {dispatchDecision.rankedCandidates[0] ? (
                       <span className="badge badge--cyan mono">
-                        Priority #{dispatchDecision.rankedCandidates[0].priority} · Score{' '}
-                        {dispatchDecision.rankedCandidates[0].score}
+                        {t(
+                          `优先级 #${dispatchDecision.rankedCandidates[0].priority} · 评分 ${dispatchDecision.rankedCandidates[0].score}`,
+                          `Priority #${dispatchDecision.rankedCandidates[0].priority} · Score ${dispatchDecision.rankedCandidates[0].score}`,
+                        )}
                       </span>
                     ) : null}
                   </div>
@@ -720,10 +743,16 @@ export function AccountPoolView({
                       7d: {dispatchDecision.rankedCandidates[0].sevenDayUsagePercent}%
                     </span>
                     <span className="badge badge--ok mono">
-                      Exit: {dispatchDecision.rankedCandidates[0].exitIp ?? 'Unverified'}
+                      {t(
+                        `出口: ${dispatchDecision.rankedCandidates[0].exitIp ?? '未核验'}`,
+                        `Exit: ${dispatchDecision.rankedCandidates[0].exitIp ?? 'Unverified'}`,
+                      )}
                     </span>
                     <span className="badge badge--cyan mono">
-                      TZ: {dispatchDecision.rankedCandidates[0].timezone ?? 'Pending'}
+                      {t(
+                        `时区: ${dispatchDecision.rankedCandidates[0].timezone ?? '待核验'}`,
+                        `TZ: ${dispatchDecision.rankedCandidates[0].timezone ?? 'Pending'}`,
+                      )}
                     </span>
                   </div>
                 ) : null}
@@ -759,7 +788,9 @@ export function AccountPoolView({
                       `Skipped Ineligible Profiles (${dispatchDecision.skippedProfiles.length})`,
                     )}
                   </strong>
-                  <span className="badge badge--warn">Transparent Fail-Closed Audit</span>
+                  <span className="badge badge--warn">
+                    {t('透明门禁审计', 'Transparent Fail-Closed Audit')}
+                  </span>
                 </div>
                 <div
                   tabIndex={0}
@@ -778,7 +809,7 @@ export function AccountPoolView({
                       {dispatchDecision.skippedProfiles.map((item) => (
                         <tr key={item.profileId}>
                           <th scope="row">{item.profileName}</th>
-                          <td>
+                          <td data-label={t('安全跳过原因', 'Skip Reason')}>
                             <span className="badge badge--warn">{item.reason}</span>
                           </td>
                         </tr>
@@ -831,9 +862,9 @@ export function AccountPoolView({
         </div>
 
         <div className="badge-row">
-          <span className="badge badge--ok">Quota &lt; 70%</span>
+          <span className="badge badge--ok">{t('额度 < 70%', 'Quota < 70%')}</span>
           <span className="badge badge--warn">70–89%</span>
-          <span className="badge badge--err">≥ 90% Saturated</span>
+          <span className="badge badge--err">{t('≥ 90% 饱和', '≥ 90% Saturated')}</span>
         </div>
       </div>
 
@@ -986,7 +1017,13 @@ export function AccountPoolView({
                                   : 'badge'
                             }
                           >
-                            {prof.status}
+                            {prof.status === 'running'
+                              ? t('运行中', 'running')
+                              : prof.status === 'error'
+                                ? t('异常', 'error')
+                                : prof.status === 'stopped'
+                                  ? t('已停止', 'stopped')
+                                  : prof.status}
                           </span>
                         </div>
                         <span className="field__hint mono">
@@ -994,14 +1031,14 @@ export function AccountPoolView({
                         </span>
                         <div className="badge-row">
                           <span className={getPlanBadgeClass(prof.claudeAccount.plan)}>
-                            {prof.claudeAccount.plan ?? 'Unspecified Plan'}
+                            {prof.claudeAccount.plan ?? t('未设置方案', 'Unspecified Plan')}
                           </span>
                           <span className="badge">{prof.group}</span>
                         </div>
                       </div>
                     </th>
 
-                    <td>
+                    <td data-label={t('授权状态', 'Authorization')}>
                       <div className="cell-stack">
                         <div className="badge-row">
                           <span
@@ -1025,19 +1062,27 @@ export function AccountPoolView({
                         </div>
                         {prof.claudeAccount.activeSessionCount > 0 ? (
                           <span className="badge badge--cyan mono">
-                            Sessions: {prof.claudeAccount.activeSessionCount}
+                            {t(
+                              `活跃会话: ${prof.claudeAccount.activeSessionCount}`,
+                              `Sessions: ${prof.claudeAccount.activeSessionCount}`,
+                            )}
                           </span>
                         ) : (
-                          <span className="field__hint">Idle (0 active sessions)</span>
+                          <span className="field__hint">
+                            {t('空闲（0 个活跃会话）', 'Idle (0 active sessions)')}
+                          </span>
                         )}
                       </div>
                     </td>
 
-                    <td style={{ minInlineSize: '190px' }}>
+                    <td
+                      style={{ minInlineSize: '190px' }}
+                      data-label={t('5h / 7d 额度水位', '5h / 7d Quota')}
+                    >
                       <div className="cell-stack">
                         <QuotaBar
                           windowLabel="5h"
-                          percent={prof.claudeAccount.fiveHourUsagePercent}
+                          percent={getEffectiveFiveHourUsagePercent(prof)}
                           profileName={prof.name}
                         />
                         <QuotaBar
@@ -1048,7 +1093,7 @@ export function AccountPoolView({
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('出口与时区', 'Egress & Locale')}>
                       <div className="cell-stack">
                         <div className="badge-row">
                           {egressVerified ? (
@@ -1058,7 +1103,15 @@ export function AccountPoolView({
                             </span>
                           ) : (
                             <span className="badge badge--warn">
-                              <AlertTriangle size={11} aria-hidden="true" /> Unverified Egress
+                              <AlertTriangle size={11} aria-hidden="true" />{' '}
+                              {isEn ? (
+                                'Unverified Egress'
+                              ) : (
+                                <>
+                                  出口待核验
+                                  <span className="sr-only">Unverified Egress</span>
+                                </>
+                              )}
                             </span>
                           )}
                         </div>
@@ -1070,7 +1123,7 @@ export function AccountPoolView({
                                 : 'badge badge--warn mono'
                             }
                           >
-                            TZ: {prof.geo.resolvedTimezone ?? 'Pending'}
+                            TZ: {prof.geo.resolvedTimezone ?? t('待核验', 'Pending')}
                           </span>
                           <span className="badge badge--cyan mono">{shortLocale}</span>
                         </div>
@@ -1096,7 +1149,7 @@ export function AccountPoolView({
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('自动调度', 'Auto-Dispatch')}>
                       <div className="cell-stack">
                         <label className="table-select-label">
                           <input
@@ -1116,17 +1169,26 @@ export function AccountPoolView({
                                 : 'badge'
                             }
                           >
-                            {prof.claudeAccount.autoDispatch ? 'Auto ON' : 'Auto OFF'}
+                            {prof.claudeAccount.autoDispatch
+                              ? t('已开启', 'Auto ON')
+                              : t('已关闭', 'Auto OFF')}
                           </span>
                         </label>
                         <span className="badge mono">
-                          <Gauge size={11} aria-hidden="true" /> Priority #
-                          {prof.claudeAccount.priority}
+                          <Gauge size={11} aria-hidden="true" />{' '}
+                          {isEn ? (
+                            `Priority #${prof.claudeAccount.priority}`
+                          ) : (
+                            <>
+                              优先级 #{prof.claudeAccount.priority}
+                              <span className="sr-only">Priority #{prof.claudeAccount.priority}</span>
+                            </>
+                          )}
                         </span>
                       </div>
                     </td>
 
-                    <td>
+                    <td data-label={t('操作', 'Actions')}>
                       <div className="cell-stack">
                         <button
                           type="button"

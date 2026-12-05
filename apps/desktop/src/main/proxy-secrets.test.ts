@@ -80,6 +80,46 @@ describe('proxy-secrets isolation & rehydration', () => {
     expect(rehydrateProxyNode(node, () => '["array-not-record"]')).toEqual(node);
     expect(rehydrateProxyNode(node, () => '"plain-string"')).toEqual(node);
     expect(rehydrateProxyNode(node, () => '42')).toEqual(node);
+    expect(
+      rehydrateProxyNode(node, () => {
+        throw new Error('OS keychain locked');
+      }),
+    ).toEqual(node);
+  });
+
+  it('fails closed in strict mode when secretRefId cannot be decrypted or parsed, while allowing null secretRefId', () => {
+    const node = makeProxyNode({ name: 'Tokyo-VLESS-Edge' });
+
+    expect(
+      rehydrateProxyNode({ ...node, secretRefId: null }, () => null, { strict: true }),
+    ).toEqual({
+      ...node,
+      secretRefId: null,
+    });
+
+    const validRehydrated = rehydrateProxyNode(
+      node,
+      () => JSON.stringify({ uuid: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' }),
+      { strict: true },
+    );
+    expect(validRehydrated.outboundConfig.uuid).toBe('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+
+    const badResolvers: Array<(id: string) => string | null> = [
+      () => null,
+      () => '',
+      () => '{truncated-json',
+      () => 'null',
+      () => '["not-a-record"]',
+      () => {
+        throw new Error('safeStorage decryption failed');
+      },
+    ];
+
+    for (const badGetSecret of badResolvers) {
+      expect(() => rehydrateProxyNode(node, badGetSecret, { strict: true })).toThrow(
+        'Proxy credentials for node "Tokyo-VLESS-Edge" could not be decrypted from SecretVault; re-import the proxy node.',
+      );
+    }
   });
 
   it('strips and rehydrates secrets inside nested [[{ password }]] arrays', () => {

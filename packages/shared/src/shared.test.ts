@@ -12,10 +12,12 @@ import {
   GeoAlignmentStateSchema,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
+  MAX_AUTO_PARSE_LINES,
   MAX_AUTO_PROXY_LINES,
   MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
   ProfileSchema,
+  ProxyNodeSchema,
   SCRYPT_N_LEGACY,
   SCRYPT_N_V3,
   SmbiosIdentitySchema,
@@ -25,7 +27,9 @@ import {
   buildIsolatedHostToolEnv,
   computeProfileSubnetSlot,
   decryptProfileBackupEnvelope,
+  decryptProfilesBackupAsync,
   encryptProfileBackupEnvelope,
+  encryptProfilesBackupAsync,
   getDefaultLocaleForMode,
   inspectProfileBackupEnvelope,
   isAllowedBrowserLangForMode,
@@ -34,11 +38,13 @@ import {
   isPrivateOrLocalHostname,
   isSelfReferentialProxyLoopback,
   isValidIanaTimezone,
+  isValidIpv6Address,
   parseAutoProxyInput,
   parseAutoProxyLine,
   resolveAlignedGeoLocale,
   resolveJailedProjectPath,
   runFleetIsolationAudit,
+  sha256HexPure,
   toGuestMountPath,
   validateAuthorizedMount,
   type Profile,
@@ -838,9 +844,11 @@ describe('@claudedeck/shared security invariants', () => {
       expect(isSelfReferentialProxyLoopback('proxy.example.com', 7890)).toBe(false);
 
       expect(computeProfileSubnetSlot(24100)).toBe(1);
+      expect(computeProfileSubnetSlot(24100.9)).toBe(1);
       expect(computeProfileSubnetSlot(24101)).toBe(2);
       expect(computeProfileSubnetSlot(24349)).toBe(250);
       expect(computeProfileSubnetSlot(24350)).toBe(1);
+      expect(computeProfileSubnetSlot(24099)).toBe(250);
     });
   });
 
@@ -1287,8 +1295,8 @@ describe('@claudedeck/shared security invariants', () => {
           resolvedCity: 'London',
           resolvedAsn: 'AS13335',
           resolvedTimezone: 'Europe/London',
-          resolvedLocale: 'en_GB.UTF-8',
-          resolvedBrowserLang: 'en-GB',
+          resolvedLocale: overrides.localeMode === 'zh_CN' ? 'zh_CN.UTF-8' : 'en_GB.UTF-8',
+          resolvedBrowserLang: overrides.localeMode === 'zh_CN' ? 'zh-CN' : 'en-GB',
           lastVerifiedAt: nowIso,
         },
         proxy: {
@@ -1551,6 +1559,51 @@ describe('@claudedeck/shared security invariants', () => {
       expect(({} as Record<string, unknown>).polluted).toBeUndefined();
       expect(({} as Record<string, unknown>).envelopePolluted).toBeUndefined();
     });
+
+    it('supports non-blocking encryptProfilesBackupAsync and decryptProfilesBackupAsync with sync cross-compatibility', async () => {
+      const p1 = makeBackupProfile(5, { name: 'Async-Vault-1' });
+      const p2 = makeBackupProfile(6, { name: 'Async-Vault-2', localeMode: 'zh_CN' });
+      p2.geo.resolvedLocale = 'zh_CN.UTF-8';
+      p2.geo.resolvedBrowserLang = 'zh-CN';
+      const passphrase = 'async-scrypt-passphrase-2026';
+
+      let timerTicks = 0;
+      const ticker = setInterval(() => {
+        timerTicks += 1;
+      }, 5);
+
+      let asyncEncrypted: Awaited<ReturnType<typeof encryptProfilesBackupAsync>>;
+      let asyncDecrypted: Awaited<ReturnType<typeof decryptProfilesBackupAsync>>;
+      try {
+        asyncEncrypted = await encryptProfilesBackupAsync([p1, p2], passphrase);
+        asyncDecrypted = await decryptProfilesBackupAsync(asyncEncrypted.payload, passphrase);
+      } finally {
+        clearInterval(ticker);
+      }
+
+      expect(timerTicks).toBeGreaterThanOrEqual(1);
+      expect(asyncEncrypted.version).toBe(3);
+      expect(asyncEncrypted.count).toBe(2);
+      expect(asyncDecrypted.profiles).toHaveLength(2);
+      expect(asyncDecrypted.profiles[0]!.name).toBe('Async-Vault-1');
+      expect(asyncDecrypted.profiles[0]!.authorizedMounts).toEqual([]);
+      expect(asyncDecrypted.profiles[0]!.remoteVps).toBeNull();
+      expect(asyncDecrypted.profiles[1]!.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+
+      // Cross-compatibility: sync decrypts async envelope & async decrypts sync envelope
+      const syncFromAsync = decryptProfileBackupEnvelope(asyncEncrypted.payload, passphrase);
+      expect(syncFromAsync.profiles.map((p) => p.name)).toEqual(['Async-Vault-1', 'Async-Vault-2']);
+
+      const syncEncrypted = encryptProfileBackupEnvelope([p1], passphrase);
+      const asyncFromSync = await decryptProfilesBackupAsync(syncEncrypted.payload, passphrase);
+      expect(asyncFromSync.profiles).toHaveLength(1);
+      expect(asyncFromSync.profiles[0]!.name).toBe('Async-Vault-1');
+
+      await expect(
+        decryptProfilesBackupAsync(asyncEncrypted.payload, 'wrong-async-passphrase'),
+      ).rejects.toThrow(/decrypt|passphrase|tampered/i);
+      await expect(encryptProfilesBackupAsync([p1], 'short')).rejects.toThrow(/8 and 256/i);
+    });
   });
 
   describe('Auto-proxy line & batch parser (parseAutoProxyLine / parseAutoProxyInput)', () => {
@@ -1653,7 +1706,10 @@ describe('@claudedeck/shared security invariants', () => {
       expect(subLineRejected.status).toBe('invalid');
     });
 
-    it('detects Clash YAML, Surge .conf, empty/comment-only input, rejects loopback/invalid lines, deduplicates, and truncates at 500 lines', () => {
+    it('detects Clash YAML, Surge .conf, empty/comment-only input, rejects loopback/invalid lines, deduplicates, and truncates at 2000 lines', () => {
+      expect(MAX_AUTO_PARSE_LINES).toBe(2000);
+      expect(MAX_AUTO_PROXY_LINES).toBe(2000);
+
       const yamlSummary = parseAutoProxyInput('proxies:\n  - name: Node1\n    type: socks5\n    server: 198.51.100.1\n    port: 1080');
       expect(yamlSummary.detectedKind).toBe('clash-yaml');
       expect(yamlSummary.recommendedImportKind).toBe('yaml-import');
@@ -1666,12 +1722,22 @@ describe('@claudedeck/shared security invariants', () => {
         'empty',
       );
 
-      // Loopback rejection
-      expect(parseAutoProxyLine('127.0.0.1:7890:u:p').status).toBe('invalid');
-      expect(parseAutoProxyLine('[::1]:24100:u:p').status).toBe('invalid');
-      expect(parseAutoProxyLine('socks5://localhost:34100').status).toBe('invalid');
-      expect(parseAutoProxyLine('198.51.100.10:8000:onlyuser').status).toBe('invalid');
-      expect(parseAutoProxyLine('198.51.100.10:70000:u:p').status).toBe('invalid');
+      // Loopback rejection + bilingual reasonEn
+      for (const badLine of [
+        '127.0.0.1:7890:u:p',
+        '[::1]:24100:u:p',
+        'socks5://localhost:34100',
+        '198.51.100.10:8000:onlyuser',
+        '198.51.100.10:70000:u:p',
+        'ftp://198.51.100.10:21',
+        '',
+        '198.51.100.10:8000\u0007',
+      ]) {
+        const res = parseAutoProxyLine(badLine);
+        expect(res.status).toBe('invalid');
+        expect(res.reason).toBeTruthy();
+        expect(res.reasonEn).toBeTruthy();
+      }
 
       // Deduplication (both existingDedupKeys and intra-batch)
       const existingKey = buildAutoProxyDedupKey({
@@ -1680,6 +1746,7 @@ describe('@claudedeck/shared security invariants', () => {
         server: '198.51.100.10',
         port: 6224,
         username: 'u1',
+        password: 'p1',
       });
       const dedupRes = parseAutoProxyInput(
         [
@@ -1698,7 +1765,9 @@ describe('@claudedeck/shared security invariants', () => {
       expect(dedupRes.detectedKind).toBe('proxy-lines');
       expect(dedupRes.validLines).toHaveLength(2);
       expect(dedupRes.duplicateLines).toHaveLength(2);
+      expect(dedupRes.duplicateLines[0]!.reasonEn).toMatch(/duplicate/i);
       expect(dedupRes.invalidLines).toHaveLength(1);
+      expect(dedupRes.invalidLines[0]!.reasonEn).toMatch(/loopback/i);
       expect(dedupRes.allLines).toHaveLength(5);
 
       // When deduplicate is false, duplicates are kept as valid
@@ -1709,8 +1778,8 @@ describe('@claudedeck/shared security invariants', () => {
       expect(noDedup.validLines).toHaveLength(2);
       expect(noDedup.duplicateLines).toHaveLength(0);
 
-      // 500-line truncation enforcement (MAX_AUTO_PROXY_LINES)
-      const totalLines = MAX_AUTO_PROXY_LINES + 25;
+      // 2000-line truncation enforcement (MAX_AUTO_PARSE_LINES)
+      const totalLines = MAX_AUTO_PARSE_LINES + 25;
       const bulkLines = Array.from({ length: totalLines }, (_, idx) => {
         const port = 10000 + idx;
         return `198.51.100.${(idx % 200) + 1}:${port}:u${idx}:p${idx}`;
@@ -1718,8 +1787,149 @@ describe('@claudedeck/shared security invariants', () => {
       const truncated = parseAutoProxyInput(bulkLines, { defaultProtocol: 'socks5' });
       expect(truncated.detectedKind).toBe('proxy-lines');
       expect(truncated.totalNonEmptyLines).toBe(totalLines);
-      expect(truncated.validLines).toHaveLength(MAX_AUTO_PROXY_LINES);
+      expect(truncated.validLines).toHaveLength(MAX_AUTO_PARSE_LINES);
       expect(truncated.truncatedCount).toBe(25);
+    });
+
+    it('preserves #, {}, and @ inside scheme-less passwords, enforces strict RFC 4291 IPv6 validation, and hashes secret fields in dedupKey', () => {
+      // 1. Pure-TS SHA-256 parity with node:crypto
+      for (const sample of [
+        '',
+        'abc',
+        'My#Secret@Pass:99{ok}',
+        '中文UTF8密钥🔐'.repeat(20),
+      ]) {
+        expect(sha256HexPure(sample)).toBe(
+          crypto.createHash('sha256').update(sample, 'utf8').digest('hex'),
+        );
+      }
+
+      // 2. `#` in scheme-less password vs whitespace `#remark` vs scheme `#remark`
+      const hashInPass = parseAutoProxyLine('198.51.100.1:8000:user:My#Secret');
+      expect(hashInPass).toMatchObject({
+        status: 'valid',
+        server: '198.51.100.1',
+        port: 8000,
+        username: 'user',
+        password: 'My#Secret',
+      });
+      expect(hashInPass.remark).toBeUndefined();
+      expect(hashInPass.normalizedUri).not.toContain('#Secret');
+
+      const hashInPassWithWsNote = parseAutoProxyLine(
+        '198.51.100.1:8000:user:My#Secret #US-Node',
+      );
+      expect(hashInPassWithWsNote).toMatchObject({
+        status: 'valid',
+        server: '198.51.100.1',
+        port: 8000,
+        username: 'user',
+        password: 'My#Secret',
+        remark: 'US-Node',
+      });
+
+      const schemeHashNote = parseAutoProxyLine('socks5://user:pass@1.2.3.4:1080#US-Node');
+      expect(schemeHashNote).toMatchObject({
+        status: 'valid',
+        server: '1.2.3.4',
+        port: 1080,
+        username: 'user',
+        password: 'pass',
+        remark: 'US-Node',
+      });
+
+      const braceInPass = parseAutoProxyLine('198.51.100.1:8000:user:{BraceSecret}');
+      expect(braceInPass).toMatchObject({
+        status: 'valid',
+        username: 'user',
+        password: '{BraceSecret}',
+      });
+      expect(braceInPass.remark).toBeUndefined();
+
+      // 3. `@` in scheme-less `host:port:user:p@ss` and `user:p@ss@host:port`
+      const atInPass1 = parseAutoProxyLine('198.51.100.1:8000:myuser:p@ssw0rd');
+      expect(atInPass1).toMatchObject({
+        status: 'valid',
+        server: '198.51.100.1',
+        port: 8000,
+        username: 'myuser',
+        password: 'p@ssw0rd',
+      });
+
+      const atInPass2 = parseAutoProxyLine('198.51.100.1:8000:myuser:p@ss:99');
+      expect(atInPass2).toMatchObject({
+        status: 'valid',
+        server: '198.51.100.1',
+        port: 8000,
+        username: 'myuser',
+        password: 'p@ss:99',
+      });
+
+      const atUserHost = parseAutoProxyLine('myuser:p@ss@198.51.100.1:8000');
+      expect(atUserHost).toMatchObject({
+        status: 'valid',
+        server: '198.51.100.1',
+        port: 8000,
+        username: 'myuser',
+        password: 'p@ss',
+      });
+
+      // 4. Strict RFC 4291 IPv6 validation (rejects [:::] and malformed IPv6)
+      expect(isValidIpv6Address('2001:db8::1')).toBe(true);
+      expect(isValidIpv6Address('::ffff:198.51.100.1')).toBe(true);
+      expect(isValidIpv6Address(':::')).toBe(false);
+      expect(isValidIpv6Address('2001:db8:::1')).toBe(false);
+      expect(isValidIpv6Address('2001:db8::1::2')).toBe(false);
+      expect(isValidIpv6Address('1:2:3:4:5:6:7:8:9')).toBe(false);
+      expect(isValidIpv6Address('fe80::1%en0')).toBe(false);
+
+      expect(parseAutoProxyLine('[:::]:8000:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('[2001:db8::1::2]:8000:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('999.999.999.999:8000:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('[::ffff:198.51.100.1]:8000:u:p').status).toBe('valid');
+
+      // 5. Multi-session dedupKey distinctness & secret redaction + ProxyNodeSchema.dedupKey
+      const sess1 = parseAutoProxyLine('gate.proxy.example:8000:session1:superSecretPw1');
+      const sess2 = parseAutoProxyLine('gate.proxy.example:8000:session2:superSecretPw1');
+      const rotPw = parseAutoProxyLine('gate.proxy.example:8000:session1:superSecretPw2');
+      const dupSess1 = parseAutoProxyLine('gate.proxy.example:8000:session1:superSecretPw1{Copy}');
+      expect(sess1.dedupKey).toBeTruthy();
+      expect(sess1.dedupKey).toBe(dupSess1.dedupKey);
+      expect(sess1.dedupKey).not.toBe(sess2.dedupKey);
+      expect(sess1.dedupKey).not.toBe(rotPw.dedupKey);
+      expect(sess1.dedupKey).not.toContain('superSecretPw1');
+      expect(rotPw.dedupKey).not.toContain('superSecretPw2');
+
+      const vlessUuid1 = '11111111-2222-4333-8444-aaaaaaaaaaaa';
+      const vlessUuid2 = '11111111-2222-4333-8444-bbbbbbbbbbbb';
+      const vless1 = parseAutoProxyLine(
+        `vless://${vlessUuid1}@198.51.100.50:443?security=tls&sni=a.example.com&type=ws&path=%2Fv1#N1`,
+      );
+      const vless2 = parseAutoProxyLine(
+        `vless://${vlessUuid2}@198.51.100.50:443?security=tls&sni=a.example.com&type=ws&path=%2Fv1#N2`,
+      );
+      const vlessDiffPath = parseAutoProxyLine(
+        `vless://${vlessUuid1}@198.51.100.50:443?security=tls&sni=a.example.com&type=ws&path=%2Fv2#N3`,
+      );
+      const vlessDiffSni = parseAutoProxyLine(
+        `vless://${vlessUuid1}@198.51.100.50:443?security=tls&sni=b.example.com&type=ws&path=%2Fv1#N4`,
+      );
+      expect(vless1.dedupKey).not.toBe(vless2.dedupKey);
+      expect(vless1.dedupKey).not.toBe(vlessDiffPath.dedupKey);
+      expect(vless1.dedupKey).not.toBe(vlessDiffSni.dedupKey);
+      expect(vless1.dedupKey).not.toContain(vlessUuid1);
+
+      const parsedNode = ProxyNodeSchema.parse({
+        id: 'node-dedup-1',
+        name: 'Dedup Node',
+        sourceId: 'src-1',
+        protocol: 'socks5',
+        server: '198.51.100.1',
+        port: 1080,
+        outboundConfig: {},
+        dedupKey: sess1.dedupKey,
+      });
+      expect(parsedNode.dedupKey).toBe(sess1.dedupKey);
     });
   });
 });

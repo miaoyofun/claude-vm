@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WsVncBridge } from '@claudedeck/tunnel';
 import {
+  MAX_CUT_TEXT_BYTES,
   MAX_FRAMEBUFFER_PIXELS,
   RFB_ENCODING_COPY_RECT,
   RFB_ENCODING_DESKTOP_SIZE,
@@ -19,9 +20,11 @@ import {
   RfbClient,
   decodeExtendedClipboardUtf8Provide,
   encodeClientCutText,
+  encodeExtendedClipboardCaps,
   encodeKeyEvent,
   encodePointerEvent,
   encryptVncAuthChallenge,
+  fillOpaqueRgbaAlpha,
   mapDomKeyToX11Keysym,
   normalizeClipboardLineEndings,
   zlibWrapStored,
@@ -1373,5 +1376,282 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     await expect(decodeExtendedClipboardUtf8Provide(bigZlib, 32)).rejects.toThrow(/exceeded/i);
 
     client.close();
+  });
+
+  it('streams & discards oversized Latin-1 and Extended Clipboard ServerCutText frames without disconnecting and advertises 0 unsolicited threshold', () => {
+    // 1. Default Extended Clipboard CAPS advertises 0 unsolicited threshold (pure solicited mode)
+    const defaultCaps = encodeExtendedClipboardCaps();
+    expect(new DataView(defaultCaps.buffer).getUint32(12, false)).toBe(0);
+
+    const sent: Uint8Array[] = [];
+    const cutTexts: string[] = [];
+    const rawRects: RfbRawRect[] = [];
+    let bells = 0;
+    const errors: Error[] = [];
+
+    const client = new RfbClient({
+      send: (d) => sent.push(new Uint8Array(d)),
+      onServerCutText: (t) => cutTexts.push(t),
+      onRawRect: (r) => rawRects.push(r),
+      onBell: () => {
+        bells += 1;
+      },
+      onError: (e) => errors.push(e),
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(64, 64, 'Oversized-Skip-Test'),
+      ),
+    );
+    expect(client.getState()).toBe('connected');
+    sent.length = 0;
+
+    // Server CAPS -> client responds with maxUtf8UnsolicitedBytes = 0
+    const capsHeader = new Uint8Array(16);
+    capsHeader[0] = 3;
+    new DataView(capsHeader.buffer).setInt32(4, -8, false);
+    new DataView(capsHeader.buffer).setUint32(
+      8,
+      (RFB_EXT_CLIP_ACTION_CAPS | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+      false,
+    );
+    client.feed(capsHeader);
+    expect(sent).toHaveLength(1);
+    expect(new DataView(sent[0]!.buffer).getUint32(12, false)).toBe(0);
+
+    // 2. Oversized standard Latin-1 ServerCutText (> 4 MiB) fragmented across chunks + trailing Bell + valid ServerCutText
+    const oversizedLatinLen = MAX_CUT_TEXT_BYTES + 137;
+    const latinHdr = new Uint8Array(8);
+    latinHdr[0] = 3;
+    new DataView(latinHdr.buffer).setUint32(4, oversizedLatinLen, false);
+    const latinBody = new Uint8Array(oversizedLatinLen).fill(0x41);
+
+    client.feed(concatBytes(latinHdr.subarray(0, 5)));
+    client.feed(concatBytes(latinHdr.subarray(5), latinBody.subarray(0, 1000)));
+    client.feed(latinBody.subarray(1000, 2_500_000));
+    client.feed(
+      concatBytes(
+        latinBody.subarray(2_500_000),
+        new Uint8Array([2]), // Bell
+        buildServerCutText(asciiBytes('survived-oversized-latin1')),
+      ),
+    );
+
+    expect(errors).toHaveLength(0);
+    expect(client.getState()).toBe('connected');
+    expect(bells).toBe(1);
+    expect(cutTexts).toEqual(['survived-oversized-latin1']);
+
+    // 3. Oversized Extended Clipboard ServerCutText (> MAX_CUT_TEXT_BYTES + 65536) fragmented + trailing Raw rect + Bell
+    const oversizedExtLen = MAX_CUT_TEXT_BYTES + 65536 + 512;
+    const extHdr = new Uint8Array(8);
+    extHdr[0] = 3;
+    new DataView(extHdr.buffer).setInt32(4, -oversizedExtLen, false);
+    const extBody = new Uint8Array(oversizedExtLen).fill(0x7a);
+
+    client.feed(concatBytes(extHdr, extBody.subarray(0, 4096)));
+    client.feed(extBody.subarray(4096, 3_000_000));
+    client.feed(
+      concatBytes(
+        extBody.subarray(3_000_000),
+        buildFramebufferUpdate(buildRawRect(0, 0, 1, 1, new Uint8Array([10, 20, 30, 0]))),
+        new Uint8Array([2]),
+      ),
+    );
+
+    expect(errors).toHaveLength(0);
+    expect(client.getState()).toBe('connected');
+    expect(rawRects).toHaveLength(1);
+    expect(Array.from(rawRects[0]!.rgba)).toEqual([10, 20, 30, 255]);
+    expect(bells).toBe(2);
+
+    // 4. Genuine protocol corruption (signedLength === -0x80000000 or extLen < 4) MUST still fail closed
+    const corruptErrors: Error[] = [];
+    const cCorrupt = new RfbClient({
+      send: () => {},
+      onError: (e) => corruptErrors.push(e),
+    });
+    cCorrupt.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(32, 32, 'Corrupt-Ext'),
+      ),
+    );
+    const badExt = new Uint8Array(8);
+    badExt[0] = 3;
+    new DataView(badExt.buffer).setInt32(4, -3, false); // extLen = 3 < 4
+    cCorrupt.feed(badExt);
+    expect(cCorrupt.getState()).toBe('error');
+    expect(corruptErrors[0]?.message).toMatch(/out of bounds/i);
+  });
+
+  it('extracts UTF-8 prefix from multi-format PROVIDE (UTF8 | RTF | HTML | DIB > 8 MiB) via early stream cancel, enforces serverCutTextSeq, and fires onClipboardProvided', async () => {
+    // 1. Multi-format PROVIDE with small UTF-8 at offset 0 + 8 MiB trailing HTML/DIB (> 4 MiB MAX_CUT_TEXT_BYTES!)
+    const utf8Bytes = Buffer.from('多格式UTF8极速提取🎯\0', 'utf8');
+    const hugeTrailingDib = Buffer.alloc(8 * 1024 * 1024, 0x5a); // 8 MiB uncompressed DIB
+    const multiFormatRaw = Buffer.alloc(4 + utf8Bytes.length + 4 + hugeTrailingDib.length);
+    multiFormatRaw.writeUInt32BE(utf8Bytes.length, 0);
+    utf8Bytes.copy(multiFormatRaw, 4);
+    multiFormatRaw.writeUInt32BE(hugeTrailingDib.length, 4 + utf8Bytes.length);
+    hugeTrailingDib.copy(multiFormatRaw, 8 + utf8Bytes.length);
+
+    const compressedMulti = new Uint8Array(zlib.deflateSync(multiFormatRaw));
+    expect(compressedMulti.byteLength).toBeLessThan(MAX_CUT_TEXT_BYTES);
+
+    const extracted = await decodeExtendedClipboardUtf8Provide(compressedMulti, MAX_CUT_TEXT_BYTES);
+    expect(extracted).toBe('多格式UTF8极速提取🎯');
+
+    // 2. End-to-end RfbClient multi-format PROVIDE + serverCutTextSeq ordering + onClipboardProvided
+    const sent: Uint8Array[] = [];
+    const cutTexts: string[] = [];
+    let providedCount = 0;
+
+    const client = new RfbClient({
+      send: (d) => sent.push(new Uint8Array(d)),
+      onServerCutText: (t) => cutTexts.push(t),
+      onClipboardProvided: () => {
+        providedCount += 1;
+      },
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(128, 128, 'MultiFormat-Seq'),
+      ),
+    );
+
+    // Before Extended Clipboard CAPS, legacy sendCutText immediately fires onClipboardProvided
+    client.sendCutText('legacy-cut');
+    expect(providedCount).toBe(1);
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): Uint8Array => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out;
+    };
+
+    // Negotiate Extended Clipboard with maxUnsolicited = 0
+    const capsBody = new Uint8Array(4);
+    client.feed(
+      buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_CAPS |
+          RFB_EXT_CLIP_ACTION_REQUEST |
+          RFB_EXT_CLIP_ACTION_NOTIFY |
+          RFB_EXT_CLIP_ACTION_PROVIDE |
+          RFB_EXT_CLIP_FORMAT_UTF8,
+        capsBody,
+      ),
+    );
+    // Re-sent queued localClipboardText via NOTIFY (maxUnsolicited=0), so providedCount stays 1 until REQUEST
+    expect(providedCount).toBe(1);
+    client.feed(buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8));
+    expect(providedCount).toBe(2);
+
+    // Feed multi-format PROVIDE (UTF8 | RTF | HTML | DIB) into RfbClient
+    const FORMAT_RTF = 1 << 1;
+    const FORMAT_HTML = 1 << 2;
+    const FORMAT_DIB = 1 << 3;
+    client.feed(
+      buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_PROVIDE |
+          RFB_EXT_CLIP_FORMAT_UTF8 |
+          FORMAT_RTF |
+          FORMAT_HTML |
+          FORMAT_DIB,
+        compressedMulti,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(cutTexts).toEqual(['多格式UTF8极速提取🎯']);
+    });
+
+    // 3. Sequence ordering: async ACTION_PROVIDE followed immediately by synchronous Latin-1 ServerCutText
+    //    MUST NOT overwrite the newer Latin-1 clipboard when the async inflate resolves!
+    cutTexts.length = 0;
+    const staleUtf8 = Buffer.from('stale-async-provide\0', 'utf8');
+    const staleRaw = Buffer.alloc(4 + staleUtf8.length);
+    staleRaw.writeUInt32BE(staleUtf8.length, 0);
+    staleUtf8.copy(staleRaw, 4);
+    const staleProvideMsg = buildServerExtClip(
+      RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+      new Uint8Array(zlib.deflateSync(staleRaw)),
+    );
+    const newerLatinMsg = buildServerCutText(asciiBytes('newer-sync-latin1'));
+
+    client.feed(concatBytes(staleProvideMsg, newerLatinMsg));
+    // Wait several microtasks/ticks so staleProvideMsg's DecompressionStream finishes
+    await new Promise((r) => setTimeout(r, 40));
+    expect(cutTexts).toEqual(['newer-sync-latin1']);
+
+    client.close();
+  });
+
+  it('retains CompactingByteBuffer up to 16 MiB across QHD frames, shrinks > 16 MiB down to 1 MiB, and fills alpha via 32-bit view', () => {
+    const rawRects: RfbRawRect[] = [];
+    const client = new RfbClient({
+      send: () => {},
+      onRawRect: (r) => rawRects.push(r),
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(2560, 2048, 'HiDPI-Buffer-Test'),
+      ),
+    );
+
+    const internalBuffer = Reflect.get(client, 'buffer') as { buf: Uint8Array };
+
+    // 1. 1024x1024 frame (4 MiB <= 16 MiB) is retained across frames without shrinking to 8 KiB
+    const fourMbFrame = buildFramebufferUpdate(
+      buildRawRect(0, 0, 1024, 1024, new Uint8Array(1024 * 1024 * 4)),
+    );
+    client.feed(fourMbFrame);
+    const retainedBacking = internalBuffer.buf.buffer;
+    expect(internalBuffer.buf.byteLength).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+    expect(internalBuffer.buf.byteLength).toBeLessThanOrEqual(16 * 1024 * 1024);
+
+    // Second 1024x1024 frame reuses the exact same ArrayBuffer with zero reallocation!
+    client.feed(fourMbFrame);
+    expect(internalBuffer.buf.buffer).toBe(retainedBacking);
+    expect(rawRects).toHaveLength(2);
+
+    // 2. > 16 MiB frame (2560x2048x4 = 20 MiB) shrinks down to 1 MiB once consumed
+    const twentyMbFrame = buildFramebufferUpdate(
+      buildRawRect(0, 0, 2560, 2048, new Uint8Array(2560 * 2048 * 4)),
+    );
+    client.feed(twentyMbFrame);
+    expect(rawRects).toHaveLength(3);
+    expect(internalBuffer.buf.byteLength).toBe(1024 * 1024);
+
+    // 3. Verify fillOpaqueRgbaAlpha on both aligned and unaligned Uint8ClampedArray views
+    const aligned = new Uint8ClampedArray([1, 2, 3, 0, 4, 5, 6, 128]);
+    fillOpaqueRgbaAlpha(aligned);
+    expect(Array.from(aligned)).toEqual([1, 2, 3, 255, 4, 5, 6, 255]);
+
+    const backing = new ArrayBuffer(12);
+    const unaligned = new Uint8ClampedArray(backing, 1, 8);
+    unaligned.set([9, 8, 7, 0, 6, 5, 4, 0]);
+    fillOpaqueRgbaAlpha(unaligned);
+    expect(Array.from(unaligned)).toEqual([9, 8, 7, 255, 6, 5, 4, 255]);
+
+    client.close();
+    expect(internalBuffer.buf.byteLength).toBe(8192);
   });
 });

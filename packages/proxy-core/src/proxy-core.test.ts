@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import * as dgram from 'node:dgram';
 import * as dns from 'node:dns';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -9,7 +10,7 @@ import * as path from 'node:path';
 import * as tls from 'node:tls';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
-import { assertZeroHostEnvLeak } from '@claudedeck/shared';
+import { assertZeroHostEnvLeak, computeProfileSubnetSlot } from '@claudedeck/shared';
 import {
   MihomoSidecarManager,
   allocateDedicatedPorts,
@@ -432,7 +433,10 @@ proxies:
         sourceName: 'UriEdge',
         content: [
           `socks5://${b64WithSlash}@198.51.100.41:1080#Socks-B64-Slash`,
+          'socks5://user:pa?ss@198.51.100.51:1080?tls=1#Socks-Qmark-Pass',
           'trojan://ab/cd@198.51.100.42:443?sni=ex.com#Trojan-Slash-Pass',
+          'trojan://tr?pw@198.51.100.52:443?sni=q.ex.com#Trojan-Qmark-Pass',
+          'ss://aes-256-gcm:ss?pw@198.51.100.53:8388?plugin=obfs-local%3Bobfs%3Dtls#SS-Qmark-Pass',
           'http://alice:pw@198.51.100.43:8080/path@ignored#Http-At-Path',
           `ss://${ssCreds}@198.51.100.44:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com%3Bobfs-uri%3D%2Fws#SS-Obfs`,
           `ss://${ssCreds}@198.51.100.45:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bmux%3D0%3Bhost%3Dws.example.com%3Bpath%3D%2Fray#SS-V2ray`,
@@ -448,7 +452,30 @@ proxies:
         username: '???user',
         password: 'pass',
       });
+      expect(byName.get('Socks-Qmark-Pass')).toMatchObject({
+        protocol: 'socks5',
+        tls: true,
+        server: '198.51.100.51',
+        port: 1080,
+        outboundConfig: {
+          username: 'user',
+          password: 'pa?ss',
+          udp: true,
+        },
+      });
       expect(byName.get('Trojan-Slash-Pass')?.outboundConfig.password).toBe('ab/cd');
+      expect(byName.get('Trojan-Qmark-Pass')).toMatchObject({
+        protocol: 'trojan',
+        sni: 'q.ex.com',
+        outboundConfig: {
+          password: 'tr?pw',
+          udp: true,
+        },
+      });
+      expect(byName.get('SS-Qmark-Pass')?.outboundConfig).toMatchObject({
+        cipher: 'aes-256-gcm',
+        password: 'ss?pw',
+      });
       expect(byName.get('Http-At-Path')?.outboundConfig).toEqual({
         username: 'alice',
         password: 'pw',
@@ -616,12 +643,31 @@ proxies:
   });
 
   describe('allocateDedicatedPorts & compileMihomoConfig fail-closed guarantees', () => {
-    it('allocates non-overlapping deterministic ports starting at 24100 / 34100', () => {
+    it('allocates non-overlapping deterministic ports starting at 24100 / 34100 and prevents /30 subnet slot collisions', () => {
       const first = allocateDedicatedPorts([]);
       expect(first).toEqual({ dedicatedMixedPort: 24100, dedicatedDnsPort: 34100 });
 
       const second = allocateDedicatedPorts([first]);
       expect(second).toEqual({ dedicatedMixedPort: 24101, dedicatedDnsPort: 34101 });
+
+      // 24350 maps to /30 subnet slot 1 (identical to 24100); allocator MUST skip 24100 -> 24101 (slot 2)
+      const skipCollidingSlot = allocateDedicatedPorts([
+        { dedicatedMixedPort: 24350, dedicatedDnsPort: 34100 },
+      ]);
+      expect(skipCollidingSlot).toEqual({ dedicatedMixedPort: 24101, dedicatedDnsPort: 34101 });
+      expect(computeProfileSubnetSlot(skipCollidingSlot.dedicatedMixedPort)).toBe(2);
+
+      // Exhaust all 250 /30 subnet slots -> 251st allocation throws clear error
+      const fullFleet: Array<{ dedicatedMixedPort: number; dedicatedDnsPort: number }> = [];
+      for (let i = 0; i < 250; i += 1) {
+        fullFleet.push(allocateDedicatedPorts(fullFleet));
+      }
+      expect(new Set(fullFleet.map((b) => computeProfileSubnetSlot(b.dedicatedMixedPort))).size).toBe(
+        250,
+      );
+      expect(() => allocateDedicatedPorts(fullFleet)).toThrow(
+        'Exhausted isolated /30 subnet slots (max 250 concurrent profiles)',
+      );
     });
 
     it('compiles multi-hop dialer-proxy chains and enforces MATCH,REJECT with zero DIRECT rules or listeners', () => {
@@ -710,34 +756,58 @@ proxies:
       expect(JSON.stringify(parsed.rules)).not.toContain('DIRECT');
       const listeners = parsed.listeners as Array<Record<string, unknown>>;
       const mixedListeners = listeners.filter((l) => l.type === 'mixed');
-      const dnsListeners = listeners.filter((l) => l.type === 'dns');
+      const dnsListeners = listeners.filter((l) => l.type === 'tunnel');
       expect(mixedListeners).toHaveLength(3);
       expect(dnsListeners).toHaveLength(3);
+      expect(listeners.some((l) => l.type === 'dns')).toBe(false);
       for (const l of listeners) {
         expect(l.listen).toBe('127.0.0.1');
         expect(String(l.proxy).toUpperCase()).not.toBe('DIRECT');
       }
 
-      // Profile 1 bound to 3-hop chain exit; Profile 2 & 3 fail closed to REJECT (both mixed and dns listeners)
+      // Profile 1 bound to 3-hop chain exit; Profile 2 & 3 fail closed to REJECT (both mixed and tunnel DNS listeners)
       expect(mixedListeners[0]!.proxy).toBe('chain-chain-3hop-exit');
       expect(mixedListeners[1]!.proxy).toBe('REJECT');
       expect(mixedListeners[2]!.proxy).toBe('REJECT');
-      expect(dnsListeners[0]).toMatchObject({ type: 'dns', port: 34100, proxy: 'chain-chain-3hop-exit' });
-      expect(dnsListeners[1]).toMatchObject({ type: 'dns', port: 34101, proxy: 'REJECT' });
-      expect(dnsListeners[2]).toMatchObject({ type: 'dns', port: 34102, proxy: 'REJECT' });
+      expect(dnsListeners[0]).toMatchObject({
+        type: 'tunnel',
+        port: 34100,
+        network: ['tcp', 'udp'],
+        target: '1.1.1.1:53',
+        proxy: 'chain-chain-3hop-exit',
+      });
+      expect(dnsListeners[1]).toMatchObject({
+        type: 'tunnel',
+        port: 34101,
+        network: ['tcp', 'udp'],
+        target: '1.1.1.1:53',
+        proxy: 'REJECT',
+      });
+      expect(dnsListeners[2]).toMatchObject({
+        type: 'tunnel',
+        port: 34102,
+        network: ['tcp', 'udp'],
+        target: '1.1.1.1:53',
+        proxy: 'REJECT',
+      });
 
-      // Verify dialer-proxy chain linkage: hop0 <- hop1 <- exit
+      // Verify dialer-proxy chain linkage: hop0 <- hop1 <- exit, and udp: true on UDP-capable outbounds
       const proxies = parsed.proxies as Array<Record<string, unknown>>;
       const hop0Entry = proxies.find((p) => p.server === '198.51.100.1')!;
       expect(String(hop0Entry.name).toUpperCase()).not.toBe('DIRECT');
+      expect(hop0Entry.udp).toBe(true);
 
       const hop1Chained = proxies.find((p) => p.name === 'chain-chain-3hop-hop-1')!;
       const hop2Exit = proxies.find((p) => p.name === 'chain-chain-3hop-exit')!;
+      expect(hop1Chained.udp).toBeUndefined(); // http protocol does not set udp: true
+      expect(hop2Exit.udp).toBe(true); // trojan protocol sets udp: true by default
       expect(hop1Chained['dialer-proxy']).toBe(hop0Entry.name);
       expect(hop2Exit['dialer-proxy']).toBe('chain-chain-3hop-hop-1');
 
-      // Verify DNS FakeIP + proxy-server-nameserver leak prevention
+      // Verify DNS FakeIP + proxy-server-nameserver leak prevention (and NO dns.listen collision!)
       const dnsCfg = parsed.dns as Record<string, unknown>;
+      expect(dnsCfg.enable).toBe(true);
+      expect(dnsCfg.listen).toBeUndefined();
       expect(dnsCfg['enhanced-mode']).toBe('fake-ip');
       expect(dnsCfg['respect-rules']).toBe(true);
       expect(dnsCfg['use-hosts']).toBe(false);
@@ -887,7 +957,7 @@ proxies:
       });
       const customDoc = YAML.parse(customListenCompiled.yaml) as Record<string, unknown>;
       expect(customDoc['bind-address']).toBe('10.200.1.1');
-      expect((customDoc.dns as Record<string, unknown>).listen).toBe('10.200.1.1:34100');
+      expect((customDoc.dns as Record<string, unknown>).listen).toBeUndefined();
       const customListeners = customDoc.listeners as Array<Record<string, unknown>>;
       expect(customListeners.filter((l) => l.listen === '10.200.1.1')).toHaveLength(2);
       expect(customListeners.filter((l) => l.listen === '10.200.2.1')).toHaveLength(2);
@@ -1041,6 +1111,7 @@ proxies:
       sidecarsToStop.push(sidecar);
 
       const dedicatedPort = await getUnusedHighPort();
+      const dedicatedDnsPort = await getUnusedHighPort();
       const httpNode = createManualProxyNode('manual', {
         name: 'Upstream-Auth-HTTP',
         protocol: 'http',
@@ -1062,7 +1133,7 @@ proxies:
               targetId: httpNode.id,
               expectedCountryCode: 'US',
               dedicatedMixedPort: dedicatedPort,
-              dedicatedDnsPort: 34100,
+              dedicatedDnsPort,
             },
           },
         ],
@@ -1216,7 +1287,9 @@ proxies:
       sidecarsToStop.push(sidecar);
 
       const socksBridgePort = await getUnusedHighPort();
+      const socksDnsPort = await getUnusedHighPort();
       const vlessClosedPort = await getUnusedHighPort();
+      const vlessDnsPort = await getUnusedHighPort();
 
       const socksNode = createManualProxyNode('manual', {
         name: 'SG-SOCKS5',
@@ -1247,7 +1320,7 @@ proxies:
               targetId: socksNode.id,
               expectedCountryCode: 'SG',
               dedicatedMixedPort: socksBridgePort,
-              dedicatedDnsPort: 34100,
+              dedicatedDnsPort: socksDnsPort,
             },
           },
           {
@@ -1257,7 +1330,7 @@ proxies:
               targetId: vlessNode.id,
               expectedCountryCode: 'US',
               dedicatedMixedPort: vlessClosedPort,
-              dedicatedDnsPort: 34101,
+              dedicatedDnsPort: vlessDnsPort,
             },
           },
         ],
@@ -1295,6 +1368,7 @@ proxies:
       const envDumpPath = path.join(workDir, 'spawned-env.json');
 
       const mockMixedPort = await getUnusedHighPort();
+      const mockDnsPort = await getUnusedHighPort();
       const script = `#!${process.execPath}
 const fs = require('node:fs');
 const net = require('node:net');
@@ -1325,7 +1399,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
                 targetId: null,
                 expectedCountryCode: null,
                 dedicatedMixedPort: mockMixedPort,
-                dedicatedDnsPort: 34199,
+                dedicatedDnsPort: mockDnsPort,
               },
             },
           ],
@@ -1335,15 +1409,26 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         expect(res.binaryPath).toBe(fakeMihomoPath);
         expect(res.fallbackBridgePorts).toEqual([]);
 
-        // Verify mihomo.yaml exists with 0600 permissions while binary is running
-        const cfgStat = await fsp.stat(res.configPath);
+        // Verify mihomo.yaml resides inside per-UID mode-0700 volatile os.tmpdir() runtime dir with 0600 permissions
+        const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+        expect(res.configPath).toContain(
+          path.join(os.tmpdir(), `claudedeck-mihomo-runtime${uidSuffix}`),
+        );
+        expect(res.configPath.startsWith(workDir)).toBe(false);
+        const runtimeDirStat = await fsp.lstat(path.dirname(res.configPath));
+        expect(runtimeDirStat.isSymbolicLink()).toBe(false);
+        expect(runtimeDirStat.mode & 0o777).toBe(0o700);
+        const cfgStat = await fsp.lstat(res.configPath);
+        expect(cfgStat.isSymbolicLink()).toBe(false);
         expect(cfgStat.mode & 0o777).toBe(0o600);
 
         const dumpedRaw = await fsp.readFile(envDumpPath, 'utf8');
         const spawnedEnv = JSON.parse(dumpedRaw) as Record<string, string>;
 
         expect(spawnedEnv.ANTHROPIC_API_KEY).toBeUndefined();
-        expect(spawnedEnv.HOME).toContain(path.join(os.tmpdir(), 'claudedeck-mihomo-home'));
+        expect(spawnedEnv.HOME).toContain(
+          path.join(os.tmpdir(), `claudedeck-mihomo-home${uidSuffix}`),
+        );
         expect(spawnedEnv.HOME).not.toBe(workDir);
         expect(spawnedEnv.LANG).toBe('en_US.UTF-8');
         expect(spawnedEnv.TZ).toBe('UTC');
@@ -1439,6 +1524,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       const fakeMihomoPath = path.join(binDir, 'mihomo');
       const spawnCounterPath = path.join(workDir, 'spawn-count.txt');
       const mockMixedPort = await getUnusedHighPort();
+      const mockNoisyDnsPort = await getUnusedHighPort();
 
       const noisyScript = `#!${process.execPath}
 const fs = require('node:fs');
@@ -1474,7 +1560,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: null,
               expectedCountryCode: null,
               dedicatedMixedPort: mockMixedPort,
-              dedicatedDnsPort: 34150,
+              dedicatedDnsPort: mockNoisyDnsPort,
             },
           },
         ],
@@ -1514,6 +1600,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       });
 
       const freePort1 = await getUnusedHighPort();
+      const freeDnsPort1 = await getUnusedHighPort();
       await bridgeSidecar.applyConfig({
         nodes: [httpNode],
         chains: [],
@@ -1525,7 +1612,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: httpNode.id,
               expectedCountryCode: null,
               dedicatedMixedPort: freePort1,
-              dedicatedDnsPort: 34160,
+              dedicatedDnsPort: freeDnsPort1,
             },
           },
         ],
@@ -1544,12 +1631,14 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         });
       });
 
-      // Occupy occupiedPort2 externally so the 2nd profile bridge fails with EADDRINUSE;
-      // verify newFreePortA (bound 1st) is rolled back & closed in catch!
+      // Occupy occupiedPort2 externally so the 2nd profile fails foreign listener check;
+      // verify newFreePortA is NOT left open!
       const occupiedSrv = net.createServer();
       serversToClose.push(occupiedSrv);
       const occupiedPort2 = await listenOnRandomLocalPort(occupiedSrv);
       const newFreePortA = await getUnusedHighPort();
+      const newFreeDnsPortA = await getUnusedHighPort();
+      const newFreeDnsPortB = await getUnusedHighPort();
 
       await expect(
         bridgeSidecar.applyConfig({
@@ -1563,7 +1652,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
                 targetId: httpNode.id,
                 expectedCountryCode: null,
                 dedicatedMixedPort: newFreePortA,
-                dedicatedDnsPort: 34161,
+                dedicatedDnsPort: newFreeDnsPortA,
               },
             },
             {
@@ -1573,12 +1662,12 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
                 targetId: httpNode.id,
                 expectedCountryCode: null,
                 dedicatedMixedPort: occupiedPort2,
-                dedicatedDnsPort: 34162,
+                dedicatedDnsPort: newFreeDnsPortB,
               },
             },
           ],
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/already occupied by another host process/i);
 
       expect(bridgeSidecar.isRunning()).toBe(false);
       // Prove newFreePortA is NOT left open after rollback
@@ -1609,6 +1698,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       await fsp.mkdir(crashBinDir, { recursive: true });
       const crashBinPath = path.join(crashBinDir, 'mihomo');
       const crashPort = await getUnusedHighPort();
+      const crashDnsPort = await getUnusedHighPort();
 
       const selfCrashScript = `#!${process.execPath}
 const net = require('node:net');
@@ -1651,7 +1741,7 @@ srv.listen(${crashPort}, '127.0.0.1');
               targetId: null,
               expectedCountryCode: null,
               dedicatedMixedPort: crashPort,
-              dedicatedDnsPort: 34180,
+              dedicatedDnsPort: crashDnsPort,
             },
           },
         ],
@@ -1669,6 +1759,7 @@ srv.listen(${crashPort}, '127.0.0.1');
       await fsp.mkdir(steadyBinDir, { recursive: true });
       const steadyBinPath = path.join(steadyBinDir, 'mihomo');
       const steadyPort = await getUnusedHighPort();
+      const steadyDnsPort = await getUnusedHighPort();
 
       const steadyScript = `#!${process.execPath}
 const net = require('node:net');
@@ -1698,7 +1789,7 @@ srv.listen(${steadyPort}, '127.0.0.1');
               targetId: null,
               expectedCountryCode: null,
               dedicatedMixedPort: steadyPort,
-              dedicatedDnsPort: 34181,
+              dedicatedDnsPort: steadyDnsPort,
             },
           },
         ],
@@ -1716,6 +1807,7 @@ srv.listen(${steadyPort}, '127.0.0.1');
       const binPath = path.join(binDir, 'mihomo');
       const versionMarkerPath = path.join(workDir, 'active-version.txt');
       const mockMixedPort = await getUnusedHighPort();
+      const mockUpgradeDnsPort = await getUnusedHighPort();
 
       const makeFakeMihomo = (versionLabel: string, padding = '') => `#!${process.execPath}
 const fs = require('node:fs');
@@ -1743,7 +1835,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: null,
               expectedCountryCode: null,
               dedicatedMixedPort: mockMixedPort,
-              dedicatedDnsPort: 34185,
+              dedicatedDnsPort: mockUpgradeDnsPort,
             },
           },
         ],
@@ -1987,6 +2079,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       sidecarsToStop.push(bridgeSidecar);
 
       const bridgePort = await getUnusedHighPort();
+      const bridgeDnsPort = await getUnusedHighPort();
       const socksTlsNode = {
         ...createManualProxyNode('manual', {
           name: 'JP-SOCKS5-TLS',
@@ -2010,7 +2103,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: socksTlsNode.id,
               expectedCountryCode: 'JP',
               dedicatedMixedPort: bridgePort,
-              dedicatedDnsPort: 34210,
+              dedicatedDnsPort: bridgeDnsPort,
             },
           },
         ],
@@ -2076,6 +2169,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       await fsp.mkdir(hungBinDir, { recursive: true });
       const hungBinPath = path.join(hungBinDir, 'mihomo');
       const neverBoundPort = await getUnusedHighPort();
+      const neverBoundDnsPort = await getUnusedHighPort();
 
       await fsp.writeFile(
         hungBinPath,
@@ -2101,7 +2195,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: null,
               expectedCountryCode: null,
               dedicatedMixedPort: neverBoundPort,
-              dedicatedDnsPort: 34211,
+              dedicatedDnsPort: neverBoundDnsPort,
             },
           },
         ],
@@ -2152,6 +2246,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-idempotent-fb-'));
       tempDirs.push(workDir);
       const bridgePort = await getUnusedHighPort();
+      const idempotentDnsPort = await getUnusedHighPort();
 
       const upstreamNode = createManualProxyNode('manual', {
         name: 'Idempotent-HTTP-Upstream',
@@ -2178,7 +2273,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
               targetId: upstreamNode.id,
               expectedCountryCode: 'US',
               dedicatedMixedPort: bridgePort,
-              dedicatedDnsPort: 34220,
+              dedicatedDnsPort: idempotentDnsPort,
             },
           },
         ],
@@ -2304,20 +2399,20 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       const parsedGw = YAML.parse(compiledGw.yaml) as Record<string, unknown>;
       expect(parsedGw.rules).toEqual(['MATCH,REJECT']);
       expect(JSON.stringify(parsedGw.rules)).not.toContain('DIRECT');
-      expect((parsedGw.dns as Record<string, unknown>).listen).toBe('10.200.12.1:34111');
+      expect((parsedGw.dns as Record<string, unknown>).listen).toBeUndefined();
 
       const gwListeners = parsedGw.listeners as Array<Record<string, unknown>>;
       const slot12Mixed = gwListeners.find(
         (l) => l.type === 'mixed' && l.listen === '10.200.12.1' && l.port === 24111,
       );
       const slot12Dns = gwListeners.find(
-        (l) => l.type === 'dns' && l.listen === '10.200.12.1' && l.port === 34111,
+        (l) => l.type === 'tunnel' && l.listen === '10.200.12.1' && l.port === 34111,
       );
       const slot13Mixed = gwListeners.find(
         (l) => l.type === 'mixed' && l.listen === '10.200.13.1' && l.port === 24112,
       );
       const slot13Dns = gwListeners.find(
-        (l) => l.type === 'dns' && l.listen === '10.200.13.1' && l.port === 34112,
+        (l) => l.type === 'tunnel' && l.listen === '10.200.13.1' && l.port === 34112,
       );
 
       expect(slot12Mixed).toMatchObject({
@@ -2328,9 +2423,11 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         proxy: 'US-Gateway-Node',
       });
       expect(slot12Dns).toMatchObject({
-        type: 'dns',
+        type: 'tunnel',
         listen: '10.200.12.1',
         port: 34111,
+        network: ['tcp', 'udp'],
+        target: '1.1.1.1:53',
         proxy: 'US-Gateway-Node',
       });
       expect(slot13Mixed).toMatchObject({
@@ -2341,9 +2438,11 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         proxy: 'US-Gateway-Node',
       });
       expect(slot13Dns).toMatchObject({
-        type: 'dns',
+        type: 'tunnel',
         listen: '10.200.13.1',
         port: 34112,
+        network: ['tcp', 'udp'],
+        target: '1.1.1.1:53',
         proxy: 'US-Gateway-Node',
       });
       for (const listener of gwListeners) {
@@ -2515,6 +2614,317 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         for (const s of targetSockets) s.destroy();
         for (const s of socksRelaySockets) s.destroy();
       }
+    });
+
+    it('detects foreign TCP listeners before spawning mihomo, sweeps leftover .yaml files on init/stop with zero-overwrite, and bridges TCP+UDP DNS over fallback proxy/chain (with fail-closed REJECT)', async () => {
+      // 1. Crash-recovery sweep on constructor + foreign listener detection in binary mode
+      const binWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-foreign-bin-'));
+      tempDirs.push(binWorkDir);
+      const leftoverWorkYaml = path.join(binWorkDir, 'leftover-crash.yaml');
+      await fsp.writeFile(leftoverWorkYaml, 'proxies:\n  - password: crash-secret\n', 'utf8');
+
+      const binDir = path.join(binWorkDir, 'bin');
+      await fsp.mkdir(binDir, { recursive: true });
+      const fakeBinPath = path.join(binDir, 'mihomo');
+      const spawnedMarker = path.join(binWorkDir, 'was-spawned.txt');
+      await fsp.writeFile(
+        fakeBinPath,
+        `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(spawnedMarker)}, '1');\nsetInterval(() => {}, 5000);\n`,
+        { mode: 0o755 },
+      );
+      await fsp.chmod(fakeBinPath, 0o755);
+
+      const binSidecar = new MihomoSidecarManager({ workDir: binWorkDir });
+      sidecarsToStop.push(binSidecar);
+      // Constructor must have swept leftover .yaml immediately
+      expect(fs.existsSync(leftoverWorkYaml)).toBe(false);
+
+      const foreignServer = net.createServer((s) => s.end());
+      serversToClose.push(foreignServer);
+      const foreignPort = await listenOnRandomLocalPort(foreignServer);
+      const cleanPort = await getUnusedHighPort();
+
+      await expect(
+        binSidecar.applyConfig({
+          nodes: [],
+          chains: [],
+          profileBindings: [
+            {
+              profileId: '90909090-9090-4909-8909-909090909090',
+              binding: {
+                mode: 'node',
+                targetId: null,
+                expectedCountryCode: null,
+                dedicatedMixedPort: cleanPort,
+                dedicatedDnsPort: foreignPort,
+              },
+            },
+          ],
+        }),
+      ).rejects.toThrow(`Port ${foreignPort} is already occupied by another host process`);
+      expect(fs.existsSync(spawnedMarker)).toBe(false);
+
+      // 2. Fallback TCP + UDP DNS bridge over 2-hop HTTP CONNECT chain + fail-closed REJECT DNS
+      let dnsTargetHits = 0;
+      const mockDnsOverTcpServer = net.createServer((sock) => {
+        let buf = Buffer.alloc(0);
+        sock.on('error', () => sock.destroy());
+        sock.on('data', (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (buf.length >= 2) {
+            const qLen = buf.readUInt16BE(0);
+            if (buf.length < 2 + qLen) break;
+            const query = buf.subarray(2, 2 + qLen);
+            buf = buf.subarray(2 + qLen);
+            dnsTargetHits += 1;
+            // Build synthetic DNS response echoing transaction ID (first 2 bytes) + 'DNS_OK'
+            const txId = query.subarray(0, 2);
+            const respPayload = Buffer.concat([txId, Buffer.from('DNS_OK', 'ascii')]);
+            const respHead = Buffer.allocUnsafe(2);
+            respHead.writeUInt16BE(respPayload.length, 0);
+            sock.write(Buffer.concat([respHead, respPayload]));
+          }
+        });
+      });
+      serversToClose.push(mockDnsOverTcpServer);
+      const mockDnsPort = await listenOnRandomLocalPort(mockDnsOverTcpServer);
+
+      const makeConnectRelayServer = () => {
+        const srv = http.createServer((_req, res) => {
+          res.writeHead(405);
+          res.end();
+        });
+        srv.on('connect', (req, clientSock, head) => {
+          const [host, portStr] = (req.url ?? '').split(':');
+          const targetSock = net.connect(Number(portStr), host || '127.0.0.1', () => {
+            clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            if (head.length > 0) targetSock.write(head);
+            targetSock.pipe(clientSock);
+            clientSock.pipe(targetSock);
+          });
+          targetSock.on('error', () => clientSock.destroy());
+          clientSock.on('error', () => targetSock.destroy());
+        });
+        serversToClose.push(srv);
+        return srv;
+      };
+
+      const hop1Port = await listenOnRandomLocalPort(makeConnectRelayServer());
+      const hop2Port = await listenOnRandomLocalPort(makeConnectRelayServer());
+
+      const hop1Node = createManualProxyNode('manual', {
+        name: 'DNS-Chain-Hop1',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: hop1Port,
+        tls: false,
+      });
+      const hop2Node = createManualProxyNode('manual', {
+        name: 'DNS-Chain-Hop2',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: hop2Port,
+        tls: false,
+      });
+
+      const dnsWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-fb-dns-'));
+      tempDirs.push(dnsWorkDir);
+      const fbSidecar = new MihomoSidecarManager({
+        workDir: dnsWorkDir,
+        binaryPath: path.join(dnsWorkDir, 'no-mihomo'),
+        fallbackDnsTarget: { host: '127.0.0.1', port: mockDnsPort },
+        bridgeHandshakeTimeoutMs: 2_000,
+      });
+      sidecarsToStop.push(fbSidecar);
+
+      const activeMixedPort = await getUnusedHighPort();
+      const activeDnsPort = await getUnusedHighPort();
+      const rejectMixedPort = await getUnusedHighPort();
+      const rejectDnsPort = await getUnusedHighPort();
+
+      const fbRes = await fbSidecar.applyConfig({
+        nodes: [hop1Node, hop2Node],
+        chains: [
+          {
+            id: 'dns-chain-2hop',
+            name: 'DNS 2-Hop Chain',
+            hopNodeIds: [hop1Node.id, hop2Node.id],
+          },
+        ],
+        profileBindings: [
+          {
+            profileId: 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1',
+            binding: {
+              mode: 'chain',
+              targetId: 'dns-chain-2hop',
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: activeMixedPort,
+              dedicatedDnsPort: activeDnsPort,
+            },
+          },
+          {
+            profileId: 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2',
+            binding: {
+              mode: 'node',
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: rejectMixedPort,
+              dedicatedDnsPort: rejectDnsPort,
+            },
+          },
+        ],
+      });
+
+      expect(fbRes.running).toBe(true);
+      expect(fbRes.fallbackBridgePorts).toEqual([activeMixedPort]);
+
+      // 2a. UDP DNS query to activeDnsPort -> tunneled via 2-hop HTTP CONNECT DNS-over-TCP!
+      const udpReply = await new Promise<Buffer>((resolve, reject) => {
+        const client = dgram.createSocket('udp4');
+        const timer = setTimeout(() => {
+          client.close();
+          reject(new Error('Timed out waiting for fallback UDP DNS reply'));
+        }, 2_000);
+        client.once('message', (msg) => {
+          clearTimeout(timer);
+          client.close();
+          resolve(msg);
+        });
+        client.once('error', (err) => {
+          clearTimeout(timer);
+          client.close();
+          reject(err);
+        });
+        const dnsQuery = Buffer.from([0xab, 0xcd, 0x01, 0x00, 0x00, 0x01]);
+        client.send(dnsQuery, activeDnsPort, '127.0.0.1');
+      });
+      expect(udpReply.subarray(0, 2)).toEqual(Buffer.from([0xab, 0xcd]));
+      expect(udpReply.subarray(2).toString('ascii')).toBe('DNS_OK');
+      expect(dnsTargetHits).toBe(1);
+
+      // 2b. TCP DNS query to activeDnsPort -> tunneled via 2-hop HTTP CONNECT!
+      const tcpReply = await new Promise<Buffer>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: activeDnsPort }, () => {
+          const payload = Buffer.from([0x12, 0x34, 0x01, 0x00]);
+          const frame = Buffer.allocUnsafe(2 + payload.length);
+          frame.writeUInt16BE(payload.length, 0);
+          payload.copy(frame, 2);
+          sock.write(frame);
+        });
+        let acc = Buffer.alloc(0);
+        sock.on('data', (chunk: Buffer) => {
+          acc = Buffer.concat([acc, chunk]);
+          if (acc.length >= 2) {
+            const len = acc.readUInt16BE(0);
+            if (acc.length >= 2 + len) {
+              sock.destroy();
+              resolve(acc.subarray(2, 2 + len));
+            }
+          }
+        });
+        sock.on('error', reject);
+      });
+      expect(tcpReply.subarray(0, 2)).toEqual(Buffer.from([0x12, 0x34]));
+      expect(tcpReply.subarray(2).toString('ascii')).toBe('DNS_OK');
+      expect(dnsTargetHits).toBe(2);
+
+      // 2c. REJECT DNS port must fail closed immediately (TCP closes with 0 bytes; UDP drops with 0 upstream hits)
+      const rejectTcpBytes = await new Promise<number>((resolve) => {
+        let bytes = 0;
+        const sock = net.createConnection({ host: '127.0.0.1', port: rejectDnsPort }, () => {
+          sock.write(Buffer.from([0x00, 0x04, 0xde, 0xad, 0x01, 0x00]));
+        });
+        sock.on('data', (c: Buffer) => {
+          bytes += c.length;
+        });
+        sock.once('error', () => resolve(bytes));
+        sock.once('close', () => resolve(bytes));
+      });
+      expect(rejectTcpBytes).toBe(0);
+
+      await new Promise<void>((resolve) => {
+        const client = dgram.createSocket('udp4');
+        client.send(Buffer.from([0xde, 0xad, 0x01, 0x00]), rejectDnsPort, '127.0.0.1', () => {
+          setTimeout(() => {
+            client.close();
+            resolve();
+          }, 80);
+        });
+      });
+      expect(dnsTargetHits).toBe(2);
+
+      // 2d. Stopping sidecar closes TCP+UDP DNS ports cleanly so they can be rebound immediately
+      await fbSidecar.stop();
+      const rebindCheck = net.createServer();
+      serversToClose.push(rebindCheck);
+      await new Promise<void>((resolve, reject) => {
+        rebindCheck.once('error', reject);
+        rebindCheck.listen(activeDnsPort, '127.0.0.1', () => resolve());
+      });
+
+      // 3. When mihomo binary is absent and ONLY fail-closed REJECT DNS bridges exist (no HTTP/SOCKS5 mixed bridges),
+      //    applyConfig().running and sidecar.isRunning() MUST return false across initial & idempotent calls,
+      //    and ensureSecurePrivateDir rejects symlinked workDir/runtime directories fail-closed.
+      const rejectOnlyWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-reject-only-'));
+      tempDirs.push(rejectOnlyWorkDir);
+      const rejectOnlySidecar = new MihomoSidecarManager({
+        workDir: rejectOnlyWorkDir,
+        binaryPath: path.join(rejectOnlyWorkDir, 'no-mihomo'),
+      });
+      sidecarsToStop.push(rejectOnlySidecar);
+
+      const onlyRejectMixedPort = await getUnusedHighPort();
+      const onlyRejectDnsPort = await getUnusedHighPort();
+      const rejectOnlyCfg = {
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3',
+            binding: {
+              mode: 'node' as const,
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: onlyRejectMixedPort,
+              dedicatedDnsPort: onlyRejectDnsPort,
+            },
+          },
+        ],
+      };
+
+      const rejectApply1 = await rejectOnlySidecar.applyConfig(rejectOnlyCfg);
+      expect(rejectApply1.running).toBe(false);
+      expect(rejectApply1.fallbackBridgePorts).toEqual([]);
+      expect(rejectOnlySidecar.isRunning()).toBe(false);
+
+      const rejectApply2 = await rejectOnlySidecar.applyConfig(rejectOnlyCfg);
+      expect(rejectApply2.running).toBe(false);
+      expect(rejectOnlySidecar.isRunning()).toBe(false);
+      await rejectOnlySidecar.stop();
+
+      // Reject symlinked workDir in ensureSecurePrivateDir
+      const realTargetDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-sym-real-'));
+      tempDirs.push(realTargetDir);
+      const symlinkContainer = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-sym-wrap-'));
+      tempDirs.push(symlinkContainer);
+      const symlinkWorkDir = path.join(symlinkContainer, 'work-link');
+      await fsp.symlink(realTargetDir, symlinkWorkDir);
+      const symBinPath = path.join(realTargetDir, 'fake-mihomo');
+      await fsp.writeFile(symBinPath, `#!${process.execPath}\nprocess.exit(0);\n`, { mode: 0o755 });
+      await fsp.chmod(symBinPath, 0o755);
+
+      const symSidecar = new MihomoSidecarManager({
+        workDir: symlinkWorkDir,
+        binaryPath: symBinPath,
+      });
+      sidecarsToStop.push(symSidecar);
+      await expect(
+        symSidecar.applyConfig({
+          nodes: [],
+          chains: [],
+          profileBindings: [],
+        }),
+      ).rejects.toThrow(/Insecure runtime directory/i);
     });
   });
 });

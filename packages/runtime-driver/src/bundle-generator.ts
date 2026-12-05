@@ -61,6 +61,7 @@ export interface MaterializedProfileBundle {
   chromiumFlagsPath: string;
   launchManifestPath: string;
   bootstrapEnvPath: string;
+  mountsManifestPath: string;
   mountedPaths: Array<{
     guestPath: string;
     guestAlias: string;
@@ -312,6 +313,7 @@ export function renderFailClosedNftables(params: {
  * - `chromium-flags.json`
  * - `launch-manifest.json`
  * - `bootstrap.env`
+ * - `mounts.manifest`
  */
 export async function materializeProfileBundle(
   workRootDir: string,
@@ -650,6 +652,14 @@ export async function materializeProfileBundle(
     .join('\n')}\n`;
   const bootstrapEnvPath = path.join(bundleDir, 'bootstrap.env');
 
+  const mountsManifestLines =
+    mountedPaths.length > 0
+      ? `${mountedPaths
+          .map((m) => `${m.guestAlias}\t${m.readOnly ? 'ro' : 'rw'}`)
+          .join('\n')}\n`
+      : '';
+  const mountsManifestPath = path.join(bundleDir, 'mounts.manifest');
+
   await Promise.all([
     writePrivateFile(nftablesPath, nftablesContent),
     writePrivateFile(guestEnvPath, guestEnvContent),
@@ -663,6 +673,7 @@ export async function materializeProfileBundle(
       `${JSON.stringify(launchManifest, null, 2)}\n`,
     ),
     writePrivateFile(bootstrapEnvPath, bootstrapEnvLines),
+    writePrivateFile(mountsManifestPath, mountsManifestLines),
   ]);
 
   return {
@@ -674,6 +685,7 @@ export async function materializeProfileBundle(
     chromiumFlagsPath,
     launchManifestPath,
     bootstrapEnvPath,
+    mountsManifestPath,
     mountedPaths,
     chromiumArgs,
     slot,

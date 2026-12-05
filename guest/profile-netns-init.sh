@@ -334,41 +334,137 @@ if [[ ! -f "${CHROMIUM_FLAGS_PATH}" ]]; then
   exit 1
 fi
 
-# 1. Create isolated Linux users with mode 0700 homes so browser and workspace cannot cross-read
-#    Never run recursive chown as root inside user-writable home directories.
+# 1. Create isolated Linux users and lossless per-profile persistent homes under ${PROFILE_STATE_DIR}/homes
+#    Never run recursive ownership changes as root inside user-writable home directories.
 if ! id -u "${WORKSPACE_USER}" >/dev/null 2>&1; then
-  useradd --create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group "${WORKSPACE_USER}"
+  useradd --no-create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group "${WORKSPACE_USER}"
 fi
-chmod 0700 "${WORKSPACE_HOME}"
-chown -h "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WORKSPACE_HOME}"
 
 if ! id -u "${BROWSER_USER}" >/dev/null 2>&1; then
-  useradd --create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group "${BROWSER_USER}"
+  useradd --no-create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group "${BROWSER_USER}"
 fi
-chmod 0700 "${BROWSER_HOME}"
-chown -h "${BROWSER_USER}:${BROWSER_USER}" "${BROWSER_HOME}"
 
-# 2. Prepare synthetic /etc identity, root-owned helper bin dir, and geo-aligned time/DNS files
+# 2. Prepare synthetic /etc identity, per-profile homes, root-owned helper bin dir, and geo-aligned time/DNS files
 ETC_OVERLAY_DIR="${PROFILE_STATE_DIR}/etc"
 RUN_LOG_DIR="${PROFILE_STATE_DIR}/logs"
 PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
 PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
+PROFILE_HOMES_DIR="${PROFILE_STATE_DIR}/homes"
+WS_PERSIST_HOME="${PROFILE_HOMES_DIR}/ws"
+BR_PERSIST_HOME="${PROFILE_HOMES_DIR}/br"
+
 mkdir -p "${ETC_OVERLAY_DIR}" "${RUN_LOG_DIR}" /workspace/projects
-install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
-install -d -m 0711 -o root -g root "${PROFILE_AUTH_DIR}"
-chmod 0711 /var/lib/claudedeck "${PROFILE_STATE_DIR}"
-chmod 0755 "${ETC_OVERLAY_DIR}" /workspace
-chown "root:${WORKSPACE_USER}" /workspace/projects
-chmod 0750 /workspace/projects
+install -d -m 0700 -o root -g root "${PROFILE_BIN_DIR}"
+install -d -m 0711 -o root -g root "${PROFILE_AUTH_DIR}" "${PROFILE_HOMES_DIR}"
+chmod 0711 "${PROFILE_STATE_DIR}"
+if [[ -d /var/lib/claudedeck ]]; then
+  chmod 0711 /var/lib/claudedeck
+fi
+chmod 0755 "${ETC_OVERLAY_DIR}" /workspace /workspace/projects
 chmod 0700 "${RUN_LOG_DIR}"
+
+# Lossless per-profile persistent home initialization & seamless legacy /home/<user> migration
+# Wipe stale persistent homes on UID mismatch (e.g. Full Identity Reset rotating WORKSPACE_USER while Lima was stopped)
+if [[ -d "${WS_PERSIST_HOME}" && "$(stat -c '%u' "${WS_PERSIST_HOME}" 2>/dev/null || echo '')" != "$(id -u "${WORKSPACE_USER}")" ]]; then
+  rm -rf --one-file-system -- "${WS_PERSIST_HOME}"
+fi
+if [[ ! -d "${WS_PERSIST_HOME}" ]]; then
+  install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_PERSIST_HOME}"
+  if [[ -d "/home/${WORKSPACE_USER}" && ! -L "/home/${WORKSPACE_USER}" ]]; then
+    if [[ ! -f "/home/${WORKSPACE_USER}/.claudedeck-migrated-profile" || "$(cat "/home/${WORKSPACE_USER}/.claudedeck-migrated-profile" 2>/dev/null || true)" == "${PROFILE_ID}" ]]; then
+      cp -a "/home/${WORKSPACE_USER}/." "${WS_PERSIST_HOME}/" 2>/dev/null || true
+      rm -f "${WS_PERSIST_HOME}/.claudedeck-migrated-profile"
+      install -m 0600 -o root -g root /dev/null "/home/${WORKSPACE_USER}/.claudedeck-migrated-profile"
+      printf '%s\n' "${PROFILE_ID}" > "/home/${WORKSPACE_USER}/.claudedeck-migrated-profile"
+      chmod 0600 "/home/${WORKSPACE_USER}/.claudedeck-migrated-profile"
+    fi
+  elif [[ -d /etc/skel ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WS_PERSIST_HOME}" PATH="/usr/bin:/bin" \
+      cp -a /etc/skel/. "${WS_PERSIST_HOME}/" 2>/dev/null || true
+  fi
+fi
+chmod 0700 "${WS_PERSIST_HOME}"
+chown -h "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WS_PERSIST_HOME}"
+
+if [[ -d "${BR_PERSIST_HOME}" && "$(stat -c '%u' "${BR_PERSIST_HOME}" 2>/dev/null || echo '')" != "$(id -u "${BROWSER_USER}")" ]]; then
+  rm -rf --one-file-system -- "${BR_PERSIST_HOME}"
+fi
+if [[ ! -d "${BR_PERSIST_HOME}" ]]; then
+  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_PERSIST_HOME}"
+  if [[ -d "/home/${BROWSER_USER}" && ! -L "/home/${BROWSER_USER}" ]]; then
+    if [[ ! -f "/home/${BROWSER_USER}/.claudedeck-migrated-profile" || "$(cat "/home/${BROWSER_USER}/.claudedeck-migrated-profile" 2>/dev/null || true)" == "${PROFILE_ID}" ]]; then
+      cp -a "/home/${BROWSER_USER}/." "${BR_PERSIST_HOME}/" 2>/dev/null || true
+      rm -f "${BR_PERSIST_HOME}/.claudedeck-migrated-profile"
+      install -m 0600 -o root -g root /dev/null "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+      printf '%s\n' "${PROFILE_ID}" > "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+      chmod 0600 "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+    fi
+  elif [[ -d /etc/skel ]]; then
+    runuser -u "${BROWSER_USER}" -- env -i HOME="${BR_PERSIST_HOME}" PATH="/usr/bin:/bin" \
+      cp -a /etc/skel/. "${BR_PERSIST_HOME}/" 2>/dev/null || true
+  fi
+fi
+chmod 0700 "${BR_PERSIST_HOME}"
+chown -h "${BROWSER_USER}:${BROWSER_USER}" "${BR_PERSIST_HOME}"
+
+# Filtered per-profile /etc/passwd and /etc/group (retains system UIDs/GIDs < 1000 without /home/*,
+# nobody/nogroup 65534, and ONLY this profile's WORKSPACE_USER + BROWSER_USER; strips Lima host user & other profiles)
+WS_GID_OUTER="$(id -g "${WORKSPACE_USER}")"
+BR_GID_OUTER="$(id -g "${BROWSER_USER}")"
+awk -F: -v ws="${WORKSPACE_USER}" -v br="${BROWSER_USER}" '
+  $1 == ws || $1 == br { print; next }
+  $1 == "nobody" || ($3 + 0) == 65534 { print; next }
+  ($3 + 0) < 1000 && $6 !~ /^\/home\// && $1 != "lima" { print; next }
+' /etc/passwd > "${ETC_OVERLAY_DIR}/passwd"
+
+awk -F: -v ws="${WORKSPACE_USER}" -v br="${BROWSER_USER}" -v wsg="${WS_GID_OUTER}" -v brg="${BR_GID_OUTER}" '
+  FILENAME == ARGV[1] { allowed[$1] = 1; next }
+  FILENAME == ARGV[2] { all_passwd[$1] = 1; next }
+  {
+    gid = $3 + 0
+    keep = 0
+    if ($1 == ws || $1 == br || gid == (wsg + 0) || gid == (brg + 0)) {
+      keep = 1
+    } else if ($1 == "nogroup" || gid == 65534) {
+      keep = 1
+    } else if (gid < 1000 && $1 != "lima" && !(($1 in all_passwd) && !($1 in allowed))) {
+      keep = 1
+    }
+    if (!keep) next
+    n = split($4, members, ",")
+    out_m = ""
+    for (i = 1; i <= n; i++) {
+      m = members[i]
+      if (m != "" && (m in allowed)) {
+        out_m = (out_m == "" ? m : out_m "," m)
+      }
+    }
+    print $1 ":" $2 ":" $3 ":" out_m
+  }
+' "${ETC_OVERLAY_DIR}/passwd" /etc/passwd /etc/group > "${ETC_OVERLAY_DIR}/group"
+
+if [[ -f /etc/subuid ]]; then
+  awk -F: -v ws="${WORKSPACE_USER}" -v br="${BROWSER_USER}" '$1 == ws || $1 == br { print }' /etc/subuid > "${ETC_OVERLAY_DIR}/subuid"
+else
+  : > "${ETC_OVERLAY_DIR}/subuid"
+fi
+if [[ -f /etc/subgid ]]; then
+  awk -F: -v ws="${WORKSPACE_USER}" -v br="${BROWSER_USER}" '$1 == ws || $1 == br { print }' /etc/subgid > "${ETC_OVERLAY_DIR}/subgid"
+else
+  : > "${ETC_OVERLAY_DIR}/subgid"
+fi
 
 printf '%s\n' "${MACHINE_ID}" > "${ETC_OVERLAY_DIR}/machine-id"
 printf '%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hostname"
 printf '%s\n' "${TZ_IANA}" > "${ETC_OVERLAY_DIR}/timezone"
 printf '127.0.0.1\tlocalhost\n127.0.1.1\t%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hosts"
-printf 'nameserver %s\noptions edns0 trust-ad single-request\n' "${PROXY_GATEWAY_IP}" > "${ETC_OVERLAY_DIR}/resolv.conf"
+printf 'nameserver %s\noptions edns0 trust-ad single-request use-vc\n' "${PROXY_GATEWAY_IP}" > "${ETC_OVERLAY_DIR}/resolv.conf"
 cp -L "${ZONEINFO_PATH}" "${ETC_OVERLAY_DIR}/localtime"
 chmod 0644 \
+  "${ETC_OVERLAY_DIR}/passwd" \
+  "${ETC_OVERLAY_DIR}/group" \
+  "${ETC_OVERLAY_DIR}/subuid" \
+  "${ETC_OVERLAY_DIR}/subgid" \
   "${ETC_OVERLAY_DIR}/machine-id" \
   "${ETC_OVERLAY_DIR}/hostname" \
   "${ETC_OVERLAY_DIR}/timezone" \
@@ -382,7 +478,7 @@ chmod 0644 \
 RUNTIME_PID_DIR="/run/claudedeck/${PROFILE_ID}"
 install -d -m 0700 -o root -g root /run/claudedeck "${RUNTIME_PID_DIR}"
 for pid_root in "${RUNTIME_PID_DIR}" "${PROFILE_STATE_DIR}"; do
-  for prev_pid_name in namespace.pid socat-proxy.pid socat-vnc.pid ns-inner.pid; do
+  for prev_pid_name in namespace.pid socat-proxy.pid socat-dns-udp.pid socat-dns-tcp.pid socat-vnc.pid ns-inner.pid; do
     prev_pid_file="${pid_root}/${prev_pid_name}"
     if [[ -f "${prev_pid_file}" ]]; then
       prev_pid="$(cat "${prev_pid_file}" 2>/dev/null || true)"
@@ -439,7 +535,7 @@ table ip claudedeck_dns_nat {
 NFT_DNAT_EOF
 fi
 
-# Start fail-closed VM-root socat bridge for dedicated profile proxy (socat-vnc starts once Xvnc is ready)
+# Start fail-closed VM-root socat bridges for dedicated profile proxy and native :53 DNS (socat-vnc starts once Xvnc is ready)
 if command -v socat >/dev/null 2>&1 && [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
   nohup socat \
     "TCP-LISTEN:${PROXY_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
@@ -448,7 +544,65 @@ if command -v socat >/dev/null 2>&1 && [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
   SOCAT_PROXY_PID=$!
   echo "${SOCAT_PROXY_PID}" > "${RUNTIME_PID_DIR}/socat-proxy.pid"
   echo "${SOCAT_PROXY_PID}" > "${PROFILE_STATE_DIR}/socat-proxy.pid"
+
+  nohup socat \
+    "UDP4-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
+    "UDP4:${HOST_PROXY_UPSTREAM}:${DNS_PORT}" \
+    > "${RUN_LOG_DIR}/socat-dns-udp.log" 2>&1 &
+  SOCAT_DNS_UDP_PID=$!
+  echo "${SOCAT_DNS_UDP_PID}" > "${RUNTIME_PID_DIR}/socat-dns-udp.pid"
+  echo "${SOCAT_DNS_UDP_PID}" > "${PROFILE_STATE_DIR}/socat-dns-udp.pid"
+
+  nohup socat \
+    "TCP-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
+    "TCP:${HOST_PROXY_UPSTREAM}:${DNS_PORT}" \
+    > "${RUN_LOG_DIR}/socat-dns-tcp.log" 2>&1 &
+  SOCAT_DNS_TCP_PID=$!
+  echo "${SOCAT_DNS_TCP_PID}" > "${RUNTIME_PID_DIR}/socat-dns-tcp.pid"
+  echo "${SOCAT_DNS_TCP_PID}" > "${PROFILE_STATE_DIR}/socat-dns-tcp.pid"
 fi
+
+# Write fail-closed rootfs entry wrapper for Claude Code CLI in PROFILE_BIN_DIR (never inside WORKSPACE_HOME).
+# When invoked from the Lima VM root namespace via `sudo -n`, strictly requires a live namespace PID and enters
+# --mount --uts --net --pid fail-closed (NEVER falling open to runuser in the root namespace).
+GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"
+CODE_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-code-shell"
+cat > "${CODE_WRAPPER_PATH}" <<WRAPPER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if ! [[ "\$(id -u)" -eq 0 ]]; then
+  echo "Error: claudedeck-code-shell requires root privileges in host namespace." >&2
+  exit 1
+fi
+if [[ ! -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+PARENT_PID="\$(cat "${PROFILE_STATE_DIR}/namespace.pid" 2>/dev/null || true)"
+CHILD_PID=""
+if [[ "\${PARENT_PID}" =~ ^[0-9]+$ ]]; then
+  CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
+fi
+TARGET_PID="\${CHILD_PID}"
+if [[ ! "\${TARGET_PID}" =~ ^[0-9]+$ ]] || ! kill -0 "\${TARGET_PID}" 2>/dev/null; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+EXPECTED_NETNS="\$(readlink "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"
+TARGET_NETNS="\$(readlink "/proc/\${CHILD_PID}/ns/net" 2>/dev/null || true)"
+if [[ -z "\${EXPECTED_NETNS}" || "\${EXPECTED_NETNS}" != "\${TARGET_NETNS}" ]]; then
+  echo "Error: Isolated profile namespace netns verification failed; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+shopt -s execfail 2>/dev/null || true
+exec nsenter --target "\${CHILD_PID}" --mount --uts --net --pid -- \
+  env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "${GUEST_HELPERS_DIR}/code-shell" "\$@"
+echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+exit 1
+WRAPPER_EOF
+chown root:root "${CODE_WRAPPER_PATH}"
+chmod 0700 "${CODE_WRAPPER_PATH}"
 
 # 4. Write inner namespace init payload executed under unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
 INNER_SCRIPT="${PROFILE_STATE_DIR}/ns-inner-boot.sh"
@@ -476,6 +630,10 @@ safe_bind_etc() {
   fi
 }
 
+safe_bind_etc "${ETC_OVERLAY_DIR}/passwd" /etc/passwd
+safe_bind_etc "${ETC_OVERLAY_DIR}/group" /etc/group
+safe_bind_etc "${ETC_OVERLAY_DIR}/subuid" /etc/subuid
+safe_bind_etc "${ETC_OVERLAY_DIR}/subgid" /etc/subgid
 safe_bind_etc "${ETC_OVERLAY_DIR}/machine-id" /etc/machine-id
 safe_bind_etc "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
 safe_bind_etc "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
@@ -485,58 +643,122 @@ safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
 
 hostname "${GUEST_HOSTNAME}"
 
-# Bind ONLY this profile's authorized project directories into a private /workspace/projects tmpfs
+# Mount clean tmpfs over /home so cross-profile /home/* directories and Lima's host-named home are completely invisible,
+# then bind ONLY this profile's persistent homes (${PROFILE_STATE_DIR}/homes/ws and br)
+mount -t tmpfs -o mode=0755,size=64m tmpfs /home
+install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/home/${WORKSPACE_USER}"
+install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/home/${BROWSER_USER}"
+mount --bind "${PROFILE_STATE_DIR}/homes/ws" "/home/${WORKSPACE_USER}"
+mount --bind "${PROFILE_STATE_DIR}/homes/br" "/home/${BROWSER_USER}"
+if [[ "${WORKSPACE_HOME}" != "/home/${WORKSPACE_USER}" ]]; then
+  install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}"
+  mount --bind "${PROFILE_STATE_DIR}/homes/ws" "${WORKSPACE_HOME}"
+fi
+if [[ "${BROWSER_HOME}" != "/home/${BROWSER_USER}" ]]; then
+  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BROWSER_HOME}"
+  mount --bind "${PROFILE_STATE_DIR}/homes/br" "${BROWSER_HOME}"
+fi
+
+# Mount neutral per-session auth & staging tmpfs at /run/desktop-session BEFORE /workspace/projects
+# so bindfs /proc/*/cmdline, Xauthority, and vncpasswd files never reference /var/lib/claudedeck or PROFILE_ID
+SESSION_RUN_DIR="/run/desktop-session"
+mkdir -p "${SESSION_RUN_DIR}"
+mount -t tmpfs -o mode=0711,size=16m,uid=0,gid=0 tmpfs "${SESSION_RUN_DIR}"
+
+# Unconditionally mount private tmpfs on /workspace/projects and bind ONLY authorized mounts from mounts.manifest
 # Uses bindfs when available so guest workspaceUser owns the mounted project cleanly with zero host UID/username leak
 PROFILE_MOUNTS_ROOT="/var/lib/claudedeck/mounts/${PROFILE_ID}"
+MOUNTS_MANIFEST_PATH="${PROFILE_STATE_DIR}/mounts.manifest"
 WS_GID="$(id -g "${WORKSPACE_USER}")"
 mkdir -p /workspace/projects
-if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
-  mount -t tmpfs -o "mode=0750,uid=0,gid=${WS_GID}" tmpfs /workspace/projects
-  for mount_src in "${PROFILE_MOUNTS_ROOT}"/*; do
-    if [[ -d "${mount_src}" && ! -L "${mount_src}" ]]; then
-      alias_name="$(basename "${mount_src}")"
-      mkdir -p "/workspace/projects/${alias_name}"
-      if command -v bindfs >/dev/null 2>&1 && [[ -c /dev/fuse ]]; then
-        if ! bindfs --force-user="${WORKSPACE_USER}" --force-group="${WORKSPACE_USER}" \
-          -o allow_other,default_permissions \
-          "${mount_src}" "/workspace/projects/${alias_name}" 2>/dev/null; then
-          mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
-        fi
-      else
-        mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
+mount -t tmpfs -o "mode=0750,uid=0,gid=${WS_GID}" tmpfs /workspace/projects
+
+mount_project_alias() {
+  local alias_name="$1"
+  local mount_mode="$2"
+  local mount_src="${SESSION_RUN_DIR}/mnt-src/${alias_name}"
+  if [[ ! "${alias_name}" =~ ^[A-Za-z0-9._-]+$ || "${alias_name}" == "." || "${alias_name}" == ".." ]]; then
+    echo "Warning: skipping invalid mount alias '${alias_name}'" >&2
+    return 0
+  fi
+  if [[ ! -d "${mount_src}" || -L "${mount_src}" ]]; then
+    return 0
+  fi
+  mkdir -p "/workspace/projects/${alias_name}"
+  local bindfs_opts="allow_other,default_permissions,fsname=projectfs"
+  local bindfs_extra=()
+  if [[ "${mount_mode}" == "ro" ]]; then
+    bindfs_opts="ro,allow_other,default_permissions,fsname=projectfs"
+    bindfs_extra=(--perms=a-w)
+  fi
+  if command -v bindfs >/dev/null 2>&1 && [[ -c /dev/fuse ]]; then
+    if ! bindfs --force-user="${WORKSPACE_USER}" --force-group="${WORKSPACE_USER}" \
+      "${bindfs_extra[@]}" \
+      -o "${bindfs_opts}" \
+      "${mount_src}" "/workspace/projects/${alias_name}" 2>/dev/null; then
+      mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
+      if [[ "${mount_mode}" == "ro" ]]; then
+        mount -o remount,bind,ro "/workspace/projects/${alias_name}"
       fi
     fi
-  done
+  else
+    mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
+    if [[ "${mount_mode}" == "ro" ]]; then
+      mount -o remount,bind,ro "/workspace/projects/${alias_name}"
+    fi
+  fi
+}
+
+if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
+  mkdir -p "${SESSION_RUN_DIR}/mnt-src" && mount --bind "${PROFILE_MOUNTS_ROOT}" "${SESSION_RUN_DIR}/mnt-src"
+  if [[ -f "${MOUNTS_MANIFEST_PATH}" ]]; then
+    while IFS=$'\t' read -r manifest_alias manifest_mode || [[ -n "${manifest_alias}" ]]; do
+      manifest_mode="${manifest_mode%$'\r'}"
+      if [[ -z "${manifest_alias}" || "${manifest_alias}" =~ ^[[:space:]]*# ]]; then
+        continue
+      fi
+      if [[ "${manifest_mode}" != "ro" ]]; then
+        manifest_mode="rw"
+      fi
+      mount_project_alias "${manifest_alias}" "${manifest_mode}"
+    done < "${MOUNTS_MANIFEST_PATH}"
+  else
+    for mount_src in "${SESSION_RUN_DIR}/mnt-src"/*; do
+      if [[ -d "${mount_src}" && ! -L "${mount_src}" ]]; then
+        mount_project_alias "$(basename "${mount_src}")" "rw"
+      fi
+    done
+  fi
+  umount -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src"
 fi
 
 PROXY_HTTP_URL="http://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 PROXY_SOCKS_URL="socks5h://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 
-PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
-PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
-WS_AUTH_DIR="${PROFILE_AUTH_DIR}/ws"
-BR_AUTH_DIR="${PROFILE_AUTH_DIR}/br"
-install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
-install -d -m 0711 -o root -g root "${PROFILE_AUTH_DIR}"
-install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_AUTH_DIR}"
-install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_AUTH_DIR}"
+# Bind-mount ${RUN_LOG_DIR} onto root-only /var/log/desktop-session BEFORE masking /var/lib/claudedeck
+SESSION_LOG_DIR="/var/log/desktop-session"
+install -d -m 0700 -o root -g root "${SESSION_LOG_DIR}"
+mount --bind "${RUN_LOG_DIR}" "${SESSION_LOG_DIR}"
+chmod 0700 "${SESSION_LOG_DIR}"
+cp -f "${CHROMIUM_FLAGS_PATH}" "${SESSION_LOG_DIR}/chromium-flags.json"
+chmod 0600 "${SESSION_LOG_DIR}/chromium-flags.json"
 
-# Write clean-room wrapper for Claude Code CLI in root-owned PROFILE_STATE_DIR/bin (never inside WORKSPACE_HOME)
-# When invoked from the Lima VM root namespace via `sudo -n`, enters this profile's mount/UTS/net namespaces first.
-CODE_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-code-shell"
-cat > "${CODE_WRAPPER_PATH}" <<WRAPPER_EOF
+# Mount neutral root-owned tmpfs at /usr/local/libexec/desktop-helpers so guest PATH and BROWSER
+# expose zero `claudedeck` or `PROFILE_ID` strings
+GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"
+mkdir -p "${GUEST_HELPERS_DIR}"
+mount -t tmpfs -o mode=0755,size=8m,uid=0,gid=0 tmpfs "${GUEST_HELPERS_DIR}"
+cp -f "${CHROMIUM_FLAGS_PATH}" "${GUEST_HELPERS_DIR}/chromium-flags.json"
+chown root:root "${GUEST_HELPERS_DIR}/chromium-flags.json"
+chmod 0644 "${GUEST_HELPERS_DIR}/chromium-flags.json"
+
+CLEAN_GUEST_PATH="${GUEST_HELPERS_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+# Install neutral in-namespace code-shell helper (invoked by rootfs claudedeck-code-shell via nsenter or by guest user)
+INNER_CODE_SHELL="${GUEST_HELPERS_DIR}/code-shell"
+cat > "${INNER_CODE_SHELL}" <<INNER_WRAPPER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "\$(id -u)" -eq 0 && -z "\${CLAUDEVM_IN_NS:-}" && -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
-  PARENT_PID="\$(cat "${PROFILE_STATE_DIR}/namespace.pid" 2>/dev/null || true)"
-  CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
-  TARGET_PID="\${CHILD_PID:-\${PARENT_PID}}"
-  if [[ "\${TARGET_PID}" =~ ^[0-9]+$ ]] && kill -0 "\${TARGET_PID}" 2>/dev/null; then
-    exec nsenter --target "\${TARGET_PID}" --mount --uts --net -- \
-      env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-      "${CODE_WRAPPER_PATH}" "\$@"
-  fi
-fi
 if [[ "\$(id -u)" -eq 0 ]]; then
   exec runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
@@ -544,7 +766,7 @@ if [[ "\$(id -u)" -eq 0 ]]; then
     LOGNAME="${WORKSPACE_USER}" \
     SHELL="/bin/bash" \
     TERM="xterm-256color" \
-    PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    PATH="${CLEAN_GUEST_PATH}" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
@@ -561,7 +783,7 @@ exec env -i \
   LOGNAME="${WORKSPACE_USER}" \
   SHELL="/bin/bash" \
   TERM="xterm-256color" \
-  PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  PATH="${CLEAN_GUEST_PATH}" \
   TZ="${TZ_IANA}" \
   LANG="${POSIX_LOCALE}" \
   LC_ALL="${POSIX_LOCALE}" \
@@ -570,12 +792,12 @@ exec env -i \
   ALL_PROXY="${PROXY_SOCKS_URL}" \
   NO_PROXY="127.0.0.1,localhost" \
   claude "\$@"
-WRAPPER_EOF
-chown root:root "${CODE_WRAPPER_PATH}"
-chmod 0755 "${CODE_WRAPPER_PATH}"
+INNER_WRAPPER_EOF
+chown root:root "${INNER_CODE_SHELL}"
+chmod 0755 "${INNER_CODE_SHELL}"
 
-# Write proxy-enforced Chromium helper for OAuth login links opened by Claude Desktop
-OAUTH_BROWSER_PATH="${PROFILE_BIN_DIR}/claude-oauth-browser"
+# Install proxy & anti-detect-enforced Chromium helper for OAuth login links opened by Claude Desktop
+OAUTH_BROWSER_PATH="${GUEST_HELPERS_DIR}/claude-oauth-browser"
 cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -586,23 +808,89 @@ export GTK_IM_MODULE="fcitx"
 export QT_IM_MODULE="fcitx"
 export XMODIFIERS="@im=fcitx"
 export SDL_IM_MODULE="fcitx"
+FLAGS_JSON="${GUEST_HELPERS_DIR}/chromium-flags.json"
+if [[ ! -r "\${FLAGS_JSON}" && -r "/var/log/desktop-session/chromium-flags.json" ]]; then
+  FLAGS_JSON="/var/log/desktop-session/chromium-flags.json"
+fi
+OAUTH_EXTRA_ARGS=()
+if [[ -r "\${FLAGS_JSON}" ]]; then
+  if command -v jq >/dev/null 2>&1; then
+    while IFS= read -r -d '' parsed_flag; do
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* ]]; then
+        continue
+      fi
+      OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
+    done < <(jq -j '.args[] | ., "\u0000"' "\${FLAGS_JSON}")
+  elif command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r -d '' parsed_flag; do
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* ]]; then
+        continue
+      fi
+      OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
+    done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "\${FLAGS_JSON}")
+  fi
+fi
 exec /usr/bin/chromium \
   --no-sandbox \
   --disable-gpu \
   --disable-dev-shm-usage \
+  --user-data-dir="${WORKSPACE_HOME}/.config/chromium-oauth" \
   --force-device-scale-factor="${SCREEN_SCALE}" \
-  --proxy-server="${PROXY_HTTP_URL}" \
+  --proxy-server="socks5://${PROXY_GATEWAY_IP}:${PROXY_PORT}" \
   --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
   --lang="${BROWSER_LANG}" \
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
   --enforce-webrtc-ip-permission-check \
+  "\${OAUTH_EXTRA_ARGS[@]}" \
   "\$@"
 BROWSER_EOF
 chown root:root "${OAUTH_BROWSER_PATH}"
 chmod 0755 "${OAUTH_BROWSER_PATH}"
 
-WS_XAUTH="${WS_AUTH_DIR}/workspace.Xauthority"
-BR_XAUTH="${BR_AUTH_DIR}/browser.Xauthority"
+# Prepare per-session auth directories inside /run/desktop-session so Xauthority and vncpasswd files
+# never reference /var/lib/claudedeck or PROFILE_ID
+WS_AUTH_DIR="${SESSION_RUN_DIR}/ws"
+BR_AUTH_DIR="${SESSION_RUN_DIR}/br"
+HOST_SYNC_AUTH_DIR="${SESSION_RUN_DIR}/ctl"
+install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_AUTH_DIR}"
+install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_AUTH_DIR}"
+PROFILE_AUTH_DIR="${PROFILE_AUTH_DIR:-${PROFILE_STATE_DIR}/auth}"
+install -d -m 0700 -o root -g root "${PROFILE_AUTH_DIR}" "${HOST_SYNC_AUTH_DIR}"
+mount --bind "${PROFILE_AUTH_DIR}" "${HOST_SYNC_AUTH_DIR}"
+chmod 0700 "${HOST_SYNC_AUTH_DIR}"
+
+# Read Chromium anti-leak flags from copied chromium-flags.json BEFORE masking /var/lib/claudedeck
+HELPER_FLAGS_JSON="${GUEST_HELPERS_DIR}/chromium-flags.json"
+CHROMIUM_ARGS=()
+if command -v jq >/dev/null 2>&1; then
+  while IFS= read -r -d '' flag_arg; do
+    CHROMIUM_ARGS+=("${flag_arg}")
+  done < <(jq -j '.args[] | ., "\u0000"' "${HELPER_FLAGS_JSON}")
+elif command -v python3 >/dev/null 2>&1; then
+  while IFS= read -r -d '' flag_arg; do
+    CHROMIUM_ARGS+=("${flag_arg}")
+  done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "${HELPER_FLAGS_JSON}")
+else
+  echo "Error: neither jq nor python3 installed to read '${HELPER_FLAGS_JSON}'" >&2
+  exit 1
+fi
+
+if [[ "${#CHROMIUM_ARGS[@]}" -eq 0 ]]; then
+  echo "Error: empty Chromium argument list in '${HELPER_FLAGS_JSON}'" >&2
+  exit 1
+fi
+
+# Mask /var/lib/claudedeck and /opt/claudedeck with empty 0000 tmpfs BEFORE starting any user process
+# so guest applications cannot inspect /opt/claudedeck or cross-profile /var/lib/claudedeck/<otherId>
+if [[ -d /var/lib/claudedeck ]]; then
+  mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /var/lib/claudedeck
+fi
+if [[ -d /opt/claudedeck ]]; then
+  mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /opt/claudedeck
+fi
+
+WS_XAUTH="${WS_AUTH_DIR}/Xauthority"
+BR_XAUTH="${BR_AUTH_DIR}/Xauthority"
 WS_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 BR_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 
@@ -665,7 +953,7 @@ if command -v Xvnc >/dev/null 2>&1; then
   WS_VNC_SECRET="$(generate_vnc_secret)"
   BR_VNC_SECRET="$(generate_vnc_secret)"
 
-  WS_VNC_SECRET_FILE="${PROFILE_AUTH_DIR}/workspace.vncsecret"
+  WS_VNC_SECRET_FILE="${HOST_SYNC_AUTH_DIR}/workspace.vncsecret"
   rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}" "${WS_VNC_SECRET_FILE}"
   install -m 0600 -o root -g root /dev/null "${WS_VNC_SECRET_FILE}"
   printf '%s\n' "${WS_VNC_SECRET}" > "${WS_VNC_SECRET_FILE}"
@@ -700,7 +988,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
-      -rfbport "${VNC_PORT}" > "${RUN_LOG_DIR}/xvnc-ws.log" 2>&1 &
+      -rfbport "${VNC_PORT}" > "${SESSION_LOG_DIR}/xvnc-ws.log" 2>&1 &
 
   runuser -u "${BROWSER_USER}" -- env -i \
     HOME="${BROWSER_HOME}" \
@@ -722,7 +1010,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${BR_VNC_PASS}" \
-      -rfbport "${BROWSER_VNC_PORT}" > "${RUN_LOG_DIR}/xvnc-br.log" 2>&1 &
+      -rfbport "${BROWSER_VNC_PORT}" > "${SESSION_LOG_DIR}/xvnc-br.log" 2>&1 &
 
   XVNC_STARTED=1
 fi
@@ -752,26 +1040,6 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
       "sink_properties=device.description=\"${AUDIO_SINK_DESC// /_}\" device.bus=\"usb\"" >/dev/null 2>&1 || true
 fi
 
-# Read Chromium anti-leak flags from chromium-flags.json via jq or python3
-CHROMIUM_ARGS=()
-if command -v jq >/dev/null 2>&1; then
-  while IFS= read -r -d '' flag_arg; do
-    CHROMIUM_ARGS+=("${flag_arg}")
-  done < <(jq -j '.args[] | ., "\u0000"' "${CHROMIUM_FLAGS_PATH}")
-elif command -v python3 >/dev/null 2>&1; then
-  while IFS= read -r -d '' flag_arg; do
-    CHROMIUM_ARGS+=("${flag_arg}")
-  done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "${CHROMIUM_FLAGS_PATH}")
-else
-  echo "Error: neither jq nor python3 installed to read '${CHROMIUM_FLAGS_PATH}'" >&2
-  exit 1
-fi
-
-if [[ "${#CHROMIUM_ARGS[@]}" -eq 0 ]]; then
-  echo "Error: empty Chromium argument list in '${CHROMIUM_FLAGS_PATH}'" >&2
-  exit 1
-fi
-
 # Launch Chromium under isolated browserUser after browser X11 socket is ready
 if command -v chromium >/dev/null 2>&1; then
   if [[ "${XVNC_STARTED}" -eq 1 ]]; then
@@ -791,14 +1059,17 @@ if command -v chromium >/dev/null 2>&1; then
     HTTPS_PROXY="${PROXY_HTTP_URL}" \
     ALL_PROXY="${PROXY_SOCKS_URL}" \
     NO_PROXY="127.0.0.1,localhost" \
-    chromium "${CHROMIUM_ARGS[@]}" >/dev/null 2>&1 &
+    chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
+    > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
 fi
 
 # Launch lightweight Openbox WM + D-Bus + official Claude Desktop under isolated workspaceUser
 if [[ "${XVNC_STARTED}" -eq 1 ]]; then
   wait_for_x11_socket "${VNC_DISPLAY}" || true
-  : > "${PROFILE_AUTH_DIR}/vnc.ready"
-  chmod 0600 "${PROFILE_AUTH_DIR}/vnc.ready"
+  : > "${HOST_SYNC_AUTH_DIR}/vnc.ready"
+  chmod 0600 "${HOST_SYNC_AUTH_DIR}/vnc.ready"
+  umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
+  rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
 
   # Ensure workspaceUser has a minimal Openbox config that auto-maximizes Claude Desktop cleanly
   OB_CONF_DIR="${WORKSPACE_HOME}/.config/openbox"
@@ -892,19 +1163,22 @@ FCITX_UI_EOF
       LOGNAME="${WORKSPACE_USER}" \
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
-      PATH="${PROFILE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin" \
+      PATH="${CLEAN_GUEST_PATH}" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \
       LC_ALL="${POSIX_LOCALE}" \
       openbox >/dev/null 2>&1 &
   fi
+else
+  umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
+  rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
 fi
 
 if command -v claude-desktop >/dev/null 2>&1; then
   # Write root-owned workspace session launcher that initializes & unlocks a persistent per-profile
   # AES-encrypted GNOME Keyring (`login.keyring` as `default` collection, Locked=0) over D-Bus
   # before launching Fcitx5 and official Linux Claude Desktop (so Electron safeStorage selects gnome_libsecret).
-  DESKTOP_LAUNCHER_PATH="${PROFILE_BIN_DIR}/claude-desktop-session"
+  DESKTOP_LAUNCHER_PATH="${GUEST_HELPERS_DIR}/desktop-session-launch"
   cat > "${DESKTOP_LAUNCHER_PATH}" <<'LAUNCHER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -971,7 +1245,7 @@ LAUNCHER_EOF
       SDL_IM_MODULE="fcitx" \
       GLFW_IM_MODULE="ibus" \
       XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
-      PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+      PATH="${CLEAN_GUEST_PATH}" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \
       LC_ALL="${POSIX_LOCALE}" \
@@ -984,7 +1258,7 @@ LAUNCHER_EOF
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
       dbus-run-session -- "${DESKTOP_LAUNCHER_PATH}" \
-      > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
+      > "${SESSION_LOG_DIR}/claude-desktop.log" 2>&1 &
   else
     runuser -u "${WORKSPACE_USER}" -- env -i \
       HOME="${WORKSPACE_HOME}" \
@@ -1003,7 +1277,7 @@ LAUNCHER_EOF
       XMODIFIERS="@im=fcitx" \
       SDL_IM_MODULE="fcitx" \
       XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
-      PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+      PATH="${CLEAN_GUEST_PATH}" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \
       LC_ALL="${POSIX_LOCALE}" \
@@ -1016,12 +1290,12 @@ LAUNCHER_EOF
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
       "${DESKTOP_LAUNCHER_PATH}" \
-      > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
+      > "${SESSION_LOG_DIR}/claude-desktop.log" 2>&1 &
   fi
 fi
 
-# Keep PID 1 of the profile namespace alive until stopped
-exec sleep infinity
+# Keep PID 1 of the profile namespace alive with a scrubbed environment until stopped
+exec env -i PATH="/usr/bin:/bin" sleep infinity
 INNER_EOF
 
 chmod 0700 "${INNER_SCRIPT}"
@@ -1033,6 +1307,7 @@ nohup ip netns exec "${NETNS_NAME}" \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     PROFILE_ID="${PROFILE_ID}" \
     PROFILE_STATE_DIR="${PROFILE_STATE_DIR}" \
+    PROFILE_AUTH_DIR="${PROFILE_AUTH_DIR}" \
     ETC_OVERLAY_DIR="${ETC_OVERLAY_DIR}" \
     RUN_LOG_DIR="${RUN_LOG_DIR}" \
     ZONEINFO_PATH="${ZONEINFO_PATH}" \

@@ -107,6 +107,10 @@ describe('subscription-fetcher security & pinned DNS lookup', () => {
     expect(body).toBe('proxies: []\n');
     expect(calls).toHaveLength(1);
     expect(calls[0]!.options.agent).toBe(false);
+    expect(calls[0]!.options.headers).toMatchObject({
+      'User-Agent': 'clash-verge/v1.7.7',
+    });
+    expect(JSON.stringify(calls[0]!.options.headers)).not.toContain('ClaudeDeck');
 
     const lookupFn = calls[0]!.options.lookup as net.LookupFunction | undefined;
     expect(lookupFn).toBeTypeOf('function');
