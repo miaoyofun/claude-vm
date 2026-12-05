@@ -17,7 +17,8 @@
     "smoke": "node ./scripts/smoke-electron.mjs",
     "typecheck": "pnpm -r typecheck",
     "dev": "pnpm run build:packages && pnpm --filter @claudedeck/desktop dev",
-    "start": "pnpm run build && pnpm --filter @claudedeck/desktop preview"
+    "start": "pnpm run build && pnpm --filter @claudedeck/desktop preview",
+    "package:release": "pnpm run build && node ./scripts/package-release.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

@@ -4,6 +4,7 @@ dist-electron/
 dist-renderer/
 out/
 release/
+release-artifacts/
 coverage/
 *.tsbuildinfo
 .DS_Store

@@ -1,0 +1,54 @@
+name: Build & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-and-windows:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install NSIS (makensis) for Windows Setup .exe
+        run: brew install makensis
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck, lint & test
+        run: |
+          pnpm run build
+          pnpm run typecheck
+          pnpm run lint
+          pnpm test
+
+      - name: Package macOS (.dmg) & Windows (.exe + Portable .zip)
+        run: node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64
+
+      - name: Upload Release Artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            release-artifacts/*.dmg
+            release-artifacts/*.exe
+            release-artifacts/*.zip
+            release-artifacts/SHA256SUMS.txt

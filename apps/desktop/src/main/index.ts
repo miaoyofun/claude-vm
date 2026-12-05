@@ -53,11 +53,17 @@ import { IsolatedWindowManager } from './isolated-window-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DISPLAY_NAME = 'Claude-VM';
-const APP_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
+const WIN_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.ico');
+const PNG_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
+const APP_ICON_PATH =
+  process.platform === 'win32' && fs.existsSync(WIN_ICON_PATH) ? WIN_ICON_PATH : PNG_ICON_PATH;
 // Keep Electron's internal app name pinned to `claudedeck-desktop` alongside `canonicalUserData`
 // so macOS Keychain `safeStorage` continues resolving "claudedeck-desktop Safe Storage" across
 // the Claude-VM rebrand without invalidating previously encrypted proxy credentials.
 app.setName('claudedeck-desktop');
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.claudedeck.claude-vm');
+}
 const isPackagedBuild =
   app.isPackaged || (Boolean(process.versions.electron) && !process.defaultApp);
 const isSmokeTest = !isPackagedBuild && process.env.CLAUDEDECK_SMOKE_TEST === '1';

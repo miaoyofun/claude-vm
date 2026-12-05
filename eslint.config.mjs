@@ -13,6 +13,7 @@ export default tseslint.config(
       '**/coverage/**',
       '**/out/**',
       '**/release/**',
+      '**/release-artifacts/**',
     ],
   },
   js.configs.recommended,
