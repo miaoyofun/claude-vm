@@ -3,13 +3,18 @@ import { webFrame } from 'electron';
 const FP_ARG_PREFIX = '--claudedeck-fp-b64=';
 const LANG_TAG_REGEX = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 
-interface SanitizedIsolatedFingerprint {
+export type AllowedDeviceMemoryGb = 4 | 8 | 16 | 32;
+
+export interface SanitizedIsolatedFingerprint {
   screenWidth: number;
   screenHeight: number;
   pixelRatio: 1 | 2;
   disableWebgl: boolean;
   blockCanvasReadback: boolean;
   languages: readonly string[];
+  hardwareConcurrency: number;
+  deviceMemory: AllowedDeviceMemoryGb;
+  noiseSeed: number;
 }
 
 function decodeBase64Utf8(b64: string): string | null {
@@ -64,7 +69,7 @@ function parseLanguages(browserLangRaw: unknown, acceptLanguageRaw: unknown): st
   return result;
 }
 
-function parseSanitizedFingerprintArg(
+export function parseSanitizedFingerprintArg(
   argv: readonly string[],
 ): SanitizedIsolatedFingerprint | null {
   const rawArg = argv.find((arg) => arg.startsWith(FP_ARG_PREFIX));
@@ -109,6 +114,39 @@ function parseSanitizedFingerprintArg(
   ) {
     return null;
   }
+
+  let hardwareConcurrency = 8;
+  if (record.hardwareConcurrency !== undefined) {
+    const rawHw = record.hardwareConcurrency;
+    if (typeof rawHw !== 'number' || !Number.isInteger(rawHw) || rawHw < 2 || rawHw > 32) {
+      return null;
+    }
+    hardwareConcurrency = rawHw;
+  }
+
+  let deviceMemory: AllowedDeviceMemoryGb = 8;
+  if (record.deviceMemory !== undefined) {
+    const rawMem = record.deviceMemory;
+    if (rawMem !== 4 && rawMem !== 8 && rawMem !== 16 && rawMem !== 32) {
+      return null;
+    }
+    deviceMemory = rawMem;
+  }
+
+  let noiseSeed = 0;
+  if (record.noiseSeed !== undefined) {
+    const rawSeed = record.noiseSeed;
+    if (
+      typeof rawSeed !== 'number' ||
+      !Number.isInteger(rawSeed) ||
+      rawSeed < 0 ||
+      rawSeed > 0xffffffff
+    ) {
+      return null;
+    }
+    noiseSeed = rawSeed;
+  }
+
   const pixelRatio: 1 | 2 = rawRatio === 2 ? 2 : 1;
   const disableWebgl = record.webgl === 'disabled';
   const blockCanvasReadback = record.canvas === 'block-readback';
@@ -121,10 +159,13 @@ function parseSanitizedFingerprintArg(
     disableWebgl,
     blockCanvasReadback,
     languages,
+    hardwareConcurrency,
+    deviceMemory,
+    noiseSeed,
   };
 }
 
-function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
+export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
   // Serialize strictly validated numeric/boolean/BCP-47 primitives only — zero untrusted text interpolation.
   const safeConfigLiteral = JSON.stringify({
     screenWidth: fp.screenWidth,
@@ -133,6 +174,9 @@ function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
     disableWebgl: fp.disableWebgl,
     blockCanvasReadback: fp.blockCanvasReadback,
     languages: fp.languages,
+    hardwareConcurrency: fp.hardwareConcurrency,
+    deviceMemory: fp.deviceMemory,
+    noiseSeed: fp.noiseSeed,
   });
 
   return `(() => {
@@ -162,6 +206,9 @@ function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
       const primaryLang = frozenLangs[0] || 'en-US';
       safeDefine(Navigator.prototype, 'language', () => primaryLang);
       safeDefine(Navigator.prototype, 'languages', () => frozenLangs);
+      safeDefine(Navigator.prototype, 'webdriver', () => false);
+      safeDefine(Navigator.prototype, 'hardwareConcurrency', () => cfg.hardwareConcurrency);
+      safeDefine(Navigator.prototype, 'deviceMemory', () => cfg.deviceMemory);
     }
 
     if (cfg.disableWebgl) {
@@ -224,6 +271,62 @@ function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
         OffscreenCanvas.prototype.convertToBlob = function blockedConvertToBlob() {
           return Promise.reject(makeReadbackError());
         };
+      }
+    } else if (cfg.noiseSeed > 0) {
+      if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype) {
+        const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+        if (typeof origGetImageData === 'function') {
+          CanvasRenderingContext2D.prototype.getImageData = function patchedGetImageData(
+            sx,
+            sy,
+            sw,
+            sh,
+            ...rest
+          ) {
+            const imageData =
+              rest.length > 0
+                ? origGetImageData.call(this, sx, sy, sw, sh, ...rest)
+                : origGetImageData.call(this, sx, sy, sw, sh);
+            if (imageData && imageData.data && imageData.data.length >= 4) {
+              const data = imageData.data;
+              const pixelCount = data.length >>> 2;
+              let s =
+                ((cfg.noiseSeed | 0) ^
+                  Math.imul(sx | 0, 73856093) ^
+                  Math.imul(sy | 0, 19349663) ^
+                  Math.imul(sw | 0, 83492791) ^
+                  Math.imul(sh | 0, 2654435761)) >>>
+                0;
+              if (s === 0) {
+                s = 0x9e3779b9;
+              }
+              const nextRand = () => {
+                s = (s ^ (s << 13)) >>> 0;
+                s = (s ^ (s >>> 17)) >>> 0;
+                s = (s ^ (s << 5)) >>> 0;
+                return s;
+              };
+              const maxPerturbations = Math.min(pixelCount, 16);
+              const stride = Math.max(1, Math.floor(pixelCount / maxPerturbations));
+              let p = 0;
+              let perturbed = 0;
+              while (p < pixelCount && perturbed < maxPerturbations) {
+                const base = p * 4;
+                if (data[base + 3] === 0) {
+                  p += 1;
+                  continue;
+                }
+                const r = nextRand();
+                data[base] = (data[base] & 0xfe) | (r & 1);
+                data[base + 1] = (data[base + 1] & 0xfe) | ((r >>> 1) & 1);
+                data[base + 2] = (data[base + 2] & 0xfe) | ((r >>> 2) & 1);
+                perturbed += 1;
+                p += stride;
+              }
+            }
+            return imageData;
+          };
+        }
       }
     }
   })();`;

@@ -347,19 +347,35 @@ async function main() {
       proof?.window?.selfTestStatuses && typeof proof.window.selfTestStatuses === 'object'
         ? proof.window.selfTestStatuses
         : {};
-    const requiredSelfTestKeys = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
+    const requiredSelfTestKeys = [
+      'tz',
+      'locale',
+      'screen',
+      'webgl',
+      'canvas',
+      'webrtc',
+      'ipc',
+      'webdriver',
+    ];
     const observedUa =
       typeof proof?.window?.observedUserAgent === 'string' ? proof.window.observedUserAgent : '';
     const observedWorkerUa =
       typeof proof?.window?.observedWorkerUserAgent === 'string'
         ? proof.window.observedWorkerUserAgent
         : '';
+    const observedBrands = Array.isArray(proof?.window?.observedUserAgentBrands)
+      ? proof.window.observedUserAgentBrands
+      : [];
+    const renderedCsp = typeof parsed?.cspContent === 'string' ? parsed.cspContent : '';
     if (
       !parsed ||
       parsed.ok !== true ||
       parsed.checks?.bridgeReady !== true ||
       parsed.checks?.sandboxIsolated !== true ||
       parsed.checks?.cspPresent !== true ||
+      parsed.checks?.cspNoWildcardWss !== true ||
+      renderedCsp.length === 0 ||
+      /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
       parsed.bridgeMethodCount !== 39 ||
       !proof ||
@@ -374,9 +390,21 @@ async function main() {
       proof.window?.observedTimeZone !== 'America/Los_Angeles' ||
       proof.window?.observedLanguage !== 'en-US' ||
       observedUa.length === 0 ||
+      !/Chrome\//i.test(observedUa) ||
       /Electron\//i.test(observedUa) ||
       /claudedeck-desktop\//i.test(observedUa) ||
+      !observedBrands.includes('Chromium') ||
+      !observedBrands.includes('Google Chrome') ||
+      observedBrands.some((brand) => /Electron|claudedeck/i.test(String(brand))) ||
+      proof.window?.observedWebdriver !== false ||
+      typeof proof.window?.expectedHardwareConcurrency !== 'number' ||
+      proof.window?.observedHardwareConcurrency !== proof.window?.expectedHardwareConcurrency ||
+      proof.window?.observedWorkerHardwareConcurrency !==
+        proof.window?.expectedHardwareConcurrency ||
+      typeof proof.window?.expectedDeviceMemory !== 'number' ||
+      proof.window?.observedDeviceMemory !== proof.window?.expectedDeviceMemory ||
       proof.window?.observedWorkerTimeZone !== 'America/Los_Angeles' ||
+      !/Chrome\//i.test(observedWorkerUa) ||
       /Electron\//i.test(observedWorkerUa) ||
       /claudedeck-desktop\//i.test(observedWorkerUa) ||
       proof.window?.hasClaudeDeckBridge !== false ||

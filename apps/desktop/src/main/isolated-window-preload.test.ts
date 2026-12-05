@@ -143,11 +143,20 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(screenRec.availHeight).toBe(1080);
     expect(sandbox.window.devicePixelRatio).toBe(2);
 
-    // 3. Navigator language & frozen languages
-    const nav = sandbox.navigator as unknown as { language: string; languages: readonly string[] };
+    // 3. Navigator language, frozen languages, webdriver, hardwareConcurrency, and deviceMemory
+    const nav = sandbox.navigator as unknown as {
+      language: string;
+      languages: readonly string[];
+      webdriver: boolean;
+      hardwareConcurrency: number;
+      deviceMemory: number;
+    };
     expect(nav.language).toBe('en-US');
     expect(nav.languages).toEqual(['en-US', 'en']);
     expect(Object.isFrozen(nav.languages)).toBe(true);
+    expect(nav.webdriver).toBe(false);
+    expect(nav.hardwareConcurrency).toBe(8);
+    expect(nav.deviceMemory).toBe(8);
 
     // 4. WebGL disabled on both HTMLCanvasElement and OffscreenCanvas, while 2d remains allowed
     const canvas = new sandbox.HTMLCanvasElement() as unknown as {
@@ -236,6 +245,168 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     process.argv = ['electron', '--claudedeck-fp-b64=!!!not-base64!!!'];
     await import('../preload/isolated-window-preload.js');
     expect(mockExecuteJavaScript).not.toHaveBeenCalled();
+
+    // Out-of-range hardwareConcurrency, invalid deviceMemory, invalid noiseSeed
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 1,
+        webgl: 'native',
+        canvas: 'native',
+        hardwareConcurrency: 1,
+      }),
+    ).toBeNull();
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 1,
+        webgl: 'native',
+        canvas: 'native',
+        hardwareConcurrency: 64,
+      }),
+    ).toBeNull();
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 1,
+        webgl: 'native',
+        canvas: 'native',
+        deviceMemory: 6,
+      }),
+    ).toBeNull();
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 1,
+        webgl: 'native',
+        canvas: 'native',
+        noiseSeed: -1,
+      }),
+    ).toBeNull();
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 1,
+        webgl: 'native',
+        canvas: 'native',
+        noiseSeed: 0x1_0000_0000,
+      }),
+    ).toBeNull();
+  });
+
+  it('enforces webdriver=false, per-profile hardwareConcurrency/deviceMemory, and deterministic per-profile getImageData LSB canvas noise', async () => {
+    const buildPixels = () => {
+      // 32 pixels: first 4 fully transparent (alpha=0), next 28 opaque (alpha=255)
+      const buf = new Uint8ClampedArray(32 * 4);
+      for (let p = 0; p < 32; p += 1) {
+        const base = p * 4;
+        buf[base] = 100 + p;
+        buf[base + 1] = 140 + p;
+        buf[base + 2] = 180 + p;
+        buf[base + 3] = p < 4 ? 0 : 255;
+      }
+      return buf;
+    };
+
+    const runWithSeed = async (
+      noiseSeed: number,
+      canvasPolicy: 'native' | 'block-readback' = 'native',
+      applyTwice = false,
+    ) => {
+      const script = await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 2,
+        webgl: 'native',
+        canvas: canvasPolicy,
+        browserLang: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+        hardwareConcurrency: 12,
+        deviceMemory: 16,
+        noiseSeed,
+      });
+      expect(script).toBeTruthy();
+
+      const { sandbox } = createDomSandbox();
+      // Start with webdriver=true on prototype to prove the policy overrides it to false
+      Object.defineProperty(sandbox.Navigator.prototype, 'webdriver', {
+        get: () => true,
+        configurable: true,
+      });
+      sandbox.CanvasRenderingContext2D.prototype.getImageData = vi.fn(() => ({
+        data: buildPixels(),
+      }));
+
+      vm.runInNewContext(script!, sandbox);
+      if (applyTwice) {
+        vm.runInNewContext(script!, sandbox);
+      }
+
+      const nav = sandbox.navigator as unknown as {
+        webdriver: boolean;
+        hardwareConcurrency: number;
+        deviceMemory: number;
+      };
+      const ctx2d = new sandbox.CanvasRenderingContext2D() as unknown as {
+        getImageData(sx: number, sy: number, sw: number, sh: number): { data: Uint8ClampedArray };
+      };
+      return { nav, ctx2d };
+    };
+
+    // Profile A: verify navigator overrides + deterministic repeatability
+    const runA1 = await runWithSeed(0x12345678, 'native');
+    expect(runA1.nav.webdriver).toBe(false);
+    expect(runA1.nav.hardwareConcurrency).toBe(12);
+    expect(runA1.nav.deviceMemory).toBe(16);
+
+    const bytesA1 = Array.from(runA1.ctx2d.getImageData(0, 0, 8, 4).data);
+    const bytesA2 = Array.from(runA1.ctx2d.getImageData(0, 0, 8, 4).data);
+    expect(bytesA1).toEqual(bytesA2);
+
+    // Double application (e.g., CDP Page.addScriptToEvaluateOnNewDocument + preload) stays idempotent
+    const runATwice = await runWithSeed(0x12345678, 'native', true);
+    const bytesATwice = Array.from(runATwice.ctx2d.getImageData(0, 0, 8, 4).data);
+    expect(bytesATwice).toEqual(bytesA1);
+
+    // Verify 1-bit LSB-only perturbation, alpha channel intact, transparent pixels untouched
+    const baseline = Array.from(buildPixels());
+    let changedChannels = 0;
+    for (let p = 0; p < 32; p += 1) {
+      const base = p * 4;
+      expect(bytesA1[base + 3]).toBe(baseline[base + 3]);
+      if (p < 4) {
+        // Transparent pixels must remain completely untouched
+        expect(bytesA1.slice(base, base + 4)).toEqual(baseline.slice(base, base + 4));
+      } else {
+        for (let c = 0; c < 3; c += 1) {
+          const diff = Math.abs(bytesA1[base + c]! - baseline[base + c]!);
+          expect(diff).toBeLessThanOrEqual(1);
+          if (diff === 1) {
+            changedChannels += 1;
+          }
+        }
+      }
+    }
+    expect(changedChannels).toBeGreaterThan(0);
+
+    // Profile B (different seed): distinct bytes from Profile A
+    const runB = await runWithSeed(0x87654321, 'native');
+    const bytesB = Array.from(runB.ctx2d.getImageData(0, 0, 8, 4).data);
+    expect(bytesB).not.toEqual(bytesA1);
+
+    // noiseSeed === 0 disables noise -> bytes strictly equal baseline
+    const runNoNoise = await runWithSeed(0, 'native');
+    const bytesNoNoise = Array.from(runNoNoise.ctx2d.getImageData(0, 0, 8, 4).data);
+    expect(bytesNoNoise).toEqual(baseline);
+
+    // canvas === 'block-readback' with non-zero noiseSeed STILL throws SecurityError
+    const runBlocked = await runWithSeed(0x12345678, 'block-readback');
+    expect(() => runBlocked.ctx2d.getImageData(0, 0, 8, 4)).toThrow(/Canvas readback is blocked/i);
   });
 
   it('enforces WebRTC disable_non_proxied_udp protection and detects local LAN ICE leaks in self-test probe', async () => {
@@ -408,7 +579,20 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
           devicePixelRatio: 1,
           RTCPeerConnection: MockRTCPeerConnection,
         },
-        navigator: { language: 'en-US', languages: ['en-US', 'en'] },
+        navigator: {
+          language: 'en-US',
+          languages: ['en-US', 'en'],
+          webdriver: false,
+          userAgent:
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36',
+          userAgentData: {
+            brands: [
+              { brand: 'Not/A)Brand', version: '99' },
+              { brand: 'Chromium', version: '156' },
+              { brand: 'Google Chrome', version: '156' },
+            ],
+          },
+        },
         document: {
           getElementById: (id: string) => getEl(id),
           createElement: (tag: string) => {
@@ -450,13 +634,13 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       await new Promise((r) => setTimeout(r, 10));
 
       const out: Record<string, string> = {};
-      for (const id of ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc']) {
+      for (const id of ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver']) {
         out[id] = elements.get(`status-${id}`)?.textContent ?? '';
       }
       return out;
     };
 
-    // Clean (no LAN candidates) -> PASS across all 7 probes
+    // Clean (no LAN candidates) -> PASS across all 8 probes
     const cleanStatuses = await runSelfTestWithCandidates([]);
     expect(cleanStatuses).toEqual({
       tz: 'PASS',
@@ -466,6 +650,7 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       canvas: 'PASS',
       webrtc: 'PASS',
       ipc: 'PASS',
+      webdriver: 'PASS',
     });
 
     // Private LAN IP leaked in ICE candidate -> webrtc MUST report FAIL

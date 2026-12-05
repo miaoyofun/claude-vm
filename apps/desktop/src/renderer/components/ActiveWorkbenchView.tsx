@@ -2,8 +2,10 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   AppWindow,
+  Check,
   CheckCircle2,
   ChevronRight,
+  Copy,
   FileCode2,
   Folder,
   FolderLock,
@@ -57,6 +59,333 @@ function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function sanitizeUrlOriginOnly(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    return `${parsed.protocol}//[redacted]`;
+  } catch {
+    return null;
+  }
+}
+
+const BEARER_TOKEN_REGEX = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
+const GENERIC_HOST_HOME_PATH_REGEX =
+  /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\s\\'",;)}\]]+(?:[\\/][^\s'",;)}\]]*)*/gi;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function deriveSensitivePathPrefixes(rawPath: string): string[] {
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (trimmed.length < 2) {
+    return [];
+  }
+
+  const results = new Set<string>([trimmed]);
+  const isWindows = /^[A-Za-z]:\\/.test(trimmed);
+  const sep = isWindows ? '\\' : '/';
+
+  const homeMatch = /^(?:\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/i.exec(trimmed);
+  if (homeMatch?.[0]) {
+    results.add(homeMatch[0]);
+  }
+
+  // Derive ancestor directories (e.g. runtimes/<id> -> runtimes -> dataDir -> userData)
+  // while keeping at least 2 path segments so broad roots ("/", "/Users", "C:\Users") are never added.
+  const parts = trimmed.split(sep).filter((segment) => segment.length > 0);
+  const minParts = isWindows ? 3 : 2;
+  let currentParts = parts;
+  for (let up = 0; up < 3 && currentParts.length > minParts; up += 1) {
+    currentParts = currentParts.slice(0, -1);
+    const candidate = isWindows ? currentParts.join(sep) : `${sep}${currentParts.join(sep)}`;
+    if (candidate.length >= 2 && !/^(\/Users|\/home|[A-Za-z]:\\Users)$/i.test(candidate)) {
+      results.add(candidate);
+    }
+  }
+
+  return Array.from(results);
+}
+
+export function sanitizeDiagnosticText(
+  raw: string | null,
+  sensitiveSubstrings: readonly string[],
+): string | null {
+  if (!raw) return null;
+  let cleaned = raw
+    .replace(/([?&](?:token|auth|password|secret|key|credential)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
+    .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]');
+
+  const sortedSubstrings = Array.from(
+    new Set(sensitiveSubstrings.filter((sub) => sub && sub.length >= 2)),
+  ).sort((a, b) => b.length - a.length);
+
+  // Scrub whitespace-containing host paths first (with contiguous non-whitespace file tail)
+  // so spaces such as "Application Support" do not truncate generic home-path scrubbing.
+  for (const sub of sortedSubstrings) {
+    if (/\s/.test(sub)) {
+      const pattern = new RegExp(`${escapeRegExp(sub)}(?:[\\\\/][^\\s'",;)}\\]]*)*`, 'g');
+      cleaned = cleaned.replace(pattern, '[REDACTED_HOST_PATH]');
+    }
+  }
+
+  // Scrub generic host home paths (/Users/..., /home/..., C:\Users\...) before shorter home
+  // prefixes can strip only "/Users/<name>" and leave sensitive suffixes like "/Library/.../.vault.key".
+  cleaned = cleaned.replace(GENERIC_HOST_HOME_PATH_REGEX, '[REDACTED_HOST_PATH]');
+
+  // Finally scrub remaining exact sensitive substrings longest-first.
+  for (const sub of sortedSubstrings) {
+    cleaned = cleaned.split(sub).join('[REDACTED]');
+  }
+  return cleaned;
+}
+
+export interface RedactedDiagnosticSnapshot {
+  schemaVersion: 1;
+  exportedAt: string;
+  redactionPolicy: {
+    secretsRedacted: true;
+    credentialsStripped: true;
+    mountsJailedOnly: true;
+  };
+  profile: {
+    id: string;
+    name: string;
+    group: string;
+    tags: string[];
+    runtimeMode: Profile['runtimeMode'];
+    status: Profile['status'];
+    lastError: string | null;
+  };
+  proxyAndGeo: {
+    proxyMode: Profile['proxy']['mode'];
+    proxyBound: boolean;
+    dedicatedMixedPort: number;
+    dedicatedDnsPort: number;
+    expectedCountryCode: string | null;
+    timezoneMode: Profile['geo']['timezoneMode'];
+    localeMode: Profile['geo']['localeMode'];
+    resolvedExitIp: string | null;
+    resolvedCountryCode: string | null;
+    resolvedCity: string | null;
+    resolvedAsn: string | null;
+    resolvedTimezone: string | null;
+    resolvedLocale: string;
+    resolvedBrowserLang: string;
+    lastVerifiedAt: string | null;
+    egressVerified: boolean;
+  };
+  fingerprintSummary: {
+    hostname: string;
+    macAddress: string;
+    display: {
+      screenWidth: number;
+      screenHeight: number;
+      windowWidth: number;
+      windowHeight: number;
+      pixelRatio: number;
+    };
+    hardware: {
+      smbiosVendor: string;
+      smbiosProductModel: string;
+      audioVendor: string;
+      audioModel: string;
+      audioSinkName: string;
+    };
+    browserPolicy: {
+      webgl: Profile['fingerprint']['browserPolicy']['webgl'];
+      canvas: Profile['fingerprint']['browserPolicy']['canvas'];
+      graphicsBackend: Profile['fingerprint']['browserPolicy']['graphicsBackend'];
+    };
+  };
+  jailedMounts: Array<{
+    guestPath: string;
+    guestAlias: string;
+    readOnly: boolean;
+  }>;
+  runtime: {
+    status: RuntimeInstanceInfo['status'];
+    runtimeMode: RuntimeInstanceInfo['runtimeMode'];
+    activeSurfaces: RuntimeInstanceInfo['activeSurfaces'];
+    tunnelConnected: boolean;
+    codeSessionActive: boolean;
+    vncEndpointConfigured: boolean;
+    vncWsEndpointConfigured: boolean;
+    startedAt: string | null;
+    appliedEnvSummary: {
+      TZ: string | null;
+      LANG: string | null;
+      LC_ALL: string | null;
+      keyCount: number;
+    };
+  } | null;
+  isolatedWindow: {
+    windowId: number;
+    partition: string;
+    appliedTz: string;
+    appliedLocale: string;
+    appliedAcceptLanguage: string;
+    proxyPort: number;
+    screenWidth: number;
+    screenHeight: number;
+    cdpOverridesApplied: boolean;
+    openedAt: string;
+    currentUrlOrigin: string | null;
+  } | null;
+  securityChecks: Array<{
+    id: string;
+    label: string;
+    passed: boolean;
+  }>;
+}
+
+/**
+ * Builds an allowlist-only operational diagnostic JSON snapshot of the active profile.
+ * Strictly strips all secrets, `vncWsToken`/`vncAuthToken`, raw `hostPath`s, and `bundleDir` host paths.
+ */
+export function buildRedactedDiagnosticSnapshot(
+  profile: Profile,
+  runtimeInfo: RuntimeInstanceInfo | null,
+  isolatedWindowInfo: IsolatedWindowInfo | null,
+  diagnostics: ProfileDiagnosticsReport | null,
+): RedactedDiagnosticSnapshot {
+  const sensitiveTokens: string[] = [];
+  for (const m of profile.authorizedMounts) {
+    if (m.hostPath) {
+      sensitiveTokens.push(...deriveSensitivePathPrefixes(m.hostPath));
+    }
+  }
+  if (runtimeInfo?.vncWsToken) {
+    sensitiveTokens.push(runtimeInfo.vncWsToken);
+  }
+  if (runtimeInfo?.bundleDir) {
+    sensitiveTokens.push(...deriveSensitivePathPrefixes(runtimeInfo.bundleDir));
+  }
+
+  const countryMismatch = Boolean(
+    profile.proxy.expectedCountryCode &&
+      profile.geo.resolvedCountryCode &&
+      profile.geo.resolvedCountryCode.trim().toUpperCase() !==
+        profile.proxy.expectedCountryCode.trim().toUpperCase(),
+  );
+
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    redactionPolicy: {
+      secretsRedacted: true,
+      credentialsStripped: true,
+      mountsJailedOnly: true,
+    },
+    profile: {
+      id: profile.id,
+      name: profile.name,
+      group: profile.group,
+      tags: [...profile.tags],
+      runtimeMode: profile.runtimeMode,
+      status: profile.status,
+      lastError: sanitizeDiagnosticText(profile.lastError, sensitiveTokens),
+    },
+    proxyAndGeo: {
+      proxyMode: profile.proxy.mode,
+      proxyBound: Boolean(profile.proxy.targetId),
+      dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+      dedicatedDnsPort: profile.proxy.dedicatedDnsPort,
+      expectedCountryCode: profile.proxy.expectedCountryCode,
+      timezoneMode: profile.geo.timezoneMode,
+      localeMode: profile.geo.localeMode,
+      resolvedExitIp: profile.geo.resolvedExitIp,
+      resolvedCountryCode: profile.geo.resolvedCountryCode,
+      resolvedCity: profile.geo.resolvedCity,
+      resolvedAsn: profile.geo.resolvedAsn,
+      resolvedTimezone: profile.geo.resolvedTimezone,
+      resolvedLocale: profile.geo.resolvedLocale,
+      resolvedBrowserLang: profile.geo.resolvedBrowserLang,
+      lastVerifiedAt: profile.geo.lastVerifiedAt,
+      egressVerified: Boolean(
+        profile.proxy.targetId &&
+          profile.geo.resolvedExitIp &&
+          profile.geo.resolvedTimezone &&
+          !countryMismatch,
+      ),
+    },
+    fingerprintSummary: {
+      hostname: profile.fingerprint.hostname,
+      macAddress: profile.fingerprint.macAddress,
+      display: {
+        screenWidth: profile.fingerprint.display.screenWidth,
+        screenHeight: profile.fingerprint.display.screenHeight,
+        windowWidth: profile.fingerprint.display.windowWidth,
+        windowHeight: profile.fingerprint.display.windowHeight,
+        pixelRatio: profile.fingerprint.display.pixelRatio,
+      },
+      hardware: {
+        smbiosVendor: profile.fingerprint.smbios.vendor,
+        smbiosProductModel: profile.fingerprint.smbios.productModel,
+        audioVendor: profile.fingerprint.audioDevice.vendor,
+        audioModel: profile.fingerprint.audioDevice.model,
+        audioSinkName: profile.fingerprint.audioDevice.sinkName,
+      },
+      browserPolicy: {
+        webgl: profile.fingerprint.browserPolicy.webgl,
+        canvas: profile.fingerprint.browserPolicy.canvas,
+        graphicsBackend: profile.fingerprint.browserPolicy.graphicsBackend,
+      },
+    },
+    jailedMounts: profile.authorizedMounts.map((m) => ({
+      guestPath: `/workspace/projects/${m.guestAlias}`,
+      guestAlias: m.guestAlias,
+      readOnly: m.readOnly,
+    })),
+    runtime: runtimeInfo
+      ? {
+          status: runtimeInfo.status,
+          runtimeMode: runtimeInfo.runtimeMode,
+          activeSurfaces: [...runtimeInfo.activeSurfaces],
+          tunnelConnected: runtimeInfo.tunnelConnected,
+          codeSessionActive: Boolean(runtimeInfo.codeSessionId),
+          vncEndpointConfigured: Boolean(runtimeInfo.vncEndpoint),
+          vncWsEndpointConfigured: Boolean(runtimeInfo.vncWsEndpoint),
+          startedAt: runtimeInfo.startedAt,
+          appliedEnvSummary: {
+            TZ: runtimeInfo.appliedEnv.TZ ?? null,
+            LANG: runtimeInfo.appliedEnv.LANG ?? null,
+            LC_ALL: runtimeInfo.appliedEnv.LC_ALL ?? null,
+            keyCount: Object.keys(runtimeInfo.appliedEnv).length,
+          },
+        }
+      : null,
+    isolatedWindow: isolatedWindowInfo
+      ? {
+          windowId: isolatedWindowInfo.windowId,
+          partition: isolatedWindowInfo.partition,
+          appliedTz: isolatedWindowInfo.appliedTz,
+          appliedLocale: isolatedWindowInfo.appliedLocale,
+          appliedAcceptLanguage: isolatedWindowInfo.appliedAcceptLanguage,
+          proxyPort: isolatedWindowInfo.proxyPort,
+          screenWidth: isolatedWindowInfo.screenWidth,
+          screenHeight: isolatedWindowInfo.screenHeight,
+          cdpOverridesApplied: isolatedWindowInfo.cdpOverridesApplied,
+          openedAt: isolatedWindowInfo.openedAt,
+          currentUrlOrigin: sanitizeUrlOriginOnly(isolatedWindowInfo.currentUrl),
+        }
+      : null,
+    securityChecks: diagnostics
+      ? diagnostics.securityChecks.map((chk) => ({
+          id: chk.id,
+          label: chk.label,
+          passed: chk.passed,
+        }))
+      : [],
+  };
 }
 
 interface IsolatedWindowControlBarProps {
@@ -188,6 +517,8 @@ export function ActiveWorkbenchView({
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInstanceInfo | null>(null);
   const [diagnostics, setDiagnostics] = useState<ProfileDiagnosticsReport | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
+  const [diagCopyFeedback, setDiagCopyFeedback] = useState('');
+  const [diagCopied, setDiagCopied] = useState(false);
 
   // Isolated Anti-Detect Window state (scoped per profile ID so switching profiles never leaks state or freezes controls)
   const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
@@ -214,8 +545,33 @@ export function ActiveWorkbenchView({
   const busyWindowProfileIdsRef = useRef<Set<string>>(new Set());
   const prevProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
+  const diagCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastDiagAnnounceRef = useRef('');
 
   activeProfileIdRef.current = activeProfile?.id ?? null;
+
+  const clearDiagCopyTimer = () => {
+    if (diagCopyTimerRef.current !== null) {
+      globalThis.clearTimeout(diagCopyTimerRef.current);
+      diagCopyTimerRef.current = null;
+    }
+  };
+
+  const announceDiagCopyFeedback = (message: string, ok: boolean) => {
+    clearDiagCopyTimer();
+    let nextMessage = message;
+    if (nextMessage === lastDiagAnnounceRef.current) {
+      nextMessage += '\u00A0';
+    }
+    lastDiagAnnounceRef.current = nextMessage;
+    setDiagCopied(ok);
+    setDiagCopyFeedback(nextMessage);
+    diagCopyTimerRef.current = globalThis.setTimeout(() => {
+      diagCopyTimerRef.current = null;
+      setDiagCopied(false);
+      setDiagCopyFeedback('');
+    }, 3000);
+  };
 
   const setProfileWindowBusy = (profileId: string, busy: boolean) => {
     if (busy) {
@@ -237,6 +593,7 @@ export function ActiveWorkbenchView({
       dirReqSeqRef.current += 1;
       fileReqSeqRef.current += 1;
       activeProfileIdRef.current = null;
+      clearDiagCopyTimer();
     };
   }, []);
 
@@ -285,6 +642,9 @@ export function ActiveWorkbenchView({
       setDiagnostics(null);
       setIsolatedWindowInfo(null);
       setWindowError(null);
+      clearDiagCopyTimer();
+      setDiagCopied(false);
+      setDiagCopyFeedback('');
     }
 
     if (!activeProfile) {
@@ -555,6 +915,30 @@ export function ActiveWorkbenchView({
   );
   const profilePanelId = `${baseTabId}-prof-panel`;
 
+  const handleCopyRedactedDiagnostics = async () => {
+    if (!activeProfile) return;
+    const snapshot = buildRedactedDiagnosticSnapshot(
+      activeProfile,
+      activeRuntimeInfo,
+      activeIsolatedWindowInfo,
+      activeDiagnostics,
+    );
+    const json = JSON.stringify(snapshot, null, 2);
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      announceDiagCopyFeedback('剪贴板 API 不可用，无法复制脱敏诊断 JSON', false);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(json);
+      announceDiagCopyFeedback('已复制脱敏诊断 JSON（已剥离密钥、VNC 凭据与宿主机路径）', true);
+    } catch (err) {
+      announceDiagCopyFeedback(
+        `复制脱敏诊断 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
+        false,
+      );
+    }
+  };
+
   return (
     <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
       <header className="page-header">
@@ -568,6 +952,26 @@ export function ActiveWorkbenchView({
         </div>
         {activeProfile ? (
           <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => void handleCopyRedactedDiagnostics()}
+            >
+              {diagCopied ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Copy size={13} aria-hidden="true" />
+              )}
+              复制脱敏诊断 JSON
+            </button>
+            <span
+              className="diag-copy-status field__hint"
+              role="status"
+              aria-live="polite"
+              data-testid="workbench-diag-copy-status"
+            >
+              {diagCopyFeedback}
+            </span>
             <button
               type="button"
               className="btn btn--sm"

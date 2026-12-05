@@ -27,6 +27,7 @@ import {
   type UpdateProfileInput,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
+import { buildMainConsoleCsp, isAllowedMainConsoleRequestUrl } from './csp.js';
 import { DeckService } from './deck-service.js';
 import { IsolatedWindowManager } from './isolated-window-manager.js';
 
@@ -290,14 +291,21 @@ interface IsolatedWindowProofReport {
     cdpOverridesApplied: boolean;
     expectedScreenWidth: number;
     expectedScreenHeight: number;
+    expectedHardwareConcurrency: number;
+    expectedDeviceMemory: number;
     webglPolicy: string;
     canvasPolicy: string;
     observedTimeZone: string;
     observedLanguage: string;
     observedUserAgent: string;
+    observedUserAgentBrands: string[];
+    observedWebdriver: boolean | null;
+    observedHardwareConcurrency: number;
+    observedDeviceMemory: number | null;
     observedWorkerTimeZone: string;
     observedWorkerLanguage: string;
     observedWorkerUserAgent: string;
+    observedWorkerHardwareConcurrency: number;
     hasClaudeDeckBridge: boolean;
     hasNodeRequire: boolean;
     observedScreenWidth: number;
@@ -416,11 +424,36 @@ async function runLiveIsolatedWindowSmokeProof(
   }
   if (
     !inspection.observedUserAgent ||
+    !/Chrome\//i.test(inspection.observedUserAgent) ||
     /Electron\//i.test(inspection.observedUserAgent) ||
     /claudedeck-desktop\//i.test(inspection.observedUserAgent)
   ) {
     throw new Error(
-      `Smoke assertion failed: observedUserAgent leaked Electron or app identifier: "${inspection.observedUserAgent}"`,
+      `Smoke assertion failed: observedUserAgent missing Chrome/ or leaked Electron/app identifier: "${inspection.observedUserAgent}"`,
+    );
+  }
+  if (
+    !inspection.observedUserAgentBrands.includes('Chromium') ||
+    !inspection.observedUserAgentBrands.includes('Google Chrome') ||
+    inspection.observedUserAgentBrands.some((brand) => /Electron|claudedeck/i.test(brand))
+  ) {
+    throw new Error(
+      `Smoke assertion failed: observedUserAgentBrands invalid: ${JSON.stringify(inspection.observedUserAgentBrands)}`,
+    );
+  }
+  if (inspection.observedWebdriver !== false) {
+    throw new Error(
+      `Smoke assertion failed: observedWebdriver=${String(inspection.observedWebdriver)} !== false`,
+    );
+  }
+  if (inspection.observedHardwareConcurrency !== inspection.expectedHardwareConcurrency) {
+    throw new Error(
+      `Smoke assertion failed: observedHardwareConcurrency=${inspection.observedHardwareConcurrency} !== expected ${inspection.expectedHardwareConcurrency}`,
+    );
+  }
+  if (inspection.observedDeviceMemory !== inspection.expectedDeviceMemory) {
+    throw new Error(
+      `Smoke assertion failed: observedDeviceMemory=${String(inspection.observedDeviceMemory)} !== expected ${inspection.expectedDeviceMemory}`,
     );
   }
   if (inspection.observedWorkerTimeZone !== 'America/Los_Angeles') {
@@ -429,11 +462,17 @@ async function runLiveIsolatedWindowSmokeProof(
     );
   }
   if (
+    !/Chrome\//i.test(inspection.observedWorkerUserAgent) ||
     /Electron\//i.test(inspection.observedWorkerUserAgent) ||
     /claudedeck-desktop\//i.test(inspection.observedWorkerUserAgent)
   ) {
     throw new Error(
-      `Smoke assertion failed: observedWorkerUserAgent leaked Electron or app identifier: "${inspection.observedWorkerUserAgent}"`,
+      `Smoke assertion failed: observedWorkerUserAgent missing Chrome/ or leaked Electron/app identifier: "${inspection.observedWorkerUserAgent}"`,
+    );
+  }
+  if (inspection.observedWorkerHardwareConcurrency !== inspection.expectedHardwareConcurrency) {
+    throw new Error(
+      `Smoke assertion failed: observedWorkerHardwareConcurrency=${inspection.observedWorkerHardwareConcurrency} !== expected ${inspection.expectedHardwareConcurrency}`,
     );
   }
   if (inspection.hasClaudeDeckBridge !== false) {
@@ -456,7 +495,7 @@ async function runLiveIsolatedWindowSmokeProof(
       `Smoke assertion failed: observedScreenHeight=${inspection.observedScreenHeight} !== expected ${profile.fingerprint.display.screenHeight}`,
     );
   }
-  const requiredProbes = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
+  const requiredProbes = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver'];
   for (const probeKey of requiredProbes) {
     if (inspection.selfTestStatuses[probeKey] !== 'PASS') {
       throw new Error(
@@ -512,14 +551,21 @@ async function runLiveIsolatedWindowSmokeProof(
       cdpOverridesApplied: windowInfo.cdpOverridesApplied,
       expectedScreenWidth: profile.fingerprint.display.screenWidth,
       expectedScreenHeight: profile.fingerprint.display.screenHeight,
+      expectedHardwareConcurrency: inspection.expectedHardwareConcurrency,
+      expectedDeviceMemory: inspection.expectedDeviceMemory,
       webglPolicy: profile.fingerprint.browserPolicy.webgl,
       canvasPolicy: profile.fingerprint.browserPolicy.canvas,
       observedTimeZone: inspection.observedTimeZone,
       observedLanguage: inspection.observedLanguage,
       observedUserAgent: inspection.observedUserAgent,
+      observedUserAgentBrands: inspection.observedUserAgentBrands,
+      observedWebdriver: inspection.observedWebdriver,
+      observedHardwareConcurrency: inspection.observedHardwareConcurrency,
+      observedDeviceMemory: inspection.observedDeviceMemory,
       observedWorkerTimeZone: inspection.observedWorkerTimeZone,
       observedWorkerLanguage: inspection.observedWorkerLanguage,
       observedWorkerUserAgent: inspection.observedWorkerUserAgent,
+      observedWorkerHardwareConcurrency: inspection.observedWorkerHardwareConcurrency,
       hasClaudeDeckBridge: inspection.hasClaudeDeckBridge,
       hasNodeRequire: inspection.hasNodeRequire,
       observedScreenWidth: inspection.observedScreenWidth,
@@ -619,7 +665,9 @@ function attachSmokeTestHarness(
         typeof window.require === 'undefined' && typeof window.process === 'undefined';
 
       const cspMeta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
-      const cspPresent = cspMeta !== null;
+      const cspContent = cspMeta ? (cspMeta.getAttribute('content') ?? '') : '';
+      const cspPresent = cspMeta !== null && cspContent.length > 0;
+      const cspNoWildcardWss = cspPresent && !/(?:^|\\s)wss:(?:\\s|;|$)/.test(cspContent);
 
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
@@ -632,6 +680,9 @@ function attachSmokeTestHarness(
       }
       if (!cspPresent) {
         throw new Error('Smoke assertion failed: Content-Security-Policy meta tag missing.');
+      }
+      if (!cspNoWildcardWss) {
+        throw new Error('Smoke assertion failed: Content-Security-Policy contains standalone wildcard wss: token.');
       }
       if (!rootRendered) {
         throw new Error('Smoke assertion failed: #root did not render "ClaudeDeck" within 5000ms.');
@@ -667,8 +718,10 @@ function attachSmokeTestHarness(
           bridgeReady,
           sandboxIsolated,
           cspPresent,
+          cspNoWildcardWss,
           rootRendered,
         },
+        cspContent,
         bridgeMethodCount,
         profilesCount: profiles.length,
         fleetAudit: {
@@ -807,19 +860,38 @@ if (hasSingleInstanceLock) {
         app.dock?.hide();
       }
 
-      // Enforce strict Content-Security-Policy on non-dev renderer responses
-      if (!resolveTrustedDevRendererUrl()) {
+      const trustedDev = resolveTrustedDevRendererUrl();
+
+      // Enforce strict dynamic Content-Security-Policy on non-dev renderer responses
+      if (!trustedDev) {
         session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+          const profiles = deckService ? deckService.store.getState().profiles : [];
+          const sanitizedHeaders: Record<string, string[]> = {};
+          for (const [key, value] of Object.entries(details.responseHeaders ?? {})) {
+            if (key.toLowerCase() !== 'content-security-policy') {
+              sanitizedHeaders[key] = value;
+            }
+          }
+          sanitizedHeaders['Content-Security-Policy'] = [buildMainConsoleCsp(profiles)];
           callback({
-            responseHeaders: {
-              ...details.responseHeaders,
-              'Content-Security-Policy': [
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';",
-              ],
-            },
+            responseHeaders: sanitizedHeaders,
           });
         });
       }
+
+      // Live fail-closed outbound request filter for the main console session (active in both production file:// and dev)
+      session.defaultSession.webRequest.onBeforeRequest(
+        { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+        (details, callback) => {
+          const profiles = deckService ? deckService.store.getState().profiles : [];
+          const allowed = isAllowedMainConsoleRequestUrl(
+            details.url,
+            profiles,
+            trustedDev?.origin ?? null,
+          );
+          callback({ cancel: !allowed });
+        },
+      );
 
       if (isSmokeTest && !rawEnvDataDir) {
         throw new Error('CLAUDEDECK_DATA_DIR must be explicitly set when CLAUDEDECK_SMOKE_TEST=1.');

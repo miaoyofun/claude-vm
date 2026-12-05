@@ -1,18 +1,24 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WsVncBridge } from '@claudedeck/tunnel';
 import {
   MAX_FRAMEBUFFER_PIXELS,
   RFB_ENCODING_COPY_RECT,
+  RFB_ENCODING_DESKTOP_SIZE,
   RFB_ENCODING_RAW,
+  RFB_SECURITY_TYPE_VNC_AUTH,
   RfbClient,
+  encodeClientCutText,
   encodeKeyEvent,
   encodePointerEvent,
+  encryptVncAuthChallenge,
   mapDomKeyToX11Keysym,
   type RfbCopyRect,
   type RfbFramebufferInit,
   type RfbRawRect,
 } from './rfb-client.js';
+import { deriveVncAuthKey, desEncryptBlock } from './vnc-des.js';
 
 function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
   let total = 0;
@@ -93,6 +99,31 @@ function buildCopyRect(
   view.setUint16(12, srcX, false);
   view.setUint16(14, srcY, false);
   return out;
+}
+
+function buildDesktopSizeRect(width: number, height: number): Uint8Array {
+  const out = new Uint8Array(12);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, 0, false);
+  view.setUint16(2, 0, false);
+  view.setUint16(4, width, false);
+  view.setUint16(6, height, false);
+  view.setInt32(8, RFB_ENCODING_DESKTOP_SIZE, false);
+  return out;
+}
+
+/**
+ * Node OpenSSL DES-ECB oracle: uses `des-ecb` directly when available, or
+ * mathematically identical 3DES-ECB with K||K||K (`E_K(D_K(E_K(P))) === E_K(P)`)
+ * on OpenSSL 3 builds where single-DES requires legacy provider.
+ */
+function nodeOpenSslDesEcbEncrypt(key8: Uint8Array, plaintext: Uint8Array): Uint8Array {
+  const hasSingleDes = crypto.getCiphers().includes('des-ecb');
+  const cipher = hasSingleDes
+    ? crypto.createCipheriv('des-ecb', key8, null)
+    : crypto.createCipheriv('des-ede3-ecb', Buffer.concat([key8, key8, key8]), null);
+  cipher.setAutoPadding(false);
+  return new Uint8Array(Buffer.concat([cipher.update(plaintext), cipher.final()]));
 }
 
 function buildFramebufferUpdate(...rects: readonly Uint8Array[]): Uint8Array {
@@ -197,12 +228,13 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     expect(setPixelFormat[16]).toBe(16); // bShift
 
     const setEncodings = sent[4]!;
-    expect(setEncodings.byteLength).toBe(12);
+    expect(setEncodings.byteLength).toBe(16);
     const encView = new DataView(setEncodings.buffer);
     expect(setEncodings[0]).toBe(2); // SetEncodings
-    expect(encView.getUint16(2, false)).toBe(2);
+    expect(encView.getUint16(2, false)).toBe(3);
     expect(encView.getInt32(4, false)).toBe(RFB_ENCODING_RAW);
     expect(encView.getInt32(8, false)).toBe(RFB_ENCODING_COPY_RECT);
+    expect(encView.getInt32(12, false)).toBe(RFB_ENCODING_DESKTOP_SIZE);
 
     const fbReq = sent[5]!;
     expect(fbReq.byteLength).toBe(10);
@@ -308,15 +340,27 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
   });
 
   it('reports clean errors for unsupported SecurityType, SecurityResult failure reason, and handshake rejection', () => {
-    // 1. SecurityType 1 (None) not offered
+    // 1. Unsupported security types (neither None nor VncAuth offered)
     const unsupportedErrors: Error[] = [];
     const c1 = new RfbClient({
       send: () => {},
       onError: (e) => unsupportedErrors.push(e),
     });
-    c1.feed(concatBytes(asciiBytes('RFB 003.008\n'), new Uint8Array([2, 2, 16])));
+    c1.feed(concatBytes(asciiBytes('RFB 003.008\n'), new Uint8Array([2, 16, 18])));
     expect(c1.getState()).toBe('error');
-    expect(unsupportedErrors[0]?.message).toMatch(/SecurityType 1 \(None\)/i);
+    expect(unsupportedErrors[0]?.message).toMatch(/Unsupported RFB security types/i);
+
+    // 1b. SecurityType 2 (VncAuth) offered without password reports explicit VncAuth guidance
+    const missingPwErrors: Error[] = [];
+    const cMissingPw = new RfbClient({
+      send: () => {},
+      onError: (e) => missingPwErrors.push(e),
+    });
+    cMissingPw.feed(concatBytes(asciiBytes('RFB 003.008\n'), new Uint8Array([2, 2, 16])));
+    expect(cMissingPw.getState()).toBe('error');
+    expect(missingPwErrors[0]?.message).toBe(
+      'VNC server requires VncAuth password (SecurityType 2); enter the session VNC password to connect.',
+    );
 
     // 2. SecurityResult non-zero with fragmented reason string
     const authErrors: Error[] = [];
@@ -662,6 +706,276 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     expect(rawRects[0]!.rgba[0]).toBe(0xab);
     expect(rawRects[0]!.rgba[3]).toBe(255);
     expect(bells).toBe(1);
+  });
+
+  it('cross-verifies pure-TS FIPS 46-3 DES-ECB and RFC 6143 §7.2.2 encryptVncAuthChallenge bit-for-bit against Node OpenSSL', () => {
+    // 1. Standard NIST FIPS 46-3 / SP 500-20 DES block test vectors
+    const fipsKey = Buffer.from('133457799bbcdff1', 'hex');
+    const fipsPlain = Buffer.from('0123456789abcdef', 'hex');
+    expect(Buffer.from(desEncryptBlock(fipsPlain, fipsKey)).toString('hex')).toBe(
+      '85e813540f0ab405',
+    );
+
+    const nistKey = Buffer.from('0101010101010101', 'hex');
+    const nistPlain = Buffer.from('95f8a5e5dd31d900', 'hex');
+    expect(Buffer.from(desEncryptBlock(nistPlain, nistKey)).toString('hex')).toBe(
+      '8000000000000000',
+    );
+
+    // 2. Cross-verify encryptVncAuthChallenge across empty, short (<8), exact (8), long (>8 truncated), and Latin-1 passwords
+    const passwords = ['', 'a', 'vnc12', 'Secret08', 'Secret08TRUNCATED_TAIL', 'café\x01\xff'];
+    const challenges = [
+      Buffer.from('00112233445566778899aabbccddeeff', 'hex'),
+      Buffer.from('fedcba98765432100123456789abcdef', 'hex'),
+      crypto.randomBytes(16),
+    ];
+
+    for (const password of passwords) {
+      const bitReversedKey = deriveVncAuthKey(password);
+      for (const challenge of challenges) {
+        const expected = nodeOpenSslDesEcbEncrypt(bitReversedKey, challenge);
+        const actual = encryptVncAuthChallenge(password, challenge);
+        expect(actual.byteLength).toBe(16);
+        expect(Buffer.from(actual).toString('hex')).toBe(Buffer.from(expected).toString('hex'));
+      }
+    }
+
+    // Password > 8 bytes MUST truncate to first 8 bytes per RFC 6143 §7.2.2
+    const sampleChallenge = challenges[0]!;
+    expect(
+      Buffer.from(encryptVncAuthChallenge('Secret08', sampleChallenge)).toString('hex'),
+    ).toBe(
+      Buffer.from(
+        encryptVncAuthChallenge('Secret08TRUNCATED_TAIL', sampleChallenge),
+      ).toString('hex'),
+    );
+
+    // Invalid challenge lengths MUST fail loudly
+    expect(() => encryptVncAuthChallenge('pass', new Uint8Array(0))).toThrow(/16 bytes/);
+    expect(() => encryptVncAuthChallenge('pass', new Uint8Array(8))).toThrow(/16 bytes/);
+    expect(() => encryptVncAuthChallenge('pass', new Uint8Array(15))).toThrow(/16 bytes/);
+    expect(() => encryptVncAuthChallenge('pass', new Uint8Array(17))).toThrow(/16 bytes/);
+  });
+
+  it('completes fragmented RFC 6143 SecurityType 2 (VncAuth) handshake and handles missing password and auth rejection', () => {
+    // 1. Happy path with 1-byte fragmented challenge
+    const sent: Uint8Array[] = [];
+    const states: string[] = [];
+    const errors: Error[] = [];
+    const initEvents: RfbFramebufferInit[] = [];
+    const password = 'DeckVnc!99_ignored';
+    const challenge = Uint8Array.from([
+      0x10, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+      0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+    ]);
+
+    const client = new RfbClient({
+      vncPassword: password,
+      send: (d) => sent.push(new Uint8Array(d)),
+      onFramebufferInit: (init) => {
+        initEvents.push(init);
+      },
+      onStateChange: (s) => states.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    // Stored callbacks object must never retain vncPassword
+    const storedCallbacks = Reflect.get(client, 'callbacks') as Record<string, unknown>;
+    expect('vncPassword' in storedCallbacks).toBe(false);
+    expect(storedCallbacks.vncPassword).toBeUndefined();
+
+    client.feed(asciiBytes('RFB 003.008\n'));
+    // Offer both None (1) and VncAuth (2): when vncPassword is supplied, client chooses VncAuth (2)
+    client.feed(new Uint8Array([2, 1, RFB_SECURITY_TYPE_VNC_AUTH]));
+    expect(Array.from(sent[1]!)).toEqual([RFB_SECURITY_TYPE_VNC_AUTH]);
+    expect(client.getState()).toBe('awaiting_vnc_challenge');
+
+    // Feed 16-byte challenge fragmented 1 byte at a time
+    feedFragmented(client, challenge, [1]);
+    expect(client.getState()).toBe('awaiting_security_result');
+    expect(Reflect.get(client, 'vncPassword')).toBeUndefined();
+    expect(Object.values(storedCallbacks)).not.toContain(password);
+    expect(sent).toHaveLength(3);
+    const expectedDesResponse = encryptVncAuthChallenge(password, challenge);
+    expect(Buffer.from(sent[2]!).toString('hex')).toBe(
+      Buffer.from(expectedDesResponse).toString('hex'),
+    );
+
+    // Complete handshake with SecurityResult=0 and ServerInit
+    client.feed(concatBytes(new Uint8Array([0, 0, 0, 0]), buildServerInit(1024, 768, 'VncAuth-OK')));
+    expect(errors).toHaveLength(0);
+    expect(client.getState()).toBe('connected');
+    expect(initEvents).toHaveLength(1);
+    expect(initEvents[0]!.desktopName).toBe('VncAuth-OK');
+    expect(states).toEqual([
+      'awaiting_security_types',
+      'awaiting_vnc_challenge',
+      'awaiting_security_result',
+      'awaiting_server_init',
+      'connected',
+    ]);
+
+    // 2. Empty string password when only VncAuth (2) is offered -> clean error
+    const emptyPwErrors: Error[] = [];
+    const cNoPw = new RfbClient({
+      vncPassword: '',
+      send: () => {},
+      onError: (e) => emptyPwErrors.push(e),
+    });
+    cNoPw.feed(concatBytes(asciiBytes('RFB 003.008\n'), new Uint8Array([1, RFB_SECURITY_TYPE_VNC_AUTH])));
+    expect(cNoPw.getState()).toBe('error');
+    expect(emptyPwErrors[0]?.message).toBe(
+      'VNC server requires VncAuth password (SecurityType 2); enter the session VNC password to connect.',
+    );
+
+    // 3. Server rejects DES response with SecurityResult=1 + reason
+    const rejectErrors: Error[] = [];
+    const cReject = new RfbClient({
+      vncPassword: 'wrong-pw',
+      send: () => {},
+      onError: (e) => rejectErrors.push(e),
+    });
+    cReject.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, RFB_SECURITY_TYPE_VNC_AUTH]),
+        challenge,
+        buildSecurityResultFail(1, 'Authentication failed'),
+      ),
+    );
+    expect(cReject.getState()).toBe('error');
+    expect(rejectErrors[0]?.message).toMatch(/Authentication failed/);
+  });
+
+  it('handles DesktopSize (-223) dynamic resize, requests full non-incremental refresh, and rejects invalid/OOM resize dimensions', () => {
+    const sent: Uint8Array[] = [];
+    const resizes: Array<{ width: number; height: number }> = [];
+    const rawRects: RfbRawRect[] = [];
+    const errors: Error[] = [];
+
+    const client = new RfbClient({
+      send: (d) => sent.push(new Uint8Array(d)),
+      onDesktopResize: (width, height) => resizes.push({ width, height }),
+      onRawRect: (r) => rawRects.push(r),
+      onError: (e) => errors.push(e),
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(640, 480, 'Dynamic-Resize'),
+      ),
+    );
+    expect(client.getFramebufferSize()).toEqual({ width: 640, height: 480 });
+    sent.length = 0;
+
+    // 1. Dynamic DesktopSize (-223) to 1440x900 fragmented across chunks
+    feedFragmented(client, buildFramebufferUpdate(buildDesktopSizeRect(1440, 900)), [3, 4]);
+    expect(errors).toHaveLength(0);
+    expect(client.getState()).toBe('connected');
+    expect(client.getFramebufferSize()).toEqual({ width: 1440, height: 900 });
+    expect(resizes).toEqual([{ width: 1440, height: 900 }]);
+
+    // Must immediately request a fresh non-incremental (incremental=0) full FramebufferUpdateRequest
+    expect(sent).toHaveLength(1);
+    const fullReq = sent[0]!;
+    const reqView = new DataView(fullReq.buffer);
+    expect(fullReq[0]).toBe(3); // FramebufferUpdateRequest
+    expect(fullReq[1]).toBe(0); // incremental = 0 (full)
+    expect(reqView.getUint16(2, false)).toBe(0);
+    expect(reqView.getUint16(4, false)).toBe(0);
+    expect(reqView.getUint16(6, false)).toBe(1440);
+    expect(reqView.getUint16(8, false)).toBe(900);
+
+    // Subsequent Raw rect in newly expanded region (1438, 898, 2x2) succeeds
+    client.feed(buildFramebufferUpdate(buildRawRect(1438, 898, 2, 2, new Uint8Array(2 * 2 * 4))));
+    expect(errors).toHaveLength(0);
+    expect(rawRects).toHaveLength(1);
+
+    // 2. Reject invalid 0-width DesktopSize
+    const zeroErrors: Error[] = [];
+    const zeroResizes: number[] = [];
+    const cZero = new RfbClient({
+      send: () => {},
+      onDesktopResize: (w) => zeroResizes.push(w),
+      onError: (e) => zeroErrors.push(e),
+    });
+    cZero.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(640, 480, 'Zero-Dim'),
+      ),
+    );
+    cZero.feed(buildFramebufferUpdate(buildDesktopSizeRect(0, 720)));
+    expect(cZero.getState()).toBe('error');
+    expect(zeroResizes).toHaveLength(0);
+    expect(zeroErrors[0]?.message).toMatch(/Invalid RFB DesktopSize dimensions/i);
+
+    // 3. Reject OOM DesktopSize exceeding MAX_FRAMEBUFFER_PIXELS (8192x4096 = 32 MP)
+    const oomErrors: Error[] = [];
+    const oomResizes: number[] = [];
+    const cOom = new RfbClient({
+      send: () => {},
+      onDesktopResize: (w) => oomResizes.push(w),
+      onError: (e) => oomErrors.push(e),
+    });
+    cOom.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(640, 480, 'OOM-Resize'),
+      ),
+    );
+    cOom.feed(buildFramebufferUpdate(buildDesktopSizeRect(8192, 4096)));
+    expect(cOom.getState()).toBe('error');
+    expect(oomResizes).toHaveLength(0);
+    expect(oomErrors[0]?.message).toMatch(/pixel count exceeds safety cap/i);
+  });
+
+  it('encodes RFC 6143 §7.5.6 ClientCutText and gates sendCutText on connected state', () => {
+    const encoded = encodeClientCutText('café 中');
+    expect(encoded.byteLength).toBe(8 + 6);
+    const view = new DataView(encoded.buffer);
+    expect(encoded[0]).toBe(6); // ClientCutText
+    expect(encoded[1]).toBe(0);
+    expect(encoded[2]).toBe(0);
+    expect(encoded[3]).toBe(0);
+    expect(view.getUint32(4, false)).toBe(6);
+    expect(Array.from(encoded.subarray(8))).toEqual([0x63, 0x61, 0x66, 0xe9, 0x20, 0x3f]);
+
+    const sent: Uint8Array[] = [];
+    const client = new RfbClient({
+      send: (d) => sent.push(new Uint8Array(d)),
+    });
+
+    // Must be a no-op before connected
+    client.sendCutText('ignored-before-connect');
+    expect(sent).toHaveLength(0);
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(320, 240, 'CutText-Test'),
+      ),
+    );
+    sent.length = 0;
+
+    client.sendCutText('hello guest');
+    expect(sent).toHaveLength(1);
+    expect(Array.from(sent[0]!)).toEqual(Array.from(encodeClientCutText('hello guest')));
+
+    // Must be a no-op after close
+    client.close();
+    sent.length = 0;
+    client.sendCutText('ignored-after-close');
+    expect(sent).toHaveLength(0);
   });
 
   describe('Live End-to-End RFB 3.8 TCP Server <-> WsVncBridge <-> RfbClient', () => {

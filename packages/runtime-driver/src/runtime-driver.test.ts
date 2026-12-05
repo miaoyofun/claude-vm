@@ -22,6 +22,7 @@ import {
   ProfileRuntimeManager,
   deriveProfileNetworkAllocation,
   materializeProfileBundle,
+  renderFailClosedNftables,
 } from './index.js';
 
 const execFileAsync = promisify(execFile);
@@ -509,16 +510,39 @@ describe('@claudedeck/runtime-driver', () => {
       fs.promises.readFile(path.join(bundleDir, 'launch-manifest.json'), 'utf8'),
     ]);
 
-    // Verify nftables.conf is strictly fail-closed and includes DNS :53 DNAT
+    // Verify nftables.conf is strictly fail-closed, includes DNS :53 DNAT, and allows gateway-locked VNC only from 10.200.123.1 on eth0
     expect(nftConf).toContain('flush ruleset');
     expect(nftConf).toContain('table inet claudedeck_failclosed');
     expect(nftConf.match(/policy drop;/g)?.length).toBe(3);
+    expect(nftConf.match(/ct state established,related accept/g)?.length).toBe(2);
+    expect(nftConf).toContain(
+      'iifname "eth0" ip saddr 10.200.123.1 tcp dport { 6146, 6147 } ct state new accept',
+    );
     expect(nftConf).toContain('meta nfproto ipv6 counter drop');
     expect(nftConf).toContain('udp dport 53 dnat ip to 10.200.123.1:25222');
     expect(nftConf).toContain('tcp dport 53 dnat ip to 10.200.123.1:25222');
     expect(nftConf).toContain('ip daddr 10.200.123.1 tcp dport 24222 accept');
     expect(nftConf).toContain('ip daddr 10.200.123.1 udp dport 25222 accept');
     expect(nftConf).not.toMatch(/policy accept/i);
+
+    // Reject duplicate VNC ports or invalid veth interface names in renderFailClosedNftables
+    expect(() =>
+      renderFailClosedNftables({
+        proxyGatewayIp: '10.200.123.1',
+        proxyPort: 24222,
+        dnsPort: 25222,
+        vncPort: 6146,
+        browserVncPort: 6146,
+      }),
+    ).toThrow(/distinct/i);
+    expect(() =>
+      renderFailClosedNftables({
+        proxyGatewayIp: '10.200.123.1',
+        proxyPort: 24222,
+        dnsPort: 25222,
+        vethGuest: 'eth0"; drop',
+      }),
+    ).toThrow(/vethGuest/i);
 
     // Verify lima-base.yaml has mounts: [] and NEVER mounts ~ or /Users
     expect(limaRaw).not.toContain('~');
@@ -546,12 +570,22 @@ describe('@claudedeck/runtime-driver', () => {
     expect(parsedChromium.args).toContain('--lang=en-US');
 
     const parsedManifest = JSON.parse(manifestRaw) as {
+      network: {
+        guestIp: string;
+        proxyGatewayIp: string;
+        workspaceVncPort: number;
+        browserVncPort: number;
+      };
       commands: {
         claudeDesktop: { executable: string; display: string };
         claudeCodeCli: { executable: string };
         chromium: { display: string };
       };
     };
+    expect(parsedManifest.network.proxyGatewayIp).toBe('10.200.123.1');
+    expect(parsedManifest.network.guestIp).toBe('10.200.123.2');
+    expect(parsedManifest.network.workspaceVncPort).toBe(6146);
+    expect(parsedManifest.network.browserVncPort).toBe(6147);
     expect(parsedManifest.commands.claudeDesktop.executable).toBe('/usr/bin/claude-desktop');
     expect(parsedManifest.commands.claudeCodeCli.executable).toContain('claudedeck-code-shell');
     // Separate X11 displays for workspaceUser and browserUser
@@ -622,12 +656,14 @@ describe('@claudedeck/runtime-driver', () => {
 
     expect(bootA).toContain('GATEWAY_CIDR=10.200.1.1/30\n');
     expect(bootA).toContain('GUEST_CIDR=10.200.1.2/30\n');
+    expect(bootA).toContain('GUEST_IP=10.200.1.2\n');
     expect(bootA).toContain('VNC_PORT=5902\n');
     expect(bootA).toContain('BROWSER_VNC_PORT=5903\n');
     expect(bootA).not.toContain('"');
 
     expect(bootB).toContain('GATEWAY_CIDR=10.200.2.1/30\n');
     expect(bootB).toContain('GUEST_CIDR=10.200.2.2/30\n');
+    expect(bootB).toContain('GUEST_IP=10.200.2.2\n');
     expect(bootB).toContain('VNC_PORT=5904\n');
     expect(bootB).toContain('BROWSER_VNC_PORT=5905\n');
     expect(bootB).not.toContain('"');
@@ -649,8 +685,13 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('CHROMIUM_FLAGS_PATH');
     expect(initScriptContent).toContain('install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"');
     expect(initScriptContent).toContain('-SecurityTypes VncAuth');
+    expect(initScriptContent).toContain('-interface "${GUEST_IP}"');
+    expect(initScriptContent.match(/-interface "\$\{GUEST_IP\}"/g)?.length).toBe(2);
+    expect(initScriptContent).not.toContain('-localhost');
+    expect(initScriptContent).toContain('GUEST_IP="${GUEST_IP}"');
     expect(initScriptContent).toContain('-rfbauth "${WS_VNC_PASS}"');
     expect(initScriptContent).toContain('-rfbauth "${BR_VNC_PASS}"');
+    expect(initScriptContent).toContain("openssl rand -base64 9 | tr '+/' '-_' | head -c 8");
     expect(initScriptContent).toContain('--mount-proc --kill-child=SIGKILL');
     expect(initScriptContent).toContain('wait_for_x11_socket');
     expect(initScriptContent).toContain('chown "root:${WORKSPACE_USER}" /workspace/projects');
@@ -1049,17 +1090,38 @@ describe('@claudedeck/runtime-driver', () => {
       }),
     ).rejects.toThrow(/insecure URL/i);
 
-    // deriveProfileNetworkAllocation avoids .2 self-collision and 127.0.0.1 loopback collision
+    // deriveProfileNetworkAllocation avoids .2 self-collision and resets invalid loopback / network / broadcast overrides back to 10.200.<slot>.1
     const dotTwoAlloc = deriveProfileNetworkAllocation(24100, '10.200.5.2');
     expect(dotTwoAlloc.proxyGatewayIp).toBe('10.200.5.2');
     expect(dotTwoAlloc.guestIp).toBe('10.200.5.1');
     expect(dotTwoAlloc.guestIp).not.toBe(dotTwoAlloc.proxyGatewayIp);
 
     const loopbackAlloc = deriveProfileNetworkAllocation(24100, '127.0.0.1');
-    expect(loopbackAlloc.proxyGatewayIp).toBe('127.0.0.1');
+    expect(loopbackAlloc.slot).toBe(1);
+    expect(loopbackAlloc.proxyGatewayIp).toBe('10.200.1.1');
     expect(loopbackAlloc.guestIp).toBe('10.200.1.2');
     expect(loopbackAlloc.gatewayCidr).toBe('10.200.1.1/30');
     expect(loopbackAlloc.guestCidr).toBe('10.200.1.2/30');
+
+    const networkAddrAllocSlot1 = deriveProfileNetworkAllocation(24100, '10.200.5.0');
+    expect(networkAddrAllocSlot1.slot).toBe(1);
+    expect(networkAddrAllocSlot1.proxyGatewayIp).toBe('10.200.1.1');
+    expect(networkAddrAllocSlot1.guestIp).toBe('10.200.1.2');
+    expect(networkAddrAllocSlot1.gatewayCidr).toBe('10.200.1.1/30');
+    expect(networkAddrAllocSlot1.guestCidr).toBe('10.200.1.2/30');
+
+    const networkAddrAllocSlot5 = deriveProfileNetworkAllocation(24104, '10.200.5.0');
+    expect(networkAddrAllocSlot5.slot).toBe(5);
+    expect(networkAddrAllocSlot5.proxyGatewayIp).toBe('10.200.5.1');
+    expect(networkAddrAllocSlot5.guestIp).toBe('10.200.5.2');
+    expect(networkAddrAllocSlot5.gatewayCidr).toBe('10.200.5.1/30');
+    expect(networkAddrAllocSlot5.guestCidr).toBe('10.200.5.2/30');
+
+    const broadcastAddrAllocSlot5 = deriveProfileNetworkAllocation(24104, '10.200.5.3');
+    expect(broadcastAddrAllocSlot5.proxyGatewayIp).toBe('10.200.5.1');
+    expect(broadcastAddrAllocSlot5.guestIp).toBe('10.200.5.2');
+    expect(broadcastAddrAllocSlot5.gatewayCidr).toBe('10.200.5.1/30');
+    expect(broadcastAddrAllocSlot5.guestCidr).toBe('10.200.5.2/30');
   });
 
   it('reports live tunnelConnected=false in getStatus() and inspectDiagnostics() after remote tunnel drops and serializes openSurface()', async () => {

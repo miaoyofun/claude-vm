@@ -112,23 +112,60 @@ describe('@claudedeck/server', () => {
     ).rejects.toThrow(/at least 8 characters/);
   });
 
-  it('serves minimal unauthenticated GET /healthz JSON ({ status: "ok" }) with zero sensitive leaks', async () => {
+  it('serves zero-secret GET /healthz operational telemetry before, during, and after an authenticated TunnelClient session', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-srv-healthz-'));
+    tempDirs.push(tmpDir);
     const secretToken = 'healthz-secret-bearer-token-999999';
+    const tokenFile = path.join(tmpDir, 'secret-tunnel.token');
+    await fs.promises.writeFile(tokenFile, `${secretToken}\n`, { mode: 0o600 });
+
     const instance = await startRemoteServer({
       host: '127.0.0.1',
       port: 0,
       publicHost: '127.0.0.1',
-      token: secretToken,
+      tokenFile,
     });
     running.push(instance);
 
+    const assertCleanHealthzBody = (
+      rawBody: string,
+      expectedActiveSessions: number,
+    ): { ok: boolean; status: string; activeSessions: number; uptimeSec: number } => {
+      expect(rawBody).not.toContain(secretToken);
+      expect(rawBody).not.toContain(instance.fingerprintSha256);
+      expect(rawBody).not.toContain('private-profile-uuid-session');
+      expect(rawBody).not.toContain(tokenFile);
+      expect(rawBody).not.toContain(tmpDir);
+      expect(rawBody).not.toContain(os.homedir());
+      expect(rawBody).not.toContain(process.cwd());
+      expect(rawBody).not.toContain('claudedeck-server');
+      expect(rawBody).not.toContain('BEGIN ');
+
+      const parsed = JSON.parse(rawBody) as {
+        ok: boolean;
+        status: string;
+        activeSessions: number;
+        uptimeSec: number;
+      };
+      expect(Object.keys(parsed).sort()).toEqual([
+        'activeSessions',
+        'ok',
+        'status',
+        'uptimeSec',
+      ]);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.status).toBe('healthy');
+      expect(parsed.activeSessions).toBe(expectedActiveSessions);
+      expect(Number.isInteger(parsed.uptimeSec)).toBe(true);
+      expect(parsed.uptimeSec).toBeGreaterThanOrEqual(0);
+      return parsed;
+    };
+
     const beforeRes = await httpsGetJson(instance.port, '/healthz');
     expect(beforeRes.status).toBe(200);
-    expect(beforeRes.body).not.toContain(secretToken);
-    expect(beforeRes.body).not.toContain(instance.fingerprintSha256);
-    expect(JSON.parse(beforeRes.body)).toEqual({ status: 'ok' });
+    assertCleanHealthzBody(beforeRes.body, 0);
 
-    // Connect a pinned TunnelClient and verify /healthz stays minimal without leaking sessionId or counts
+    // Connect an authenticated pinned TunnelClient and verify activeSessions increments to 1 without leaking secrets/paths/sessionId
     const client = new TunnelClient({
       endpointUrl: instance.endpointUrl,
       pinnedCertSha256: instance.fingerprintSha256,
@@ -139,21 +176,60 @@ describe('@claudedeck/server', () => {
 
     const duringRes = await httpsGetJson(instance.port, '/healthz');
     expect(duringRes.status).toBe(200);
-    expect(duringRes.body).not.toContain('private-profile-uuid-session');
-    expect(duringRes.body).not.toContain(secretToken);
-    expect(duringRes.body).not.toContain('claudedeck-server');
-    expect(JSON.parse(duringRes.body)).toEqual({ status: 'ok' });
+    assertCleanHealthzBody(duringRes.body, 1);
 
     await client.close();
     await new Promise((r) => setTimeout(r, 40));
 
     const afterRes = await httpsGetJson(instance.port, '/healthz');
     expect(afterRes.status).toBe(200);
-    expect(JSON.parse(afterRes.body)).toEqual({ status: 'ok' });
+    assertCleanHealthzBody(afterRes.body, 0);
 
     // Non-healthz HTTP paths continue returning 426 Upgrade Required
     const rootRes = await httpsGetJson(instance.port, '/');
     expect(rootRes.status).toBe(426);
+  });
+
+  it('gracefully drains an active connected TunnelClient during stop() within <2s', async () => {
+    const secretToken = 'graceful-drain-secret-token-123456';
+    const instance = await startRemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      publicHost: '127.0.0.1',
+      token: secretToken,
+    });
+    running.push(instance);
+
+    const client = new TunnelClient({
+      endpointUrl: instance.endpointUrl,
+      pinnedCertSha256: instance.fingerprintSha256,
+      token: secretToken,
+      sessionId: 'active-drain-session',
+    });
+    await client.connect();
+    expect(client.isConnected()).toBe(true);
+    expect((await client.ping()).pong).toBe(true);
+
+    const beforeStopHealth = await httpsGetJson(instance.port, '/healthz');
+    expect(beforeStopHealth.status).toBe(200);
+    expect((JSON.parse(beforeStopHealth.body) as { activeSessions: number }).activeSessions).toBe(1);
+
+    // Stop server while TunnelClient is live (and test concurrent idempotent stop())
+    const stopStartMs = Date.now();
+    await Promise.all([instance.stop(), instance.stop()]);
+    const elapsedMs = Date.now() - stopStartMs;
+    expect(elapsedMs).toBeLessThan(2_000);
+
+    // Wait briefly for client's socket close callback to propagate
+    const waitDeadline = Date.now() + 1_000;
+    while (Date.now() < waitDeadline && client.isConnected()) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(client.isConnected()).toBe(false);
+    await expect(client.ping(500)).rejects.toThrow(/not connected|closed/i);
+    await expect(httpsGetJson(instance.port, '/healthz')).rejects.toThrow();
+
+    await client.close();
   });
 
   it('redacts file-loaded tokens in cli.ts stdout banner and --json output (--token-file and CLAUDEDECK_TUNNEL_TOKEN_FILE)', async () => {
@@ -298,7 +374,17 @@ describe('@claudedeck/server', () => {
 
     const health = await httpsGetJson(instance.port, '/healthz');
     expect(health.status).toBe(200);
-    expect(JSON.parse(health.body)).toEqual({ status: 'ok' });
+    expect(health.body).not.toContain(tokenValue);
+    expect(health.body).not.toContain(tokenFile);
+    expect(health.body).not.toContain(certFile);
+    expect(health.body).not.toContain(keyFile);
+    expect(health.body).not.toContain(dataDir);
+    expect(JSON.parse(health.body)).toEqual({
+      ok: true,
+      status: 'healthy',
+      activeSessions: 0,
+      uptimeSec: expect.any(Number),
+    });
 
     // Verify .env propagates CLAUDEDECK_PORT=8787 and CLAUDEDECK_PUBLIC_PORT=8787
     const envFileContent = await fs.promises.readFile(path.join(tmpDir, '.env'), 'utf8');

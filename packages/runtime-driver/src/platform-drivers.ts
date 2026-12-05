@@ -92,6 +92,19 @@ export interface LimaVmOrchestratorOptions {
   commandRunner?: HostCommandRunner;
 }
 
+export interface LinuxNativeNetnsGatewayListener {
+  slot: number;
+  proxyGatewayIp: string;
+  dedicatedMixedPort: number;
+  dedicatedDnsPort: number;
+  mihomoListenAddress: string;
+  guestIp: string;
+  vncPort: number;
+  browserVncPort: number;
+  workspaceVncTarget: string;
+  browserVncTarget: string;
+}
+
 export interface LinuxNativeNetnsPlan {
   profileId: string;
   netnsName: string;
@@ -100,6 +113,7 @@ export interface LinuxNativeNetnsPlan {
   gatewayCidr: string;
   guestCidr: string;
   proxyGatewayIp: string;
+  guestIp: string;
   dedicatedMixedPort: number;
   dedicatedDnsPort: number;
   macAddress: string;
@@ -108,6 +122,8 @@ export interface LinuxNativeNetnsPlan {
   bootstrapEnvPath: string;
   vncPort: number;
   browserVncPort: number;
+  gatewayListener: LinuxNativeNetnsGatewayListener;
+  operatorNotes: string[];
   setupCommands: HostCommandSpec[];
   bootstrapCommand: HostCommandSpec;
   teardownCommands: HostCommandSpec[];
@@ -279,28 +295,121 @@ export function buildEnsureBaseVmCommand(
   };
 }
 
+const INSTALL_STAGED_BUNDLE_GUEST_SCRIPT = [
+  'set -euo pipefail',
+  'PROFILE_ID="$1"',
+  'STAGE_DIR="$2"',
+  'TARGET_DIR="/var/lib/claudedeck/${PROFILE_ID}"',
+  'TMP_TARGET="/var/lib/claudedeck/.${PROFILE_ID}.tmp.$$"',
+  'PREV_TARGET="/var/lib/claudedeck/.${PROFILE_ID}.prev.$$"',
+  'cleanup() { rm -rf "${TMP_TARGET}" "${STAGE_DIR}"; }',
+  'trap cleanup ERR',
+  'if [[ ! -d "${STAGE_DIR}" || -L "${STAGE_DIR}" ]]; then',
+  '  echo "Staged bundle directory is missing or unsafe: ${STAGE_DIR}" >&2',
+  '  exit 1',
+  'fi',
+  'if [[ -f "${STAGE_DIR}/bootstrap.env" ]]; then',
+  '  SRC_DIR="${STAGE_DIR}"',
+  'elif [[ -f "${STAGE_DIR}/${PROFILE_ID}/bootstrap.env" ]]; then',
+  '  SRC_DIR="${STAGE_DIR}/${PROFILE_ID}"',
+  'else',
+  '  echo "Staged profile bundle missing bootstrap.env in ${STAGE_DIR}" >&2',
+  '  exit 1',
+  'fi',
+  'if [[ -n "$(find "${SRC_DIR}" -type l -print -quit)" ]]; then',
+  '  echo "Refusing symlink inside staged bundle ${SRC_DIR}" >&2',
+  '  exit 1',
+  'fi',
+  'install -d -m 0700 -o root -g root /var/lib/claudedeck',
+  'rm -rf "${TMP_TARGET}" "${PREV_TARGET}"',
+  'install -d -m 0700 -o root -g root "${TMP_TARGET}"',
+  'cp -R "${SRC_DIR}/." "${TMP_TARGET}/"',
+  'chown -R root:root "${TMP_TARGET}"',
+  'chmod 0700 "${TMP_TARGET}"',
+  'find "${TMP_TARGET}" -type f -exec chmod 0600 {} +',
+  'if [[ -e "${TARGET_DIR}" ]]; then',
+  '  mv "${TARGET_DIR}" "${PREV_TARGET}"',
+  'fi',
+  'mv "${TMP_TARGET}" "${TARGET_DIR}"',
+  'rm -rf "${PREV_TARGET}" "${STAGE_DIR}"',
+  'trap - ERR',
+].join('\n');
+
 /**
  * Pure command-spec builder to stage ONLY the materialized profile bundle files from the host
  * into the guest Lima VM at `/var/lib/claudedeck/<profileId>` without mounting host `$HOME`.
+ *
+ * Uses a safe three-step pipeline to avoid direct `limactl copy -r` into root-owned
+ * `/var/lib/claudedeck/<profileId>` and prevent nested `<id>/<id>` directories on re-staging:
+ *   1. Remove any prior `/tmp/claudedeck-stage-<profileId>` directory inside the VM.
+ *   2. Copy the host bundle into the clean temporary staging dir `/tmp/claudedeck-stage-<profileId>`.
+ *   3. Atomically install into root-owned `0700 /var/lib/claudedeck/<profileId>` via `sudo -n` and clean up.
  */
 export function buildStageBundleToLimaCommand(
   vmName: string,
   hostBundleDir: string,
   profileId: string,
   limactlBinary = 'limactl',
-): HostCommandSpec {
+): HostCommandSpec[] {
   const safeVm = assertSafeVmName(vmName);
   const safeHostBundleDir = assertSafePathArg(hostBundleDir, 'hostBundleDir');
   const safeProfileId = assertSafeProfileId(profileId);
   const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+  const guestStageDir = `/tmp/claudedeck-stage-${safeProfileId}`;
   const guestTargetDir = `/var/lib/claudedeck/${safeProfileId}`;
 
-  return {
-    binary: safeBin,
-    args: ['copy', '-r', safeHostBundleDir, `${safeVm}:${guestTargetDir}`],
-    description: `Stage isolated profile bundle ${safeHostBundleDir} into Lima VM "${safeVm}" at ${guestTargetDir}`,
-    requiresShell: false,
-  };
+  return [
+    {
+      binary: safeBin,
+      args: [
+        'shell',
+        '--workdir',
+        '/',
+        safeVm,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        '/bin/rm',
+        '-rf',
+        '--',
+        guestStageDir,
+      ],
+      description: `Remove any previous staging directory ${guestStageDir} in Lima VM "${safeVm}"`,
+      requiresShell: false,
+    },
+    {
+      binary: safeBin,
+      args: ['copy', '-r', safeHostBundleDir, `${safeVm}:${guestStageDir}`],
+      description: `Copy isolated profile bundle ${safeHostBundleDir} into Lima VM "${safeVm}" temporary staging directory ${guestStageDir}`,
+      requiresShell: false,
+    },
+    {
+      binary: safeBin,
+      args: [
+        'shell',
+        '--workdir',
+        '/',
+        safeVm,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        '/bin/bash',
+        '-c',
+        INSTALL_STAGED_BUNDLE_GUEST_SCRIPT,
+        '--',
+        safeProfileId,
+        guestStageDir,
+      ],
+      description: `Atomically install staged profile bundle from ${guestStageDir} into ${guestTargetDir} in Lima VM "${safeVm}"`,
+      requiresShell: false,
+    },
+  ];
 }
 
 /**
@@ -623,6 +732,25 @@ export function generateLinuxNativeNetnsPlan(
     },
   ];
 
+  const gatewayListener: LinuxNativeNetnsGatewayListener = {
+    slot: netAlloc.slot,
+    proxyGatewayIp: netAlloc.proxyGatewayIp,
+    dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+    dedicatedDnsPort: profile.proxy.dedicatedDnsPort,
+    mihomoListenAddress: netAlloc.proxyGatewayIp,
+    guestIp: netAlloc.guestIp,
+    vncPort: bundle.vncPort,
+    browserVncPort: bundle.browserVncPort,
+    workspaceVncTarget: `${netAlloc.guestIp}:${bundle.vncPort}`,
+    browserVncTarget: `${netAlloc.guestIp}:${bundle.browserVncPort}`,
+  };
+
+  const operatorNotes: string[] = [
+    `Bind Mihomo per-profile listenAddress=${netAlloc.proxyGatewayIp} for mixed port ${profile.proxy.dedicatedMixedPort} and DNS port ${profile.proxy.dedicatedDnsPort} (veth gateway ${vethHost} ${netAlloc.gatewayCidr}).`,
+    `Guest Xvnc binds strictly to ${netAlloc.guestIp} (workspace ${netAlloc.guestIp}:${bundle.vncPort}, browser ${netAlloc.guestIp}:${bundle.browserVncPort}) with VncAuth; fail-closed nftables chain input permits new TCP only from ${netAlloc.proxyGatewayIp} over eth0.`,
+    `Configure host/VM WsVncBridge with targetHost=${netAlloc.guestIp} and allowNonLoopbackTarget=true to bridge authenticated VNC traffic across ${vethHost}.`,
+  ];
+
   return {
     profileId: safeProfileId,
     netnsName,
@@ -631,6 +759,7 @@ export function generateLinuxNativeNetnsPlan(
     gatewayCidr: netAlloc.gatewayCidr,
     guestCidr: netAlloc.guestCidr,
     proxyGatewayIp: netAlloc.proxyGatewayIp,
+    guestIp: netAlloc.guestIp,
     dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
     dedicatedDnsPort: profile.proxy.dedicatedDnsPort,
     macAddress,
@@ -639,6 +768,8 @@ export function generateLinuxNativeNetnsPlan(
     bootstrapEnvPath: safeBootstrapEnvPath,
     vncPort: bundle.vncPort,
     browserVncPort: bundle.browserVncPort,
+    gatewayListener,
+    operatorNotes,
     setupCommands,
     bootstrapCommand,
     teardownCommands,
@@ -660,6 +791,10 @@ export function generateWindowsWsl2BootstrapScript(
   const distroName = 'ClaudeDeck-Debian13';
   const guestStateDir = `/var/lib/claudedeck/${safeProfileId}`;
   const safeBundleDir = assertSafePathArg(bundle.bundleDir, 'bundle.bundleDir');
+  const safeGuestIp = bundle.guestIp.trim();
+  if (!/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(safeGuestIp)) {
+    throw new Error(`Invalid guestIp "${bundle.guestIp}" in profile bundle.`);
+  }
 
   const lines = [
     '#Requires -Version 5.1',
@@ -688,6 +823,7 @@ export function generateWindowsWsl2BootstrapScript(
     `$NetnsName = ${psSingleQuote(netnsName)}`,
     `$BundleDir = ${psSingleQuote(safeBundleDir)}`,
     `$GuestStateDir = ${psSingleQuote(guestStateDir)}`,
+    `$GuestIp = ${psSingleQuote(safeGuestIp)}`,
     `$WorkspaceVncPort = ${bundle.vncPort}`,
     `$BrowserVncPort = ${bundle.browserVncPort}`,
     '',
@@ -762,7 +898,7 @@ export function generateWindowsWsl2BootstrapScript(
     '}',
     '',
     'Write-Host "ClaudeDeck WSL2 profile $ProfileId ($NetnsName) started."',
-    'Write-Host "Loopback VNC endpoints: Workspace=127.0.0.1:$WorkspaceVncPort Browser=127.0.0.1:$BrowserVncPort"',
+    'Write-Host "Namespace VNC endpoints: Workspace=$GuestIp:$WorkspaceVncPort Browser=$GuestIp:$BrowserVncPort"',
     '',
   ];
 
@@ -818,7 +954,7 @@ export class LimaVmOrchestrator {
     hostBundleDir: string,
     profileId: string,
     limactlBinary = 'limactl',
-  ): HostCommandSpec {
+  ): HostCommandSpec[] {
     return buildStageBundleToLimaCommand(vmName, hostBundleDir, profileId, limactlBinary);
   }
 
@@ -846,7 +982,7 @@ export class LimaVmOrchestrator {
     vmName: string,
     hostBundleDir: string,
     profileId: string,
-  ): HostCommandSpec {
+  ): HostCommandSpec[] {
     return buildStageBundleToLimaCommand(vmName, hostBundleDir, profileId, this.limactlPath);
   }
 
@@ -897,6 +1033,19 @@ export class LimaVmOrchestrator {
   ): Promise<HostCommandExecutionResult> {
     const spec = this.buildEnsureBaseVmCommand(vmName, limaYamlPath);
     return await this.executeCommandSpec(spec);
+  }
+
+  public async stageBundleToLima(
+    vmName: string,
+    hostBundleDir: string,
+    profileId: string,
+  ): Promise<HostCommandExecutionResult[]> {
+    const specs = this.buildStageBundleToLimaCommand(vmName, hostBundleDir, profileId);
+    const results: HostCommandExecutionResult[] = [];
+    for (const spec of specs) {
+      results.push(await this.executeCommandSpec(spec));
+    }
+    return results;
   }
 
   public async startProfileNamespace(

@@ -371,3 +371,12 @@ export const RuntimeInstanceInfoSchema = z.object({
   startedAt: z.string().datetime().nullable(),
 });
 export type RuntimeInstanceInfo = z.infer<typeof RuntimeInstanceInfoSchema>;
+
+export const DeckStateSchema = z.object({
+  version: z.literal(1),
+  profiles: z.array(ProfileSchema).default([]),
+  proxySources: z.array(ProxySourceSchema).default([]),
+  proxyNodes: z.array(ProxyNodeSchema).default([]),
+  proxyChains: z.array(ProxyChainSchema).default([]),
+});
+export type DeckState = z.infer<typeof DeckStateSchema>;

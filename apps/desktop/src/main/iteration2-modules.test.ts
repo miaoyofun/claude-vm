@@ -14,9 +14,11 @@ import {
 import { computeProfileSubnetSlot, runFleetIsolationAudit } from './fleet-audit.js';
 import {
   IsolatedWindowManager,
+  buildChromeUserAgentMetadata,
   buildIsolatedPageWorldScript,
   buildSelfTestHtml,
   computeSideBySideBounds,
+  deriveProfileHardwareProfile,
   isAllowedIsolatedNavigationUrl,
   isAllowedIsolatedRequestUrl,
   resolveIsolatedTargetUrl,
@@ -572,9 +574,14 @@ describe('Isolated Window Helpers & Manager', () => {
     const extraArgs = webPrefs.additionalArguments as string[];
     const fpArg = extraArgs.find((a) => a.startsWith('--claudedeck-fp-b64='));
     expect(fpArg).toBeDefined();
-    const decodedFp = JSON.parse(
-      Buffer.from(fpArg!.slice('--claudedeck-fp-b64='.length), 'base64').toString('utf8'),
-    );
+    const expectedHw = deriveProfileHardwareProfile(profileA.fingerprint.machineId);
+    const expectedUaMetadata = buildChromeUserAgentMetadata(expectedCleanUa);
+    const decodedFpJson = Buffer.from(
+      fpArg!.slice('--claudedeck-fp-b64='.length),
+      'base64',
+    ).toString('utf8');
+    expect(decodedFpJson).not.toContain(profileA.fingerprint.machineId);
+    const decodedFp = JSON.parse(decodedFpJson);
     expect(decodedFp).toEqual({
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
@@ -583,6 +590,9 @@ describe('Isolated Window Helpers & Manager', () => {
       canvas: 'block-readback',
       browserLang: 'en-US',
       acceptLanguage: 'en-US,en;q=0.9',
+      hardwareConcurrency: expectedHw.hardwareConcurrency,
+      deviceMemory: expectedHw.deviceMemory,
+      noiseSeed: expectedHw.noiseSeed,
     });
 
     expect(winA.webrtcPolicy).toBe('disable_non_proxied_udp');
@@ -591,6 +601,7 @@ describe('Isolated Window Helpers & Manager', () => {
       'Emulation.setTimezoneOverride',
       'Emulation.setLocaleOverride',
       'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
       'Network.enable',
       'Network.setExtraHTTPHeaders',
       'Emulation.setDeviceMetricsOverride',
@@ -603,11 +614,15 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(winA.cdpCommands[2]!.params).toEqual({
       userAgent: expectedCleanUa,
       acceptLanguage: 'en-US,en;q=0.9',
+      userAgentMetadata: expectedUaMetadata,
     });
-    expect(winA.cdpCommands[4]!.params).toEqual({
-      headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+    expect(winA.cdpCommands[3]!.params).toEqual({
+      hardwareConcurrency: expectedHw.hardwareConcurrency,
     });
     expect(winA.cdpCommands[5]!.params).toEqual({
+      headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+    });
+    expect(winA.cdpCommands[6]!.params).toEqual({
       width: 0,
       height: 0,
       deviceScaleFactor: profileA.fingerprint.display.pixelRatio,
@@ -615,17 +630,20 @@ describe('Isolated Window Helpers & Manager', () => {
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
     });
-    const injectedSource = String(winA.cdpCommands[7]!.params?.source ?? '');
+    const injectedSource = String(winA.cdpCommands[8]!.params?.source ?? '');
     expect(injectedSource).toContain('Navigator.prototype');
     expect(injectedSource).toContain('"disableWebgl":true');
     expect(injectedSource).toContain('"blockCanvasReadback":true');
-    expect(winA.cdpCommands[8]!.params).toEqual({
+    expect(injectedSource).toContain(`"hardwareConcurrency":${expectedHw.hardwareConcurrency}`);
+    expect(injectedSource).toContain(`"deviceMemory":${expectedHw.deviceMemory}`);
+    expect(injectedSource).not.toContain(profileA.fingerprint.machineId);
+    expect(winA.cdpCommands[9]!.params).toEqual({
       autoAttach: true,
       waitForDebuggerOnStart: true,
       flatten: true,
     });
 
-    // Verify Target.attachedToTarget propagates TZ, Locale, UA overrides to worker & runs Runtime.runIfWaitingForDebugger
+    // Verify Target.attachedToTarget propagates TZ, Locale, UA+ClientHints, and hardwareConcurrency overrides to worker & runs Runtime.runIfWaitingForDebugger
     const cdpCountBeforeWorker = winA.cdpCommands.length;
     for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
       msgListener({}, 'Target.attachedToTarget', {
@@ -642,6 +660,7 @@ describe('Isolated Window Helpers & Manager', () => {
       'Emulation.setTimezoneOverride',
       'Emulation.setLocaleOverride',
       'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
       'Runtime.runIfWaitingForDebugger',
     ]);
     expect(workerCmds[0]!.params).toEqual({ timezoneId: 'America/New_York' });
@@ -649,6 +668,62 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(workerCmds[2]!.params).toEqual({
       userAgent: expectedCleanUa,
       acceptLanguage: 'en-US,en;q=0.9',
+      userAgentMetadata: expectedUaMetadata,
+    });
+    expect(workerCmds[3]!.params).toEqual({
+      hardwareConcurrency: expectedHw.hardwareConcurrency,
+    });
+
+    // Verify Target.attachedToTarget propagates full OOPIF overrides (Network, DeviceMetrics, Page script, AutoAttach) BEFORE Runtime.runIfWaitingForDebugger
+    const cdpCountBeforeIframe = winA.cdpCommands.length;
+    for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'iframe-sess-1',
+        targetInfo: {
+          targetId: 'f-1',
+          type: 'iframe',
+          url: 'https://challenges.cloudflare.com/turnstile',
+        },
+        waitingForDebugger: true,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    const iframeCmds = winA.cdpCommands
+      .slice(cdpCountBeforeIframe)
+      .filter((c) => c.sessionId === 'iframe-sess-1');
+    expect(iframeCmds.map((c) => c.method)).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
+      'Network.enable',
+      'Network.setExtraHTTPHeaders',
+      'Emulation.setDeviceMetricsOverride',
+      'Page.enable',
+      'Page.addScriptToEvaluateOnNewDocument',
+      'Target.setAutoAttach',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+    expect(iframeCmds[5]!.params).toEqual({
+      headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+    });
+    expect(iframeCmds[6]!.params).toEqual({
+      width: 0,
+      height: 0,
+      deviceScaleFactor: profileA.fingerprint.display.pixelRatio,
+      mobile: false,
+      screenWidth: profileA.fingerprint.display.screenWidth,
+      screenHeight: profileA.fingerprint.display.screenHeight,
+    });
+    const iframeInjectedSource = String(iframeCmds[8]!.params?.source ?? '');
+    expect(iframeInjectedSource).toContain('Navigator.prototype');
+    expect(iframeInjectedSource).toContain('"disableWebgl":true');
+    expect(iframeInjectedSource).toContain('"blockCanvasReadback":true');
+    expect(iframeInjectedSource).not.toContain(profileA.fingerprint.machineId);
+    expect(iframeCmds[9]!.params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
     });
 
     // Verify self-test data URL loaded, webRequest allows exact self-test + public https/wss and blocks loopback/untrusted data
@@ -1036,6 +1111,78 @@ describe('Isolated Window Helpers & Manager', () => {
     await closeAllPromise;
     expect(slowMgr.listOpen()).toHaveLength(0);
     expect(slowMock.createdWindows.every((w) => w.destroyed)).toBe(true);
+  });
+
+  it('builds realistic Chrome Client Hints metadata and deterministic per-profile hardware profiles', () => {
+    const macMeta = buildChromeUserAgentMetadata(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36',
+      'darwin',
+      'arm64',
+    );
+    expect(macMeta).toEqual({
+      brands: [
+        { brand: 'Not/A)Brand', version: '99' },
+        { brand: 'Chromium', version: '156' },
+        { brand: 'Google Chrome', version: '156' },
+      ],
+      fullVersionList: [
+        { brand: 'Not/A)Brand', version: '99.0.0.0' },
+        { brand: 'Chromium', version: '156.0.8078.129' },
+        { brand: 'Google Chrome', version: '156.0.8078.129' },
+      ],
+      fullVersion: '156.0.8078.129',
+      platform: 'macOS',
+      platformVersion: '15.0.0',
+      architecture: 'arm',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    });
+
+    const winMeta = buildChromeUserAgentMetadata(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.1.2.3 Safari/537.36',
+      'win32',
+      'x64',
+    );
+    expect(winMeta.platform).toBe('Windows');
+    expect(winMeta.platformVersion).toBe('15.0.0');
+    expect(winMeta.architecture).toBe('x86');
+    expect(winMeta.fullVersion).toBe('142.1.2.3');
+    expect(winMeta.brands[1]).toEqual({ brand: 'Chromium', version: '142' });
+
+    const linuxMeta = buildChromeUserAgentMetadata('Mozilla/5.0 Safari/537.36', 'linux', 'x64');
+    expect(linuxMeta.platform).toBe('Linux');
+    expect(linuxMeta.platformVersion).toBe('6.8.0');
+    expect(linuxMeta.architecture).toBe('x86');
+    expect(linuxMeta.fullVersion).toBe('134.0.0.0');
+
+    // Deterministic hardware profile derivation + valid buckets across 100 distinct machineIds
+    const sampleId = 'a'.repeat(32);
+    expect(deriveProfileHardwareProfile(sampleId)).toEqual(deriveProfileHardwareProfile(sampleId));
+
+    const validCores = new Set([4, 6, 8, 10, 12, 16]);
+    const validMemory = new Set([8, 16]);
+    const observedCores = new Set<number>();
+    const observedMemory = new Set<number>();
+    const observedSeeds = new Set<number>();
+
+    for (let i = 0; i < 100; i += 1) {
+      const id = crypto.createHash('md5').update(`profile-${i}`).digest('hex');
+      const hw = deriveProfileHardwareProfile(id);
+      expect(validCores.has(hw.hardwareConcurrency)).toBe(true);
+      expect(validMemory.has(hw.deviceMemory)).toBe(true);
+      expect(Number.isInteger(hw.noiseSeed)).toBe(true);
+      expect(hw.noiseSeed).toBeGreaterThanOrEqual(1);
+      expect(hw.noiseSeed).toBeLessThanOrEqual(0xffffffff);
+      observedCores.add(hw.hardwareConcurrency);
+      observedMemory.add(hw.deviceMemory);
+      observedSeeds.add(hw.noiseSeed);
+    }
+
+    expect(observedCores.size).toBeGreaterThan(2);
+    expect(observedMemory.size).toBe(2);
+    expect(observedSeeds.size).toBe(100);
   });
 
   it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {

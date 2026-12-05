@@ -33,6 +33,7 @@ export interface ApplyMihomoResult {
 
 interface ActiveLocalBridge {
   port: number;
+  isListening: () => boolean;
   close: () => Promise<void>;
 }
 
@@ -221,7 +222,11 @@ function isSafeProxyTargetHost(targetHost: string): boolean {
   return true;
 }
 
-function openRawUpstreamSocket(node: ProxyNode, timeoutMs: number): Promise<net.Socket> {
+function openRawUpstreamSocket(
+  node: ProxyNode,
+  timeoutMs: number,
+  onSocket?: (socket: net.Socket) => void,
+): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     let settled = false;
     const rawHost = stripHostBrackets(node.server);
@@ -241,14 +246,23 @@ function openRawUpstreamSocket(node: ProxyNode, timeoutMs: number): Promise<net.
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      rawSocket.off('close', onEarlyClose);
       rawSocket.destroy();
       reject(new Error(`Timed out connecting to upstream proxy ${node.server}:${node.port}`));
     }, timeoutMs);
+
+    const onEarlyClose = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`Upstream proxy socket ${node.server}:${node.port} closed during connect`));
+    };
 
     rawSocket.once(connectEvent, () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      rawSocket.off('close', onEarlyClose);
       resolve(rawSocket);
     });
 
@@ -256,9 +270,14 @@ function openRawUpstreamSocket(node: ProxyNode, timeoutMs: number): Promise<net.
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      rawSocket.off('close', onEarlyClose);
       rawSocket.destroy();
       reject(err);
     });
+
+    rawSocket.once('close', onEarlyClose);
+
+    onSocket?.(rawSocket);
   });
 }
 
@@ -372,6 +391,7 @@ async function connectTunnelViaSocks5Upstream(
   targetHost: string,
   targetPort: number,
   timeoutMs = 8000,
+  onSocket?: (socket: net.Socket) => void,
 ): Promise<net.Socket> {
   if (
     !isSafeProxyTargetHost(targetHost) ||
@@ -381,7 +401,7 @@ async function connectTunnelViaSocks5Upstream(
   ) {
     throw new Error('Invalid proxy SOCKS5 target host or port.');
   }
-  const socket = await openRawUpstreamSocket(node, timeoutMs);
+  const socket = await openRawUpstreamSocket(node, timeoutMs, onSocket);
   const reader = new SocketByteReader(socket);
 
   try {
@@ -470,8 +490,10 @@ async function connectTunnelViaSocks5Upstream(
   }
 }
 
-class Socks5UpstreamAgent extends http.Agent {
+export class Socks5UpstreamAgent extends http.Agent {
   private destroyed = false;
+  private readonly inFlightSockets = new Set<net.Socket>();
+  private readonly tlsHandshakeTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly upstreamNode: ProxyNode,
@@ -479,12 +501,47 @@ class Socks5UpstreamAgent extends http.Agent {
     private readonly targetPort: number,
     private readonly isHttpsTarget: boolean,
     private readonly timeoutMs: number,
+    private readonly activeSockets?: Set<net.Socket>,
   ) {
     super({ keepAlive: false });
   }
 
+  private trackSocket(socket: net.Socket): () => void {
+    this.inFlightSockets.add(socket);
+    this.activeSockets?.add(socket);
+
+    const untrackAll = () => {
+      this.inFlightSockets.delete(socket);
+      this.activeSockets?.delete(socket);
+    };
+    socket.once('close', untrackAll);
+
+    return () => {
+      this.inFlightSockets.delete(socket);
+    };
+  }
+
   override destroy(): void {
     this.destroyed = true;
+    for (const timer of this.tlsHandshakeTimers) {
+      clearTimeout(timer);
+    }
+    this.tlsHandshakeTimers.clear();
+
+    for (const socket of Array.from(this.inFlightSockets)) {
+      this.inFlightSockets.delete(socket);
+      this.activeSockets?.delete(socket);
+      try {
+        if (socket.listenerCount('error') === 0) {
+          socket.on('error', () => {
+            // swallow post-destroy cleanup errors
+          });
+        }
+        socket.destroy();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
     super.destroy();
   }
 
@@ -492,49 +549,137 @@ class Socks5UpstreamAgent extends http.Agent {
     _options: http.ClientRequestArgs,
     callback?: (err: Error | null, stream: stream.Duplex) => void,
   ): stream.Duplex | null | undefined {
+    let callbackInvoked = false;
     const notifyError = (err: Error) => {
+      if (callbackInvoked) return;
+      callbackInvoked = true;
       (callback as ((error: Error) => void) | undefined)?.(err);
     };
+    const notifySuccess = (sock: stream.Duplex) => {
+      if (callbackInvoked) return;
+      callbackInvoked = true;
+      callback?.(null, sock);
+    };
+
+    if (this.destroyed) {
+      queueMicrotask(() => {
+        notifyError(new Error('SOCKS5 upstream agent was already destroyed.'));
+      });
+      return undefined;
+    }
+
+    let untrackTunnelInFlight: (() => void) | null = null;
 
     void connectTunnelViaSocks5Upstream(
       this.upstreamNode,
       this.targetHost,
       this.targetPort,
       this.timeoutMs,
+      (rawSock) => {
+        if (this.destroyed) {
+          rawSock.destroy();
+          return;
+        }
+        untrackTunnelInFlight = this.trackSocket(rawSock);
+      },
     )
       .then((tunnelSocket) => {
+        if (!untrackTunnelInFlight) {
+          untrackTunnelInFlight = this.trackSocket(tunnelSocket);
+        }
         if (this.destroyed) {
           tunnelSocket.destroy();
           notifyError(new Error('SOCKS5 upstream agent was destroyed before tunnel completed.'));
           return;
         }
         if (!this.isHttpsTarget) {
-          callback?.(null, tunnelSocket);
+          untrackTunnelInFlight();
+          notifySuccess(tunnelSocket);
           return;
         }
+
         const tlsSocket = tls.connect({
           socket: tunnelSocket,
           servername: net.isIP(this.targetHost) ? undefined : this.targetHost,
         });
+        const untrackTlsInFlight = this.trackSocket(tlsSocket);
+
         let tlsDone = false;
+        const tlsTimeoutMs = this.timeoutMs > 0 ? this.timeoutMs : 10_000;
+
+        const destroyPairSafely = () => {
+          if (tlsSocket.listenerCount('error') === 0) {
+            tlsSocket.on('error', () => {
+              // ignore post-abort TLS socket errors
+            });
+          }
+          if (tunnelSocket.listenerCount('error') === 0) {
+            tunnelSocket.on('error', () => {
+              // ignore post-abort tunnel socket errors
+            });
+          }
+          tlsSocket.destroy();
+          tunnelSocket.destroy();
+        };
+
+        const cleanupTlsListeners = () => {
+          clearTimeout(tlsTimer);
+          this.tlsHandshakeTimers.delete(tlsTimer);
+          tlsSocket.off('error', onTlsError);
+          tlsSocket.off('close', onTlsClose);
+          tlsSocket.off('secureConnect', onSecureConnect);
+        };
+
+        const tlsTimer = setTimeout(() => {
+          if (tlsDone) return;
+          tlsDone = true;
+          cleanupTlsListeners();
+          destroyPairSafely();
+          notifyError(
+            new Error(`TLS handshake over SOCKS5 upstream timed out after ${tlsTimeoutMs}ms.`),
+          );
+        }, tlsTimeoutMs);
+        this.tlsHandshakeTimers.add(tlsTimer);
+
         const onTlsError = (tlsErr: Error) => {
           if (tlsDone) return;
           tlsDone = true;
-          tunnelSocket.destroy();
+          cleanupTlsListeners();
+          destroyPairSafely();
           notifyError(tlsErr);
         };
-        tlsSocket.once('error', onTlsError);
-        tlsSocket.once('secureConnect', () => {
+
+        const onTlsClose = () => {
           if (tlsDone) return;
           tlsDone = true;
-          tlsSocket.off('error', onTlsError);
+          cleanupTlsListeners();
+          destroyPairSafely();
+          notifyError(
+            new Error(
+              this.destroyed
+                ? 'SOCKS5 upstream agent was destroyed during TLS handshake.'
+                : 'TLS socket closed before handshake completed over SOCKS5 upstream.',
+            ),
+          );
+        };
+
+        const onSecureConnect = () => {
+          if (tlsDone) return;
+          tlsDone = true;
+          cleanupTlsListeners();
           if (this.destroyed) {
-            tlsSocket.destroy();
+            destroyPairSafely();
             notifyError(new Error('SOCKS5 upstream agent was destroyed during TLS handshake.'));
             return;
           }
-          callback?.(null, tlsSocket);
-        });
+          untrackTunnelInFlight?.();
+          untrackTlsInFlight();
+          notifySuccess(tlsSocket);
+        };
+
+        tlsSocket.once('error', onTlsError);
+        tlsSocket.once('close', onTlsClose);
+        tlsSocket.once('secureConnect', onSecureConnect);
       })
       .catch((err: unknown) => {
         notifyError(err instanceof Error ? err : new Error(String(err)));
@@ -823,6 +968,7 @@ function startLocalMixedBridge(
           targetPort,
           targetUrl.protocol === 'https:',
           handshakeTimeoutMs,
+          activeSockets,
         );
         let agentDestroyed = false;
         const destroySocksAgent = () => {
@@ -967,34 +1113,50 @@ function startLocalMixedBridge(
       netServer.on('error', () => {
         // Keep bridge running on transient accept/socket errors after listen
       });
+      let closed = false;
+      netServer.once('close', () => {
+        closed = true;
+      });
       resolve({
         port: dedicatedPort,
-        close: () =>
-          new Promise<void>((resolveClose) => {
+        isListening: () => !closed && netServer.listening,
+        close: () => {
+          if (closed) {
+            return Promise.resolve();
+          }
+          closed = true;
+          return new Promise<void>((resolveClose) => {
             for (const s of activeSockets) {
               s.destroy();
             }
             activeSockets.clear();
             httpServer.close();
+            if (!netServer.listening) {
+              resolveClose();
+              return;
+            }
             netServer.close(() => resolveClose());
-          }),
+          });
+        },
       });
     });
   });
 }
 
 async function waitForPortsReady(
-  ports: readonly number[],
+  targets: ReadonlyArray<{ host: string; port: number }>,
   isAlive: () => boolean,
   maxWaitMs = DEFAULT_PORT_READY_TIMEOUT_MS,
 ): Promise<boolean> {
-  if (ports.length === 0) {
+  if (targets.length === 0) {
     await new Promise((r) => setTimeout(r, 120));
     return isAlive();
   }
 
   const deadline = Date.now() + maxWaitMs;
-  for (const port of ports) {
+  for (const target of targets) {
+    const probeHost = stripHostBrackets(target.host) || '127.0.0.1';
+    const port = target.port;
     let portReady = false;
     while (Date.now() < deadline && isAlive()) {
       const remainingMs = deadline - Date.now();
@@ -1009,7 +1171,7 @@ async function waitForPortsReady(
           probe.destroy();
           resolve(ok);
         };
-        const probe = net.createConnection({ host: '127.0.0.1', port });
+        const probe = net.createConnection({ host: probeHost, port });
         const probeTimer = setTimeout(() => finishProbe(false), probeTimeoutMs);
         probe.once('connect', () => finishProbe(true));
         probe.once('error', () => finishProbe(false));
@@ -1097,12 +1259,23 @@ export class MihomoSidecarManager {
     return null;
   }
 
-  isRunning(): boolean {
-    const procAlive =
+  private isChildProcessAlive(): boolean {
+    return (
       this.childProcess !== null &&
       this.childProcess.exitCode === null &&
-      !this.childProcess.killed;
-    return procAlive || this.fallbackBridges.length > 0;
+      !this.childProcess.killed
+    );
+  }
+
+  private areFallbackBridgesHealthy(): boolean {
+    return (
+      this.fallbackBridges.length > 0 &&
+      this.fallbackBridges.every((b) => b.isListening())
+    );
+  }
+
+  isRunning(): boolean {
+    return this.isChildProcessAlive() || this.areFallbackBridgesHealthy();
   }
 
   async applyConfig(params: CompileMihomoParams): Promise<ApplyMihomoResult> {
@@ -1126,12 +1299,13 @@ export class MihomoSidecarManager {
       .update(`${binaryIdentity}::${compiled.yaml}`)
       .digest('hex');
 
-    const configFileReady = binaryPath === null ? true : fs.existsSync(configPath);
-    if (
-      this.lastAppliedHash === configHash &&
-      this.isRunning() &&
-      configFileReady
-    ) {
+    const alreadyLiveForMode =
+      binaryPath === null
+        ? this.activeBinaryPath === null && this.areFallbackBridgesHealthy()
+        : this.activeBinaryPath === binaryPath &&
+          this.isChildProcessAlive() &&
+          fs.existsSync(configPath);
+    if (this.lastAppliedHash === configHash && alreadyLiveForMode) {
       return {
         running: true,
         binaryPath: this.activeBinaryPath,
@@ -1208,11 +1382,13 @@ export class MihomoSidecarManager {
         handleUnexpectedDeath(null, null);
       });
 
-      const boundPorts = params.profileBindings.map(
-        (pb) => pb.binding.dedicatedMixedPort,
-      );
+      const defaultListenHost = params.listenAddress?.trim() || '127.0.0.1';
+      const boundTargets = params.profileBindings.map((pb) => ({
+        host: pb.listenAddress?.trim() || defaultListenHost,
+        port: pb.binding.dedicatedMixedPort,
+      }));
       const portsReady = await waitForPortsReady(
-        boundPorts,
+        boundTargets,
         () =>
           this.childProcess === proc &&
           proc.exitCode === null &&

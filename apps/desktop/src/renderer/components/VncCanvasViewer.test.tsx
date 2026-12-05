@@ -6,7 +6,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // Ensure classic JSX transform fallback works even if invoked via root vitest config without plugin-react
 (globalThis as Record<string, unknown>).React = React;
 
-import { mapDomKeyToX11Keysym } from '../rfb/rfb-client.js';
+import {
+  RFB_ENCODING_DESKTOP_SIZE,
+  RFB_SECURITY_TYPE_VNC_AUTH,
+  encodeClientCutText,
+  encryptVncAuthChallenge,
+  mapDomKeyToX11Keysym,
+} from '../rfb/rfb-client.js';
 import { VncCanvasViewer, mapClientPointToFramebuffer } from './VncCanvasViewer.js';
 
 interface MockWsRecord {
@@ -519,5 +525,232 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
     // Lone UTF-16 surrogates and multi-character unknown keys return null
     expect(mapDomKeyToX11Keysym('\ud800')).toBeNull();
     expect(mapDomKeyToX11Keysym('ab')).toBeNull();
+  });
+
+  it('wires VncAuth password input to SecurityType 2 DES handshake without echoing secrets', () => {
+    const mockWs = installMockWebSocket();
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-VNCAUTH"
+          runtimeMode="local-container"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+        />,
+      );
+
+      const passwordInput = screen.getByLabelText(/VNC 密码 \(VncAuth/i) as HTMLInputElement;
+      expect(passwordInput.type).toBe('password');
+      expect(passwordInput.autocomplete).toBe('off');
+
+      // 1. Connecting without password to a VncAuth-only server shows clear password guidance
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const wsNoPw = mockWs.instances[0]!;
+      wsNoPw.readyState = 1;
+      act(() => {
+        wsNoPw.onopen?.();
+        const offerVncAuthOnly = concatBytes(
+          new TextEncoder().encode('RFB 003.008\n'),
+          new Uint8Array([1, RFB_SECURITY_TYPE_VNC_AUTH]),
+        );
+        wsNoPw.onmessage?.({
+          data: offerVncAuthOnly.buffer.slice(
+            offerVncAuthOnly.byteOffset,
+            offerVncAuthOnly.byteOffset + offerVncAuthOnly.byteLength,
+          ),
+        });
+      });
+
+      expect(screen.getByText(/VNC server requires VncAuth password \(SecurityType 2\)/i)).toBeTruthy();
+      expect(passwordInput.disabled).toBe(false);
+
+      // 2. Enter VNC password (kept strictly in ephemeral React state, zero DOM echo) and connect
+      const secretPw = 'DeckPass99';
+      fireEvent.change(passwordInput, { target: { value: secretPw } });
+      expect(document.body.textContent).not.toContain(secretPw);
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const wsAuth = mockWs.instances[1]!;
+      wsAuth.readyState = 1;
+      const challenge = Uint8Array.from([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+      ]);
+
+      act(() => {
+        wsAuth.onopen?.();
+        const greetingAndChallenge = concatBytes(
+          new TextEncoder().encode('RFB 003.008\n'),
+          new Uint8Array([1, RFB_SECURITY_TYPE_VNC_AUTH]),
+          challenge,
+        );
+        wsAuth.onmessage?.({
+          data: greetingAndChallenge.buffer.slice(
+            greetingAndChallenge.byteOffset,
+            greetingAndChallenge.byteOffset + greetingAndChallenge.byteLength,
+          ),
+        });
+      });
+
+      // Sent: [0] "RFB 003.008\n", [1] SecurityType [2], [2] 16-byte DES challenge response
+      expect(wsAuth.send).toHaveBeenCalledTimes(3);
+      expect(Array.from(wsAuth.send.mock.calls[1]![0] as Uint8Array)).toEqual([
+        RFB_SECURITY_TYPE_VNC_AUTH,
+      ]);
+      const sentResponse = wsAuth.send.mock.calls[2]![0] as Uint8Array;
+      const expectedResponse = encryptVncAuthChallenge(secretPw, challenge);
+      expect(Array.from(sentResponse)).toEqual(Array.from(expectedResponse));
+
+      // Complete SecurityResult=0 and ServerInit
+      act(() => {
+        const initTail = concatBytes(
+          new Uint8Array([0, 0, 0, 0]),
+          buildServerInit(1440, 900, 'VncAuth-Session'),
+        );
+        wsAuth.onmessage?.({
+          data: initTail.buffer.slice(initTail.byteOffset, initTail.byteOffset + initTail.byteLength),
+        });
+      });
+
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1440x900 · 0 rects',
+      );
+      expect(document.body.textContent).not.toContain(secretPw);
+    } finally {
+      mockWs.restore();
+    }
+  });
+
+  it('dynamically resizes <canvas> on DesktopSize (-223) without dropping WebSocket, syncs clipboard, and sends Ctrl+Alt+Del', async () => {
+    const mockWs = installMockWebSocket();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-M6"
+          runtimeMode="local-container"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+        />,
+      );
+
+      // Clipboard toolbar strip is hidden until connected
+      expect(screen.queryByTestId('vnc-clipboard-strip')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1280, 720, 'Desktop-M6');
+
+      const canvas = screen.getByLabelText('Isolated desktop canvas for T14G4-M6') as HTMLCanvasElement;
+      expect(canvas.width).toBe(1280);
+      expect(canvas.height).toBe(720);
+      expect(screen.getByTestId('vnc-clipboard-strip')).toBeTruthy();
+
+      // 1. Dynamic DesktopSize (-223) resizes <canvas> to 1600x900 without closing WS
+      ws.send.mockClear();
+      const resizeUpdate = new Uint8Array(16);
+      const resizeView = new DataView(resizeUpdate.buffer);
+      resizeUpdate[0] = 0; // FramebufferUpdate
+      resizeView.setUint16(2, 1, false); // numRects = 1
+      resizeView.setUint16(4, 0, false); // x
+      resizeView.setUint16(6, 0, false); // y
+      resizeView.setUint16(8, 1600, false); // new width
+      resizeView.setUint16(10, 900, false); // new height
+      resizeView.setInt32(12, RFB_ENCODING_DESKTOP_SIZE, false);
+      act(() => {
+        ws.onmessage?.({
+          data: resizeUpdate.buffer.slice(
+            resizeUpdate.byteOffset,
+            resizeUpdate.byteOffset + resizeUpdate.byteLength,
+          ),
+        });
+      });
+
+      expect(ws.close).not.toHaveBeenCalled();
+      expect(canvas.width).toBe(1600);
+      expect(canvas.height).toBe(900);
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1600x900 · 0 rects',
+      );
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      const refreshReq = ws.send.mock.calls[0]![0] as Uint8Array;
+      expect(refreshReq[0]).toBe(3); // FramebufferUpdateRequest
+      expect(refreshReq[1]).toBe(0); // non-incremental full refresh
+
+      // 2. ServerCutText displays preview and one-click copy writes to host clipboard with aria-live feedback
+      const guestClip = 'guest-secret-less-snippet';
+      const serverCut = new Uint8Array(8 + guestClip.length);
+      serverCut[0] = 3; // ServerCutText
+      new DataView(serverCut.buffer).setUint32(4, guestClip.length, false);
+      for (let i = 0; i < guestClip.length; i += 1) {
+        serverCut[8 + i] = guestClip.charCodeAt(i);
+      }
+      act(() => {
+        ws.onmessage?.({
+          data: serverCut.buffer.slice(
+            serverCut.byteOffset,
+            serverCut.byteOffset + serverCut.byteLength,
+          ),
+        });
+      });
+
+      expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).toBe(guestClip);
+      fireEvent.click(screen.getByRole('button', { name: /复制 Guest 剪贴板/i }));
+      await waitFor(() => {
+        expect(writeTextMock).toHaveBeenCalledWith(guestClip);
+        expect(screen.getByTestId('vnc-clipboard-feedback').textContent).toMatch(
+          /已复制 Guest 剪贴板/,
+        );
+      });
+      expect(screen.getByTestId('vnc-clipboard-feedback').getAttribute('aria-live')).toBe('polite');
+
+      // 3. ClientCutText send button transmits RFC 6143 ClientCutText and clears input
+      ws.send.mockClear();
+      const clipInput = screen.getByLabelText(/发送到 Guest 剪贴板文本/i) as HTMLInputElement;
+      fireEvent.change(clipInput, { target: { value: 'hello-from-host' } });
+      fireEvent.click(screen.getByRole('button', { name: /发送到 Guest/i }));
+
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      expect(Array.from(ws.send.mock.calls[0]![0] as Uint8Array)).toEqual(
+        Array.from(encodeClientCutText('hello-from-host')),
+      );
+      expect(clipInput.value).toBe('');
+      expect(screen.getByTestId('vnc-clipboard-feedback').textContent).toMatch(/已发送 15 字符/);
+
+      // 4. Ctrl+Alt+Del quick combo sends Control_L + Alt_L + Delete down then up in reverse order
+      ws.send.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: /发送 Ctrl\+Alt\+Del/i }));
+
+      expect(ws.send).toHaveBeenCalledTimes(6);
+      const decodedKeys = ws.send.mock.calls.map(([buf]) => {
+        const frame = buf as Uint8Array;
+        const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        return { type: frame[0], down: frame[1] === 1, keysym: view.getUint32(4, false) };
+      });
+      expect(decodedKeys).toEqual([
+        { type: 4, down: true, keysym: 0xffe3 }, // Control_L down
+        { type: 4, down: true, keysym: 0xffe9 }, // Alt_L down
+        { type: 4, down: true, keysym: 0xffff }, // Delete down
+        { type: 4, down: false, keysym: 0xffff }, // Delete up
+        { type: 4, down: false, keysym: 0xffe9 }, // Alt_L up
+        { type: 4, down: false, keysym: 0xffe3 }, // Control_L up
+      ]);
+    } finally {
+      mockWs.restore();
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      }
+    }
   });
 });

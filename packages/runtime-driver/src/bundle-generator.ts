@@ -63,12 +63,14 @@ export interface MaterializedProfileBundle {
   chromiumArgs: string[];
   slot: number;
   proxyGatewayIp: string;
+  guestIp: string;
   guestCidr: string;
   vncPort: number;
   browserVncPort: number;
 }
 
 const IPV4_REGEX = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const SAFE_VETH_NAME_REGEX = /^[a-zA-Z0-9_-]{1,15}$/;
 const SAFE_BOOTSTRAP_KEY_REGEX = /^[A-Z][A-Z0-9_]*$/;
 const SAFE_BOOTSTRAP_VALUE_REGEX = /^[A-Za-z0-9 ._:()/+-]+$/;
 const SHA512_DIGEST_REGEX = /^sha512:[0-9a-f]{128}$/i;
@@ -101,6 +103,7 @@ export function deriveProfileNetworkAllocation(
     const mod4 = o4 % 4;
     if (o1 === 127 || mod4 === 0 || mod4 === 3) {
       // Avoid 127.0.0.0/8 loopback collision or invalid /30 network/broadcast host octets
+      proxyGatewayIp = defaultGatewayIp;
       guestIp = defaultGuestIp;
       gatewayCidr = `${defaultGatewayIp}/30`;
       guestCidr = `${defaultGuestIp}/30`;
@@ -211,6 +214,9 @@ export function renderFailClosedNftables(params: {
   proxyGatewayIp: string;
   proxyPort: number;
   dnsPort: number;
+  vncPort?: number;
+  browserVncPort?: number;
+  vethGuest?: string;
 }): string {
   const { proxyGatewayIp, proxyPort, dnsPort } = params;
   if (!IPV4_REGEX.test(proxyGatewayIp)) {
@@ -221,6 +227,26 @@ export function renderFailClosedNftables(params: {
   }
   if (!Number.isInteger(dnsPort) || dnsPort < 1024 || dnsPort > 65535) {
     throw new Error(`Invalid dedicatedDnsPort "${dnsPort}" for nftables generation.`);
+  }
+
+  const derivedAlloc = deriveProfileNetworkAllocation(proxyPort, proxyGatewayIp);
+  const vncPort = params.vncPort ?? derivedAlloc.workspaceVncPort;
+  const browserVncPort = params.browserVncPort ?? derivedAlloc.browserVncPort;
+  const vethGuest = (params.vethGuest ?? 'eth0').trim();
+
+  if (!Number.isInteger(vncPort) || vncPort < 1024 || vncPort > 65535) {
+    throw new Error(`Invalid vncPort "${String(vncPort)}" for nftables generation.`);
+  }
+  if (!Number.isInteger(browserVncPort) || browserVncPort < 1024 || browserVncPort > 65535) {
+    throw new Error(`Invalid browserVncPort "${String(browserVncPort)}" for nftables generation.`);
+  }
+  if (vncPort === browserVncPort) {
+    throw new Error(
+      `Invalid VNC port allocation for nftables generation: vncPort and browserVncPort (${vncPort}) must be distinct.`,
+    );
+  }
+  if (!SAFE_VETH_NAME_REGEX.test(vethGuest)) {
+    throw new Error(`Invalid vethGuest interface "${vethGuest}" for nftables generation.`);
   }
 
   return [
@@ -245,6 +271,7 @@ export function renderFailClosedNftables(params: {
     '    ct state invalid drop',
     '    meta nfproto ipv6 drop',
     '    ct state established,related accept',
+    `    iifname "${vethGuest}" ip saddr ${proxyGatewayIp} tcp dport { ${vncPort}, ${browserVncPort} } ct state new accept`,
     '  }',
     '',
     '  chain forward {',
@@ -294,6 +321,7 @@ export async function materializeProfileBundle(
   const {
     slot,
     proxyGatewayIp,
+    guestIp,
     gatewayCidr,
     guestCidr,
     workspaceVncDisplayNum,
@@ -306,11 +334,14 @@ export async function materializeProfileBundle(
   await fs.promises.mkdir(bundleDir, { recursive: true, mode: 0o700 });
   await fs.promises.chmod(bundleDir, 0o700);
 
-  // 1. Render fail-closed nftables.conf (with DNS :53 DNAT to dedicated Mihomo DNS port)
+  // 1. Render fail-closed nftables.conf (with DNS :53 DNAT and gateway-locked VNC input allowlist)
   const nftablesContent = renderFailClosedNftables({
     proxyGatewayIp,
     proxyPort: profile.proxy.dedicatedMixedPort,
     dnsPort: profile.proxy.dedicatedDnsPort,
+    vncPort: workspaceVncPort,
+    browserVncPort,
+    vethGuest: 'eth0',
   });
   const nftablesPath = path.join(bundleDir, 'nftables.conf');
 
@@ -490,6 +521,7 @@ export async function materializeProfileBundle(
       slot,
       netnsName,
       proxyGatewayIp,
+      guestIp,
       gatewayCidr,
       guestCidr,
       dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
@@ -549,6 +581,7 @@ export async function materializeProfileBundle(
     ['VETH_GUEST', 'eth0'],
     ['GATEWAY_CIDR', gatewayCidr],
     ['GUEST_CIDR', guestCidr],
+    ['GUEST_IP', guestIp],
     ['PROXY_GATEWAY_IP', proxyGatewayIp],
     ['PROXY_PORT', String(profile.proxy.dedicatedMixedPort)],
     ['DNS_PORT', String(profile.proxy.dedicatedDnsPort)],
@@ -608,6 +641,7 @@ export async function materializeProfileBundle(
     chromiumArgs,
     slot,
     proxyGatewayIp,
+    guestIp,
     guestCidr,
     vncPort: workspaceVncPort,
     browserVncPort,

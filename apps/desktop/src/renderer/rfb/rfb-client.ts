@@ -3,18 +3,23 @@
  *
  * Implements:
  * - Version negotiation (RFB 003.008)
- * - SecurityType 1 (None) handshake & SecurityResult handling
+ * - SecurityType 2 (VncAuth DES-ECB challenge-response) & SecurityType 1 (None) handshake
  * - ClientInit (shared=1) & ServerInit framebuffer dimensions/name parsing
- * - SetPixelFormat (32bpp RGBA little-endian), SetEncodings (Raw=0, CopyRect=1)
+ * - SetPixelFormat (32bpp RGBA little-endian), SetEncodings (Raw=0, CopyRect=1, DesktopSize=-223)
  * - Fragmentation-safe Server->Client message loop:
- *   - FramebufferUpdate (Raw + CopyRect) with automatic incremental update requests
+ *   - FramebufferUpdate (Raw + CopyRect + DesktopSize dynamic resize) with automatic update requests
  *   - SetColourMapEntries, Bell, ServerCutText (Latin-1)
- * - Client->Server PointerEvent, KeyEvent, and DOM-key-to-X11-keysym mapping
+ * - Client->Server PointerEvent, KeyEvent, ClientCutText (Latin-1), and DOM-key-to-X11-keysym mapping
  */
+
+import { encryptVncAuthChallenge } from './vnc-des.js';
+
+export { encryptVncAuthChallenge } from './vnc-des.js';
 
 export type RfbClientState =
   | 'awaiting_version'
   | 'awaiting_security_types'
+  | 'awaiting_vnc_challenge'
   | 'awaiting_security_result'
   | 'awaiting_server_init'
   | 'connected'
@@ -60,7 +65,9 @@ export interface RfbCopyRect {
 
 export interface RfbClientCallbacks {
   send: (data: Uint8Array) => void;
+  vncPassword?: string;
   onFramebufferInit?: (init: RfbFramebufferInit) => void;
+  onDesktopResize?: (width: number, height: number) => void;
   onRawRect?: (rect: RfbRawRect) => void;
   onCopyRect?: (rect: RfbCopyRect) => void;
   onBell?: () => void;
@@ -71,8 +78,11 @@ export interface RfbClientCallbacks {
 
 export const RFB_ENCODING_RAW = 0;
 export const RFB_ENCODING_COPY_RECT = 1;
+export const RFB_ENCODING_DESKTOP_SIZE = -223;
 export const RFB_SECURITY_TYPE_NONE = 1;
+export const RFB_SECURITY_TYPE_VNC_AUTH = 2;
 export const MAX_FRAMEBUFFER_PIXELS = 16 * 1024 * 1024; // 16 MP = 64 MiB RGBA
+export const MAX_CUT_TEXT_BYTES = 4 * 1024 * 1024;
 
 const RFB_CLIENT_VERSION_BYTES = new Uint8Array([
   0x52, 0x46, 0x42, 0x20, 0x30, 0x30, 0x33, 0x2e, 0x30, 0x30, 0x38, 0x0a,
@@ -81,7 +91,6 @@ const RFB_CLIENT_VERSION_BYTES = new Uint8Array([
 const MAX_BUFFER_BYTES = MAX_FRAMEBUFFER_PIXELS * 4 + 64 * 1024;
 const MAX_REASON_BYTES = 64 * 1024;
 const MAX_DESKTOP_NAME_BYTES = 64 * 1024;
-const MAX_CUT_TEXT_BYTES = 4 * 1024 * 1024;
 const MAX_FRAMEBUFFER_DIM = 16384;
 const INITIAL_BUFFER_CAPACITY = 8192;
 const SHRINK_BUFFER_THRESHOLD = 512 * 1024;
@@ -203,6 +212,25 @@ export function encodeKeyEvent(down: boolean, keysym: number): Uint8Array {
   out[1] = down ? 1 : 0;
   // bytes 2..3 = padding (0)
   view.setUint32(4, keysym >>> 0, false);
+  return out;
+}
+
+/**
+ * RFC 6143 §7.5.6 ClientCutText:
+ * byte 0 = 6, bytes 1..3 = 0 padding, bytes 4..7 = uint32be length,
+ * bytes 8.. = ISO-8859-1 (Latin-1) bytes capped at MAX_CUT_TEXT_BYTES.
+ */
+export function encodeClientCutText(text: string): Uint8Array {
+  const byteLength = Math.min(text.length, MAX_CUT_TEXT_BYTES);
+  const out = new Uint8Array(8 + byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = 6; // message-type = ClientCutText
+  // bytes 1..3 = padding (0)
+  view.setUint32(4, byteLength, false);
+  for (let i = 0; i < byteLength; i += 1) {
+    const code = text.charCodeAt(i);
+    out[8 + i] = code <= 0xff ? code : 0x3f;
+  }
   return out;
 }
 
@@ -399,17 +427,21 @@ class CompactingByteBuffer {
 }
 
 export class RfbClient {
-  private readonly callbacks: RfbClientCallbacks;
+  private readonly callbacks: Omit<RfbClientCallbacks, 'vncPassword'>;
   private readonly buffer = new CompactingByteBuffer();
+  private vncPassword: string | undefined;
   private state: RfbClientState = 'awaiting_version';
   private framebufferWidth = 0;
   private framebufferHeight = 0;
   private desktopName = '';
   private pendingUpdateRects = 0;
+  private needsFullUpdateAfterRects = false;
   private emptyUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(callbacks: RfbClientCallbacks) {
-    this.callbacks = callbacks;
+    const { vncPassword, ...safeCallbacks } = callbacks;
+    this.callbacks = safeCallbacks;
+    this.vncPassword = vncPassword;
   }
 
   public getState(): RfbClientState {
@@ -481,10 +513,19 @@ export class RfbClient {
     });
   }
 
+  public sendCutText(text: string): void {
+    if (this.state !== 'connected') return;
+    this.invokeCallback(() => {
+      this.callbacks.send(encodeClientCutText(text));
+    });
+  }
+
   public close(): void {
     if (this.state === 'closed') return;
     this.clearEmptyUpdateTimer();
+    this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
+    this.needsFullUpdateAfterRects = false;
     this.buffer.clear();
     this.setState('closed');
   }
@@ -531,7 +572,9 @@ export class RfbClient {
       return;
     }
     this.clearEmptyUpdateTimer();
+    this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
+    this.needsFullUpdateAfterRects = false;
     this.buffer.clear();
     this.setState('error');
     try {
@@ -547,6 +590,8 @@ export class RfbClient {
         return this.stepVersion();
       case 'awaiting_security_types':
         return this.stepSecurityTypes();
+      case 'awaiting_vnc_challenge':
+        return this.stepVncChallenge();
       case 'awaiting_security_result':
         return this.stepSecurityResult();
       case 'awaiting_server_init':
@@ -619,18 +664,64 @@ export class RfbClient {
     }
     this.buffer.consume(1 + count);
 
-    if (!offered.includes(RFB_SECURITY_TYPE_NONE)) {
+    const offersVncAuth = offered.includes(RFB_SECURITY_TYPE_VNC_AUTH);
+    const offersNone = offered.includes(RFB_SECURITY_TYPE_NONE);
+    const hasVncPassword = typeof this.vncPassword === 'string' && this.vncPassword.length > 0;
+
+    if (offersVncAuth && hasVncPassword) {
+      this.setState('awaiting_vnc_challenge');
+      this.invokeCallback(() => {
+        this.callbacks.send(new Uint8Array([RFB_SECURITY_TYPE_VNC_AUTH]));
+      });
+      return true;
+    }
+
+    if (offersNone) {
+      this.vncPassword = undefined;
+      this.setState('awaiting_security_result');
+      this.invokeCallback(() => {
+        this.callbacks.send(new Uint8Array([RFB_SECURITY_TYPE_NONE]));
+      });
+      return true;
+    }
+
+    if (offersVncAuth) {
       this.fail(
         new Error(
-          `Unsupported RFB security types [${offered.join(', ')}]: SecurityType 1 (None) is required for authenticated local WsVncBridge sessions.`,
+          'VNC server requires VncAuth password (SecurityType 2); enter the session VNC password to connect.',
         ),
       );
       return false;
     }
 
+    this.fail(
+      new Error(
+        `Unsupported RFB security types [${offered.join(', ')}]: SecurityType 1 (None) or SecurityType 2 (VncAuth) is required.`,
+      ),
+    );
+    return false;
+  }
+
+  private stepVncChallenge(): boolean {
+    if (this.buffer.length < 16) {
+      return false;
+    }
+    const challenge = new Uint8Array(this.buffer.peekSlice(0, 16));
+    this.buffer.consume(16);
+    const password = this.vncPassword ?? '';
+    this.vncPassword = undefined;
+
+    let response: Uint8Array;
+    try {
+      response = encryptVncAuthChallenge(password, challenge);
+    } catch (err) {
+      this.fail(err instanceof Error ? err : new Error(String(err)));
+      return false;
+    }
+
     this.setState('awaiting_security_result');
     this.invokeCallback(() => {
-      this.callbacks.send(new Uint8Array([RFB_SECURITY_TYPE_NONE]));
+      this.callbacks.send(response);
     });
     return true;
   }
@@ -722,6 +813,7 @@ export class RfbClient {
     this.framebufferHeight = height;
     this.desktopName = desktopName;
     this.pendingUpdateRects = 0;
+    this.needsFullUpdateAfterRects = false;
 
     this.setState('connected');
     this.invokeCallback(() => {
@@ -737,7 +829,13 @@ export class RfbClient {
       this.invokeCallback(() => {
         this.callbacks.send(encodeSetPixelFormat32Rgba());
         if (this.getState() === 'connected') {
-          this.callbacks.send(encodeSetEncodings([RFB_ENCODING_RAW, RFB_ENCODING_COPY_RECT]));
+          this.callbacks.send(
+            encodeSetEncodings([
+              RFB_ENCODING_RAW,
+              RFB_ENCODING_COPY_RECT,
+              RFB_ENCODING_DESKTOP_SIZE,
+            ]),
+          );
         }
         if (this.getState() === 'connected') {
           this.callbacks.send(
@@ -878,7 +976,9 @@ export class RfbClient {
         });
       }
       if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-        this.requestFramebufferUpdate(true);
+        const incremental = !this.needsFullUpdateAfterRects;
+        this.needsFullUpdateAfterRects = false;
+        this.requestFramebufferUpdate(incremental);
       }
       return true;
     }
@@ -921,7 +1021,47 @@ export class RfbClient {
         });
       }
       if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-        this.requestFramebufferUpdate(true);
+        const incremental = !this.needsFullUpdateAfterRects;
+        this.needsFullUpdateAfterRects = false;
+        this.requestFramebufferUpdate(incremental);
+      }
+      return true;
+    }
+
+    if (encoding === RFB_ENCODING_DESKTOP_SIZE) {
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        width > MAX_FRAMEBUFFER_DIM ||
+        height > MAX_FRAMEBUFFER_DIM
+      ) {
+        this.fail(new Error(`Invalid RFB DesktopSize dimensions: ${width}x${height}`));
+        return false;
+      }
+      if (width * height > MAX_FRAMEBUFFER_PIXELS) {
+        this.fail(
+          new Error(
+            `RFB DesktopSize pixel count exceeds safety cap (${width}x${height} = ${width * height} > ${MAX_FRAMEBUFFER_PIXELS} pixels).`,
+          ),
+        );
+        return false;
+      }
+
+      this.buffer.consume(12);
+      this.pendingUpdateRects -= 1;
+      this.framebufferWidth = width;
+      this.framebufferHeight = height;
+
+      this.invokeCallback(() => {
+        this.callbacks.onDesktopResize?.(width, height);
+      });
+      if (this.getState() === 'connected') {
+        if (this.pendingUpdateRects === 0) {
+          this.needsFullUpdateAfterRects = false;
+          this.requestFramebufferUpdate(false);
+        } else {
+          this.needsFullUpdateAfterRects = true;
+        }
       }
       return true;
     }
@@ -930,3 +1070,5 @@ export class RfbClient {
     return false;
   }
 }
+
+export { RfbClient as Rfb38Client };

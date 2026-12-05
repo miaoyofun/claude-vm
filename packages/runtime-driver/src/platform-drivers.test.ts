@@ -256,18 +256,38 @@ describe('platform-drivers & guest provisioning', () => {
       `/var/lib/claudedeck/${profileId}/bootstrap.env`,
     ]);
 
-    const stageSpec = buildStageBundleToLimaCommand(
+    const stageSpecs = buildStageBundleToLimaCommand(
       'claudedeck-base',
       `/tmp/host-bundles/${profileId}`,
       profileId,
     );
-    expect(stageSpec.requiresShell).toBe(false);
-    expect(stageSpec.args).toEqual([
+    expect(stageSpecs).toHaveLength(3);
+    expect(stageSpecs.every((s) => s.requiresShell === false)).toBe(true);
+    const expectedStageDir = `/tmp/claudedeck-stage-${profileId}`;
+
+    // Step 1: Remove any leftover temporary staging dir to avoid nested <id>/<id> on re-staging
+    expect(stageSpecs[0]!.args).toContain('shell');
+    expect(stageSpecs[0]!.args).toContain('sudo');
+    expect(stageSpecs[0]!.args).toContain('-n');
+    expect(stageSpecs[0]!.args.slice(-3)).toEqual(['-rf', '--', expectedStageDir]);
+
+    // Step 2: Copy host bundle into temporary /tmp staging dir (never directly into root-owned /var/lib/claudedeck)
+    expect(stageSpecs[1]!.args).toEqual([
       'copy',
       '-r',
       `/tmp/host-bundles/${profileId}`,
-      `claudedeck-base:/var/lib/claudedeck/${profileId}`,
+      `claudedeck-base:${expectedStageDir}`,
     ]);
+
+    // Step 3: Atomically install into root-owned 0700 /var/lib/claudedeck/<profileId> via sudo -n
+    expect(stageSpecs[2]!.args).toContain('shell');
+    expect(stageSpecs[2]!.args).toContain('sudo');
+    expect(stageSpecs[2]!.args).toContain('-n');
+    expect(stageSpecs[2]!.args.slice(-2)).toEqual([profileId, expectedStageDir]);
+    const installScriptArg = stageSpecs[2]!.args[stageSpecs[2]!.args.indexOf('-c') + 1] ?? '';
+    expect(installScriptArg).toContain('TARGET_DIR="/var/lib/claudedeck/${PROFILE_ID}"');
+    expect(installScriptArg).toContain('mv "${TMP_TARGET}" "${TARGET_DIR}"');
+    expect(installScriptArg).toContain('rm -rf "${PREV_TARGET}" "${STAGE_DIR}"');
 
     const stopSpec = buildStopProfileNamespaceCommand('claudedeck-base', profileId);
     expect(stopSpec.requiresShell).toBe(false);
@@ -325,6 +345,21 @@ describe('platform-drivers & guest provisioning', () => {
       expect(call.env.TZ).toBe('America/New_York');
       expect(call.env.LANG).toBe('en_US.UTF-8');
       expect(call.env.LC_ALL).toBe('en_US.UTF-8');
+
+      // Also verify stageBundleToLima executes all 3 steps cleanly with isolated env
+      const stageResults = await orchestrator.stageBundleToLima(
+        'claudedeck-base',
+        `/tmp/host-bundles/${profileId}`,
+        profileId,
+      );
+      expect(stageResults).toHaveLength(3);
+      expect(recordedCalls).toHaveLength(4);
+      expect(recordedCalls[2]!.args).toEqual([
+        'copy',
+        '-r',
+        `/tmp/host-bundles/${profileId}`,
+        `claudedeck-base:/tmp/claudedeck-stage-${profileId}`,
+      ]);
     } finally {
       if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = prevKey;
@@ -370,6 +405,26 @@ describe('platform-drivers & guest provisioning', () => {
     expect(linuxPlan.netnsName).toMatch(/^cd_prof_[0-9a-f]{8}$/);
     expect(linuxPlan.vethHost).toMatch(/^vh_[0-9a-f]{8}$/);
     expect(linuxPlan.vethGuest).toBe('eth0');
+    expect(linuxPlan.proxyGatewayIp).toBe('10.200.5.1');
+    expect(linuxPlan.guestIp).toBe('10.200.5.2');
+    expect(linuxPlan.gatewayListener).toEqual({
+      slot: 5,
+      proxyGatewayIp: '10.200.5.1',
+      dedicatedMixedPort: 24104,
+      dedicatedDnsPort: 25104,
+      mihomoListenAddress: '10.200.5.1',
+      guestIp: '10.200.5.2',
+      vncPort: 5910,
+      browserVncPort: 5911,
+      workspaceVncTarget: '10.200.5.2:5910',
+      browserVncTarget: '10.200.5.2:5911',
+    });
+    expect(linuxPlan.operatorNotes.some((n) => n.includes('listenAddress=10.200.5.1'))).toBe(true);
+    expect(linuxPlan.operatorNotes.some((n) => n.includes('targetHost=10.200.5.2'))).toBe(true);
+    const nftRaw = await fs.promises.readFile(bundle.nftablesPath, 'utf8');
+    expect(nftRaw).toContain(
+      'iifname "eth0" ip saddr 10.200.5.1 tcp dport { 5910, 5911 } ct state new accept',
+    );
     expect(linuxPlan.macAddress).toBe(profile.fingerprint.macAddress);
     expect(linuxPlan.setupCommands.every((c) => c.requiresShell === false)).toBe(true);
     expect(linuxPlan.teardownCommands.every((c) => c.requiresShell === false)).toBe(true);
@@ -422,8 +477,14 @@ describe('platform-drivers & guest provisioning', () => {
     expect(wslScript).toContain('ClaudeDeck-Debian13');
     expect(wslScript).toContain(profile.id);
     expect(wslScript).toContain('profile-netns-init.sh');
+    expect(wslScript).toContain(`$GuestIp = '${bundle.guestIp}'`);
     expect(wslScript).toContain(`$WorkspaceVncPort = ${bundle.vncPort}`);
     expect(wslScript).toContain(`$BrowserVncPort = ${bundle.browserVncPort}`);
+    expect(wslScript).toContain(
+      'Workspace=$GuestIp:$WorkspaceVncPort Browser=$GuestIp:$BrowserVncPort',
+    );
+    expect(wslScript).not.toContain('Workspace=127.0.0.1:');
+    expect(wslScript).not.toContain('Browser=127.0.0.1:');
 
     // Verify wsl --terminate executes AFTER writing /etc/wsl.conf and BEFORE staging artifacts
     const writeWslConfIdx = wslScript.indexOf('/etc/wsl.conf');

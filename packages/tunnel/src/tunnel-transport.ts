@@ -71,6 +71,14 @@ interface FailedAuthRecord {
 const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
 const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
 const MAX_TRACKED_AUTH_IPS = 4096;
+const GRACEFUL_DRAIN_TIMEOUT_MS = 300;
+
+export interface TunnelHealthzPayload {
+  ok: true;
+  status: 'healthy';
+  activeSessions: number;
+  uptimeSec: number;
+}
 
 export interface TunnelServerOptions {
   host?: string;
@@ -324,7 +332,7 @@ export class TunnelServer {
             'Cache-Control': 'no-store',
             Connection: 'close',
           });
-          res.end(JSON.stringify({ status: 'ok' }));
+          res.end(JSON.stringify(this.getHealthSnapshot()));
           return;
         }
 
@@ -655,6 +663,21 @@ export class TunnelServer {
     return this.endpointInfo ? { ...this.endpointInfo } : null;
   }
 
+  public getHealthSnapshot(): TunnelHealthzPayload {
+    let activeSessions = 0;
+    for (const session of this.sessions.values()) {
+      if (session.ws.readyState === WebSocket.OPEN) {
+        activeSessions += 1;
+      }
+    }
+    return {
+      ok: true,
+      status: 'healthy',
+      activeSessions,
+      uptimeSec: Math.floor(process.uptime()),
+    };
+  }
+
   public getConnectedSessionIds(): string[] {
     return Array.from(this.sessions.keys());
   }
@@ -840,25 +863,72 @@ export class TunnelServer {
     this.sessionWaiters.clear();
     this.failedAuthByIp.clear();
 
+    const clientsToDrain = new Set<WebSocket>();
     for (const session of this.sessions.values()) {
-      try {
-        session.ws.terminate();
-      } catch {
-        // ignore socket cleanup errors
-      }
+      clientsToDrain.add(session.ws);
     }
     this.sessions.clear();
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        clientsToDrain.add(client);
+      }
+    }
+
+    if (clientsToDrain.size > 0) {
+      const closePromises: Array<Promise<void>> = [];
+      for (const ws of clientsToDrain) {
+        if (ws.readyState === WebSocket.CLOSED) {
+          continue;
+        }
+        closePromises.push(
+          new Promise<void>((resolve) => {
+            ws.once('close', () => resolve());
+            try {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.close(1001, 'Server shutting down');
+              } else {
+                ws.terminate();
+              }
+            } catch {
+              try {
+                ws.terminate();
+              } catch {
+                // ignore socket cleanup errors
+              }
+              resolve();
+            }
+          }),
+        );
+      }
+
+      if (closePromises.length > 0) {
+        let drainTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          Promise.all(closePromises).then(() => undefined),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, GRACEFUL_DRAIN_TIMEOUT_MS);
+            drainTimer.unref?.();
+          }),
+        ]);
+        if (drainTimer !== undefined) {
+          clearTimeout(drainTimer);
+        }
+      }
+
+      for (const ws of clientsToDrain) {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore socket cleanup errors
+          }
+        }
+      }
+    }
 
     if (this.wss) {
       const wss = this.wss;
       this.wss = null;
-      for (const client of wss.clients) {
-        try {
-          client.terminate();
-        } catch {
-          // ignore socket cleanup errors
-        }
-      }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
 
@@ -908,6 +978,9 @@ export class TunnelClient {
 
   private ws: WebSocket | null = null;
   private inFlightConnectPromise: Promise<void> | null = null;
+  private closeGeneration = 0;
+  private inFlightTlsSocket: tls.TLSSocket | null = null;
+  private inFlightWs: WebSocket | null = null;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
 
   constructor(options: TunnelClientOptions) {
@@ -969,6 +1042,7 @@ export class TunnelClient {
       return;
     }
 
+    const gen = this.closeGeneration;
     const parsedUrl = new URL(this.endpointUrl);
     const rawHostname = parsedUrl.hostname.startsWith('[')
       ? parsedUrl.hostname.slice(1, -1)
@@ -976,222 +1050,284 @@ export class TunnelClient {
     const port = parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : 443;
     const servername = net.isIP(rawHostname) === 0 ? rawHostname : undefined;
 
-    // Phase 1: Establish TLS and verify certificate SHA-256 pin BEFORE transmitting
-    // any HTTP Upgrade headers or Bearer credentials!
-    const verifiedTlsSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
-      let settled = false;
-      const socket = tls.connect({
-        host: rawHostname,
-        port,
-        servername,
-        rejectUnauthorized: false,
-        ALPNProtocols: ['http/1.1'],
-        minVersion: 'TLSv1.2',
-      });
+    let phase1Socket: tls.TLSSocket | null = null;
+    let phase2Ws: WebSocket | null = null;
 
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        socket.destroy();
-        reject(
-          new Error(`TLS handshake timed out after ${this.handshakeTimeoutMs}ms.`),
-        );
-      }, this.handshakeTimeoutMs);
+    try {
+      // Phase 1: Establish TLS and verify certificate SHA-256 pin BEFORE transmitting
+      // any HTTP Upgrade headers or Bearer credentials!
+      const verifiedTlsSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+        let settled = false;
+        const socket = tls.connect({
+          host: rawHostname,
+          port,
+          servername,
+          rejectUnauthorized: false,
+          ALPNProtocols: ['http/1.1'],
+          minVersion: 'TLSv1.2',
+        });
+        phase1Socket = socket;
+        this.inFlightTlsSocket = socket;
 
-      socket.once('error', (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.destroy();
-        reject(err);
-      });
-
-      socket.once('secureConnect', () => {
-        if (settled) return;
-        clearTimeout(timer);
-
-        const peerCert = socket.getPeerCertificate(false);
-        const rawDer = peerCert?.raw;
-        if (!rawDer || !Buffer.isBuffer(rawDer) || !verifyPinnedCertSha256(rawDer, this.normalizedPin)) {
+        const rejectPhase1 = (err: Error) => {
+          if (settled) return;
           settled = true;
-          const actual =
-            rawDer && Buffer.isBuffer(rawDer) && rawDer.byteLength > 0
-              ? computeCertSha256(rawDer)
-              : 'empty-certificate';
+          clearTimeout(timer);
+          socket.off('close', onEarlyClose);
           socket.destroy();
-          reject(
-            new TunnelTlsPinError(
-              `Server TLS certificate SHA-256 pin mismatch: expected ${this.normalizedPin}, received ${actual}.`,
-            ),
+          reject(err);
+        };
+
+        const timer = setTimeout(() => {
+          rejectPhase1(
+            new Error(`TLS handshake timed out after ${this.handshakeTimeoutMs}ms.`),
           );
+        }, this.handshakeTimeoutMs);
+
+        const onEarlyClose = () => {
+          rejectPhase1(
+            new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient closed during TLS handshake.'),
+          );
+        };
+
+        socket.once('error', (err) => {
+          rejectPhase1(err);
+        });
+        socket.once('close', onEarlyClose);
+
+        socket.once('secureConnect', () => {
+          if (settled) return;
+          clearTimeout(timer);
+          socket.off('close', onEarlyClose);
+
+          if (this.closeGeneration !== gen) {
+            rejectPhase1(
+              new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient closed during TLS handshake.'),
+            );
+            return;
+          }
+
+          const peerCert = socket.getPeerCertificate(false);
+          const rawDer = peerCert?.raw;
+          if (!rawDer || !Buffer.isBuffer(rawDer) || !verifyPinnedCertSha256(rawDer, this.normalizedPin)) {
+            const actual =
+              rawDer && Buffer.isBuffer(rawDer) && rawDer.byteLength > 0
+                ? computeCertSha256(rawDer)
+                : 'empty-certificate';
+            rejectPhase1(
+              new TunnelTlsPinError(
+                `Server TLS certificate SHA-256 pin mismatch: expected ${this.normalizedPin}, received ${actual}.`,
+              ),
+            );
+            return;
+          }
+
+          // Attach persistent error handler after TLS verification so later socket errors never go unhandled
+          socket.on('error', () => {
+            try {
+              socket.destroy();
+            } catch {
+              // ignore
+            }
+          });
+
+          socket.pause();
+          settled = true;
+          resolve(socket);
+        });
+      });
+
+      if (this.closeGeneration !== gen) {
+        try {
+          verifiedTlsSocket.destroy();
+        } catch {
+          // ignore
+        }
+        throw new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient closed during connect.');
+      }
+
+      // Phase 2: Upgrade the already-pinned TLS socket to WebSocket and complete hello_ack
+      await new Promise<void>((resolve, reject) => {
+        let handshakeDone = false;
+
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(this.endpointUrl, {
+            handshakeTimeout: this.handshakeTimeoutMs,
+            maxPayload: 16 * 1024 * 1024,
+            headers: {
+              Authorization: `Bearer ${this.token}`,
+              'x-claudedeck-session-id': this.sessionId,
+            },
+            createConnection: () => {
+              verifiedTlsSocket.resume();
+              return verifiedTlsSocket;
+            },
+          });
+          phase2Ws = ws;
+          this.inFlightWs = ws;
+        } catch (err) {
+          try {
+            verifiedTlsSocket.destroy();
+          } catch {
+            // ignore cleanup errors
+          }
+          reject(err instanceof Error ? err : new Error(String(err)));
           return;
         }
 
-        // Attach persistent error handler after TLS verification so later socket errors never go unhandled
-        socket.on('error', () => {
+        const timer = setTimeout(() => {
+          if (handshakeDone) return;
+          handshakeDone = true;
           try {
-            socket.destroy();
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          reject(new Error(`Tunnel hello handshake timed out after ${this.handshakeTimeoutMs}ms.`));
+        }, this.handshakeTimeoutMs);
+
+        ws.on('unexpected-response', (_req, res) => {
+          if (handshakeDone) return;
+          handshakeDone = true;
+          clearTimeout(timer);
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
+            reject(new TunnelAuthError(`Tunnel authentication rejected (HTTP ${res.statusCode}).`));
+          } else {
+            reject(new Error(`Unexpected HTTP status during WSS upgrade: ${res.statusCode}`));
+          }
+        });
+
+        // Persistent error listener handles both handshake failures and post-open WS protocol/payload errors
+        ws.on('error', (err) => {
+          if (!handshakeDone) {
+            handshakeDone = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+          try {
+            ws.terminate();
           } catch {
             // ignore
           }
         });
 
-        socket.pause();
-        settled = true;
-        resolve(socket);
-      });
-    });
-
-    // Phase 2: Upgrade the already-pinned TLS socket to WebSocket and complete hello_ack
-    await new Promise<void>((resolve, reject) => {
-      let handshakeDone = false;
-
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(this.endpointUrl, {
-          handshakeTimeout: this.handshakeTimeoutMs,
-          maxPayload: 16 * 1024 * 1024,
-          headers: {
-            Authorization: `Bearer ${this.token}`,
-            'x-claudedeck-session-id': this.sessionId,
-          },
-          createConnection: () => {
-            verifiedTlsSocket.resume();
-            return verifiedTlsSocket;
-          },
+        ws.once('open', () => {
+          if (this.closeGeneration !== gen) {
+            if (!handshakeDone) {
+              handshakeDone = true;
+              clearTimeout(timer);
+              try {
+                ws.terminate();
+              } catch {
+                // ignore
+              }
+              reject(new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient closed during connect.'));
+            }
+            return;
+          }
+          try {
+            sendJsonFrame(ws, {
+              type: 'hello',
+              sessionId: this.sessionId,
+              token: this.token,
+              timestamp: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (!handshakeDone) {
+              handshakeDone = true;
+              clearTimeout(timer);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            }
+          }
         });
-      } catch (err) {
-        try {
-          verifiedTlsSocket.destroy();
-        } catch {
-          // ignore cleanup errors
-        }
-        reject(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
 
-      const timer = setTimeout(() => {
-        if (handshakeDone) return;
-        handshakeDone = true;
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-        reject(new Error(`Tunnel hello handshake timed out after ${this.handshakeTimeoutMs}ms.`));
-      }, this.handshakeTimeoutMs);
-
-      ws.on('unexpected-response', (_req, res) => {
-        if (handshakeDone) return;
-        handshakeDone = true;
-        clearTimeout(timer);
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-        if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
-          reject(new TunnelAuthError(`Tunnel authentication rejected (HTTP ${res.statusCode}).`));
-        } else {
-          reject(new Error(`Unexpected HTTP status during WSS upgrade: ${res.statusCode}`));
-        }
-      });
-
-      // Persistent error listener handles both handshake failures and post-open WS protocol/payload errors
-      ws.on('error', (err) => {
-        if (!handshakeDone) {
-          handshakeDone = true;
-          clearTimeout(timer);
-          reject(err);
-        }
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-      });
-
-      ws.once('open', () => {
-        try {
-          sendJsonFrame(ws, {
-            type: 'hello',
-            sessionId: this.sessionId,
-            token: this.token,
-            timestamp: new Date().toISOString(),
-          });
-        } catch (err) {
-          if (!handshakeDone) {
-            handshakeDone = true;
-            clearTimeout(timer);
-            reject(err instanceof Error ? err : new Error(String(err)));
+        ws.on('message', (rawData) => {
+          let parsedJson: unknown;
+          try {
+            const text = decodeWsFrameUtf8(rawData);
+            parsedJson = JSON.parse(text);
+          } catch {
+            return;
           }
-        }
-      });
 
-      ws.on('message', (rawData) => {
-        let parsedJson: unknown;
-        try {
-          const text = decodeWsFrameUtf8(rawData);
-          parsedJson = JSON.parse(text);
-        } catch {
-          return;
-        }
+          const frameResult = TunnelFrameSchema.safeParse(parsedJson);
+          if (!frameResult.success) return;
+          const frame = frameResult.data;
 
-        const frameResult = TunnelFrameSchema.safeParse(parsedJson);
-        if (!frameResult.success) return;
-        const frame = frameResult.data;
-
-        if (frame.type === 'hello_ack') {
-          if (!handshakeDone) {
-            handshakeDone = true;
-            clearTimeout(timer);
-            this.ws = ws;
-            resolve();
+          if (frame.type === 'hello_ack') {
+            if (!handshakeDone) {
+              handshakeDone = true;
+              clearTimeout(timer);
+              if (this.closeGeneration !== gen) {
+                try {
+                  ws.terminate();
+                } catch {
+                  // ignore
+                }
+                reject(new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient closed during connect.'));
+                return;
+              }
+              this.ws = ws;
+              resolve();
+            }
+            return;
           }
-          return;
-        }
 
-        if (frame.type === 'rpc_response') {
-          const pending = this.pendingRpcs.get(frame.id);
-          if (!pending || pending.ws !== ws) return;
-          this.pendingRpcs.delete(frame.id);
-          clearTimeout(pending.timer);
-          if (frame.ok) {
-            pending.resolve(frame.result);
-          } else {
-            pending.reject(new TunnelRpcError(frame.error.code, frame.error.message));
-          }
-          return;
-        }
-
-        if (frame.type === 'rpc_request') {
-          void this.handleServerRequest(ws, frame);
-        }
-      });
-
-      ws.once('close', (code, reason) => {
-        if (!handshakeDone) {
-          handshakeDone = true;
-          clearTimeout(timer);
-          if (code === 4001) {
-            reject(new TunnelAuthError(`Tunnel hello rejected: ${reason.toString()}`));
-          } else {
-            reject(new Error(`Tunnel closed during handshake (code ${code})`));
-          }
-          return;
-        }
-        if (this.ws === ws) {
-          this.ws = null;
-        }
-        for (const [id, pending] of this.pendingRpcs.entries()) {
-          if (pending.ws === ws) {
+          if (frame.type === 'rpc_response') {
+            const pending = this.pendingRpcs.get(frame.id);
+            if (!pending || pending.ws !== ws) return;
+            this.pendingRpcs.delete(frame.id);
             clearTimeout(pending.timer);
-            pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
-            this.pendingRpcs.delete(id);
+            if (frame.ok) {
+              pending.resolve(frame.result);
+            } else {
+              pending.reject(new TunnelRpcError(frame.error.code, frame.error.message));
+            }
+            return;
           }
-        }
+
+          if (frame.type === 'rpc_request') {
+            void this.handleServerRequest(ws, frame);
+          }
+        });
+
+        ws.once('close', (code, reason) => {
+          if (!handshakeDone) {
+            handshakeDone = true;
+            clearTimeout(timer);
+            if (code === 4001) {
+              reject(new TunnelAuthError(`Tunnel hello rejected: ${reason.toString()}`));
+            } else {
+              reject(new Error(`Tunnel closed during handshake (code ${code})`));
+            }
+            return;
+          }
+          if (this.ws === ws) {
+            this.ws = null;
+          }
+          for (const [id, pending] of this.pendingRpcs.entries()) {
+            if (pending.ws === ws) {
+              clearTimeout(pending.timer);
+              pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
+              this.pendingRpcs.delete(id);
+            }
+          }
+        });
       });
-    });
+    } finally {
+      if (phase1Socket && this.inFlightTlsSocket === phase1Socket) {
+        this.inFlightTlsSocket = null;
+      }
+      if (phase2Ws && this.inFlightWs === phase2Ws) {
+        this.inFlightWs = null;
+      }
+    }
   }
 
   private redactErrorMessage(rawMessage: string): string {
@@ -1357,11 +1493,35 @@ export class TunnelClient {
   }
 
   public async close(): Promise<void> {
+    this.closeGeneration += 1;
+
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new TunnelRpcError('CLIENT_CLOSING', 'TunnelClient is closing.'));
       this.pendingRpcs.delete(id);
     }
+
+    const inFlightTls = this.inFlightTlsSocket;
+    this.inFlightTlsSocket = null;
+    if (inFlightTls) {
+      try {
+        inFlightTls.destroy();
+      } catch {
+        // ignore
+      }
+    }
+
+    const inFlightWs = this.inFlightWs;
+    this.inFlightWs = null;
+    if (inFlightWs) {
+      try {
+        inFlightWs.terminate();
+      } catch {
+        // ignore
+      }
+    }
+
+    await this.inFlightConnectPromise?.catch(() => undefined);
 
     if (!this.ws) return;
     const ws = this.ws;

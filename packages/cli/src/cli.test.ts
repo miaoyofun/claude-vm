@@ -19,6 +19,7 @@ import {
   readDeckState,
   resolveDataDir,
   runCliCommand,
+  type DoctorReport,
   type ProfileInspectionReport,
 } from './index.js';
 
@@ -300,6 +301,7 @@ describe('@claudedeck/cli', () => {
       expect(helpRes.stdout).toContain('ClaudeDeck CLI');
       expect(helpRes.stdout).toContain('list');
       expect(helpRes.stdout).toContain('audit');
+      expect(helpRes.stdout).toContain('doctor');
       expect(helpRes.stdout).toContain('verify');
       expect(helpRes.stdout).toContain('inspect');
       expect(helpRes.stdout).toContain('dispatch');
@@ -1234,6 +1236,395 @@ describe('@claudedeck/cli', () => {
       expect(missingTextRes.exitCode).toBe(1);
       expect(verifyInvoked).toBe(false);
       expect(missingTextRes.stderr).toMatch(/missing proxy/i);
+    });
+  });
+
+  describe('doctor command', () => {
+    it('is strictly read-only on a non-existent dataDir, creates zero files/dirs, and redacts $HOME', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-empty-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const nonexistentDataDir = path.join(fakeHome, 'never-created-data-dir');
+
+      const jsonRes = await runCliCommand(
+        ['doctor', '--json', '--data-dir', nonexistentDataDir],
+        { homeDir: fakeHome },
+      );
+      expect(jsonRes.exitCode).toBe(0);
+      expect(jsonRes.stderr).toBe('');
+      expect(fs.existsSync(nonexistentDataDir)).toBe(false);
+      expect(fs.existsSync(path.join(nonexistentDataDir, 'state.json'))).toBe(false);
+      expect(fs.existsSync(path.join(nonexistentDataDir, '.vault.key'))).toBe(false);
+
+      // Strict $HOME redaction across JSON output
+      expect(jsonRes.stdout).not.toContain(fakeHome);
+      expect(jsonRes.stdout).not.toContain(realFakeHome);
+      expect(jsonRes.stdout).toContain('<redacted-home>/never-created-data-dir');
+
+      const report = JSON.parse(jsonRes.stdout) as DoctorReport;
+      expect(report.ok).toBe(true);
+      expect(report.summary.fail).toBe(0);
+      expect(report.dataDir).toBe('<redacted-home>/never-created-data-dir');
+      expect(report.checks.map((c) => c.id)).toEqual([
+        'node-runtime',
+        'data-dir',
+        'state-file',
+        'vault-integrity',
+        'host-tools',
+        'fleet-isolation',
+      ]);
+      expect(report.checks.find((c) => c.id === 'node-runtime')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'data-dir')?.status).toBe('warn');
+      expect(report.checks.find((c) => c.id === 'state-file')?.status).toBe('warn');
+      expect(report.checks.find((c) => c.id === 'vault-integrity')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'host-tools')?.status).not.toBe('fail');
+      expect(report.checks.find((c) => c.id === 'fleet-isolation')?.status).toBe('pass');
+
+      // Text output is also read-only and redacts $HOME
+      const textRes = await runCliCommand(['doctor', '--data-dir', nonexistentDataDir], {
+        homeDir: fakeHome,
+      });
+      expect(textRes.exitCode).toBe(0);
+      expect(fs.existsSync(nonexistentDataDir)).toBe(false);
+      expect(textRes.stdout).toContain('ClaudeDeck Doctor');
+      expect(textRes.stdout).toContain('(node-runtime)');
+      expect(textRes.stdout).toContain('(host-tools)');
+      expect(textRes.stdout).toContain('<redacted-home>/never-created-data-dir');
+      expect(textRes.stdout).not.toContain(fakeHome);
+      expect(textRes.stdout).not.toContain(realFakeHome);
+    });
+
+    it('passes cleanly on a healthy tight-permission dataDir, valid vault, and clean fleet (with $HOME redaction for <dataDir>/bin/mihomo)', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-ok-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const binDir = path.join(dataDir, 'bin');
+      const projectDir = path.join(fakeHome, 'projects', 'clean-app');
+      await fsp.mkdir(binDir, { recursive: true, mode: 0o700 });
+      await fsp.chmod(dataDir, 0o700);
+      await fsp.mkdir(projectDir, { recursive: true });
+
+      // Stage a tiny executable stub for mihomo in <dataDir>/bin to verify path discovery,
+      // zero process.env inheritance, and $HOME redaction
+      const fakeMihomoPath = path.join(binDir, 'mihomo');
+      await fsp.writeFile(
+        fakeMihomoPath,
+        '#!/bin/sh\necho "Mihomo Meta v1.19.0 KEY=${ANTHROPIC_API_KEY:-NONE}"\n',
+        { mode: 0o700 },
+      );
+
+      const p1 = makeProfile({
+        name: 'Doctor-Clean-1',
+        mixedPort: 24100,
+        dnsPort: 34100,
+        authorizedMounts: [
+          { id: 'm1', hostPath: projectDir, guestAlias: 'clean-app', readOnly: false },
+        ],
+      });
+      await writeStateFixture(dataDir, { profiles: [p1] });
+      await fsp.chmod(path.join(dataDir, 'state.json'), 0o600);
+
+      // Valid 32-byte .vault.key (0600) and valid secrets.enc.json (0600)
+      await fsp.writeFile(path.join(dataDir, '.vault.key'), crypto.randomBytes(32), {
+        mode: 0o600,
+      });
+      await fsp.writeFile(
+        path.join(dataDir, 'secrets.enc.json'),
+        JSON.stringify(
+          {
+            version: 1,
+            records: {
+              sec_demo: {
+                scheme: 'aes-256-gcm',
+                v: 2,
+                aadBound: true,
+                iv: Buffer.alloc(12, 1).toString('base64'),
+                tag: Buffer.alloc(16, 2).toString('base64'),
+                payload: Buffer.from('ciphertext').toString('base64'),
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+
+      const prevApiKey = process.env.ANTHROPIC_API_KEY;
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-doctor-host-secret-must-not-leak';
+      let jsonRes: Awaited<ReturnType<typeof runCliCommand>>;
+      try {
+        jsonRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      } finally {
+        if (prevApiKey === undefined) {
+          delete process.env.ANTHROPIC_API_KEY;
+        } else {
+          process.env.ANTHROPIC_API_KEY = prevApiKey;
+        }
+      }
+      expect(jsonRes.exitCode).toBe(0);
+      expect(jsonRes.stdout).not.toContain(fakeHome);
+      expect(jsonRes.stdout).not.toContain(realFakeHome);
+      expect(jsonRes.stdout).not.toContain(os.homedir());
+      expect(jsonRes.stdout).not.toContain('sk-ant-doctor-host-secret-must-not-leak');
+
+      const report = JSON.parse(jsonRes.stdout) as DoctorReport;
+      expect(report.ok).toBe(true);
+      expect(report.summary.fail).toBe(0);
+      expect(report.checks.find((c) => c.id === 'node-runtime')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'data-dir')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'state-file')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'vault-integrity')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'fleet-isolation')?.status).toBe('pass');
+
+      const toolsCheck = report.checks.find((c) => c.id === 'host-tools');
+      expect(toolsCheck?.status).not.toBe('fail');
+      expect(toolsCheck?.detail).toContain('mihomo=<redacted-home>/claudedeck-data/bin/mihomo');
+      expect(toolsCheck?.detail).toContain('Mihomo Meta v1.19.0 KEY=NONE');
+
+      const textRes = await runCliCommand(['doctor'], { dataDir, homeDir: fakeHome });
+      expect(textRes.exitCode).toBe(0);
+      expect(textRes.stdout).not.toContain(fakeHome);
+      expect(textRes.stdout).not.toContain(realFakeHome);
+      expect(textRes.stdout).toContain('[PASS] (vault-integrity)');
+      expect(textRes.stdout).toContain('[PASS] (fleet-isolation)');
+    });
+
+    it('fails closed with exitCode 1 on corrupted/truncated .vault.key without modifying the keyfile, and catches bad permissions or invalid state.json', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-vault-home-');
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await writeStateFixture(dataDir, { profiles: [] });
+      await fsp.chmod(path.join(dataDir, 'state.json'), 0o600);
+
+      // 1. Truncated .vault.key (16 bytes instead of 32) -> exitCode 1, file untouched
+      const keyPath = path.join(dataDir, '.vault.key');
+      const truncatedKey = Buffer.from('short-corrupt-16', 'utf8');
+      await fsp.writeFile(keyPath, truncatedKey, { mode: 0o600 });
+
+      const truncRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      expect(truncRes.exitCode).toBe(1);
+      expect(truncRes.stdout).not.toContain(fakeHome);
+      const truncReport = JSON.parse(truncRes.stdout) as DoctorReport;
+      expect(truncReport.ok).toBe(false);
+      const vaultCheck = truncReport.checks.find((c) => c.id === 'vault-integrity');
+      expect(vaultCheck?.status).toBe('fail');
+      expect(vaultCheck?.detail).toMatch(/expected 32 bytes, found 16 bytes/i);
+
+      // Verify .vault.key on disk was NEVER modified
+      const keyAfter = await fsp.readFile(keyPath);
+      expect(keyAfter.equals(truncatedKey)).toBe(true);
+
+      // 2. Valid 32-byte key but insecure 0644 POSIX permissions -> exitCode 1
+      await fsp.writeFile(keyPath, crypto.randomBytes(32), { mode: 0o644 });
+      await fsp.chmod(keyPath, 0o644);
+      const badPermRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      expect(badPermRes.exitCode).toBe(1);
+      const badPermReport = JSON.parse(badPermRes.stdout) as DoctorReport;
+      expect(badPermReport.checks.find((c) => c.id === 'vault-integrity')?.status).toBe('fail');
+      expect(badPermReport.checks.find((c) => c.id === 'vault-integrity')?.detail).toContain(
+        '0644',
+      );
+
+      // Fix .vault.key permissions, then test corrupt secrets.enc.json JSON -> vault-integrity fails closed
+      await fsp.chmod(keyPath, 0o600);
+      const vaultFilePath = path.join(dataDir, 'secrets.enc.json');
+      const corruptVaultRaw = '{"version":1,"records":{broken';
+      await fsp.writeFile(vaultFilePath, corruptVaultRaw, { mode: 0o600 });
+      const badVaultRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      expect(badVaultRes.exitCode).toBe(1);
+      const badVaultReport = JSON.parse(badVaultRes.stdout) as DoctorReport;
+      expect(badVaultReport.checks.find((c) => c.id === 'vault-integrity')?.status).toBe('fail');
+      expect(await fsp.readFile(vaultFilePath, 'utf8')).toBe(corruptVaultRaw);
+      await fsp.rm(vaultFilePath);
+
+      // Test corrupt state.json -> state-file fails closed without crashing doctor
+      const badStateRaw = JSON.stringify({ version: 99, profiles: [{ id: 'not-a-uuid' }] });
+      await fsp.writeFile(path.join(dataDir, 'state.json'), badStateRaw, { mode: 0o600 });
+
+      const badStateRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      expect(badStateRes.exitCode).toBe(1);
+      const badStateReport = JSON.parse(badStateRes.stdout) as DoctorReport;
+      expect(badStateReport.checks.find((c) => c.id === 'state-file')?.status).toBe('fail');
+      expect(badStateReport.checks.find((c) => c.id === 'vault-integrity')?.status).toBe('pass');
+      expect(badStateReport.checks.find((c) => c.id === 'fleet-isolation')?.status).toBe('warn');
+      expect(await fsp.readFile(path.join(dataDir, 'state.json'), 'utf8')).toBe(badStateRaw);
+    });
+
+    it('returns exitCode 1 when fleet isolation audit finds critical violations and redacts forbidden mount paths', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-fleet-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const sshDir = path.join(fakeHome, '.ssh');
+      await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fsp.mkdir(sshDir, { recursive: true });
+
+      const p1 = makeProfile({
+        name: 'Fleet-Crit-1',
+        mixedPort: 24100,
+        dnsPort: 34100,
+      });
+      const p2 = makeProfile({
+        name: 'Fleet-Crit-2',
+        mixedPort: 24350, // wraps to same /30 subnet slot 1
+        dnsPort: 34101,
+        authorizedMounts: [
+          { id: 'bad-ssh-mount', hostPath: sshDir, guestAlias: 'leaked-ssh', readOnly: true },
+        ],
+        existingProfiles: [p1],
+      });
+      p2.fingerprint = {
+        ...p2.fingerprint,
+        hostname: p1.fingerprint.hostname,
+        macAddress: p1.fingerprint.macAddress,
+      };
+
+      await writeStateFixture(dataDir, { profiles: [p1, p2] });
+      await fsp.chmod(path.join(dataDir, 'state.json'), 0o600);
+
+      const jsonRes = await runCliCommand(['doctor', '--json'], { dataDir, homeDir: fakeHome });
+      expect(jsonRes.exitCode).toBe(1);
+      expect(jsonRes.stdout).not.toContain(fakeHome);
+      expect(jsonRes.stdout).not.toContain(realFakeHome);
+      expect(jsonRes.stdout).not.toContain(sshDir);
+      expect(jsonRes.stdout).toContain('/workspace/projects/leaked-ssh');
+
+      const report = JSON.parse(jsonRes.stdout) as DoctorReport;
+      expect(report.ok).toBe(false);
+      const fleetCheck = report.checks.find((c) => c.id === 'fleet-isolation');
+      expect(fleetCheck?.status).toBe('fail');
+      expect(fleetCheck?.summary).toMatch(/critical/i);
+      expect(fleetCheck?.detail).toContain('/workspace/projects/leaked-ssh');
+
+      // Permissive dataDir (0755) + state.json (0644) warn without failing on an otherwise clean fleet
+      const warnDataDir = path.join(fakeHome, 'warn-data');
+      await fsp.mkdir(warnDataDir, { recursive: true, mode: 0o755 });
+      await fsp.chmod(warnDataDir, 0o755);
+      const warnProfile = makeProfile({
+        name: 'Stopped-Unbound',
+        mixedPort: 24105,
+        dnsPort: 34105,
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        exitIp: null,
+        countryCode: null,
+        timezone: null,
+      });
+      await writeStateFixture(warnDataDir, { profiles: [warnProfile] });
+      await fsp.chmod(path.join(warnDataDir, 'state.json'), 0o644);
+
+      const warnRes = await runCliCommand(['doctor', '--json'], {
+        dataDir: warnDataDir,
+        homeDir: fakeHome,
+      });
+      expect(warnRes.exitCode).toBe(0);
+      const warnReport = JSON.parse(warnRes.stdout) as DoctorReport;
+      expect(warnReport.ok).toBe(true);
+      expect(warnReport.checks.find((c) => c.id === 'data-dir')?.status).toBe('warn');
+      expect(warnReport.checks.find((c) => c.id === 'state-file')?.status).toBe('warn');
+      expect(warnReport.checks.find((c) => c.id === 'fleet-isolation')?.status).toBe('warn');
+    });
+
+    it('fails closed when aes-256-gcm records exist without .vault.key, detects <dataDir>/mihomo/bin/mihomo ahead of <dataDir>/bin/mihomo, and skips insecure 0777 dataDir', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-m6-home-');
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const mihomoBinDir = path.join(dataDir, 'mihomo', 'bin');
+      const legacyBinDir = path.join(dataDir, 'bin');
+      await fsp.mkdir(mihomoBinDir, { recursive: true, mode: 0o700 });
+      await fsp.mkdir(legacyBinDir, { recursive: true, mode: 0o700 });
+      await fsp.chmod(dataDir, 0o700);
+      await fsp.chmod(path.join(dataDir, 'mihomo'), 0o700);
+      await fsp.chmod(mihomoBinDir, 0o700);
+      await fsp.chmod(legacyBinDir, 0o700);
+
+      await writeStateFixture(dataDir, { profiles: [] });
+      await fsp.chmod(path.join(dataDir, 'state.json'), 0o600);
+
+      // Place stubs in BOTH <dataDir>/mihomo/bin/mihomo and <dataDir>/bin/mihomo -> mihomo/bin wins
+      await fsp.writeFile(
+        path.join(mihomoBinDir, 'mihomo'),
+        '#!/bin/sh\necho "Mihomo Meta v1.19.2-mihomo-dir"\n',
+        { mode: 0o700 },
+      );
+      await fsp.writeFile(
+        path.join(legacyBinDir, 'mihomo'),
+        '#!/bin/sh\necho "Mihomo Meta v1.18.0-legacy-dir"\n',
+        { mode: 0o700 },
+      );
+
+      // 1. Missing .vault.key while secrets.enc.json has aes-256-gcm records -> fail-closed exitCode 1
+      await fsp.writeFile(
+        path.join(dataDir, 'secrets.enc.json'),
+        JSON.stringify(
+          {
+            version: 1,
+            records: {
+              sec_missing_key: {
+                scheme: 'aes-256-gcm',
+                v: 2,
+                aadBound: true,
+                iv: Buffer.alloc(12, 3).toString('base64'),
+                tag: Buffer.alloc(16, 4).toString('base64'),
+                payload: Buffer.from('ciphertext').toString('base64'),
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+
+      const missingKeyRes = await runCliCommand(['doctor', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+      });
+      expect(missingKeyRes.exitCode).toBe(1);
+      const missingKeyReport = JSON.parse(missingKeyRes.stdout) as DoctorReport;
+      expect(missingKeyReport.ok).toBe(false);
+      const missingKeyVaultCheck = missingKeyReport.checks.find((c) => c.id === 'vault-integrity');
+      expect(missingKeyVaultCheck?.status).toBe('fail');
+      expect(missingKeyVaultCheck?.detail).toMatch(/aes-256-gcm.*\.vault\.key.*missing/i);
+
+      // Also verify <dataDir>/mihomo/bin/mihomo was preferred ahead of <dataDir>/bin/mihomo
+      const mihomoDirToolsCheck = missingKeyReport.checks.find((c) => c.id === 'host-tools');
+      expect(mihomoDirToolsCheck?.detail).toContain(
+        'mihomo=<redacted-home>/claudedeck-data/mihomo/bin/mihomo',
+      );
+      expect(mihomoDirToolsCheck?.detail).toContain('Mihomo Meta v1.19.2-mihomo-dir');
+      expect(mihomoDirToolsCheck?.detail).not.toContain('v1.18.0-legacy-dir');
+
+      // 2. Restore valid 32-byte key -> now doctor passes; then chmod dataDir to 0777 ->
+      //    skips probing <dataDir>/mihomo/bin & <dataDir>/bin completely (never executes untrusted binary!)
+      await fsp.writeFile(path.join(dataDir, '.vault.key'), crypto.randomBytes(32), {
+        mode: 0o600,
+      });
+      const canaryFile = path.join(fakeHome, 'insecure-mihomo-ran.canary');
+      await fsp.writeFile(
+        path.join(mihomoBinDir, 'mihomo'),
+        `#!/bin/sh\ntouch "${canaryFile}"\necho "INSECURE_MIHOMO_EXECUTED"\n`,
+        { mode: 0o700 },
+      );
+      await fsp.writeFile(
+        path.join(legacyBinDir, 'mihomo'),
+        `#!/bin/sh\ntouch "${canaryFile}"\necho "INSECURE_LEGACY_EXECUTED"\n`,
+        { mode: 0o700 },
+      );
+      await fsp.chmod(dataDir, 0o777);
+
+      const insecureRes = await runCliCommand(['doctor', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+      });
+      expect(insecureRes.exitCode).toBe(0);
+      expect(fs.existsSync(canaryFile)).toBe(false);
+      const insecureReport = JSON.parse(insecureRes.stdout) as DoctorReport;
+      const insecureToolsCheck = insecureReport.checks.find((c) => c.id === 'host-tools');
+      expect(insecureToolsCheck?.detail).not.toContain('<redacted-home>/claudedeck-data/mihomo/bin/mihomo');
+      expect(insecureToolsCheck?.detail).not.toContain('<redacted-home>/claudedeck-data/bin/mihomo');
+      expect(insecureToolsCheck?.detail).not.toContain('INSECURE_MIHOMO_EXECUTED');
+      expect(insecureToolsCheck?.detail).not.toContain('INSECURE_LEGACY_EXECUTED');
     });
   });
 });

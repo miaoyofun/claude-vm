@@ -1,14 +1,18 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AudioDeviceIdentitySchema,
+  DeckStateSchema,
   EnvIsolationError,
+  FleetAuditReportSchema,
   GeoAlignmentError,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
   MountSecurityError,
+  ProfileSchema,
   SmbiosIdentitySchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
@@ -20,8 +24,10 @@ import {
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   resolveJailedProjectPath,
+  runFleetIsolationAudit,
   toGuestMountPath,
   validateAuthorizedMount,
+  type Profile,
 } from './index.js';
 
 const tempDirs: string[] = [];
@@ -666,6 +672,322 @@ describe('@claudedeck/shared security invariants', () => {
       expect(computeProfileSubnetSlot(24101)).toBe(2);
       expect(computeProfileSubnetSlot(24349)).toBe(250);
       expect(computeProfileSubnetSlot(24350)).toBe(1);
+    });
+  });
+
+  describe('Canonical runFleetIsolationAudit & DeckStateSchema', () => {
+    function makeAuditProfile(seed: number, overrides: {
+      name?: string;
+      status?: Profile['status'];
+      mixedPort?: number;
+      dnsPort?: number;
+      proxyTargetId?: string | null;
+      expectedCountryCode?: string | null;
+      resolvedCountryCode?: string | null;
+      resolvedTimezone?: string | null;
+      resolvedLocale?: string;
+      authorizedMounts?: Profile['authorizedMounts'];
+    } = {}): Profile {
+      const nowIso = new Date().toISOString();
+      const hex2 = (n: number) => (n & 0xff).toString(16).padStart(2, '0');
+      const alphaChar = String.fromCharCode('a'.charCodeAt(0) + (seed % 16));
+      const base = ProfileSchema.parse({
+        id: crypto.randomUUID(),
+        name: overrides.name ?? `Profile-${seed}`,
+        group: 'Default',
+        tags: ['audit'],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-container',
+        fingerprint: {
+          hostname: `ws-node-${seed}a`,
+          machineId: hex2(seed).repeat(16),
+          hardwareUuid: crypto.randomUUID(),
+          macAddress: `02:4a:9c:10:${hex2(seed)}:01`,
+          gatewayMacAddress: `02:4a:9c:10:${hex2(seed)}:02`,
+          smbios: {
+            vendor: 'Lenovo',
+            productModel: 'ThinkPad T14 Gen 4',
+            systemSerial: `SYS${String(seed).padStart(7, '0')}AA`,
+            boardSerial: `BRD${String(seed).padStart(7, '0')}BB`,
+            chassisSerial: `CHS${String(seed).padStart(7, '0')}CC`,
+          },
+          guestUsers: {
+            workspaceUser: `devuser${seed}`,
+            workspaceHome: `/home/devuser${seed}`,
+            browserUser: `webuser${seed}`,
+            browserHome: `/home/webuser${seed}`,
+          },
+          audioDevice: {
+            vendor: 'Focusrite',
+            model: 'Scarlett 2i2',
+            sinkName: `usb_audio_sink_${seed}`,
+            description: 'Focusrite Scarlett 2i2 USB Audio',
+          },
+          display: {
+            screenWidth: 1920,
+            screenHeight: 1080,
+            windowWidth: 1440,
+            windowHeight: 900,
+            pixelRatio: 1,
+          },
+          browserPolicy: {
+            webgl: 'native',
+            canvas: 'native',
+            graphicsBackend: 'auto',
+            extensionName: `DeckPolicy${seed}`,
+            extensionId: alphaChar.repeat(32),
+          },
+          createdAt: nowIso,
+          rotatedAt: nowIso,
+        },
+        geo: {
+          timezoneMode: 'auto-from-proxy',
+          localeMode: 'en_US',
+          resolvedExitIp: `198.51.100.${10 + seed}`,
+          resolvedCountryCode:
+            overrides.resolvedCountryCode !== undefined ? overrides.resolvedCountryCode : 'US',
+          resolvedCity: 'San Jose',
+          resolvedAsn: 'AS13335',
+          resolvedTimezone:
+            overrides.resolvedTimezone !== undefined
+              ? overrides.resolvedTimezone
+              : 'America/Los_Angeles',
+          resolvedLocale: 'en_US.UTF-8',
+          resolvedBrowserLang: 'en-US',
+          lastVerifiedAt: nowIso,
+        },
+        proxy: {
+          mode: 'node',
+          targetId: overrides.proxyTargetId !== undefined ? overrides.proxyTargetId : `node-${seed}`,
+          expectedCountryCode:
+            overrides.expectedCountryCode !== undefined ? overrides.expectedCountryCode : 'US',
+          dedicatedMixedPort: overrides.mixedPort ?? 24100 + seed,
+          dedicatedDnsPort: overrides.dnsPort ?? 34100 + seed,
+        },
+        authorizedMounts: overrides.authorizedMounts ?? [],
+        remoteVps: null,
+        claudeAccount: {},
+        status: overrides.status ?? 'stopped',
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      if (overrides.resolvedLocale !== undefined) {
+        base.geo.resolvedLocale = overrides.resolvedLocale;
+      }
+      return base;
+    }
+
+    it('scores an empty fleet and a clean isolated fleet at 100% with zero findings', () => {
+      const emptyReport = runFleetIsolationAudit([]);
+      expect(() => FleetAuditReportSchema.parse(emptyReport)).not.toThrow();
+      expect(emptyReport.totalProfiles).toBe(0);
+      expect(emptyReport.totalChecks).toBe(0);
+      expect(emptyReport.passedChecks).toBe(0);
+      expect(emptyReport.scorePercent).toBe(100);
+      expect(emptyReport.findings).toEqual([]);
+
+      const fakeHome = makeTempDir('cd-audit-clean-');
+      const projA = path.join(fakeHome, 'work', 'repo-a');
+      const projB = path.join(fakeHome, 'work', 'repo-b');
+      fs.mkdirSync(projA, { recursive: true });
+      fs.mkdirSync(projB, { recursive: true });
+
+      const p1 = makeAuditProfile(1, {
+        authorizedMounts: [{ id: 'm1', hostPath: projA, guestAlias: 'repo-a', readOnly: false }],
+      });
+      const p2 = makeAuditProfile(2, {
+        resolvedCountryCode: 'GB',
+        expectedCountryCode: 'GB',
+        resolvedTimezone: 'Europe/London',
+        resolvedLocale: 'en_GB.UTF-8',
+        authorizedMounts: [{ id: 'm2', hostPath: projB, guestAlias: 'repo-b', readOnly: true }],
+      });
+
+      const cleanReport = runFleetIsolationAudit([p1, p2], { homeDir: fakeHome });
+      expect(cleanReport.totalProfiles).toBe(2);
+      expect(cleanReport.scorePercent).toBe(100);
+      expect(cleanReport.passedChecks).toBe(cleanReport.totalChecks);
+      expect(cleanReport.findings).toEqual([]);
+    });
+
+    it('detects duplicate hostname, MAC, machineId, hardwareUuid, serials, guest users, ports, and /30 subnet collisions', () => {
+      const p1 = makeAuditProfile(1, { name: 'Alpha', mixedPort: 24100, dnsPort: 34100 });
+      const p2 = makeAuditProfile(2, {
+        name: 'Beta',
+        // Distinct mixedPort that maps to the identical /30 subnet slot 1
+        mixedPort: 24350,
+        dnsPort: 34100,
+      });
+      p2.fingerprint = {
+        ...p1.fingerprint,
+        hostname: p1.fingerprint.hostname.toUpperCase(),
+        macAddress: p1.fingerprint.gatewayMacAddress,
+        gatewayMacAddress: p1.fingerprint.macAddress,
+      };
+      const p3 = makeAuditProfile(3, { name: 'Gamma', mixedPort: 24100, dnsPort: 34103 });
+
+      const report = runFleetIsolationAudit([p1, p2, p3]);
+      expect(report.scorePercent).toBeLessThan(100);
+
+      const findingIds = report.findings.map((f) => f.id);
+      expect(findingIds.some((id) => id.startsWith('collision-hostname'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-mac'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-machine-id'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-hardware-uuid'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-smbios-serial'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-guest-user'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-audio-sink'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-extension-id'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-mixed-port'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-dns-port'))).toBe(true);
+      expect(findingIds.some((id) => id.startsWith('collision-subnet-slot'))).toBe(true);
+      expect(report.findings.every((f) => f.severity === 'critical')).toBe(true);
+    });
+
+    it('detects cross-collisions between dedicatedMixedPort and dedicatedDnsPort (both self and cross-profile)', () => {
+      // Self-collision: same profile uses identical port for mixed and DNS
+      const selfCollide = makeAuditProfile(10, {
+        name: 'Self-Collide',
+        mixedPort: 24210,
+        dnsPort: 24210,
+      });
+      const selfReport = runFleetIsolationAudit([selfCollide]);
+      expect(selfReport.scorePercent).toBeLessThan(100);
+      const selfFinding = selfReport.findings.find((f) =>
+        f.id.startsWith('collision-mixed-dns-port'),
+      );
+      expect(selfFinding).toBeDefined();
+      expect(selfFinding?.severity).toBe('critical');
+      expect(selfFinding?.category).toBe('network-collision');
+      expect(selfFinding?.profileIds).toEqual([selfCollide.id]);
+      expect(selfFinding?.summary).toContain('24210');
+      expect(selfFinding?.summary).toContain('proxy.dedicatedMixedPort');
+      expect(selfFinding?.summary).toContain('proxy.dedicatedDnsPort');
+
+      // Cross-profile collision: Profile A mixed port collides with Profile B DNS port
+      const pA = makeAuditProfile(11, {
+        name: 'Cross-A',
+        mixedPort: 24211,
+        dnsPort: 34211,
+      });
+      const pB = makeAuditProfile(12, {
+        name: 'Cross-B',
+        mixedPort: 24212,
+        dnsPort: 24211,
+      });
+      const crossReport = runFleetIsolationAudit([pA, pB]);
+      expect(crossReport.scorePercent).toBeLessThan(100);
+      const crossFinding = crossReport.findings.find((f) =>
+        f.id.startsWith('collision-mixed-dns-port'),
+      );
+      expect(crossFinding).toBeDefined();
+      expect(crossFinding?.severity).toBe('critical');
+      expect(crossFinding?.category).toBe('network-collision');
+      expect(crossFinding?.profileIds).toEqual([pA.id, pB.id]);
+      expect(crossFinding?.summary).toContain('24211');
+      expect(crossFinding?.summary).toContain('Cross-A (proxy.dedicatedMixedPort)');
+      expect(crossFinding?.summary).toContain('Cross-B (proxy.dedicatedDnsPort)');
+    });
+
+    it('redacts forbidden mount hostPath and homeDir to /workspace/projects/<alias> with zero raw path leaks', () => {
+      const fakeHome = makeTempDir('cd-audit-secret-home-');
+      const realFakeHome = fs.realpathSync(fakeHome);
+      const sshDir = path.join(fakeHome, '.ssh');
+      fs.mkdirSync(sshDir, { recursive: true });
+      const missingSecretPath = path.join(fakeHome, 'private-vault-folder', 'nonexistent');
+
+      const profile = makeAuditProfile(1, {
+        name: 'Mount-Leaker',
+        authorizedMounts: [
+          { id: 'bad-ssh', hostPath: sshDir, guestAlias: 'ssh-creds', readOnly: true },
+          { id: 'bad-home', hostPath: fakeHome, guestAlias: 'home-root', readOnly: true },
+          { id: 'bad-missing', hostPath: missingSecretPath, guestAlias: 'missing-proj', readOnly: false },
+        ],
+      });
+
+      const report = runFleetIsolationAudit([profile], { homeDir: fakeHome });
+      const mountFindings = report.findings.filter((f) => f.category === 'mount-isolation');
+      expect(mountFindings).toHaveLength(3);
+
+      for (const finding of mountFindings) {
+        expect(finding.severity).toBe('critical');
+        expect(finding.summary).not.toContain(fakeHome);
+        expect(finding.summary).not.toContain(realFakeHome);
+        expect(finding.summary).not.toContain(sshDir);
+        expect(finding.summary).not.toContain('private-vault-folder');
+      }
+      expect(mountFindings[0]!.summary).toContain('/workspace/projects/ssh-creds');
+      expect(mountFindings[1]!.summary).toContain('/workspace/projects/home-root');
+      expect(mountFindings[2]!.summary).toContain('/workspace/projects/missing-proj');
+    });
+
+    it('flags non-English locale, missing/invalid TZ, country mismatch, and unbound proxy with severity matching run state', () => {
+      const stoppedBad = makeAuditProfile(1, {
+        name: 'Stopped-Misaligned',
+        status: 'stopped',
+        proxyTargetId: null,
+        resolvedTimezone: null,
+        resolvedLocale: 'zh_CN.UTF-8',
+        expectedCountryCode: 'US',
+        resolvedCountryCode: 'DE',
+      });
+      const runningBad = makeAuditProfile(2, {
+        name: 'Running-BadTz',
+        status: 'running',
+        resolvedTimezone: '+08:00',
+        resolvedLocale: 'fr_FR.UTF-8',
+        expectedCountryCode: 'GB',
+        resolvedCountryCode: 'JP',
+      });
+
+      const report = runFleetIsolationAudit([stoppedBad, runningBad]);
+
+      const unbound = report.findings.find((f) => f.id === `proxy-unbound-${stoppedBad.id}`);
+      expect(unbound?.severity).toBe('warning');
+
+      const stoppedGeo = report.findings.find((f) => f.id === `geo-alignment-${stoppedBad.id}`);
+      expect(stoppedGeo?.severity).toBe('warning');
+      expect(stoppedGeo?.summary).toContain('missing verified IANA timezone');
+      expect(stoppedGeo?.summary).toContain('zh_CN.UTF-8');
+
+      const stoppedCountry = report.findings.find(
+        (f) => f.id === `geo-country-mismatch-${stoppedBad.id}`,
+      );
+      expect(stoppedCountry?.severity).toBe('warning');
+
+      const runningGeo = report.findings.find((f) => f.id === `geo-alignment-${runningBad.id}`);
+      expect(runningGeo?.severity).toBe('critical');
+      expect(runningGeo?.summary).toContain('invalid IANA timezone "+08:00"');
+      expect(runningGeo?.summary).toContain('fr_FR.UTF-8');
+
+      const runningCountry = report.findings.find(
+        (f) => f.id === `geo-country-mismatch-${runningBad.id}`,
+      );
+      expect(runningCountry?.severity).toBe('critical');
+    });
+
+    it('validates canonical state.json payloads with DeckStateSchema', () => {
+      const profile = makeAuditProfile(1);
+      const valid = DeckStateSchema.safeParse({
+        version: 1,
+        profiles: [profile],
+        proxySources: [],
+        proxyNodes: [],
+        proxyChains: [],
+      });
+      expect(valid.success).toBe(true);
+
+      const wrongVersion = DeckStateSchema.safeParse({ version: 2, profiles: [] });
+      expect(wrongVersion.success).toBe(false);
+
+      const badProfile = DeckStateSchema.safeParse({
+        version: 1,
+        profiles: [{ id: 'not-a-uuid', name: '' }],
+      });
+      expect(badProfile.success).toBe(false);
     });
   });
 });

@@ -3163,4 +3163,82 @@ describe('DeckStateStore & DeckService', () => {
 
     await service.shutdown();
   });
+
+  it('redacts os.homedir(), dataDir, and Bearer tokens before persisting target.lastError on runtime start failure', async () => {
+    const dataDir = makeWorkspaceTemp('svc-redact-lasterror-');
+    const homeDir = os.homedir();
+    const failingRuntime: RuntimeManagerLike = {
+      async start() {
+        throw new Error(
+          `EACCES opening ${path.join(dataDir, '.vault.key')} under ${path.join(homeDir, 'Library', 'Keychains')} (Authorization: Bearer secret_tok_123)`,
+        );
+      },
+      async stop(profileId) {
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface(profileId) {
+        throw new Error(`Not running: ${profileId}`);
+      },
+      getStatus() {
+        return null;
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      runtimeManager: failingRuntime,
+    });
+
+    const proxies = await service.importProxyContent({
+      sourceName: 'Redact Error Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-err.example.net:1080#US-Err',
+    });
+    const profile = await service.createProfile({
+      name: 'Redact-Error-Profile',
+      group: 'Audit',
+      tags: [],
+      notes: '',
+      accentColor: '#ef4444',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    await expect(service.startProfileRuntime(profile.id)).rejects.toThrow(/EACCES/);
+
+    const updated = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+    expect(updated.status).toBe('error');
+    expect(updated.lastError).toBeTruthy();
+    expect(updated.lastError).not.toContain(dataDir);
+    expect(updated.lastError).not.toContain(homeDir);
+    expect(updated.lastError).not.toContain('secret_tok_123');
+    expect(updated.lastError).toContain('[REDACTED_PATH]');
+    expect(updated.lastError).toContain('Bearer [REDACTED]');
+
+    const rawStateOnDisk = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    expect(rawStateOnDisk).not.toContain(dataDir);
+    expect(rawStateOnDisk).not.toContain(homeDir);
+    expect(rawStateOnDisk).not.toContain('secret_tok_123');
+
+    await service.shutdown();
+  });
 });

@@ -19,7 +19,7 @@ import {
   probeNodeTcpLatency,
   verifyExitThroughProxy,
 } from './index.js';
-import { encodeIpv6Bytes, parseConnectAuthority } from './sidecar.js';
+import { Socks5UpstreamAgent, encodeIpv6Bytes, parseConnectAuthority } from './sidecar.js';
 import { resolveRedirectUrl } from './verifier.js';
 
 function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<number> {
@@ -1982,6 +1982,405 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       const hungRes2 = await hungSidecar.applyConfig(hungCfg);
       expect(hungRes2.running).toBe(false);
       expect(hungSidecar.isRunning()).toBe(false);
+    });
+
+    it('preserves active proxied TCP connections across idempotent fallback applyConfig() calls and compiles per-binding 10.200.12.1 mixed+dns listeners with MATCH,REJECT', async () => {
+      // (a) Persistent echo TCP origin behind a live HTTP CONNECT upstream proxy
+      const echoServer = net.createServer((sock) => {
+        sock.setNoDelay(true);
+        sock.on('error', () => sock.destroy());
+        sock.on('data', (chunk: Buffer) => {
+          sock.write(Buffer.concat([Buffer.from('ECHO:', 'ascii'), chunk]));
+        });
+      });
+      serversToClose.push(echoServer);
+      const echoPort = await listenOnRandomLocalPort(echoServer);
+
+      const upstreamHttpProxy = http.createServer((_req, res) => {
+        res.writeHead(405);
+        res.end();
+      });
+      upstreamHttpProxy.on('connect', (req, clientSock, head) => {
+        const [host, portStr] = (req.url ?? '').split(':');
+        const targetPort = Number.parseInt(portStr ?? '', 10);
+        const targetSock = net.connect(targetPort, host || '127.0.0.1', () => {
+          clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head.length > 0) targetSock.write(head);
+          targetSock.pipe(clientSock);
+          clientSock.pipe(targetSock);
+        });
+        targetSock.on('error', () => clientSock.destroy());
+        clientSock.on('error', () => targetSock.destroy());
+      });
+      serversToClose.push(upstreamHttpProxy);
+      const upstreamPort = await listenOnRandomLocalPort(upstreamHttpProxy);
+
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-idempotent-fb-'));
+      tempDirs.push(workDir);
+      const bridgePort = await getUnusedHighPort();
+
+      const upstreamNode = createManualProxyNode('manual', {
+        name: 'Idempotent-HTTP-Upstream',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: upstreamPort,
+        tls: false,
+      });
+
+      const sidecar = new MihomoSidecarManager({
+        workDir,
+        binaryPath: path.join(workDir, 'absent-mihomo'),
+      });
+      sidecarsToStop.push(sidecar);
+
+      const cfg = {
+        nodes: [upstreamNode],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '55555555-5555-4555-8555-555555555555',
+            binding: {
+              mode: 'node' as const,
+              targetId: upstreamNode.id,
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: bridgePort,
+              dedicatedDnsPort: 34220,
+            },
+          },
+        ],
+      };
+
+      const firstApply = await sidecar.applyConfig(cfg);
+      expect(firstApply.running).toBe(true);
+      expect(firstApply.binaryPath).toBeNull();
+      expect(firstApply.fallbackBridgePorts).toEqual([bridgePort]);
+
+      // Establish a live proxied TCP tunnel via HTTP CONNECT through the fallback bridge
+      const tunneledSocket = net.createConnection({ host: '127.0.0.1', port: bridgePort });
+      tunneledSocket.setNoDelay(true);
+      let socketClosed = false;
+      tunneledSocket.once('close', () => {
+        socketClosed = true;
+      });
+
+      const readNextChunk = (sock: net.Socket): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            sock.off('data', onData);
+            sock.off('error', onErr);
+            sock.off('close', onClose);
+            reject(new Error('Timed out waiting for tunneled TCP data'));
+          }, 3_000);
+          const onData = (chunk: Buffer) => {
+            cleanup();
+            resolve(chunk.toString('utf8'));
+          };
+          const onErr = (err: Error) => {
+            cleanup();
+            reject(err);
+          };
+          const onClose = () => {
+            cleanup();
+            reject(new Error('Tunneled TCP socket closed unexpectedly'));
+          };
+          const cleanup = () => {
+            clearTimeout(timer);
+            sock.off('data', onData);
+            sock.off('error', onErr);
+            sock.off('close', onClose);
+          };
+          sock.once('data', onData);
+          sock.once('error', onErr);
+          sock.once('close', onClose);
+        });
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          tunneledSocket.once('connect', () => resolve());
+          tunneledSocket.once('error', reject);
+        });
+
+        const connectReplyPromise = readNextChunk(tunneledSocket);
+        tunneledSocket.write(
+          `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: 127.0.0.1:${echoPort}\r\n\r\n`,
+        );
+        const connectReply = await connectReplyPromise;
+        expect(connectReply).toContain('HTTP/1.1 200 Connection Established');
+
+        const firstEchoPromise = readNextChunk(tunneledSocket);
+        tunneledSocket.write('ping-before-reapply');
+        expect(await firstEchoPromise).toBe('ECHO:ping-before-reapply');
+
+        // Re-apply identical config -> MUST short-circuit without closing the open tunneled TCP socket
+        const secondApply = await sidecar.applyConfig(cfg);
+        expect(secondApply.running).toBe(true);
+        expect(secondApply.binaryPath).toBeNull();
+        expect(secondApply.fallbackBridgePorts).toEqual([bridgePort]);
+        expect(socketClosed).toBe(false);
+
+        const secondEchoPromise = readNextChunk(tunneledSocket);
+        tunneledSocket.write('ping-after-reapply');
+        expect(await secondEchoPromise).toBe('ECHO:ping-after-reapply');
+        expect(socketClosed).toBe(false);
+      } finally {
+        tunneledSocket.destroy();
+      }
+
+      // (b) Multi-profile per-binding listenAddress: '10.200.12.1' emits both mixed and dns listeners
+      //     bound strictly to 10.200.12.1:<port> with fail-closed MATCH,REJECT and zero DIRECT rules
+      const gwNode = createManualProxyNode('manual', {
+        name: 'US-Gateway-Node',
+        protocol: 'trojan',
+        server: '198.51.100.88',
+        port: 443,
+        password: 'gw-secret-password',
+        tls: true,
+        sni: 'gw.example.com',
+      });
+
+      const compiledGw = compileMihomoConfig({
+        nodes: [gwNode],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '66666666-6666-4666-8666-666666666612',
+            listenAddress: '10.200.12.1',
+            binding: {
+              mode: 'node',
+              targetId: gwNode.id,
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: 24111,
+              dedicatedDnsPort: 34111,
+            },
+          },
+          {
+            profileId: '77777777-7777-4777-8777-777777777713',
+            listenAddress: '10.200.13.1',
+            binding: {
+              mode: 'node',
+              targetId: gwNode.id,
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: 24112,
+              dedicatedDnsPort: 34112,
+            },
+          },
+        ],
+      });
+
+      const parsedGw = YAML.parse(compiledGw.yaml) as Record<string, unknown>;
+      expect(parsedGw.rules).toEqual(['MATCH,REJECT']);
+      expect(JSON.stringify(parsedGw.rules)).not.toContain('DIRECT');
+      expect((parsedGw.dns as Record<string, unknown>).listen).toBe('10.200.12.1:34111');
+
+      const gwListeners = parsedGw.listeners as Array<Record<string, unknown>>;
+      const slot12Mixed = gwListeners.find(
+        (l) => l.type === 'mixed' && l.listen === '10.200.12.1' && l.port === 24111,
+      );
+      const slot12Dns = gwListeners.find(
+        (l) => l.type === 'dns' && l.listen === '10.200.12.1' && l.port === 34111,
+      );
+      const slot13Mixed = gwListeners.find(
+        (l) => l.type === 'mixed' && l.listen === '10.200.13.1' && l.port === 24112,
+      );
+      const slot13Dns = gwListeners.find(
+        (l) => l.type === 'dns' && l.listen === '10.200.13.1' && l.port === 34112,
+      );
+
+      expect(slot12Mixed).toMatchObject({
+        type: 'mixed',
+        listen: '10.200.12.1',
+        port: 24111,
+        udp: true,
+        proxy: 'US-Gateway-Node',
+      });
+      expect(slot12Dns).toMatchObject({
+        type: 'dns',
+        listen: '10.200.12.1',
+        port: 34111,
+        proxy: 'US-Gateway-Node',
+      });
+      expect(slot13Mixed).toMatchObject({
+        type: 'mixed',
+        listen: '10.200.13.1',
+        port: 24112,
+        udp: true,
+        proxy: 'US-Gateway-Node',
+      });
+      expect(slot13Dns).toMatchObject({
+        type: 'dns',
+        listen: '10.200.13.1',
+        port: 34112,
+        proxy: 'US-Gateway-Node',
+      });
+      for (const listener of gwListeners) {
+        expect(String(listener.proxy).toUpperCase()).not.toBe('DIRECT');
+      }
+    });
+
+    it('Socks5UpstreamAgent.destroy() and TLS handshake timeout abort in-flight TLS handshakes cleanly without leaking sockets', async () => {
+      // 1. Stalled target server: accepts TCP and receives TLS ClientHello without ever replying ServerHello
+      const targetSockets = new Set<net.Socket>();
+      let onClientHello!: (sock: net.Socket) => void;
+      let clientHelloPromise = new Promise<net.Socket>((resolve) => {
+        onClientHello = resolve;
+      });
+
+      const stalledTargetServer = net.createServer((sock) => {
+        targetSockets.add(sock);
+        sock.on('error', () => sock.destroy());
+        sock.once('close', () => targetSockets.delete(sock));
+        sock.once('data', () => {
+          onClientHello(sock);
+        });
+      });
+      serversToClose.push(stalledTargetServer);
+      const stalledTargetPort = await listenOnRandomLocalPort(stalledTargetServer);
+
+      // 2. Minimal live SOCKS5 upstream server bridging into stalledTargetServer
+      const socksRelaySockets = new Set<net.Socket>();
+      const socksUpstreamServer = net.createServer((clientSock) => {
+        socksRelaySockets.add(clientSock);
+        clientSock.on('error', () => clientSock.destroy());
+        clientSock.once('close', () => socksRelaySockets.delete(clientSock));
+
+        let phase: 'greeting' | 'connect' | 'piping' = 'greeting';
+        let buf = Buffer.alloc(0);
+
+        const onData = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (phase === 'greeting') {
+            if (buf.length < 2) return;
+            const nmethods = buf[1] ?? 0;
+            if (buf.length < 2 + nmethods) return;
+            buf = buf.subarray(2 + nmethods);
+            phase = 'connect';
+            clientSock.write(Buffer.from([0x05, 0x00]));
+          }
+          if (phase === 'connect') {
+            if (buf.length < 10) return;
+            const atyp = buf[3];
+            let reqLen = 10;
+            if (atyp === 0x03) {
+              const dLen = buf[4] ?? 0;
+              reqLen = 4 + 1 + dLen + 2;
+            }
+            if (buf.length < reqLen) return;
+            const targetPort = buf.readUInt16BE(reqLen - 2);
+            const remainder = buf.subarray(reqLen);
+            phase = 'piping';
+            clientSock.off('data', onData);
+
+            const targetSock = net.connect(targetPort, '127.0.0.1', () => {
+              clientSock.write(
+                Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]),
+              );
+              if (remainder.length > 0) targetSock.write(remainder);
+              clientSock.pipe(targetSock);
+              targetSock.pipe(clientSock);
+            });
+            socksRelaySockets.add(targetSock);
+            targetSock.once('close', () => socksRelaySockets.delete(targetSock));
+            targetSock.on('error', () => {
+              clientSock.destroy();
+              targetSock.destroy();
+            });
+            clientSock.once('close', () => targetSock.destroy());
+          }
+        };
+        clientSock.on('data', onData);
+      });
+      serversToClose.push(socksUpstreamServer);
+      const socksUpstreamPort = await listenOnRandomLocalPort(socksUpstreamServer);
+
+      const socksNode = createManualProxyNode('manual', {
+        name: 'Stalled-TLS-SOCKS5',
+        protocol: 'socks5',
+        server: '127.0.0.1',
+        port: socksUpstreamPort,
+        tls: false,
+      });
+
+      try {
+        // Case A: destroy() immediately aborts an in-flight TLS handshake and closes all tracked sockets
+        const activeSockets = new Set<net.Socket>();
+        const agent = new Socks5UpstreamAgent(
+          socksNode,
+          '127.0.0.1',
+          stalledTargetPort,
+          true,
+          10_000,
+          activeSockets,
+        );
+
+        const connectResultPromise = new Promise<Error | null>((resolve) => {
+          agent.createConnection({}, (err) => {
+            resolve(err);
+          });
+        });
+
+        const serverTargetSock = await clientHelloPromise;
+        const targetSockClosed = new Promise<void>((resolve) => {
+          if (serverTargetSock.destroyed) {
+            resolve();
+            return;
+          }
+          serverTargetSock.once('close', () => resolve());
+        });
+        expect(activeSockets.size).toBeGreaterThanOrEqual(1);
+
+        const destroyStartedAt = Date.now();
+        agent.destroy();
+
+        const connectErr = await connectResultPromise;
+        await targetSockClosed;
+
+        expect(Date.now() - destroyStartedAt).toBeLessThan(2_000);
+        expect(connectErr).toBeInstanceOf(Error);
+        expect(connectErr?.message).toMatch(/destroyed/i);
+        expect(activeSockets.size).toBe(0);
+        expect(targetSockets.size).toBe(0);
+
+        // Case B: TLS handshake timeout aborts stalled TLS handshake automatically and cleans up sockets
+        clientHelloPromise = new Promise<net.Socket>((resolve) => {
+          onClientHello = resolve;
+        });
+        const timeoutActiveSockets = new Set<net.Socket>();
+        const timeoutAgent = new Socks5UpstreamAgent(
+          socksNode,
+          '127.0.0.1',
+          stalledTargetPort,
+          true,
+          180,
+          timeoutActiveSockets,
+        );
+
+        const timeoutErrPromise = new Promise<Error | null>((resolve) => {
+          timeoutAgent.createConnection({}, (err) => {
+            resolve(err);
+          });
+        });
+
+        const timeoutTargetSock = await clientHelloPromise;
+        const timeoutTargetClosed = new Promise<void>((resolve) => {
+          if (timeoutTargetSock.destroyed) {
+            resolve();
+            return;
+          }
+          timeoutTargetSock.once('close', () => resolve());
+        });
+
+        const timeoutErr = await timeoutErrPromise;
+        await timeoutTargetClosed;
+        timeoutAgent.destroy();
+
+        expect(timeoutErr).toBeInstanceOf(Error);
+        expect(timeoutErr?.message).toMatch(/TLS handshake.*timed out/i);
+        expect(timeoutActiveSockets.size).toBe(0);
+        expect(targetSockets.size).toBe(0);
+      } finally {
+        for (const s of targetSockets) s.destroy();
+        for (const s of socksRelaySockets) s.destroy();
+      }
     });
   });
 });

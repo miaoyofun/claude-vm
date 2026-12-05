@@ -9,7 +9,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { App } from './App.js';
 import { getBridgeApi, resetMockBridgeForTesting } from './bridge/mock-bridge.js';
 import { AccountPoolView } from './components/AccountPoolView.js';
-import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
+import {
+  ActiveWorkbenchView,
+  buildRedactedDiagnosticSnapshot,
+  sanitizeDiagnosticText,
+} from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
@@ -2265,5 +2269,252 @@ describe('ClaudeDeck Desktop Console UI', () => {
       await Promise.resolve();
     });
     expect(screen.queryByTestId('dispatch-winner-card')).toBeNull();
+  });
+
+  it('focuses ProfilesView search on Cmd+K / Ctrl+K (ignoring inputs and open dialogs) and filters profiles by status pills', async () => {
+    render(<App />);
+
+    // Seed demo setup -> 1 unverified profile (Claude-US-Residential-01)
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // Clone twice to produce 3 profiles: one Running+Verified, one Verified (stopped), one Pending (unverified)
+    fireEvent.click(screen.getByRole('button', { name: /克隆 \(Clone\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01 (Clone)')).toBeTruthy();
+    });
+    const cloneBtns = screen.getAllByRole('button', { name: /克隆 \(Clone\)/i });
+    fireEvent.click(cloneBtns[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('Total Profiles: 3')).toBeTruthy();
+    });
+
+    // Verify egress on 2nd profile (stays stopped & verified)
+    const verifyBtns = screen.getAllByRole('button', { name: /测出口 \(Verify IP & TZ\)/i });
+    fireEvent.click(verifyBtns[1]!);
+    await waitFor(() => {
+      expect(screen.getByText(/出口验证通过/i)).toBeTruthy();
+    });
+
+    // Launch 1st profile (becomes running & verified), then return to Profiles view
+    const launchBtns = screen.getAllByRole('button', { name: /启动 \(Launch\)/i });
+    fireEvent.click(launchBtns[0]!);
+    await waitFor(() => {
+      expect(screen.getByRole('tablist', { name: 'Workbench Isolated Surfaces' })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /环境管理/i }));
+
+    const searchInput = (await screen.findByLabelText('Search isolated profiles')) as HTMLInputElement;
+    expect(document.activeElement).not.toBe(searchInput);
+
+    // 1. Ctrl+K focuses search input
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(searchInput);
+
+    // Blur and test Cmd+K (metaKey)
+    searchInput.blur();
+    expect(document.activeElement).not.toBe(searchInput);
+    fireEvent.keyDown(window, { key: 'K', metaKey: true });
+    expect(document.activeElement).toBe(searchInput);
+
+    // 2. Cmd+K MUST NOT hijack focus when an open <dialog> is visible or focus is inside another input
+    searchInput.blur();
+    fireEvent.click(screen.getByRole('button', { name: /\+ 新建隔离环境/i }));
+    const createDialog = screen.getByRole('dialog', { name: /新建隔离环境/i });
+    const nameInput = within(createDialog).getByLabelText(/环境名称/i) as HTMLInputElement;
+    nameInput.focus();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(document.activeElement).not.toBe(searchInput);
+    fireEvent.click(within(createDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+
+    // 3. Status filter pills: 全部 (3) / 运行中 (1) / 已验证 (2) / 待处理 (1)
+    const statusGroup = screen.getByRole('group', { name: 'Filter by profile status' });
+    const table = screen.getByRole('region', { name: 'Isolated Claude Profiles' });
+
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /运行中 \(1\)/ }));
+    expect(within(table).getAllByRole('row')).toHaveLength(2); // header + 1 running row
+
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /已验证 \(2\)/ }));
+    expect(within(table).getAllByRole('row')).toHaveLength(3); // header + 2 verified rows
+
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /待处理 \(1\)/ }));
+    expect(within(table).getAllByRole('row')).toHaveLength(2); // header + 1 pending row
+
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /全部 \(3\)/ }));
+    expect(within(table).getAllByRole('row')).toHaveLength(4); // header + 3 rows
+  });
+
+  it('copies redacted diagnostic JSON from ActiveWorkbenchView with zero raw hostPath and zero vncAuthToken leaks', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxyState = await baseApi.importProxyContent({
+      sourceName: 'Diag Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Diag-Exit',
+    });
+    const rawHostPath = '/Users/alice/top-secret-client-workspace';
+    const secretVncWsToken = 'secret-vnc-ws-token-abc987654';
+    const secretVncAuthToken = 'secret-vnc-auth-token-xyz123456';
+    const rawBundleDir = '/Users/alice/.claudedeck/bundles/secret-dir';
+
+    const profile = await baseApi.createProfile({
+      name: 'Diag-Export-Profile',
+      group: 'Audit',
+      tags: ['diag-check'],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [{ hostPath: rawHostPath, guestAlias: 'client-app', readOnly: true }],
+    });
+    const runtime = await baseApi.startProfileRuntime(profile.id);
+    const openWindow = await baseApi.openIsolatedWindow({
+      profileId: profile.id,
+      target: 'claude-web',
+    });
+    const profiles = (await baseApi.listProfiles()).map((item) =>
+      item.id === profile.id
+        ? {
+            ...item,
+            lastError:
+              'Failed to read /Users/alice/Library/ApplicationSupport/claudedeck/.vault.key with Authorization: Bearer secret_tok_123',
+          }
+        : item,
+    );
+    const diagReport = await baseApi.getProfileDiagnostics(profile.id);
+
+    // Attach sensitive fields onto runtime & window mocks to verify strict allowlist redaction
+    const runtimeWithSecrets = {
+      ...runtime,
+      vncWsToken: secretVncWsToken,
+      vncAuthToken: secretVncAuthToken,
+      bundleDir: rawBundleDir,
+    };
+    const windowWithTokenUrl = {
+      ...openWindow,
+      currentUrl: 'https://claude.ai/oauth/callback?token=oauth-secret-leak-555',
+    };
+
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      getRuntimeStatus: vi.fn().mockResolvedValue(runtimeWithSecrets),
+      getProfileDiagnostics: vi.fn().mockResolvedValue({
+        ...diagReport,
+        runtime: runtimeWithSecrets,
+      }),
+      listIsolatedWindows: vi.fn().mockResolvedValue([windowWithTokenUrl]),
+    };
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    stubNavigatorClipboard(writeTextMock);
+
+    render(
+      <ActiveWorkbenchView
+        profiles={profiles}
+        selectedProfileId={profile.id}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+      />,
+    );
+
+    // Wait for telemetry & isolated window info to load
+    await waitFor(() => {
+      expect(
+        screen.getByRole('status', { name: 'Isolated Window Live Telemetry' }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /复制脱敏诊断 JSON/i }));
+
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+    });
+
+    const feedback = screen.getByTestId('workbench-diag-copy-status');
+    expect(feedback.getAttribute('aria-live')).toBe('polite');
+    expect(feedback.textContent).toMatch(/已复制脱敏诊断 JSON/);
+
+    const copiedText = writeTextMock.mock.calls[0]![0] as string;
+    // Assert ZERO raw hostPath, bundleDir, vncWsToken, vncAuthToken, OAuth query token, host home path, .vault.key, or Bearer token leaked!
+    expect(copiedText).not.toContain(rawHostPath);
+    expect(copiedText).not.toContain('/Users/alice');
+    expect(copiedText).not.toContain('.vault.key');
+    expect(copiedText).not.toContain('secret_tok_123');
+    expect(copiedText).not.toContain(rawBundleDir);
+    expect(copiedText).not.toContain(secretVncWsToken);
+    expect(copiedText).not.toContain(secretVncAuthToken);
+    expect(copiedText).not.toContain('oauth-secret-leak-555');
+    expect(copiedText).not.toContain('hostPath');
+    expect(copiedText).not.toContain('vncWsToken');
+    expect(copiedText).not.toContain('vncAuthToken');
+
+    const parsed = JSON.parse(copiedText) as {
+      profile: {
+        id: string;
+        name: string;
+        runtimeMode: string;
+        status: string;
+        lastError: string | null;
+      };
+      proxyAndGeo: { resolvedTimezone: string; resolvedLocale: string; egressVerified: boolean };
+      fingerprintSummary: { display: { screenWidth: number }; hardware: { smbiosVendor: string } };
+      jailedMounts: Array<{ guestPath: string; guestAlias: string; readOnly: boolean }>;
+      runtime: { status: string; runtimeMode: string } | null;
+      isolatedWindow: { partition: string; currentUrlOrigin: string } | null;
+    };
+    expect(parsed.profile.lastError).toBe(
+      'Failed to read [REDACTED_HOST_PATH] with Authorization: Bearer [REDACTED]',
+    );
+
+    // Also verify descending-length substring sorting & ancestor dataDir derivation from bundleDir
+    expect(
+      sanitizeDiagnosticText('Err at /srv/app/secret-sub and /srv/app', [
+        '/srv/app',
+        '/srv/app/secret-sub',
+      ]),
+    ).toBe('Err at [REDACTED] and [REDACTED]');
+    expect(
+      sanitizeDiagnosticText(
+        'Win C:\\Users\\bob\\AppData\\Roaming\\claudedeck\\.vault.key and Linux /home/bob/.ssh/id_ed25519',
+        [],
+      ),
+    ).toBe('Win [REDACTED_HOST_PATH] and Linux [REDACTED_HOST_PATH]');
+    const ancestorSnapshot = buildRedactedDiagnosticSnapshot(
+      {
+        ...profiles[0]!,
+        lastError:
+          'Failed opening /opt/custom-deck-data/.vault.key and /Users/alice/Library/Application Support/claudedeck-data/.vault.key',
+      },
+      {
+        ...runtimeWithSecrets,
+        bundleDir: '/opt/custom-deck-data/runtimes/prof-123',
+      },
+      null,
+      null,
+    );
+    expect(ancestorSnapshot.profile.lastError).not.toContain('/opt/custom-deck-data');
+    expect(ancestorSnapshot.profile.lastError).not.toContain('/Users/alice');
+    expect(ancestorSnapshot.profile.lastError).toContain('[REDACTED]/.vault.key');
+    expect(ancestorSnapshot.profile.lastError).toContain('[REDACTED_HOST_PATH]');
+    expect(parsed.profile.id).toBe(profile.id);
+    expect(parsed.profile.name).toBe('Diag-Export-Profile');
+    expect(parsed.profile.runtimeMode).toBe('local-container');
+    expect(parsed.profile.status).toBe('running');
+    expect(parsed.proxyAndGeo.resolvedLocale).toBe('en_US.UTF-8');
+    expect(parsed.proxyAndGeo.egressVerified).toBe(true);
+    expect(parsed.fingerprintSummary.display.screenWidth).toBeGreaterThan(0);
+    expect(parsed.fingerprintSummary.hardware.smbiosVendor.length).toBeGreaterThan(0);
+    expect(parsed.jailedMounts).toEqual([
+      { guestPath: '/workspace/projects/client-app', guestAlias: 'client-app', readOnly: true },
+    ]);
+    expect(parsed.runtime?.status).toBe('running');
+    expect(parsed.isolatedWindow?.partition).toContain('persist:claudedeck-');
+    expect(parsed.isolatedWindow?.currentUrlOrigin).toBe('https://claude.ai');
   });
 });

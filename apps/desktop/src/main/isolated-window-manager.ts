@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -41,6 +42,8 @@ export interface SelfTestHtmlParams {
   canvas: CanvasPolicy;
   screenWidth: number;
   screenHeight: number;
+  expectedHardwareConcurrency?: number;
+  expectedDeviceMemory?: 4 | 8 | 16;
 }
 
 export interface IsolatedWindowSessionLike {
@@ -83,6 +86,7 @@ export interface IsolatedWindowDebuggerLike {
     sessionId?: string,
   ): Promise<unknown>;
   on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface IsolatedWindowWebContentsLike {
@@ -106,12 +110,19 @@ export interface IsolatedWindowWebContentsLike {
 }
 
 export interface IsolatedWindowSmokeInspection {
+  expectedHardwareConcurrency: number;
+  expectedDeviceMemory: 4 | 8 | 16;
   observedTimeZone: string;
   observedLanguage: string;
   observedUserAgent: string;
+  observedUserAgentBrands: string[];
+  observedWebdriver: boolean | null;
+  observedHardwareConcurrency: number;
+  observedDeviceMemory: number | null;
   observedWorkerTimeZone: string;
   observedWorkerLanguage: string;
   observedWorkerUserAgent: string;
+  observedWorkerHardwareConcurrency: number;
   hasClaudeDeckBridge: boolean;
   hasNodeRequire: boolean;
   observedScreenWidth: number;
@@ -193,6 +204,98 @@ export function isAllowedIsolatedNavigationUrl(rawUrl: string): boolean {
 
 const DEFAULT_CLEAN_CHROME_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+const DEFAULT_CHROME_FULL_VERSION = '134.0.0.0';
+
+const HARDWARE_CONCURRENCY_BUCKETS = [4, 6, 8, 10, 12, 16] as const;
+const DEVICE_MEMORY_BUCKETS: readonly (4 | 8 | 16)[] = [8, 16];
+
+export interface ChromeUserAgentBrandVersion {
+  brand: string;
+  version: string;
+}
+
+export interface ChromeUserAgentMetadata {
+  brands: ChromeUserAgentBrandVersion[];
+  fullVersionList: ChromeUserAgentBrandVersion[];
+  fullVersion: string;
+  platform: 'macOS' | 'Windows' | 'Linux';
+  platformVersion: string;
+  architecture: 'arm' | 'x86';
+  model: string;
+  mobile: boolean;
+  bitness: '64';
+  wow64: boolean;
+}
+
+export interface ProfileHardwareProfile {
+  hardwareConcurrency: number;
+  deviceMemory: 4 | 8 | 16;
+  noiseSeed: number;
+}
+
+export function buildChromeUserAgentMetadata(
+  cleanUa: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): ChromeUserAgentMetadata {
+  const versionMatch = /Chrome\/(\d+\.\d+\.\d+\.\d+)/i.exec(cleanUa);
+  const fullVersion = versionMatch?.[1] ?? DEFAULT_CHROME_FULL_VERSION;
+  const major = fullVersion.split('.')[0] ?? '134';
+
+  let metadataPlatform: 'macOS' | 'Windows' | 'Linux';
+  let platformVersion: string;
+  if (platform === 'darwin') {
+    metadataPlatform = 'macOS';
+    platformVersion = '15.0.0';
+  } else if (platform === 'win32') {
+    metadataPlatform = 'Windows';
+    platformVersion = '15.0.0';
+  } else {
+    metadataPlatform = 'Linux';
+    platformVersion = '6.8.0';
+  }
+
+  const normalizedArch = arch.trim().toLowerCase();
+  const architecture: 'arm' | 'x86' =
+    normalizedArch === 'arm64' || normalizedArch === 'arm' ? 'arm' : 'x86';
+
+  return {
+    brands: [
+      { brand: 'Not/A)Brand', version: '99' },
+      { brand: 'Chromium', version: major },
+      { brand: 'Google Chrome', version: major },
+    ],
+    fullVersionList: [
+      { brand: 'Not/A)Brand', version: '99.0.0.0' },
+      { brand: 'Chromium', version: fullVersion },
+      { brand: 'Google Chrome', version: fullVersion },
+    ],
+    fullVersion,
+    platform: metadataPlatform,
+    platformVersion,
+    architecture,
+    model: '',
+    mobile: false,
+    bitness: '64',
+    wow64: false,
+  };
+}
+
+export function deriveProfileHardwareProfile(machineId: string): ProfileHardwareProfile {
+  const digest = crypto.createHash('sha256').update(machineId, 'utf8').digest();
+  const hardwareConcurrency =
+    HARDWARE_CONCURRENCY_BUCKETS[digest.readUInt32BE(0) % HARDWARE_CONCURRENCY_BUCKETS.length]!;
+  const deviceMemory =
+    DEVICE_MEMORY_BUCKETS[digest.readUInt32BE(4) % DEVICE_MEMORY_BUCKETS.length]!;
+  const rawSeed = digest.readUInt32BE(8);
+  const noiseSeed = rawSeed === 0 ? 1 : rawSeed;
+
+  return {
+    hardwareConcurrency,
+    deviceMemory,
+    noiseSeed,
+  };
+}
 
 const ISOLATED_CHILD_TARGET_TYPES = new Set([
   'worker',
@@ -320,6 +423,9 @@ export function buildIsolatedPageWorldScript(params: {
   canvas: CanvasPolicy;
   browserLang: string;
   acceptLanguage: string;
+  hardwareConcurrency?: number;
+  deviceMemory?: 4 | 8 | 16 | 32;
+  noiseSeed?: number;
 }): string {
   const screenWidth = Number.isInteger(params.screenWidth)
     ? Math.min(3840, Math.max(800, params.screenWidth))
@@ -331,6 +437,27 @@ export function buildIsolatedPageWorldScript(params: {
   const disableWebgl = params.webgl === 'disabled';
   const blockCanvasReadback = params.canvas === 'block-readback';
   const languages = parseSanitizedLanguages(params.browserLang, params.acceptLanguage);
+  const hardwareConcurrency =
+    typeof params.hardwareConcurrency === 'number' &&
+    Number.isInteger(params.hardwareConcurrency) &&
+    params.hardwareConcurrency >= 2 &&
+    params.hardwareConcurrency <= 32
+      ? params.hardwareConcurrency
+      : 8;
+  const deviceMemory: 4 | 8 | 16 | 32 =
+    params.deviceMemory === 4 ||
+    params.deviceMemory === 8 ||
+    params.deviceMemory === 16 ||
+    params.deviceMemory === 32
+      ? params.deviceMemory
+      : 8;
+  const noiseSeed =
+    typeof params.noiseSeed === 'number' &&
+    Number.isInteger(params.noiseSeed) &&
+    params.noiseSeed >= 1 &&
+    params.noiseSeed <= 0xffffffff
+      ? params.noiseSeed
+      : 0;
 
   const safeConfigLiteral = JSON.stringify({
     screenWidth,
@@ -339,6 +466,9 @@ export function buildIsolatedPageWorldScript(params: {
     disableWebgl,
     blockCanvasReadback,
     languages,
+    hardwareConcurrency,
+    deviceMemory,
+    noiseSeed,
   });
 
   return `(() => {
@@ -368,6 +498,9 @@ export function buildIsolatedPageWorldScript(params: {
       const primaryLang = frozenLangs[0] || 'en-US';
       safeDefine(Navigator.prototype, 'language', () => primaryLang);
       safeDefine(Navigator.prototype, 'languages', () => frozenLangs);
+      safeDefine(Navigator.prototype, 'webdriver', () => false);
+      safeDefine(Navigator.prototype, 'hardwareConcurrency', () => cfg.hardwareConcurrency);
+      safeDefine(Navigator.prototype, 'deviceMemory', () => cfg.deviceMemory);
     }
 
     if (cfg.disableWebgl) {
@@ -431,6 +564,62 @@ export function buildIsolatedPageWorldScript(params: {
           return Promise.reject(makeReadbackError());
         };
       }
+    } else if (cfg.noiseSeed > 0) {
+      if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype) {
+        const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+        if (typeof origGetImageData === 'function') {
+          CanvasRenderingContext2D.prototype.getImageData = function patchedGetImageData(
+            sx,
+            sy,
+            sw,
+            sh,
+            ...rest
+          ) {
+            const imageData =
+              rest.length > 0
+                ? origGetImageData.call(this, sx, sy, sw, sh, ...rest)
+                : origGetImageData.call(this, sx, sy, sw, sh);
+            if (imageData && imageData.data && imageData.data.length >= 4) {
+              const data = imageData.data;
+              const pixelCount = data.length >>> 2;
+              let s =
+                ((cfg.noiseSeed | 0) ^
+                  Math.imul(sx | 0, 73856093) ^
+                  Math.imul(sy | 0, 19349663) ^
+                  Math.imul(sw | 0, 83492791) ^
+                  Math.imul(sh | 0, 2654435761)) >>>
+                0;
+              if (s === 0) {
+                s = 0x9e3779b9;
+              }
+              const nextRand = () => {
+                s = (s ^ (s << 13)) >>> 0;
+                s = (s ^ (s >>> 17)) >>> 0;
+                s = (s ^ (s << 5)) >>> 0;
+                return s;
+              };
+              const maxPerturbations = Math.min(pixelCount, 16);
+              const stride = Math.max(1, Math.floor(pixelCount / maxPerturbations));
+              let p = 0;
+              let perturbed = 0;
+              while (p < pixelCount && perturbed < maxPerturbations) {
+                const base = p * 4;
+                if (data[base + 3] === 0) {
+                  p += 1;
+                  continue;
+                }
+                const r = nextRand();
+                data[base] = (data[base] & 0xfe) | (r & 1);
+                data[base + 1] = (data[base + 1] & 0xfe) | ((r >>> 1) & 1);
+                data[base + 2] = (data[base + 2] & 0xfe) | ((r >>> 2) & 1);
+                perturbed += 1;
+                p += stride;
+              }
+            }
+            return imageData;
+          };
+        }
+      }
     }
   })();`;
 }
@@ -483,7 +672,11 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
   const safeProxyPort = escapeHtml(String(params.proxyPort));
   const safeWebgl = escapeHtml(params.webgl);
   const safeCanvas = escapeHtml(params.canvas);
-  const safeScreen = escapeHtml(`${params.screenWidth} × ${params.screenHeight}`);
+  const hwSummary =
+    params.expectedHardwareConcurrency !== undefined && params.expectedDeviceMemory !== undefined
+      ? ` · ${params.expectedHardwareConcurrency}c/${params.expectedDeviceMemory}GB`
+      : '';
+  const safeScreen = escapeHtml(`${params.screenWidth} × ${params.screenHeight}${hwSummary}`);
 
   const scriptConfigJson = serializeSafeInlineJson({
     expectedTz: params.expectedTz,
@@ -680,6 +873,12 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
           <td><code>window.claudedeck === undefined</code></td>
           <td><code id="obs-ipc">Running...</code></td>
           <td id="status-ipc"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>WebDriver &amp; UA Cleanliness</td>
+          <td><code>navigator.webdriver === false</code> &amp; clean Chromium UA/brands</td>
+          <td><code id="obs-webdriver">Running...</code></td>
+          <td id="status-webdriver"><span class="badge badge-info">PENDING</span></td>
         </tr>
       </tbody>
     </table>
@@ -910,6 +1109,25 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
         bridgeAbsent ? 'window.claudedeck is undefined' : 'EXPOSED (unexpected IPC bridge)',
         bridgeAbsent ? 'PASS' : 'FAIL',
       );
+
+      // 8. WebDriver & UA / Client Hints cleanliness check
+      (() => {
+        const wd = navigator.webdriver;
+        const ua = typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+        const uaData = navigator.userAgentData;
+        const rawBrands = uaData && Array.isArray(uaData.brands) ? uaData.brands : [];
+        const brands = rawBrands
+          .map((item) => (item && typeof item.brand === 'string' ? item.brand : ''))
+          .filter(Boolean);
+        const uaLeaky = /Electron\\//i.test(ua) || /claudedeck/i.test(ua);
+        const brandsLeaky = brands.some((b) => /Electron|claudedeck/i.test(b));
+        const clean = wd === false && !uaLeaky && !brandsLeaky;
+        setRow(
+          'webdriver',
+          'webdriver=' + String(wd) + (brands.length > 0 ? ' | brands=[' + brands.join(', ') + ']' : ''),
+          clean ? 'PASS' : 'FAIL',
+        );
+      })();
     })();
   </script>
 </body>
@@ -975,6 +1193,8 @@ interface TrackedIsolatedWindow {
   window: IsolatedBrowserWindowLike;
   info: IsolatedWindowInfo;
   pixelRatio: 1 | 2;
+  expectedHardwareConcurrency: number;
+  expectedDeviceMemory: 4 | 8 | 16;
 }
 
 function detachDebuggerSafely(win: IsolatedBrowserWindowLike): void {
@@ -1138,6 +1358,7 @@ export class IsolatedWindowManager {
 
     const resolvedTarget = resolveIsolatedTargetUrl(parsedInput.target, parsedInput.customUrl);
     const { display, browserPolicy } = profile.fingerprint;
+    const hw = deriveProfileHardwareProfile(profile.fingerprint.machineId);
 
     const selfTestDataUrl =
       resolvedTarget === 'self-test'
@@ -1153,6 +1374,8 @@ export class IsolatedWindowManager {
               canvas: browserPolicy.canvas,
               screenWidth: display.screenWidth,
               screenHeight: display.screenHeight,
+              expectedHardwareConcurrency: hw.hardwareConcurrency,
+              expectedDeviceMemory: hw.deviceMemory,
             }),
           )}`
         : null;
@@ -1208,6 +1431,7 @@ export class IsolatedWindowManager {
       }
       const rawUa = typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '';
       const cleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
+      const userAgentMetadata = buildChromeUserAgentMetadata(cleanUa);
       if (typeof ses.setUserAgent === 'function') {
         ses.setUserAgent(cleanUa, alignedGeo.acceptLanguage);
       }
@@ -1227,6 +1451,9 @@ export class IsolatedWindowManager {
         canvas: browserPolicy.canvas,
         browserLang: alignedGeo.browserLang,
         acceptLanguage: alignedGeo.acceptLanguage,
+        hardwareConcurrency: hw.hardwareConcurrency,
+        deviceMemory: hw.deviceMemory,
+        noiseSeed: hw.noiseSeed,
       };
       const fpB64 = Buffer.from(JSON.stringify(fpPayload), 'utf8').toString('base64');
 
@@ -1283,6 +1510,9 @@ export class IsolatedWindowManager {
         canvas: browserPolicy.canvas,
         browserLang: alignedGeo.browserLang,
         acceptLanguage: alignedGeo.acceptLanguage,
+        hardwareConcurrency: hw.hardwareConcurrency,
+        deviceMemory: hw.deviceMemory,
+        noiseSeed: hw.noiseSeed,
       });
 
       let cdpOverridesApplied = false;
@@ -1354,11 +1584,53 @@ export class IsolatedWindowManager {
                     {
                       userAgent: cleanUa,
                       acceptLanguage: alignedGeo.acceptLanguage,
+                      userAgentMetadata,
                     },
                     childSessionId,
                   )
                   .catch(() => undefined);
+                await win.webContents.debugger
+                  .sendCommand(
+                    'Emulation.setHardwareConcurrencyOverride',
+                    { hardwareConcurrency: hw.hardwareConcurrency },
+                    childSessionId,
+                  )
+                  .catch(() => undefined);
                 if (targetType === 'iframe') {
+                  await win.webContents.debugger
+                    .sendCommand('Network.enable', {}, childSessionId)
+                    .catch(() => undefined);
+                  await win.webContents.debugger
+                    .sendCommand(
+                      'Network.setExtraHTTPHeaders',
+                      { headers: { 'Accept-Language': alignedGeo.acceptLanguage } },
+                      childSessionId,
+                    )
+                    .catch(() => undefined);
+                  await win.webContents.debugger
+                    .sendCommand(
+                      'Emulation.setDeviceMetricsOverride',
+                      {
+                        width: 0,
+                        height: 0,
+                        deviceScaleFactor: display.pixelRatio,
+                        mobile: false,
+                        screenWidth: display.screenWidth,
+                        screenHeight: display.screenHeight,
+                      },
+                      childSessionId,
+                    )
+                    .catch(() => undefined);
+                  await win.webContents.debugger
+                    .sendCommand('Page.enable', {}, childSessionId)
+                    .catch(() => undefined);
+                  await win.webContents.debugger
+                    .sendCommand(
+                      'Page.addScriptToEvaluateOnNewDocument',
+                      { source: pageWorldScript },
+                      childSessionId,
+                    )
+                    .catch(() => undefined);
                   await win.webContents.debugger
                     .sendCommand(
                       'Target.setAutoAttach',
@@ -1391,6 +1663,10 @@ export class IsolatedWindowManager {
         await win.webContents.debugger.sendCommand('Emulation.setUserAgentOverride', {
           userAgent: cleanUa,
           acceptLanguage: alignedGeo.acceptLanguage,
+          userAgentMetadata,
+        });
+        await win.webContents.debugger.sendCommand('Emulation.setHardwareConcurrencyOverride', {
+          hardwareConcurrency: hw.hardwareConcurrency,
         });
         await win.webContents.debugger.sendCommand('Network.enable');
         await win.webContents.debugger.sendCommand('Network.setExtraHTTPHeaders', {
@@ -1448,6 +1724,8 @@ export class IsolatedWindowManager {
         window: win,
         info,
         pixelRatio: display.pixelRatio,
+        expectedHardwareConcurrency: hw.hardwareConcurrency,
+        expectedDeviceMemory: hw.deviceMemory,
       };
       this.windows.set(profile.id, tracked);
 
@@ -1673,7 +1951,7 @@ export class IsolatedWindowManager {
         }
         await new Promise((resolve) => setTimeout(resolve, 40));
       }
-      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
+      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver'];
       const selfTestStatuses = {};
       for (const id of statusIds) {
         const el = document.getElementById('status-' + id);
@@ -1684,14 +1962,15 @@ export class IsolatedWindowManager {
 
       const workerProbe = await new Promise((resolve) => {
         if (typeof Worker !== 'function' || typeof Blob !== 'function' || typeof URL === 'undefined') {
-          resolve({ tz: '', language: '', userAgent: '' });
+          resolve({ tz: '', language: '', userAgent: '', hardwareConcurrency: 0 });
           return;
         }
         const workerCode =
           "self.postMessage({" +
           "tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || '')," +
           "language: (self.navigator && self.navigator.language ? self.navigator.language : '')," +
-          "userAgent: (self.navigator && self.navigator.userAgent ? self.navigator.userAgent : '')" +
+          "userAgent: (self.navigator && self.navigator.userAgent ? self.navigator.userAgent : '')," +
+          "hardwareConcurrency: (self.navigator && typeof self.navigator.hardwareConcurrency === 'number' ? self.navigator.hardwareConcurrency : 0)" +
           "});";
         let workerUrl = null;
         let worker = null;
@@ -1705,29 +1984,44 @@ export class IsolatedWindowManager {
           resolve(payload);
         };
         const timer = setTimeout(() => {
-          done({ tz: 'TIMEOUT', language: '', userAgent: '' });
+          done({ tz: 'TIMEOUT', language: '', userAgent: '', hardwareConcurrency: 0 });
         }, 3000);
         try {
           workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
           worker = new Worker(workerUrl);
           worker.onmessage = (ev) => {
-            done(ev && ev.data && typeof ev.data === 'object' ? ev.data : { tz: '', language: '', userAgent: '' });
+            done(ev && ev.data && typeof ev.data === 'object' ? ev.data : { tz: '', language: '', userAgent: '', hardwareConcurrency: 0 });
           };
           worker.onerror = (ev) => {
-            done({ tz: 'WORKER_ERROR:' + (ev && ev.message ? ev.message : 'unknown'), language: '', userAgent: '' });
+            done({ tz: 'WORKER_ERROR:' + (ev && ev.message ? ev.message : 'unknown'), language: '', userAgent: '', hardwareConcurrency: 0 });
           };
         } catch (err) {
-          done({ tz: 'WORKER_EXCEPTION:' + (err && err.message ? err.message : String(err)), language: '', userAgent: '' });
+          done({ tz: 'WORKER_EXCEPTION:' + (err && err.message ? err.message : String(err)), language: '', userAgent: '', hardwareConcurrency: 0 });
         }
       });
+
+      const observedUserAgentBrands =
+        navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
+          ? navigator.userAgentData.brands
+              .map((item) => (item && typeof item.brand === 'string' ? item.brand : ''))
+              .filter(Boolean)
+          : [];
 
       return {
         observedTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
         observedLanguage: navigator.language || '',
         observedUserAgent: navigator.userAgent || '',
+        observedUserAgentBrands,
+        observedWebdriver: typeof navigator.webdriver === 'boolean' ? navigator.webdriver : null,
+        observedHardwareConcurrency:
+          typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : 0,
+        observedDeviceMemory:
+          typeof navigator.deviceMemory === 'number' ? navigator.deviceMemory : null,
         observedWorkerTimeZone: typeof workerProbe.tz === 'string' ? workerProbe.tz : '',
         observedWorkerLanguage: typeof workerProbe.language === 'string' ? workerProbe.language : '',
         observedWorkerUserAgent: typeof workerProbe.userAgent === 'string' ? workerProbe.userAgent : '',
+        observedWorkerHardwareConcurrency:
+          typeof workerProbe.hardwareConcurrency === 'number' ? workerProbe.hardwareConcurrency : 0,
         hasClaudeDeckBridge: typeof window.claudedeck !== 'undefined',
         hasNodeRequire: typeof window.require !== 'undefined',
         observedScreenWidth: window.screen ? window.screen.width : 0,
@@ -1754,17 +2048,104 @@ export class IsolatedWindowManager {
         selfTestStatuses[key] = val;
       }
     }
+    let observedUserAgentBrands = Array.isArray(record.observedUserAgentBrands)
+      ? record.observedUserAgentBrands.filter((item): item is string => typeof item === 'string')
+      : [];
+
+    // `navigator.userAgentData` is [SecureContext] in Chromium WebIDL, so `data:text/html`
+    // (opaque origin) hides it even when CDP `Emulation.setUserAgentOverride({ userAgentMetadata })`
+    // is active. When running the non-packaged smoke probe, verify live Blink `navigator.userAgentData`
+    // on a zero-network CDP-fulfilled https:// origin so zero packets leave the process.
+    if (
+      observedUserAgentBrands.length === 0 &&
+      wc.debugger.isAttached() &&
+      typeof wc.debugger.on === 'function'
+    ) {
+      const probeUrl = 'https://claudedeck-uadata-probe.invalid/';
+      const previousCurrentUrl = entry.info.currentUrl;
+      let fetchActive = true;
+      const onFetchMessage = (_event: unknown, method: unknown, params: unknown): void => {
+        if (!fetchActive || method !== 'Fetch.requestPaused') {
+          return;
+        }
+        const rec =
+          typeof params === 'object' && params !== null && !Array.isArray(params)
+            ? (params as Record<string, unknown>)
+            : null;
+        const requestId = typeof rec?.requestId === 'string' ? rec.requestId : '';
+        const req =
+          typeof rec?.request === 'object' && rec.request !== null && !Array.isArray(rec.request)
+            ? (rec.request as Record<string, unknown>)
+            : null;
+        const reqUrl = typeof req?.url === 'string' ? req.url : '';
+        if (!requestId || !reqUrl.startsWith(probeUrl)) {
+          return;
+        }
+        void wc.debugger
+          .sendCommand('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
+            body: Buffer.from('<!doctype html><title>UA Probe</title>', 'utf8').toString('base64'),
+          })
+          .catch(() => undefined);
+      };
+
+      wc.debugger.on('message', onFetchMessage);
+      try {
+        await wc.debugger.sendCommand('Fetch.enable', {
+          patterns: [{ urlPattern: `${probeUrl}*` }],
+        });
+        await entry.window.loadURL(probeUrl);
+        const rawBrands = await wc.executeJavaScript(
+          `(() => {
+            if (!window.isSecureContext || !navigator.userAgentData || !Array.isArray(navigator.userAgentData.brands)) {
+              return [];
+            }
+            return navigator.userAgentData.brands
+              .map((item) => (item && typeof item.brand === 'string' ? item.brand : ''))
+              .filter(Boolean);
+          })()`,
+          false,
+        );
+        if (Array.isArray(rawBrands)) {
+          observedUserAgentBrands = rawBrands.filter(
+            (item): item is string => typeof item === 'string',
+          );
+        }
+      } finally {
+        fetchActive = false;
+        wc.debugger.removeListener?.('message', onFetchMessage);
+        entry.info = { ...entry.info, currentUrl: previousCurrentUrl };
+        await wc.debugger.sendCommand('Fetch.disable').catch(() => undefined);
+      }
+    }
 
     return {
+      expectedHardwareConcurrency: entry.expectedHardwareConcurrency,
+      expectedDeviceMemory: entry.expectedDeviceMemory,
       observedTimeZone: typeof record.observedTimeZone === 'string' ? record.observedTimeZone : '',
       observedLanguage: typeof record.observedLanguage === 'string' ? record.observedLanguage : '',
       observedUserAgent: typeof record.observedUserAgent === 'string' ? record.observedUserAgent : '',
+      observedUserAgentBrands,
+      observedWebdriver:
+        typeof record.observedWebdriver === 'boolean' ? record.observedWebdriver : null,
+      observedHardwareConcurrency:
+        typeof record.observedHardwareConcurrency === 'number'
+          ? record.observedHardwareConcurrency
+          : 0,
+      observedDeviceMemory:
+        typeof record.observedDeviceMemory === 'number' ? record.observedDeviceMemory : null,
       observedWorkerTimeZone:
         typeof record.observedWorkerTimeZone === 'string' ? record.observedWorkerTimeZone : '',
       observedWorkerLanguage:
         typeof record.observedWorkerLanguage === 'string' ? record.observedWorkerLanguage : '',
       observedWorkerUserAgent:
         typeof record.observedWorkerUserAgent === 'string' ? record.observedWorkerUserAgent : '',
+      observedWorkerHardwareConcurrency:
+        typeof record.observedWorkerHardwareConcurrency === 'number'
+          ? record.observedWorkerHardwareConcurrency
+          : 0,
       hasClaudeDeckBridge: Boolean(record.hasClaudeDeckBridge),
       hasNodeRequire: Boolean(record.hasNodeRequire),
       observedScreenWidth:

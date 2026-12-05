@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as os from 'node:os';
 import { runCliCommand } from './commands.js';
 
 async function main(): Promise<void> {
@@ -13,7 +14,10 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`claudedeck error: ${message}\n`);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const home = os.homedir().replace(/[\\/]+$/, '');
+  const safeMessage =
+    home.length > 1 ? rawMessage.split(home).join('<redacted-home>') : rawMessage;
+  process.stderr.write(`claudedeck error: ${safeMessage}\n`);
   process.exitCode = 1;
 });

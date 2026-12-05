@@ -554,4 +554,373 @@ describe('WsVncBridge', () => {
       spy.mockRestore();
     }
   });
+
+  it('preserves RFB 3.8 VncAuth (2), DesktopSize (-223), and ServerCutText/ClientCutText byte-for-byte across split TCP writes and binary WS frames', async () => {
+    class ExactByteReader {
+      private chunks: Buffer[] = [];
+      private totalBytes = 0;
+      private ended = false;
+      private streamErr: Error | null = null;
+      private waiter: (() => void) | null = null;
+
+      public push(buf: Buffer): void {
+        if (buf.length === 0) return;
+        this.chunks.push(buf);
+        this.totalBytes += buf.length;
+        const w = this.waiter;
+        this.waiter = null;
+        w?.();
+      }
+
+      public end(): void {
+        this.ended = true;
+        const w = this.waiter;
+        this.waiter = null;
+        w?.();
+      }
+
+      public fail(err: Error): void {
+        this.streamErr = err;
+        const w = this.waiter;
+        this.waiter = null;
+        w?.();
+      }
+
+      public async readExact(count: number, timeoutMs = 5_000): Promise<Buffer> {
+        const deadline = Date.now() + timeoutMs;
+        while (this.totalBytes < count) {
+          if (this.streamErr) throw this.streamErr;
+          if (this.ended) {
+            throw new Error(`Stream closed with ${this.totalBytes}/${count} bytes buffered`);
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw new Error(`Timed out waiting for ${count} bytes (have ${this.totalBytes})`);
+          }
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              this.waiter = null;
+              reject(new Error(`Timed out waiting for ${count} bytes`));
+            }, remaining);
+            this.waiter = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+        }
+        const merged = Buffer.concat(this.chunks, this.totalBytes);
+        const out = Buffer.from(merged.subarray(0, count));
+        const rest = merged.subarray(count);
+        this.chunks = rest.length > 0 ? [rest] : [];
+        this.totalBytes = rest.length;
+        return out;
+      }
+    }
+
+    const writeSplitTcp = async (
+      socket: net.Socket,
+      payload: Buffer,
+      splitOffsets: readonly number[],
+    ): Promise<void> => {
+      let cursor = 0;
+      for (const offset of splitOffsets) {
+        if (offset > cursor && offset < payload.length) {
+          socket.write(payload.subarray(cursor, offset));
+          cursor = offset;
+          await new Promise((r) => setTimeout(r, 8));
+        }
+      }
+      if (cursor < payload.length) {
+        socket.write(payload.subarray(cursor));
+      }
+    };
+
+    const rfbVersion = Buffer.from('RFB 003.008\n', 'ascii');
+    const vncChallenge = Buffer.from([
+      0x00, 0x11, 0x22, 0x33, 0x7f, 0x80, 0x81, 0x9a,
+      0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0xfe, 0xff,
+    ]);
+    const expectedVncResponse = Buffer.from(
+      vncChallenge.map((b, idx) => (b ^ (0xa5 + idx)) & 0xff),
+    );
+    const desktopName = Buffer.from('ClaudeDeck Guest :2', 'ascii');
+    const serverInitFrame = Buffer.alloc(24 + desktopName.length);
+    serverInitFrame.writeUInt16BE(1280, 0);
+    serverInitFrame.writeUInt16BE(720, 2);
+    serverInitFrame[4] = 32; // bits-per-pixel
+    serverInitFrame[5] = 24; // depth
+    serverInitFrame[6] = 0; // big-endian-flag
+    serverInitFrame[7] = 1; // true-color-flag
+    serverInitFrame.writeUInt16BE(255, 8);
+    serverInitFrame.writeUInt16BE(255, 10);
+    serverInitFrame.writeUInt16BE(255, 12);
+    serverInitFrame[14] = 16;
+    serverInitFrame[15] = 8;
+    serverInitFrame[16] = 0;
+    serverInitFrame.writeUInt32BE(desktopName.length, 20);
+    desktopName.copy(serverInitFrame, 24);
+
+    // FramebufferUpdate with 1 DesktopSize (-223 = 0xFFFFFF21) pseudo-encoding rectangle: 1920x1080
+    const desktopSizeFrame = Buffer.alloc(16);
+    desktopSizeFrame[0] = 0; // FramebufferUpdate
+    desktopSizeFrame[1] = 0; // padding
+    desktopSizeFrame.writeUInt16BE(1, 2); // number-of-rectangles
+    desktopSizeFrame.writeUInt16BE(0, 4); // x
+    desktopSizeFrame.writeUInt16BE(0, 6); // y
+    desktopSizeFrame.writeUInt16BE(1920, 8); // new width
+    desktopSizeFrame.writeUInt16BE(1080, 10); // new height
+    desktopSizeFrame.writeInt32BE(-223, 12); // DesktopSize pseudo-encoding
+
+    // ServerCutText (type 3) with non-ASCII Latin-1 high bytes to verify raw binary transparency
+    const serverCutTextPayload = Buffer.from([
+      ...Buffer.from('guest-clip: caf', 'latin1'),
+      0xe9, 0x20, 0xa3, 0x31, 0x30, 0x30, 0x20, 0xdf, 0xfc, 0x80, 0xff,
+    ]);
+    const serverCutTextFrame = Buffer.alloc(8 + serverCutTextPayload.length);
+    serverCutTextFrame[0] = 3; // ServerCutText
+    serverCutTextFrame.writeUInt32BE(serverCutTextPayload.length, 4);
+    serverCutTextPayload.copy(serverCutTextFrame, 8);
+
+    // ClientCutText (type 6) with non-ASCII Latin-1 high bytes
+    const clientCutTextPayload = Buffer.from([
+      ...Buffer.from('host-clip: r', 'latin1'),
+      0xe9, 0x73, 0x75, 0x6d, 0xe9, 0x20, 0xe4, 0xf6, 0xfc, 0x00, 0xfe,
+    ]);
+    const clientCutTextFrame = Buffer.alloc(8 + clientCutTextPayload.length);
+    clientCutTextFrame[0] = 6; // ClientCutText
+    clientCutTextFrame.writeUInt32BE(clientCutTextPayload.length, 4);
+    clientCutTextPayload.copy(clientCutTextFrame, 8);
+
+    // Ack ServerCutText after server validates ClientCutText byte-for-byte
+    const ackCutTextPayload = Buffer.from('CLIPBOARD_ACK_OK', 'latin1');
+    const ackCutTextFrame = Buffer.alloc(8 + ackCutTextPayload.length);
+    ackCutTextFrame[0] = 3;
+    ackCutTextFrame.writeUInt32BE(ackCutTextPayload.length, 4);
+    ackCutTextPayload.copy(ackCutTextFrame, 8);
+
+    let resolveServerDone!: () => void;
+    let rejectServerDone!: (err: Error) => void;
+    const serverSessionDone = new Promise<void>((resolve, reject) => {
+      resolveServerDone = resolve;
+      rejectServerDone = reject;
+    });
+
+    const activeTcpSockets = new Set<net.Socket>();
+    const rfbServer = net.createServer((socket) => {
+      activeTcpSockets.add(socket);
+      socket.setNoDelay(true);
+      const tcpReader = new ExactByteReader();
+      socket.on('data', (chunk: Buffer) => tcpReader.push(chunk));
+      socket.on('close', () => {
+        activeTcpSockets.delete(socket);
+        tcpReader.end();
+      });
+      socket.on('error', (err) => {
+        tcpReader.fail(err);
+        socket.destroy();
+      });
+
+      void (async () => {
+        // 1. ProtocolVersion 3.8 (split TCP write)
+        await writeSplitTcp(socket, rfbVersion, [7]);
+        const clientVersion = await tcpReader.readExact(12);
+        if (!clientVersion.equals(rfbVersion)) {
+          throw new Error(`Unexpected client RFB version: ${clientVersion.toString('hex')}`);
+        }
+
+        // 2. SecurityTypes: [1, 2 (VncAuth)]
+        socket.write(Buffer.from([0x01, 0x02]));
+        const selectedSec = await tcpReader.readExact(1);
+        if (selectedSec[0] !== 0x02) {
+          throw new Error(`Expected VncAuth (2), got ${String(selectedSec[0])}`);
+        }
+
+        // 3. 16-byte VncAuth challenge (split 7 + 9 bytes) -> verify 16-byte response -> SecurityResult=0
+        await writeSplitTcp(socket, vncChallenge, [7]);
+        const clientResponse = await tcpReader.readExact(16);
+        if (!clientResponse.equals(expectedVncResponse)) {
+          throw new Error('VncAuth 16-byte response mismatch');
+        }
+        await writeSplitTcp(socket, Buffer.from([0x00, 0x00, 0x00, 0x00]), [2]);
+
+        // 4. ClientInit -> ServerInit (split TCP write)
+        const clientInit = await tcpReader.readExact(1);
+        if (clientInit[0] !== 0x01) {
+          throw new Error(`Expected shared ClientInit=1, got ${String(clientInit[0])}`);
+        }
+        await writeSplitTcp(socket, serverInitFrame, [11, 24]);
+
+        // 5. Client SetEncodings (Raw=0, DesktopSize=-223) + FramebufferUpdateRequest
+        const setEncHead = await tcpReader.readExact(4);
+        if (setEncHead[0] !== 2) {
+          throw new Error(`Expected SetEncodings (2), got ${String(setEncHead[0])}`);
+        }
+        const encCount = setEncHead.readUInt16BE(2);
+        const encPayload = await tcpReader.readExact(encCount * 4);
+        const encodings: number[] = [];
+        for (let i = 0; i < encCount; i += 1) {
+          encodings.push(encPayload.readInt32BE(i * 4));
+        }
+        if (!encodings.includes(-223)) {
+          throw new Error(`Client SetEncodings missing DesktopSize (-223): ${encodings.join(',')}`);
+        }
+
+        const fbuReq = await tcpReader.readExact(10);
+        if (fbuReq[0] !== 3) {
+          throw new Error(`Expected FramebufferUpdateRequest (3), got ${String(fbuReq[0])}`);
+        }
+
+        // 6. Send DesktopSize (-223) resize frame (split 5 + 11 bytes)
+        await writeSplitTcp(socket, desktopSizeFrame, [5]);
+
+        // 7. Send ServerCutText (split into 3 TCP chunks)
+        await writeSplitTcp(socket, serverCutTextFrame, [4, 12]);
+
+        // 8. Receive ClientCutText sent across split binary WS frames and verify byte-for-byte
+        const cutHead = await tcpReader.readExact(8);
+        if (cutHead[0] !== 6) {
+          throw new Error(`Expected ClientCutText (6), got ${String(cutHead[0])}`);
+        }
+        const cutLen = cutHead.readUInt32BE(4);
+        const cutBody = await tcpReader.readExact(cutLen);
+        if (!cutBody.equals(clientCutTextPayload)) {
+          throw new Error(
+            `ClientCutText payload mismatch: got ${cutBody.toString('hex')}, expected ${clientCutTextPayload.toString('hex')}`,
+          );
+        }
+
+        // 9. Send final ServerCutText ack (split)
+        await writeSplitTcp(socket, ackCutTextFrame, [6, 13]);
+        resolveServerDone();
+      })().catch((err: unknown) => {
+        rejectServerDone(err instanceof Error ? err : new Error(String(err)));
+        socket.destroy();
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      rfbServer.once('error', reject);
+      rfbServer.listen(0, '127.0.0.1', () => {
+        rfbServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+    const rfbPort = (rfbServer.address() as net.AddressInfo).port;
+    servers.push({
+      port: rfbPort,
+      connectionCount: () => 1,
+      close: async () => {
+        for (const s of activeTcpSockets) {
+          s.destroy();
+        }
+        activeTcpSockets.clear();
+        await new Promise<void>((resolve) => rfbServer.close(() => resolve()));
+      },
+    });
+
+    const bridge = new WsVncBridge({ targetPort: rfbPort });
+    bridges.push(bridge);
+    const endpoint = await bridge.start();
+
+    const ws = new WebSocket(endpoint.wsUrl, {
+      headers: { Authorization: `Bearer ${endpoint.token}` },
+    });
+    openSockets.push(ws);
+
+    let binaryFramesReceived = 0;
+    let textFramesReceived = 0;
+    const wsReader = new ExactByteReader();
+    ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
+      if (isBinary) binaryFramesReceived += 1;
+      else textFramesReceived += 1;
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
+      wsReader.push(buf);
+    });
+    ws.on('close', () => wsReader.end());
+    ws.on('error', (err) => wsReader.fail(err));
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    // 1. ProtocolVersion 3.8
+    const srvVer = await wsReader.readExact(12);
+    expect(srvVer.equals(rfbVersion)).toBe(true);
+    ws.send(rfbVersion.subarray(0, 4), { binary: true });
+    ws.send(rfbVersion.subarray(4), { binary: true });
+
+    // 2. Security handshake -> VncAuth (2)
+    const secTypes = await wsReader.readExact(2);
+    expect(secTypes).toEqual(Buffer.from([0x01, 0x02]));
+    ws.send(Buffer.from([0x02]), { binary: true });
+
+    // 3. Receive 16-byte challenge -> send 16-byte response (split across 2 binary WS frames) -> SecurityResult=0
+    const receivedChallenge = await wsReader.readExact(16);
+    expect(receivedChallenge.equals(vncChallenge)).toBe(true);
+    ws.send(expectedVncResponse.subarray(0, 6), { binary: true });
+    ws.send(expectedVncResponse.subarray(6), { binary: true });
+
+    const secResult = await wsReader.readExact(4);
+    expect(secResult.readUInt32BE(0)).toBe(0);
+
+    // 4. ClientInit -> ServerInit
+    ws.send(Buffer.from([0x01]), { binary: true });
+    const srvInitHead = await wsReader.readExact(24);
+    expect(srvInitHead.readUInt16BE(0)).toBe(1280);
+    expect(srvInitHead.readUInt16BE(2)).toBe(720);
+    const nameLen = srvInitHead.readUInt32BE(20);
+    const srvName = await wsReader.readExact(nameLen);
+    expect(Buffer.concat([srvInitHead, srvName]).equals(serverInitFrame)).toBe(true);
+
+    // 5. Send SetEncodings (Raw=0, DesktopSize=-223) + FramebufferUpdateRequest
+    const setEncodings = Buffer.alloc(12);
+    setEncodings[0] = 2; // SetEncodings
+    setEncodings.writeUInt16BE(2, 2); // count = 2
+    setEncodings.writeInt32BE(0, 4); // Raw
+    setEncodings.writeInt32BE(-223, 8); // DesktopSize
+    const fbuRequest = Buffer.alloc(10);
+    fbuRequest[0] = 3; // FramebufferUpdateRequest
+    fbuRequest[1] = 0; // non-incremental
+    fbuRequest.writeUInt16BE(1280, 6);
+    fbuRequest.writeUInt16BE(720, 8);
+    ws.send(setEncodings, { binary: true });
+    ws.send(fbuRequest, { binary: true });
+
+    // 6. Receive DesktopSize (-223) resize frame byte-for-byte
+    const resizeFrame = await wsReader.readExact(16);
+    expect(resizeFrame.equals(desktopSizeFrame)).toBe(true);
+    expect(resizeFrame[0]).toBe(0);
+    expect(resizeFrame.readUInt16BE(2)).toBe(1);
+    expect(resizeFrame.readUInt16BE(8)).toBe(1920);
+    expect(resizeFrame.readUInt16BE(10)).toBe(1080);
+    expect(resizeFrame.readInt32BE(12)).toBe(-223);
+
+    // 7. Receive ServerCutText byte-for-byte
+    const srvCutHead = await wsReader.readExact(8);
+    expect(srvCutHead[0]).toBe(3);
+    const srvCutLen = srvCutHead.readUInt32BE(4);
+    const srvCutBody = await wsReader.readExact(srvCutLen);
+    expect(srvCutBody.equals(serverCutTextPayload)).toBe(true);
+
+    // 8. Send ClientCutText across 3 split binary WS frames
+    ws.send(clientCutTextFrame.subarray(0, 5), { binary: true });
+    ws.send(clientCutTextFrame.subarray(5, 14), { binary: true });
+    ws.send(clientCutTextFrame.subarray(14), { binary: true });
+
+    // 9. Receive final ServerCutText ack & confirm server verified every byte
+    const ackHead = await wsReader.readExact(8);
+    expect(ackHead[0]).toBe(3);
+    const ackLen = ackHead.readUInt32BE(4);
+    const ackBody = await wsReader.readExact(ackLen);
+    expect(ackBody.equals(ackCutTextPayload)).toBe(true);
+
+    await serverSessionDone;
+    expect(binaryFramesReceived).toBeGreaterThan(0);
+    expect(textFramesReceived).toBe(0);
+  });
 });

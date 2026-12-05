@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { MountSecurityError, validateAuthorizedMount } from '@claudedeck/shared';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   JailedProjectBridge,
@@ -872,5 +874,133 @@ describe('@claudedeck/tunnel', () => {
     await expect(
       swapBridge.writeFile('swappable', 'pwn.txt', Buffer.from('nope').toString('base64')),
     ).rejects.toBeInstanceOf(MountSecurityError);
+  });
+
+  it('aborts in-flight connect() cleanly on close() during both TLS handshake and WS hello_ack with zero leaked connections', async () => {
+    // Phase 1 race: raw TCP server accepts connection and stalls TLS handshake indefinitely
+    let resolveTlsAccepted!: (sock: net.Socket) => void;
+    const tlsAcceptedPromise = new Promise<net.Socket>((resolve) => {
+      resolveTlsAccepted = resolve;
+    });
+    const stalledTlsSockets = new Set<net.Socket>();
+    const stalledTlsServer = net.createServer((sock) => {
+      stalledTlsSockets.add(sock);
+      sock.resume();
+      sock.on('error', () => sock.destroy());
+      sock.once('close', () => stalledTlsSockets.delete(sock));
+      resolveTlsAccepted(sock);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      stalledTlsServer.once('error', reject);
+      stalledTlsServer.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const tlsAddr = stalledTlsServer.address();
+      if (!tlsAddr || typeof tlsAddr === 'string') {
+        throw new Error('Failed to bind stalled TLS test server');
+      }
+
+      const dummyCert = await generateSelfSignedTlsCert('127.0.0.1');
+      const phase1Client = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${tlsAddr.port}/tunnel`,
+        pinnedCertSha256: dummyCert.fingerprintSha256,
+        token: 'phase1-close-race-token-123456',
+        handshakeTimeoutMs: 10_000,
+      });
+
+      const phase1Connect = phase1Client.connect();
+      const serverSock = await tlsAcceptedPromise;
+      const serverSockClosed = new Promise<void>((resolve) => {
+        if (serverSock.destroyed) {
+          resolve();
+          return;
+        }
+        serverSock.once('close', () => resolve());
+      });
+
+      const closeStartedAt = Date.now();
+      await phase1Client.close();
+      await expect(phase1Connect).rejects.toThrow();
+      await serverSockClosed;
+
+      expect(Date.now() - closeStartedAt).toBeLessThan(3_000);
+      expect(phase1Client.isConnected()).toBe(false);
+      expect(stalledTlsSockets.size).toBe(0);
+    } finally {
+      for (const s of stalledTlsSockets) s.destroy();
+      await new Promise<void>((resolve) => stalledTlsServer.close(() => resolve()));
+    }
+
+    // Phase 2 race: TLS + WSS upgrade succeeds, client sends hello, server stalls hello_ack until close()
+    const cert = await generateSelfSignedTlsCert('127.0.0.1');
+    const httpsServer = https.createServer({
+      key: cert.keyPem,
+      cert: cert.certPem,
+    });
+    const wss = new WebSocketServer({ server: httpsServer, path: '/tunnel' });
+    const activeServerWs = new Set<WebSocket>();
+    let resolveHelloReceived!: (ws: WebSocket) => void;
+    const helloReceivedPromise = new Promise<WebSocket>((resolve) => {
+      resolveHelloReceived = resolve;
+    });
+
+    wss.on('connection', (ws) => {
+      activeServerWs.add(ws);
+      ws.on('error', () => {
+        // expected when client terminates mid-handshake
+      });
+      ws.once('close', () => {
+        activeServerWs.delete(ws);
+      });
+      ws.once('message', () => {
+        resolveHelloReceived(ws);
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      httpsServer.once('error', reject);
+      httpsServer.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const addr = httpsServer.address();
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Failed to bind stalled WSS test server');
+      }
+
+      const phase2Client = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${addr.port}/tunnel`,
+        pinnedCertSha256: cert.fingerprintSha256,
+        token: 'phase2-close-race-token-123456',
+        sessionId: 'phase2-race-session',
+        handshakeTimeoutMs: 10_000,
+      });
+
+      const phase2Connect = phase2Client.connect();
+      const serverWs = await helloReceivedPromise;
+      const serverWsClosed = new Promise<void>((resolve) => {
+        if (serverWs.readyState === WebSocket.CLOSED) {
+          resolve();
+          return;
+        }
+        serverWs.once('close', () => resolve());
+      });
+
+      const closeStartedAt = Date.now();
+      await phase2Client.close();
+      await expect(phase2Connect).rejects.toThrow();
+      await serverWsClosed;
+
+      expect(Date.now() - closeStartedAt).toBeLessThan(3_000);
+      expect(phase2Client.isConnected()).toBe(false);
+      expect(activeServerWs.size).toBe(0);
+    } finally {
+      for (const ws of activeServerWs) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      httpsServer.closeAllConnections();
+      await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
+    }
   });
 });

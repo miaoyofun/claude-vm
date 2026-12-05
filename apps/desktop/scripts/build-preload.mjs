@@ -5,11 +5,17 @@ import { build } from 'vite';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
+const FLEET_AUDIT_MAIN_ONLY_STUB =
+  'export function runFleetIsolationAudit() { throw new Error("fleet-audit is main-process only"); } export function computeProfileSubnetSlot() { throw new Error("fleet-audit is main-process only"); }';
+
 const preloadCleanSharedPlugin = {
   name: 'claudedeck-preload-clean-shared',
   enforce: 'pre',
   load(id) {
     const normalizedId = id.split('?')[0].replace(/\\/g, '/');
+    if (normalizedId.endsWith('/packages/shared/dist/fleet-audit.js')) {
+      return FLEET_AUDIT_MAIN_ONLY_STUB;
+    }
     if (
       normalizedId.endsWith('/packages/shared/dist/mount-guard.js') ||
       normalizedId.endsWith('/packages/shared/dist/env-sanitizer.js') ||

@@ -8,7 +8,20 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
-import { Lock, Maximize2, Minimize2, Monitor, Plug, Unplug } from 'lucide-react';
+import {
+  Check,
+  Clipboard,
+  Copy,
+  KeyRound,
+  Keyboard,
+  Lock,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Plug,
+  Send,
+  Unplug,
+} from 'lucide-react';
 import type { RuntimeMode } from '@claudedeck/shared';
 import {
   RfbClient,
@@ -192,6 +205,8 @@ export function VncCanvasViewer({
   const [targetUrl, setTargetUrl] = useState(() => sanitizeVncDisplayUrl(effectiveEndpoint));
   // Auto-wired wsToken stays strictly in memory (autoWsTokenRef); DOM <input> only binds optional manual override
   const [overrideToken, setOverrideToken] = useState('');
+  // Optional RFC 6143 SecurityType 2 (VncAuth) password stays strictly in ephemeral React memory
+  const [vncPassword, setVncPassword] = useState('');
   const [scaleMode, setScaleMode] = useState<VncScaleMode>('fit');
   const [status, setStatus] = useState<VncConnectionStatus>(() =>
     isRunning && hasRuntimeEndpoint ? 'Preview Ready' : 'Disconnected',
@@ -208,6 +223,10 @@ export function VncCanvasViewer({
   const [rfbReady, setRfbReady] = useState(false);
   const [fbSize, setFbSize] = useState<{ width: number; height: number } | null>(null);
   const [desktopName, setDesktopName] = useState<string | null>(null);
+  const [guestClipboard, setGuestClipboard] = useState('');
+  const [outgoingClipboard, setOutgoingClipboard] = useState('');
+  const [clipboardFeedback, setClipboardFeedback] = useState('');
+  const [copiedGuestClipboard, setCopiedGuestClipboard] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -228,8 +247,38 @@ export function VncCanvasViewer({
   const flushedRectCountRef = useRef(0);
   const lastRectFlushRef = useRef(0);
   const rectFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clipboardFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastClipboardAnnounceRef = useRef('');
   const endpointInputId = useId();
   const tokenInputId = useId();
+  const vncPasswordInputId = useId();
+  const clipboardInputId = useId();
+
+  const clearClipboardFeedbackTimer = useCallback(() => {
+    if (clipboardFeedbackTimerRef.current !== null) {
+      globalThis.clearTimeout(clipboardFeedbackTimerRef.current);
+      clipboardFeedbackTimerRef.current = null;
+    }
+  }, []);
+
+  const announceClipboardFeedback = useCallback(
+    (message: string, copiedFlag = false) => {
+      clearClipboardFeedbackTimer();
+      let nextMessage = message;
+      if (nextMessage === lastClipboardAnnounceRef.current) {
+        nextMessage += '\u00A0';
+      }
+      lastClipboardAnnounceRef.current = nextMessage;
+      setCopiedGuestClipboard(copiedFlag);
+      setClipboardFeedback(nextMessage);
+      clipboardFeedbackTimerRef.current = globalThis.setTimeout(() => {
+        clipboardFeedbackTimerRef.current = null;
+        setCopiedGuestClipboard(false);
+        setClipboardFeedback('');
+      }, 3000);
+    },
+    [clearClipboardFeedbackTimer],
+  );
 
   const clearTelemetryTimers = useCallback(() => {
     if (frameFlushTimerRef.current !== null) {
@@ -322,6 +371,7 @@ export function VncCanvasViewer({
   const closeActiveSocket = useCallback(() => {
     releaseAllHeldKeys(true);
     clearTelemetryTimers();
+    clearClipboardFeedbackTimer();
     rfbReadyRef.current = false;
     pendingBlobCountRef.current = 0;
     blobQueueRef.current = Promise.resolve();
@@ -349,13 +399,18 @@ export function VncCanvasViewer({
         // Ignore teardown errors
       }
     }
-  }, [clearTelemetryTimers, releaseAllHeldKeys]);
+  }, [clearClipboardFeedbackTimer, clearTelemetryTimers, releaseAllHeldKeys]);
 
-  // Sync default endpoint, clear optional override token & clean up previous socket on prop changes
+  // Sync default endpoint, clear optional credentials & clean up previous socket on prop changes
   useEffect(() => {
     closeActiveSocket();
     resetTelemetryCounters();
     setOverrideToken('');
+    setVncPassword('');
+    setGuestClipboard('');
+    setOutgoingClipboard('');
+    setClipboardFeedback('');
+    setCopiedGuestClipboard(false);
     setTargetUrl(sanitizeVncDisplayUrl(effectiveEndpoint));
     setRfbReady(false);
     setFbSize(null);
@@ -526,6 +581,10 @@ export function VncCanvasViewer({
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
+    setGuestClipboard('');
+    setOutgoingClipboard('');
+    setClipboardFeedback('');
+    setCopiedGuestClipboard(false);
 
     try {
       const ws = new WebSocket(connectUrl.toString(), ['binary']);
@@ -534,6 +593,7 @@ export function VncCanvasViewer({
       let hadError = false;
 
       const rfb = new RfbClient({
+        vncPassword: vncPassword.length > 0 ? vncPassword : undefined,
         send: (data: Uint8Array) => {
           if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
             return;
@@ -559,6 +619,22 @@ export function VncCanvasViewer({
           setStatusDetail(
             `RFB 3.8 handshake complete (${width}x${height}${name ? ` · ${name}` : ''}). Interactive pointer & keyboard forwarding active.`,
           );
+        },
+        onDesktopResize: (width, height) => {
+          if (wsRef.current !== ws) return;
+          const canvas = canvasRef.current;
+          if (canvas) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          setFbSize({ width, height });
+          setStatusDetail(
+            `RFB 3.8 desktop dynamically resized to ${width}x${height}. Interactive session active.`,
+          );
+        },
+        onServerCutText: (text) => {
+          if (wsRef.current !== ws) return;
+          setGuestClipboard(text);
         },
         onRawRect: ({ x, y, width, height, rgba }) => {
           if (wsRef.current !== ws) return;
@@ -707,6 +783,53 @@ export function VncCanvasViewer({
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
+    setGuestClipboard('');
+    setOutgoingClipboard('');
+    setClipboardFeedback('');
+    setCopiedGuestClipboard(false);
+  };
+
+  const handleCopyGuestClipboard = async () => {
+    if (!guestClipboard) return;
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      announceClipboardFeedback('剪贴板 API 不可用，请手动复制 (Clipboard unavailable)', false);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(guestClipboard);
+      announceClipboardFeedback(
+        `已复制 Guest 剪贴板 (${guestClipboard.length} 字符)`,
+        true,
+      );
+    } catch (err) {
+      announceClipboardFeedback(
+        `复制 Guest 剪贴板失败：${err instanceof Error ? err.message : String(err)}`,
+        false,
+      );
+    }
+  };
+
+  const handleSendClipboardToGuest = () => {
+    if (!rfbReady || !rfbRef.current || outgoingClipboard.length === 0) return;
+    const payload = outgoingClipboard;
+    rfbRef.current.sendCutText(payload);
+    setOutgoingClipboard('');
+    announceClipboardFeedback(`已发送 ${payload.length} 字符到 Guest 剪贴板`, false);
+  };
+
+  const handleSendCtrlAltDel = () => {
+    if (!rfbReady || !rfbRef.current) return;
+    const rfb = rfbRef.current;
+    const CONTROL_L = 0xffe3;
+    const ALT_L = 0xffe9;
+    const DELETE = 0xffff;
+    rfb.sendKeyEvent(true, CONTROL_L);
+    rfb.sendKeyEvent(true, ALT_L);
+    rfb.sendKeyEvent(true, DELETE);
+    rfb.sendKeyEvent(false, DELETE);
+    rfb.sendKeyEvent(false, ALT_L);
+    rfb.sendKeyEvent(false, CONTROL_L);
+    announceClipboardFeedback('已发送组合键 Ctrl+Alt+Del', false);
   };
 
   const getCanvasCoords = useCallback(
@@ -966,7 +1089,108 @@ export function VncCanvasViewer({
             disabled={isActiveSocket}
           />
         </div>
+
+        <div className="field" style={{ flex: 1, minInlineSize: '180px' }}>
+          <label htmlFor={vncPasswordInputId} className="field__label">
+            <KeyRound size={11} aria-hidden="true" /> VNC 密码 (VncAuth · Optional)
+          </label>
+          <input
+            id={vncPasswordInputId}
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            className="input input--mono"
+            placeholder="Optional SecurityType 2 password"
+            value={vncPassword}
+            onChange={(e) => setVncPassword(e.target.value)}
+            disabled={isActiveSocket}
+          />
+        </div>
       </div>
+
+      {rfbReady ? (
+        <div
+          className="vnc-clipboard"
+          role="region"
+          aria-label="远程剪贴板同步 (Clipboard Sync)"
+          data-testid="vnc-clipboard-strip"
+        >
+          <div className="vnc-clipboard__row">
+            <div className="vnc-clipboard__guest">
+              <span className="badge badge--cyan">
+                <Clipboard size={11} aria-hidden="true" /> 远程剪贴板同步 (Clipboard Sync)
+              </span>
+              <code
+                className="vnc-clipboard__preview mono"
+                data-testid="vnc-guest-clipboard-preview"
+                title={guestClipboard || undefined}
+              >
+                {guestClipboard || '等待 Guest 剪贴板 (ServerCutText)...'}
+              </code>
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={!guestClipboard}
+                onClick={() => void handleCopyGuestClipboard()}
+              >
+                {copiedGuestClipboard ? (
+                  <Check size={12} aria-hidden="true" />
+                ) : (
+                  <Copy size={12} aria-hidden="true" />
+                )}
+                复制 Guest 剪贴板
+              </button>
+            </div>
+
+            <div className="vnc-clipboard__actions">
+              <label htmlFor={clipboardInputId} className="sr-only">
+                发送到 Guest 剪贴板文本
+              </label>
+              <input
+                id={clipboardInputId}
+                type="text"
+                autoComplete="off"
+                className="input input--mono vnc-clipboard__input"
+                placeholder="输入发送到 Guest 的文本 (ClientCutText)..."
+                value={outgoingClipboard}
+                onChange={(e) => setOutgoingClipboard(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    handleSendClipboardToGuest();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn--sm btn--primary"
+                disabled={outgoingClipboard.length === 0}
+                onClick={handleSendClipboardToGuest}
+              >
+                <Send size={12} aria-hidden="true" />
+                发送到 Guest
+              </button>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={handleSendCtrlAltDel}
+              >
+                <Keyboard size={12} aria-hidden="true" />
+                发送 Ctrl+Alt+Del
+              </button>
+            </div>
+          </div>
+
+          <span
+            className="vnc-clipboard__feedback field__hint"
+            role="status"
+            aria-live="polite"
+            data-testid="vnc-clipboard-feedback"
+          >
+            {clipboardFeedback}
+          </span>
+        </div>
+      ) : null}
 
       {isRemoteWssWithOverrideToken ? (
         <div role="status" className="alert alert--info" data-testid="vnc-remote-token-notice">

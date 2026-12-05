@@ -6,6 +6,7 @@ import {
   generateSelfSignedTlsCert,
   normalizeCertFingerprintSha256,
   type TunnelEndpointInfo,
+  type TunnelHealthzPayload,
 } from '@claudedeck/tunnel';
 
 export {
@@ -13,6 +14,7 @@ export {
   generateSelfSignedTlsCert,
   normalizeCertFingerprintSha256,
   type TunnelEndpointInfo,
+  type TunnelHealthzPayload,
 };
 
 export interface RemoteServerOptions {
@@ -196,6 +198,8 @@ export async function startRemoteServer(
   const advertisedPort = explicitPublicPort ?? bound.port;
   const endpointUrl = `wss://${advertisedHost}:${advertisedPort}/tunnel`;
 
+  let stopPromise: Promise<void> | null = null;
+
   return {
     server: tunnelServer,
     host: bound.host,
@@ -204,7 +208,10 @@ export async function startRemoteServer(
     fingerprintSha256: bound.fingerprintSha256,
     token,
     stop: async () => {
-      await tunnelServer.stop();
+      if (!stopPromise) {
+        stopPromise = tunnelServer.stop();
+      }
+      await stopPromise;
     },
   };
 }

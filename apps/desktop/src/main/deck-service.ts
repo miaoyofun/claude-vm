@@ -1541,7 +1541,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
           resolvedBrowserLang: 'en-US',
           lastVerifiedAt: null,
         };
-        target.lastError = checkResult.error ?? 'Proxy egress verification failed.';
+        target.lastError = this.redactErrorForState(
+          checkResult.error ?? 'Proxy egress verification failed.',
+          target.authorizedMounts.map((m) => m.hostPath),
+        );
       }
 
       if (mustFailClosed) {
@@ -1590,7 +1593,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (target) {
           target.status = 'error';
-          target.lastError = message;
+          target.lastError = this.redactErrorForState(
+            message,
+            target.authorizedMounts.map((m) => m.hostPath),
+          );
           target.updatedAt = new Date().toISOString();
         }
       });
@@ -2167,6 +2173,48 @@ export class DeckService implements ClaudeDeckBridgeApi {
     } else if (!state.proxyChains.some((c) => c.id === targetId)) {
       throw new Error(`Proxy chain "${targetId}" does not exist.`);
     }
+  }
+
+  private redactErrorForState(rawMessage: string, extraPaths: readonly string[] = []): string {
+    let cleaned = rawMessage
+      .replace(/([?&](?:token|auth|password|secret|key|credential)=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
+      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]');
+
+    const needles = new Set<string>();
+    const addPathVariants = (rawPath: string): void => {
+      const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+      if (trimmed.length <= 1 || /^[A-Za-z]:$/.test(trimmed)) {
+        return;
+      }
+      needles.add(trimmed);
+      try {
+        const resolved = path.resolve(trimmed).replace(/[\\/]+$/, '');
+        if (resolved.length > 1 && !/^[A-Za-z]:$/.test(resolved)) {
+          needles.add(resolved);
+        }
+        const real = fs.realpathSync(resolved).replace(/[\\/]+$/, '');
+        if (real.length > 1 && !/^[A-Za-z]:$/.test(real)) {
+          needles.add(real);
+        }
+      } catch {
+        // Ignore non-existent paths during error redaction
+      }
+    };
+
+    addPathVariants(this.dataDir);
+    addPathVariants(os.homedir());
+    for (const extraPath of extraPaths) {
+      if (extraPath) {
+        addPathVariants(extraPath);
+      }
+    }
+
+    const sortedNeedles = Array.from(needles).sort((a, b) => b.length - a.length);
+    for (const needle of sortedNeedles) {
+      cleaned = cleaned.split(needle).join('[REDACTED_PATH]');
+    }
+    return cleaned;
   }
 
   private async cleanupProfileRuntimeArtifacts(profileId: string): Promise<void> {

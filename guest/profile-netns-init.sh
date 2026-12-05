@@ -22,6 +22,7 @@ Required plain KEY=VALUE lines in bootstrap.env:
   VETH_GUEST           Namespace-side veth interface (must be eth0)
   GATEWAY_CIDR         Host-side veth CIDR (e.g. 10.200.1.1/30)
   GUEST_CIDR           Namespace-side veth CIDR (e.g. 10.200.1.2/30)
+  GUEST_IP             Optional namespace-side IPv4 address (defaults to GUEST_CIDR host IP)
   PROXY_GATEWAY_IP     Dedicated Mihomo bridge IP (e.g. 10.200.1.1)
   PROXY_PORT           Dedicated Mihomo mixed SOCKS5/HTTP port
   DNS_PORT             Dedicated Mihomo DNS listener port
@@ -40,9 +41,9 @@ Required plain KEY=VALUE lines in bootstrap.env:
   SCREEN_WIDTH         Virtual display width (e.g. 1920)
   SCREEN_HEIGHT        Virtual display height (e.g. 1080)
   VNC_DISPLAY          Workspace X11 display (e.g. :2)
-  VNC_PORT             Workspace loopback VNC port (e.g. 5902)
+  VNC_PORT             Workspace VNC port bound to GUEST_IP (e.g. 5902)
   BROWSER_VNC_DISPLAY  Isolated browser X11 display (e.g. :3)
-  BROWSER_VNC_PORT     Isolated browser loopback VNC port (e.g. 5903)
+  BROWSER_VNC_PORT     Isolated browser VNC port bound to GUEST_IP (e.g. 5903)
   NFT_CONF_PATH        Rendered fail-closed nftables.conf path
   CHROMIUM_FLAGS_PATH  Rendered chromium-flags.json path
   PROFILE_STATE_DIR    Per-profile state root inside base VM (e.g. /var/lib/claudedeck/<id>)
@@ -92,6 +93,7 @@ VETH_HOST=""
 VETH_GUEST="eth0"
 GATEWAY_CIDR=""
 GUEST_CIDR=""
+GUEST_IP=""
 PROXY_GATEWAY_IP=""
 PROXY_PORT=""
 DNS_PORT=""
@@ -130,6 +132,7 @@ while IFS='=' read -r key val || [[ -n "${key}" ]]; do
     VETH_GUEST) VETH_GUEST="${val}" ;;
     GATEWAY_CIDR) GATEWAY_CIDR="${val}" ;;
     GUEST_CIDR) GUEST_CIDR="${val}" ;;
+    GUEST_IP) GUEST_IP="${val}" ;;
     PROXY_GATEWAY_IP) PROXY_GATEWAY_IP="${val}" ;;
     PROXY_PORT) PROXY_PORT="${val}" ;;
     DNS_PORT) DNS_PORT="${val}" ;;
@@ -205,7 +208,10 @@ if [[ -n "${STATE_DIR_OVERRIDE}" ]]; then
   CHROMIUM_FLAGS_PATH="${PROFILE_STATE_DIR}/chromium-flags.json"
 fi
 
-# Derive safe non-colliding defaults if optional browser VNC or chromium flags path were omitted
+# Derive safe non-colliding defaults if optional guest IP, browser VNC, or chromium flags path were omitted
+if [[ -z "${GUEST_IP}" ]]; then
+  GUEST_IP="${GUEST_CIDR%%/*}"
+fi
 if [[ -z "${BROWSER_VNC_PORT}" && "${VNC_PORT}" =~ ^[0-9]+$ ]]; then
   BROWSER_VNC_PORT="$((VNC_PORT + 1))"
 fi
@@ -233,6 +239,15 @@ assert_regex "VETH_GUEST" "${VETH_GUEST}" '^eth0$'
 assert_regex "PROXY_GATEWAY_IP" "${PROXY_GATEWAY_IP}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
 assert_regex "GATEWAY_CIDR" "${GATEWAY_CIDR}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'
 assert_regex "GUEST_CIDR" "${GUEST_CIDR}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'
+assert_regex "GUEST_IP" "${GUEST_IP}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+if [[ "${GUEST_IP}" != "${GUEST_CIDR%%/*}" ]]; then
+  echo "Error: GUEST_IP '${GUEST_IP}' must match host address in GUEST_CIDR '${GUEST_CIDR}'" >&2
+  exit 2
+fi
+if [[ "${GUEST_IP}" == "${PROXY_GATEWAY_IP}" ]]; then
+  echo "Error: GUEST_IP must not collide with PROXY_GATEWAY_IP" >&2
+  exit 2
+fi
 assert_regex "PROXY_PORT" "${PROXY_PORT}" '^[0-9]{2,5}$'
 assert_regex "DNS_PORT" "${DNS_PORT}" '^[0-9]{2,5}$'
 assert_regex "MAC_ADDRESS" "${MAC_ADDRESS}" '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
@@ -497,8 +512,16 @@ if command -v Xvnc >/dev/null 2>&1; then
 
   WS_VNC_PASS="${PROFILE_AUTH_DIR}/workspace.vncpasswd"
   BR_VNC_PASS="${PROFILE_AUTH_DIR}/browser.vncpasswd"
-  WS_VNC_SECRET="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-  BR_VNC_SECRET="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  # Generate 48-bit base64url VncAuth secrets (RFC 6143 VncAuth truncates passwords at 8 bytes)
+  generate_vnc_secret() {
+    if command -v openssl >/dev/null 2>&1; then
+      openssl rand -base64 9 | tr '+/' '-_' | head -c 8
+    else
+      head -c 9 /dev/urandom | base64 | tr '+/' '-_' | head -c 8
+    fi
+  }
+  WS_VNC_SECRET="$(generate_vnc_secret)"
+  BR_VNC_SECRET="$(generate_vnc_secret)"
 
   rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}"
   install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_VNC_PASS}"
@@ -523,7 +546,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -auth "${WS_XAUTH}" \
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
-      -localhost \
+      -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
       -rfbport "${VNC_PORT}" >/dev/null 2>&1 &
@@ -541,7 +564,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -auth "${BR_XAUTH}" \
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
-      -localhost \
+      -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${BR_VNC_PASS}" \
       -rfbport "${BROWSER_VNC_PORT}" >/dev/null 2>&1 &
@@ -651,6 +674,7 @@ nohup ip netns exec "${NETNS_NAME}" \
     ETC_OVERLAY_DIR="${ETC_OVERLAY_DIR}" \
     ZONEINFO_PATH="${ZONEINFO_PATH}" \
     GUEST_HOSTNAME="${GUEST_HOSTNAME}" \
+    GUEST_IP="${GUEST_IP}" \
     PROXY_GATEWAY_IP="${PROXY_GATEWAY_IP}" \
     PROXY_PORT="${PROXY_PORT}" \
     TZ_IANA="${TZ_IANA}" \

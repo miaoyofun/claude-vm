@@ -65,6 +65,28 @@ const RUNTIME_LABELS: Readonly<Record<RuntimeMode, string>> = {
   'preview-sandbox': 'Sandbox',
 };
 
+type ProfileStatusFilter = 'all' | 'running' | 'verified' | 'pending';
+
+function isProfileCountryMismatch(profile: Profile): boolean {
+  return Boolean(
+    profile.proxy.expectedCountryCode &&
+      profile.geo.resolvedCountryCode &&
+      profile.geo.resolvedCountryCode.trim().toUpperCase() !==
+        profile.proxy.expectedCountryCode.trim().toUpperCase(),
+  );
+}
+
+function isProfileVerified(profile: Profile): boolean {
+  return Boolean(
+    profile.proxy.targetId &&
+      profile.geo.resolvedExitIp &&
+      profile.geo.resolvedTimezone &&
+      profile.status !== 'error' &&
+      !profile.lastError &&
+      !isProfileCountryMismatch(profile),
+  );
+}
+
 export function ProfilesView({
   profiles,
   proxyNodes,
@@ -91,6 +113,7 @@ export function ProfilesView({
 }: ProfilesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<ProfileStatusFilter>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   // Export .cdeck Backup Modal state
@@ -112,10 +135,46 @@ export function ProfilesView({
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const exportPassId = useId();
   const exportPayloadId = useId();
   const importPassId = useId();
   const importPayloadId = useId();
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'k') return;
+      if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
+        return;
+      }
+
+      const isEditableOrDialog = (el: EventTarget | null): boolean => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.closest('dialog:not([open])')) return false;
+        const tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (el.isContentEditable) return true;
+        return Boolean(el.closest('dialog[open]'));
+      };
+
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (isEditableOrDialog(e.target) || isEditableOrDialog(activeEl)) {
+        return;
+      }
+
+      const input = searchInputRef.current;
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+    };
+  }, []);
 
   const existingProfileIdSet = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
 
@@ -132,10 +191,31 @@ export function ProfilesView({
     return Array.from(set).sort();
   }, [profiles]);
 
+  const statusCounts = useMemo(() => {
+    let running = 0;
+    let verified = 0;
+    let pending = 0;
+    for (const p of profiles) {
+      if (p.status === 'running') running += 1;
+      if (isProfileVerified(p)) verified += 1;
+      else pending += 1;
+    }
+    return { all: profiles.length, running, verified, pending };
+  }, [profiles]);
+
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return profiles.filter((p) => {
       if (selectedGroup !== 'ALL' && p.group !== selectedGroup) {
+        return false;
+      }
+      if (statusFilter === 'running' && p.status !== 'running') {
+        return false;
+      }
+      if (statusFilter === 'verified' && !isProfileVerified(p)) {
+        return false;
+      }
+      if (statusFilter === 'pending' && isProfileVerified(p)) {
         return false;
       }
       if (!q) return true;
@@ -153,7 +233,7 @@ export function ProfilesView({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [profiles, searchQuery, selectedGroup]);
+  }, [profiles, searchQuery, selectedGroup, statusFilter]);
 
   useEffect(() => {
     if (selectedGroup !== 'ALL' && !groups.includes(selectedGroup)) {
@@ -381,14 +461,54 @@ export function ProfilesView({
 
       <div className="toolbar">
         <div className="toolbar-group">
-          <input
-            type="search"
-            className="input input--search"
-            aria-label="Search isolated profiles"
-            placeholder="搜索名称 / Hostname / Exit IP / 标签..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+          <div className="search-field">
+            <input
+              ref={searchInputRef}
+              type="search"
+              className="input input--search"
+              aria-label="Search isolated profiles"
+              placeholder="搜索名称 / Hostname / Exit IP / 标签... (⌘K)"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <kbd className="kbd-shortcut" aria-hidden="true">
+              ⌘K
+            </kbd>
+          </div>
+          <div className="toolbar-group" role="group" aria-label="Filter by profile status">
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={statusFilter === 'all'}
+              onClick={() => setStatusFilter('all')}
+            >
+              全部 ({statusCounts.all})
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={statusFilter === 'running'}
+              onClick={() => setStatusFilter('running')}
+            >
+              运行中 ({statusCounts.running})
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={statusFilter === 'verified'}
+              onClick={() => setStatusFilter('verified')}
+            >
+              已验证 ({statusCounts.verified})
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={statusFilter === 'pending'}
+              onClick={() => setStatusFilter('pending')}
+            >
+              待处理 ({statusCounts.pending})
+            </button>
+          </div>
           <div className="toolbar-group" role="group" aria-label="Filter by profile group">
             <button
               type="button"
@@ -396,7 +516,7 @@ export function ProfilesView({
               aria-pressed={selectedGroup === 'ALL'}
               onClick={() => setSelectedGroup('ALL')}
             >
-              全部 (All · {profiles.length})
+              全部分组 (All · {profiles.length})
             </button>
             {groups.map((grp) => (
               <button
@@ -413,7 +533,7 @@ export function ProfilesView({
         </div>
         <div className="badge-row">
           <span className="badge badge--ok">
-            Running: {profiles.filter((p) => p.status === 'running').length}
+            Running: {statusCounts.running}
           </span>
           <span className="badge">Total Profiles: {profiles.length}</span>
         </div>
@@ -578,6 +698,7 @@ export function ProfilesView({
                         onClick={() => {
                           setSearchQuery('');
                           setSelectedGroup('ALL');
+                          setStatusFilter('all');
                         }}
                       >
                         重置筛选 (Reset Filters)
@@ -947,7 +1068,6 @@ export function ProfilesView({
             placeholder="请输入至少 8 位高强度密码..."
             value={exportPassphrase}
             onChange={(e) => setExportPassphrase(e.target.value)}
-            autoFocus
             data-autofocus="true"
           />
         </div>
@@ -1047,7 +1167,6 @@ export function ProfilesView({
             placeholder="输入导出时设置的加密口令 (至少 8 位)..."
             value={importPassphrase}
             onChange={(e) => setImportPassphrase(e.target.value)}
-            autoFocus
             data-autofocus="true"
           />
         </div>
