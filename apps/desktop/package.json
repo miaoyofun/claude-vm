@@ -13,7 +13,7 @@
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "dev": "vite --port 5179",
     "dev:renderer": "vite --port 5179",
-    "preview": "electron ./dist-electron/main/index.js",
+    "preview": "node ./scripts/launch-mac-app.mjs",
     "test": "vitest run"
   },
   "dependencies": {
