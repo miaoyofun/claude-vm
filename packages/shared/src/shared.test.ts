@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AudioDeviceIdentitySchema,
   EnvIsolationError,
@@ -243,6 +243,112 @@ describe('@claudedeck/shared security invariants', () => {
         ).toThrow(/another user home directory/i);
       }
     });
+
+    it('blocks case-insensitive bypasses on darwin/win32, protects Windows system dirs and sibling homes, and allows valid ..prefixed filenames', () => {
+      const fakeHome = makeTempDir('cd-case-home-');
+      const libDir = path.join(fakeHome, 'Library', 'Caches');
+      const appDataDir = path.join(fakeHome, 'AppData', 'Roaming');
+      const appsDir = path.join(fakeHome, 'Applications', 'TestApp');
+      const projA = path.join(fakeHome, 'work', 'MyApp');
+      const projASub = path.join(projA, 'packages');
+      fs.mkdirSync(libDir, { recursive: true });
+      fs.mkdirSync(appDataDir, { recursive: true });
+      fs.mkdirSync(appsDir, { recursive: true });
+      fs.mkdirSync(projASub, { recursive: true });
+
+      // 1. On darwin, lowercased ~/library, ~/appdata, ~/applications and case-variant overlaps are blocked
+      for (const forbiddenSub of [
+        path.join(fakeHome, 'library'),
+        path.join(fakeHome, 'library', 'caches'),
+        path.join(fakeHome, 'appdata'),
+        path.join(fakeHome, 'applications'),
+      ]) {
+        expect(() =>
+          validateAuthorizedMount(
+            { hostPath: forbiddenSub, guestAlias: 'case-bypass' },
+            [],
+            { homeDir: fakeHome, platform: 'darwin' },
+          ),
+        ).toThrow(MountSecurityError);
+      }
+
+      const mountA = validateAuthorizedMount(
+        { hostPath: projA, guestAlias: 'myapp' },
+        [],
+        { homeDir: fakeHome, platform: 'darwin' },
+      );
+
+      // Case-variant nested overlap must be blocked on darwin
+      const lowerNested = path.join(fakeHome, 'work', 'myapp', 'packages');
+      expect(() =>
+        validateAuthorizedMount(
+          { hostPath: lowerNested, guestAlias: 'nested' },
+          [mountA],
+          { homeDir: fakeHome, platform: 'darwin' },
+        ),
+      ).toThrow(/overlaps/i);
+
+      // 2. Valid filenames starting with ".." (e.g. "..env", "..config") MUST NOT falsely fail traversal check
+      fs.writeFileSync(path.join(projA, '..env'), 'SECRET=1');
+      fs.mkdirSync(path.join(projA, '..config'), { recursive: true });
+      expect(resolveJailedProjectPath(mountA, '..env')).toMatch(/MyApp\/\.\.env$/);
+      expect(resolveJailedProjectPath(mountA, '..config/app.json')).toMatch(
+        /MyApp\/\.\.config\/app\.json$/,
+      );
+      expect(() => resolveJailedProjectPath(mountA, '..')).toThrow(MountSecurityError);
+      expect(() => resolveJailedProjectPath(mountA, '../outside')).toThrow(MountSecurityError);
+
+      // 3. Windows system directories, custom SystemRoot, case-insensitive AppData, and sibling C:\Users\* blocking
+      const prevSystemRoot = process.env.SystemRoot;
+      process.env.SystemRoot = 'D:\\WinRoot';
+      const fakeDirStat = { isDirectory: () => true } as fs.Stats;
+      const statSpy = vi.spyOn(fs, 'statSync').mockReturnValue(fakeDirStat);
+      const nativeRealpathSpy = vi
+        .spyOn(fs.realpathSync, 'native')
+        .mockImplementation((p) => String(p));
+
+      try {
+        const winHome = 'C:\\Users\\Alice';
+        for (const badWinPath of [
+          'C:\\Windows',
+          'c:\\windows\\System32',
+          'C:\\ProgramData\\Microsoft',
+          'C:\\Program Files\\App',
+          'C:\\Program Files (x86)\\Legacy',
+          'd:\\winroot\\System32',
+          'C:\\Users\\Bob',
+          'c:\\users\\bob\\Projects',
+          'C:\\Users\\Alice\\appdata\\Local',
+          'c:\\users\\alice\\APPDATA',
+          'C:\\Users\\Alice',
+          'C:\\Users',
+          'C:\\',
+        ]) {
+          expect(() =>
+            validateAuthorizedMount(
+              { hostPath: badWinPath, guestAlias: 'win-bad' },
+              [],
+              { homeDir: winHome, platform: 'win32' },
+            ),
+          ).toThrow(MountSecurityError);
+        }
+
+        const winValid = validateAuthorizedMount(
+          { hostPath: 'C:\\Users\\Alice\\Projects\\Demo', guestAlias: 'win-demo' },
+          [],
+          { homeDir: winHome, platform: 'win32' },
+        );
+        expect(winValid.hostPath).toBe('C:\\Users\\Alice\\Projects\\Demo');
+      } finally {
+        statSpy.mockRestore();
+        nativeRealpathSpy.mockRestore();
+        if (prevSystemRoot === undefined) {
+          delete process.env.SystemRoot;
+        } else {
+          process.env.SystemRoot = prevSystemRoot;
+        }
+      }
+    });
   });
 
   describe('EnvSanitizer zero host env inheritance', () => {
@@ -356,6 +462,55 @@ describe('@claudedeck/shared security invariants', () => {
           ),
         ).toThrow(EnvIsolationError);
       }
+
+      // Reject exact $HOME, trailing-slash $HOME, and any $HOME subpath (case-insensitive on darwin/win32)
+      for (const leakedVal of [
+        '/Users/alice',
+        '/Users/alice/',
+        '/Users/alice/Library/Application Support/claudedeck',
+        '/Users/alice/.ssh/id_ed25519',
+      ]) {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { TMPDIR: leakedVal },
+            { hostHomeDir: '/Users/alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      if (process.platform === 'darwin' || process.platform === 'win32') {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { TMPDIR: '/users/alice/work/tmp' },
+            { hostHomeDir: '/Users/Alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      // Reject Windows-style $HOME and subpaths case-insensitively (both backslash & forward-slash)
+      for (const winLeak of [
+        'C:\\Users\\Alice',
+        'c:\\users\\alice\\AppData\\Local\\Temp',
+        'C:/Users/Alice/Projects/secret',
+      ]) {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { HOME: winLeak },
+            { hostHomeDir: 'C:\\Users\\Alice' },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      // Sibling username prefix (/Users/alice2) and /tmp scratch dirs MUST NOT false-positive
+      expect(() =>
+        assertZeroHostEnvLeak(
+          {
+            HOME: '/tmp/claudedeck-mihomo-home/abc123',
+            OTHER_DIR: '/Users/alice2/project',
+          },
+          { hostHomeDir: '/Users/alice' },
+        ),
+      ).not.toThrow();
     });
   });
 
@@ -462,6 +617,15 @@ describe('@claudedeck/shared security invariants', () => {
       expect(isForbiddenPrivateIp('fe80::1')).toBe(true);
       expect(isForbiddenPrivateIp('::ffff:127.0.0.1')).toBe(true);
       expect(isForbiddenPrivateIp('::ffff:7f00:1')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:0:127.0.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:0:169.254.169.254')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:0:8.8.8.8')).toBe(false);
+      expect(isForbiddenPrivateIp('64:ff9b:1::1')).toBe(true);
+      expect(isForbiddenPrivateIp('64:ff9b:1::8.8.8.8')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:7f00:0001::1')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:a9fe:a9fe::1')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:0a00:0001::1')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:0808:0808::1')).toBe(false);
       expect(isForbiddenPrivateIp('8.8.8.8')).toBe(false);
       expect(isForbiddenPrivateIp('2606:4700:4700::1111')).toBe(false);
 
@@ -469,14 +633,33 @@ describe('@claudedeck/shared security invariants', () => {
       expect(isPrivateOrLocalHostname('metadata.google.internal.')).toBe(true);
       expect(isPrivateOrLocalHostname('printer.local.')).toBe(true);
       expect(isPrivateOrLocalHostname('2130706433')).toBe(true);
+      expect(isPrivateOrLocalHostname('0x7f.0.0.1')).toBe(true);
+      expect(isPrivateOrLocalHostname('0xa9.0xfe.0xa9.0xfe')).toBe(true);
+      expect(isPrivateOrLocalHostname('0177.0.0.1')).toBe(true);
+      expect(isPrivateOrLocalHostname('127.1')).toBe(true);
+      expect(isPrivateOrLocalHostname('cafe.de')).toBe(false);
       expect(isPrivateOrLocalHostname('claude.ai')).toBe(false);
     });
 
-    it('detects self-referential proxy loopback ports and computes deterministic subnet slots', () => {
+    it('detects self-referential proxy loopback ports (including expanded/mapped IPv6 and obfuscated IPv4) and computes deterministic subnet slots', () => {
       expect(isSelfReferentialProxyLoopback('127.0.0.1', 7890)).toBe(true);
       expect(isSelfReferentialProxyLoopback('localhost.', 24100)).toBe(true);
       expect(isSelfReferentialProxyLoopback('[::1]', 34100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0:0:0:0:0:0:0:1', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('::', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0:0:0:0:0:0:0:0', 24100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0.0.0.0', 9090)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('::ffff:127.0.0.1', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('::ffff:7f00:1', 24100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('::ffff:0:127.0.0.1', 34100)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('127.1', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('2130706433', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0x7f000001', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0177.0.0.1', 7890)).toBe(true);
+      expect(isSelfReferentialProxyLoopback('0x7f.0.0.1', 7890)).toBe(true);
       expect(isSelfReferentialProxyLoopback('127.0.0.1', 10808)).toBe(false);
+      expect(isSelfReferentialProxyLoopback('134744072', 7890)).toBe(false); // 8.8.8.8
+      expect(isSelfReferentialProxyLoopback('::ffff:8.8.8.8', 7890)).toBe(false);
       expect(isSelfReferentialProxyLoopback('proxy.example.com', 7890)).toBe(false);
 
       expect(computeProfileSubnetSlot(24100)).toBe(1);

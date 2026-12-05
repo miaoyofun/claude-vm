@@ -37,12 +37,14 @@ export {
   compileMihomoConfig,
   allocateDedicatedPorts,
   type CompileMihomoParams,
+  type CompileMihomoConfigParams,
 } from './compiler.js';
 
 export {
   verifyExitThroughProxy,
   probeNodeTcpLatency,
   type VerifyExitOptions,
+  type ProbeNodeTcpLatencyOptions,
 } from './verifier.js';
 
 export {

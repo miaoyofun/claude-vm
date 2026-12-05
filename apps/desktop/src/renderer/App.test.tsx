@@ -11,11 +11,14 @@ import { getBridgeApi, resetMockBridgeForTesting } from './bridge/mock-bridge.js
 import { AccountPoolView } from './components/AccountPoolView.js';
 import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
+import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 import { VncCanvasViewer } from './components/VncCanvasViewer.js';
 import type {
+  AccountDispatchDecision,
   ClaudeDeckBridgeApi,
+  FingerprintIdentity,
   FleetAuditReport,
   JailedMountDirEntry,
   JailedMountFilePreview,
@@ -666,7 +669,7 @@ describe('ClaudeDeck Desktop Console UI', () => {
       });
       expect(localWs.send).not.toHaveBeenCalled();
 
-      // 4. Switching profileName disconnects active socket and clears bearerToken
+      // 4. Renaming profileName keeps active socket open; changing hostname disconnects & clears override token
       rerender(
         <VncCanvasViewer
           endpoint="ws://127.0.0.1:6080/vnc"
@@ -678,19 +681,37 @@ describe('ClaudeDeck Desktop Console UI', () => {
           isRunning={true}
         />,
       );
+      expect(localWs.close).toHaveBeenCalledTimes(0);
+
+      rerender(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-BETA"
+          profileName="Profile-B"
+          runtimeMode="local-container"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
       expect(localWs.close).toHaveBeenCalledTimes(1);
       expect(tokenInput.value).toBe('');
 
-      // 5. Loopback [::1] and localhost are permitted with ws://, and ws.onerror detail survives subsequent ws.onclose
+      // 5. Cleartext ws://[::1] is blocked (matching CSP3), while ws://localhost is permitted and preserves ws.onerror across ws.onclose
       fireEvent.change(endpointInput, { target: { value: 'ws://[::1]:6080/vnc' } });
       fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      expect(wsInstances).toHaveLength(1);
+      expect(screen.getByText(/Security policy blocked cleartext ws:\/\//i)).toBeTruthy();
+
+      fireEvent.change(endpointInput, { target: { value: 'ws://localhost:6080/vnc' } });
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
       expect(wsInstances).toHaveLength(2);
-      const ipv6Ws = wsInstances[1]!;
-      expect(ipv6Ws.url).toBe('ws://[::1]:6080/vnc');
+      const localhostWs = wsInstances[1]!;
+      expect(localhostWs.url).toBe('ws://localhost:6080/vnc');
 
       act(() => {
-        ipv6Ws.onerror?.();
-        ipv6Ws.onclose?.({ code: 1006 });
+        localhostWs.onerror?.();
+        localhostWs.onclose?.({ code: 1006 });
       });
 
       expect(
@@ -1076,22 +1097,24 @@ describe('ClaudeDeck Desktop Console UI', () => {
       expect(badge.className).toContain('badge--err');
     });
 
-    // Now stale audit #1 resolves with 0 findings (100%) — must NOT overwrite newer critical report!
-    resolveSlow({
-      auditedAt: new Date().toISOString(),
-      totalProfiles: 2,
-      passedChecks: 10,
-      totalChecks: 10,
-      scorePercent: 100,
-      findings: [],
+    // Now stale audit #1 resolves with 0 findings (100%) — flush microtasks BEFORE asserting!
+    await act(async () => {
+      resolveSlow({
+        auditedAt: new Date().toISOString(),
+        totalProfiles: 2,
+        passedChecks: 10,
+        totalChecks: 10,
+        scorePercent: 100,
+        findings: [],
+      });
+      await slowP;
+      await Promise.resolve();
     });
 
-    await waitFor(() => {
-      expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(
-        /Critical Guardrail Alert \(1 Critical\)/i,
-      );
-      expect(screen.getByText('Duplicate hostname detected across profiles.')).toBeTruthy();
-    });
+    expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(
+      /Critical Guardrail Alert \(1 Critical\)/i,
+    );
+    expect(screen.getByText('Duplicate hostname detected across profiles.')).toBeTruthy();
   });
 
   it('manages multi-account metadata & quotas in AccountPoolView and runs balanced + priority-order Smart Dispatch while skipping unverified/saturated profiles', async () => {
@@ -1773,5 +1796,474 @@ describe('ClaudeDeck Desktop Console UI', () => {
     );
     expect(screen.queryByTestId('dispatch-winner-card')).toBeNull();
     expect(screen.queryByRole('region', { name: 'Skipped Ineligible Profiles' })).toBeNull();
+  });
+
+  it('resets cross-profile telemetry & VNC token on workbench switch, scopes windowBusy per profile, and links ARIA tab controls', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxyState = await baseApi.importProxyContent({
+      sourceName: 'Multi-Profile Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Exit',
+      ].join('\n'),
+    });
+    const profA = await baseApi.createProfile({
+      name: 'Workbench-Profile-A',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const profB = await baseApi.createProfile({
+      name: 'Workbench-Profile-B',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxyState.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+    await baseApi.startProfileRuntime(profA.id);
+    await baseApi.startProfileRuntime(profB.id);
+    const runningProfiles = await baseApi.listProfiles();
+
+    let resolveOpenA!: (val: Awaited<ReturnType<ClaudeDeckBridgeApi['openIsolatedWindow']>>) => void;
+    const pendingOpenA = new Promise<
+      Awaited<ReturnType<ClaudeDeckBridgeApi['openIsolatedWindow']>>
+    >((resolve) => {
+      resolveOpenA = resolve;
+    });
+
+    let resolveRuntimeB!: (
+      val: Awaited<ReturnType<ClaudeDeckBridgeApi['getRuntimeStatus']>>,
+    ) => void;
+    const pendingRuntimeB = new Promise<
+      Awaited<ReturnType<ClaudeDeckBridgeApi['getRuntimeStatus']>>
+    >((resolve) => {
+      resolveRuntimeB = resolve;
+    });
+
+    const onStateChanged = vi.fn();
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      getRuntimeStatus: vi.fn(async (pid: string) => {
+        if (pid === profA.id) {
+          const rt = await baseApi.getRuntimeStatus(pid);
+          return rt
+            ? {
+                ...rt,
+                vncWsEndpoint: 'ws://127.0.0.1:45501/vnc',
+                vncWsToken: 'secret-token-for-profile-a-only',
+              }
+            : null;
+        }
+        return pendingRuntimeB;
+      }),
+      openIsolatedWindow: vi.fn((input) => {
+        if (input.profileId === profA.id) {
+          return pendingOpenA;
+        }
+        return baseApi.openIsolatedWindow(input);
+      }),
+    };
+
+    const { rerender } = render(
+      <ActiveWorkbenchView
+        profiles={runningProfiles}
+        selectedProfileId={profA.id}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+        onStateChanged={onStateChanged}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('ws://127.0.0.1:45501/vnc')).toBeTruthy();
+    });
+
+    // Verify ARIA tab <-> tabpanel linkage on both profile and surface tablists
+    const surfaceTab = screen.getByRole('tab', { name: /Claude Desktop/i });
+    const surfaceControlsId = surfaceTab.getAttribute('aria-controls');
+    expect(surfaceControlsId).toBeTruthy();
+    const surfacePanel = document.getElementById(surfaceControlsId!);
+    expect(surfacePanel?.getAttribute('role')).toBe('tabpanel');
+    expect(surfacePanel?.getAttribute('aria-labelledby')).toBe(surfaceTab.id);
+
+    const profATab = screen.getByRole('tab', { name: /Workbench-Profile-A/i });
+    const profControlsId = profATab.getAttribute('aria-controls');
+    expect(profControlsId).toBeTruthy();
+    const profPanel = document.getElementById(profControlsId!);
+    expect(profPanel?.getAttribute('role')).toBe('tabpanel');
+    expect(profPanel?.getAttribute('aria-labelledby')).toBe(profATab.id);
+
+    // Start opening isolated window on Profile A (stays pending)
+    const openWindowBtnA = screen.getAllByRole('button', {
+      name: /打开 Claude\.ai 独立隔离窗口/i,
+    })[0] as HTMLButtonElement;
+    fireEvent.click(openWindowBtnA);
+    expect(openWindowBtnA.disabled).toBe(true);
+
+    // Switch immediately to Profile B while Profile B's telemetry & Profile A's window open are still in flight
+    rerender(
+      <ActiveWorkbenchView
+        profiles={runningProfiles}
+        selectedProfileId={profB.id}
+        api={customApi}
+        onSelectProfileId={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+        onStateChanged={onStateChanged}
+      />,
+    );
+
+    // Profile A's VNC endpoint MUST be cleared immediately (zero cross-profile leakage!)
+    expect(screen.queryByText('ws://127.0.0.1:45501/vnc')).toBeNull();
+    // Profile B's isolated window controls MUST remain enabled even while Profile A is busy
+    const openWindowBtnB = screen.getAllByRole('button', {
+      name: /打开 Claude\.ai 独立隔离窗口/i,
+    })[0] as HTMLButtonElement;
+    expect(openWindowBtnB.disabled).toBe(false);
+
+    // Resolve Profile A's open window & Profile B's runtime cleanly
+    const winInfoA = await baseApi.openIsolatedWindow({
+      profileId: profA.id,
+      target: 'self-test',
+    });
+    const rtB = await baseApi.getRuntimeStatus(profB.id);
+    await act(async () => {
+      resolveOpenA(winInfoA);
+      resolveRuntimeB(rtB);
+      await pendingOpenA;
+      await pendingRuntimeB;
+      await Promise.resolve();
+    });
+
+    // Parent state refresh was triggered AND Profile A's window telemetry never leaked onto Profile B
+    expect(onStateChanged).toHaveBeenCalled();
+    expect(screen.queryByText(new RegExp(winInfoA.partition))).toBeNull();
+  });
+
+  it('blocks Esc/close dismissal in ModalDialog when disableClose is true and restores initial focus on re-open', () => {
+    const onCloseSpy = vi.fn();
+    const { rerender } = render(
+      <ModalDialog open={true} disableClose={true} title="Saving Modal" onClose={onCloseSpy}>
+        <input aria-label="First modal field" autoFocus data-autofocus="true" />
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Saving Modal' }) as HTMLDialogElement;
+    const firstInput = screen.getByLabelText('First modal field') as HTMLInputElement;
+    expect(document.activeElement).toBe(firstInput);
+    expect(dialog.getAttribute('closedby')).toBe('none');
+
+    const closeBtn = screen.getByRole('button', { name: /Close modal/i }) as HTMLButtonElement;
+    expect(closeBtn.disabled).toBe(true);
+    fireEvent.click(closeBtn);
+    expect(onCloseSpy).not.toHaveBeenCalled();
+
+    const cancelEv = new Event('cancel', { cancelable: true });
+    act(() => {
+      dialog.dispatchEvent(cancelEv);
+    });
+    expect(cancelEv.defaultPrevented).toBe(true);
+    expect(onCloseSpy).not.toHaveBeenCalled();
+
+    // Close modal cleanly, move focus elsewhere, then re-open -> initial focus must be restored
+    rerender(
+      <ModalDialog open={false} disableClose={false} title="Saving Modal" onClose={onCloseSpy}>
+        <input aria-label="First modal field" autoFocus data-autofocus="true" />
+      </ModalDialog>,
+    );
+    firstInput.blur();
+    expect(document.activeElement).not.toBe(firstInput);
+
+    rerender(
+      <ModalDialog open={true} disableClose={false} title="Saving Modal" onClose={onCloseSpy}>
+        <input aria-label="First modal field" autoFocus data-autofocus="true" />
+      </ModalDialog>,
+    );
+    expect(document.activeElement).toBe(firstInput);
+  });
+
+  it('validates 64-hex SHA-256 in ProxyPoolView Mihomo installer, sets responsive data-label attributes, flags countryMismatch in SecurityGuardrailsView, and enforces mock-bridge DeckService parity', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const installSpy = vi.spyOn(baseApi, 'installMihomoBinary');
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Parity Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Node',
+        'socks5://u:p@ca-toronto.isp.example.net:1080#CA-Node',
+      ].join('\n'),
+    });
+
+    const onUpdated = vi.fn();
+    const { unmount } = render(
+      <ProxyPoolView proxiesState={proxies} api={baseApi} onProxiesUpdated={onUpdated} />,
+    );
+
+    // 1. Proxy table cells carry responsive stacked data-label attributes
+    const tableRegion = screen.getByRole('region', { name: 'Proxy Pool Nodes' });
+    const firstRowCells = tableRegion.querySelectorAll('tbody tr:first-child td');
+    expect(firstRowCells[0]?.getAttribute('data-label')).toBe('协议 Protocol');
+    expect(firstRowCells[1]?.getAttribute('data-label')).toBe('服务器与端口 Endpoint');
+    expect(firstRowCells[2]?.getAttribute('data-label')).toBe('传输与 TLS Transport');
+    expect(firstRowCells[3]?.getAttribute('data-label')).toBe('TCP 延迟 Latency');
+
+    // 2. Mihomo installer rejects missing / invalid SHA-256 and accepts valid 64-hex digest
+    const shaInput = await screen.findByLabelText(/SHA-256 校验摘要/i);
+    const installBtn = screen.getByRole('button', { name: /校验并安装 Mihomo/i });
+
+    fireEvent.click(installBtn);
+    expect(screen.getByRole('alert').textContent).toMatch(/64 hex/i);
+    expect(installSpy).not.toHaveBeenCalled();
+
+    const validSha = 'a'.repeat(64);
+    fireEvent.change(shaInput, { target: { value: validSha } });
+    fireEvent.click(installBtn);
+
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledWith({ expectedSha256: validSha });
+      expect(screen.getByText('Mihomo Core Installed')).toBeTruthy();
+    });
+    unmount();
+
+    // 3. mock-bridge parity: auto-english-by-country (SG & CA), persist:claudedeck-p-<id>, self-test URL, hot-swap/clone/reset guards, v3 backup stripping, and dispatch lastVerifiedAt parity
+    const sgProfile = await baseApi.createProfile({
+      name: 'SG-Auto-Locale',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'auto-english-by-country',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+    const caProfile = await baseApi.createProfile({
+      name: 'CA-Auto-Locale',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'auto-english-by-country',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[1]!.id,
+      expectedCountryCode: 'CA',
+      initialMounts: [],
+    });
+
+    const sgEgress = await baseApi.verifyProfileEgress(sgProfile.id);
+    expect(sgEgress.ok).toBe(true);
+    expect(sgEgress.alignedLocale).toBe('en_SG.UTF-8');
+    expect(sgEgress.alignedBrowserLang).toBe('en-SG');
+
+    const caEgress = await baseApi.verifyProfileEgress(caProfile.id);
+    expect(caEgress.ok).toBe(true);
+    expect(caEgress.alignedLocale).toBe('en_CA.UTF-8');
+    expect(caEgress.alignedBrowserLang).toBe('en-CA');
+
+    // Open isolated window -> partition `persist:claudedeck-p-<id>` and `self-test` URL
+    const selfTestWin = await baseApi.openIsolatedWindow({
+      profileId: sgProfile.id,
+      target: 'self-test',
+    });
+    expect(selfTestWin.partition).toBe(`persist:claudedeck-p-${sgProfile.id}`);
+    expect(selfTestWin.currentUrl).toBe('self-test');
+
+    // Open isolated window blocks proxy/locale/runtime hot-swap, cloneProfile, and resetProfileIdentity
+    await expect(
+      baseApi.updateProfile({ id: sgProfile.id, localeMode: 'en_US' }),
+    ).rejects.toThrow(/open isolated window/i);
+    await expect(baseApi.cloneProfile(sgProfile.id)).rejects.toThrow(/open isolated window/i);
+    await expect(baseApi.resetProfileIdentity(sgProfile.id, 'quick')).rejects.toThrow(
+      /open isolated window/i,
+    );
+    await baseApi.closeIsolatedWindow(sgProfile.id);
+
+    // Export v3 backup -> delete proxy source -> import backup clears stale geo & dangling targetId
+    const backup = await baseApi.exportProfilesBackup({
+      profileIds: [sgProfile.id],
+      passphrase: 'strong-backup-passphrase',
+    });
+    expect(JSON.parse(backup.payload).version).toBe(3);
+    await baseApi.deleteProxySource(proxies.sources[0]!.id);
+    const importedBack = await baseApi.importProfilesBackup({
+      payload: backup.payload,
+      passphrase: 'strong-backup-passphrase',
+      regenerateFingerprints: true,
+    });
+    expect(importedBack[0]!.geo.resolvedExitIp).toBeNull();
+    expect(importedBack[0]!.geo.resolvedTimezone).toBeNull();
+    expect(importedBack[0]!.proxy.targetId).toBeNull();
+
+    // 4. SecurityGuardrailsView counts countryMismatch as unverified & blocked
+    const mismatchProfile = {
+      ...sgProfile,
+      proxy: { ...sgProfile.proxy, targetId: 'node-sg-1', expectedCountryCode: 'US' },
+      geo: {
+        ...sgProfile.geo,
+        resolvedExitIp: '138.75.214.88',
+        resolvedCountryCode: 'SG',
+        resolvedTimezone: 'Asia/Singapore',
+      },
+      lastError: null,
+      status: 'stopped' as const,
+    };
+    render(
+      <SecurityGuardrailsView
+        profiles={[mismatchProfile]}
+        proxiesState={proxies}
+      />,
+    );
+    expect(screen.getByText('Verified Profiles: 0 / 1')).toBeTruthy();
+    expect(screen.getByTestId('guardrails-header-badge').className).toContain('badge--err');
+    expect(screen.getByText(/Country Mismatch/i)).toBeTruthy();
+  });
+
+  it('guards Seed Demo against double-clicks and drops stale async responses in AccountPoolView dispatch & ProfileFormModal fingerprint preview', async () => {
+    // 1. App.tsx handleSeedDemoSetup double-click guard
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    let resolveImport!: (val: Awaited<ReturnType<ClaudeDeckBridgeApi['importProxyContent']>>) => void;
+    const pendingImport = new Promise<Awaited<ReturnType<ClaudeDeckBridgeApi['importProxyContent']>>>(
+      (resolve) => {
+        resolveImport = resolve;
+      },
+    );
+    const importSpy = vi.fn(() => pendingImport);
+    const createProfileSpy = vi.spyOn(baseApi, 'createProfile');
+    window.claudedeck = {
+      ...baseApi,
+      importProxyContent: importSpy,
+    };
+
+    const { unmount } = render(<App />);
+    const seedBtn = await screen.findByRole('button', {
+      name: /一键创建演示代理与示例环境/i,
+    });
+    // Rapid double click while first seed is in flight
+    fireEvent.click(seedBtn);
+    fireEvent.click(seedBtn);
+
+    const realImported = await baseApi.importProxyContent({
+      sourceName: 'Demo Residential Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://acct01:pass01@us-sjc.isp-egress.example.net:1080#US-SJC-Exit',
+    });
+    await act(async () => {
+      resolveImport(realImported);
+      await pendingImport;
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    expect(createProfileSpy).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // 2. ProfileFormModal previewFingerprint sequence guard ignores stale slow response
+    const fpSlow = await baseApi.previewFingerprint();
+    const fpFast = await baseApi.previewFingerprint();
+    let fpCall = 0;
+    let resolveSlowFp!: (fp: FingerprintIdentity) => void;
+    const slowFpP = new Promise<FingerprintIdentity>((resolve) => {
+      resolveSlowFp = resolve;
+    });
+    const fpSeqApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      previewFingerprint: vi.fn(() => {
+        fpCall += 1;
+        return fpCall === 1 ? slowFpP : Promise.resolve(fpFast);
+      }),
+    };
+    const { unmount: unmountModal } = render(
+      <ProfileFormModal
+        open={true}
+        editingProfile={null}
+        proxyNodes={[]}
+        proxyChains={[]}
+        api={fpSeqApi}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /重新随机指纹/i }));
+    await waitFor(() => {
+      expect(screen.getByText(new RegExp(fpFast.hostname))).toBeTruthy();
+    });
+    await act(async () => {
+      resolveSlowFp(fpSlow);
+      await slowFpP;
+      await Promise.resolve();
+    });
+    expect(screen.getByText(new RegExp(fpFast.hostname))).toBeTruthy();
+    expect(screen.queryByText(new RegExp(fpSlow.hostname))).toBeNull();
+    unmountModal();
+
+    // 3. AccountPoolView handleDispatchNext sequence guard ignores stale slow response on profile update
+    let resolveSlowDispatch!: (d: AccountDispatchDecision) => void;
+    const slowDispatchP = new Promise<AccountDispatchDecision>((resolve) => {
+      resolveSlowDispatch = resolve;
+    });
+    const profilesNow = await baseApi.listProfiles();
+    const dispatchSeqApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      dispatchNextClaudeAccount: vi.fn(() => slowDispatchP),
+    };
+    const { rerender: rerenderPool } = render(
+      <AccountPoolView
+        profiles={profilesNow}
+        busyProfileIds={new Set()}
+        api={dispatchSeqApi}
+        onProfilesChanged={vi.fn()}
+        onOpenIsolatedWindow={vi.fn()}
+        onOpenWorkbench={vi.fn()}
+        onVerifyEgress={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /智能分配下一可用账号/i }));
+    // Profiles change while dispatch #1 is in flight -> invalidates dispatch #1
+    rerenderPool(
+      <AccountPoolView
+        profiles={[...profilesNow]}
+        busyProfileIds={new Set()}
+        api={dispatchSeqApi}
+        onProfilesChanged={vi.fn()}
+        onOpenIsolatedWindow={vi.fn()}
+        onOpenWorkbench={vi.fn()}
+        onVerifyEgress={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      resolveSlowDispatch({
+        selectedProfileId: profilesNow[0]!.id,
+        selectedProfileName: 'Stale-Dispatch-Winner',
+        strategy: 'balanced',
+        reason: 'stale',
+        rankedCandidates: [],
+        skippedProfiles: [],
+        decidedAt: new Date().toISOString(),
+      });
+      await slowDispatchP;
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('dispatch-winner-card')).toBeNull();
   });
 });

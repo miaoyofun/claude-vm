@@ -84,17 +84,30 @@ export function SecurityGuardrailsView({
     void runFleetAudit();
   }, [runFleetAudit, profiles]);
 
+  const isCountryMismatch = (p: Profile): boolean =>
+    Boolean(
+      p.proxy.expectedCountryCode &&
+        p.geo.resolvedCountryCode &&
+        p.geo.resolvedCountryCode.trim().toUpperCase() !==
+          p.proxy.expectedCountryCode.trim().toUpperCase(),
+    );
+
   const verifiedCount = profiles.filter((p) =>
     Boolean(
       p.proxy.targetId &&
         p.geo.resolvedExitIp &&
         p.geo.resolvedTimezone &&
         p.status !== 'error' &&
-        !p.lastError,
+        !p.lastError &&
+        !isCountryMismatch(p),
     ),
   ).length;
   const hasBlockedOrError = profiles.some(
-    (p) => !p.proxy.targetId || p.status === 'error' || Boolean(p.lastError),
+    (p) =>
+      !p.proxy.targetId ||
+      p.status === 'error' ||
+      Boolean(p.lastError) ||
+      isCountryMismatch(p),
   );
   const verifiedBadgeClass =
     profiles.length === 0
@@ -476,11 +489,7 @@ export function SecurityGuardrailsView({
         ) : (
           <div className="cell-stack">
             {profiles.map((p) => {
-              const countryMismatch = Boolean(
-                p.proxy.expectedCountryCode &&
-                  p.geo.resolvedCountryCode &&
-                  p.geo.resolvedCountryCode !== p.proxy.expectedCountryCode,
-              );
+              const countryMismatch = isCountryMismatch(p);
               const isRed =
                 !p.proxy.targetId ||
                 p.status === 'error' ||
@@ -517,9 +526,11 @@ export function SecurityGuardrailsView({
                         ? `Egress Verified (${p.geo.resolvedExitIp})`
                         : !p.proxy.targetId
                           ? 'Unbound · Blocked'
-                          : isRed
-                            ? 'Egress Error'
-                            : 'Unverified Egress'}
+                          : countryMismatch
+                            ? 'Egress Error (Country Mismatch)'
+                            : isRed
+                              ? 'Egress Error'
+                              : 'Unverified Egress'}
                     </span>
                     <span
                       className={

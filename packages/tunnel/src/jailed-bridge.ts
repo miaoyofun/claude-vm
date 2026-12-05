@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import {
   isValidIanaTimezone,
   resolveJailedProjectPath,
   toGuestMountPath,
+  validateAuthorizedMount,
   type AuthorizedMount,
 } from '@claudedeck/shared';
 
@@ -72,6 +74,13 @@ export interface JailedProjectBridgeOptions {
   allowedCommands?: readonly string[];
   alignedTz?: string;
   alignedLocale?: string;
+  hostHomeDir?: string;
+}
+
+interface PinnedAuthorizedMount {
+  mount: AuthorizedMount;
+  originalHostPath: string;
+  pinnedCanonicalRoot: string;
 }
 
 function getHostUsernameSafe(): string | undefined {
@@ -100,7 +109,13 @@ function canonicalizeSafe(p: string): string {
 
 function isSameOrSubPath(parentPath: string, childPath: string): boolean {
   const rel = path.relative(parentPath, childPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return (
+    rel === '' ||
+    (rel !== '..' &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith('../') &&
+      !path.isAbsolute(rel))
+  );
 }
 
 function isPathLikeToken(token: string): boolean {
@@ -196,8 +211,9 @@ function replaceAllLiteral(haystack: string, needle: string, replacement: string
  *   `hostPath` from `stdout`/`stderr`.
  */
 export class JailedProjectBridge {
-  private readonly mountsByAlias = new Map<string, AuthorizedMount>();
+  private readonly mountsByAlias = new Map<string, PinnedAuthorizedMount>();
   private readonly scratchToolDir: string;
+  private readonly scratchHomeDir: string;
   private readonly allowExec: boolean;
   private readonly allowedCommands: ReadonlySet<string>;
   private readonly alignedTz: string;
@@ -217,6 +233,7 @@ export class JailedProjectBridge {
     let allowedCommands: readonly string[] = DEFAULT_ALLOWED_EXEC_COMMANDS;
     let alignedTz = 'UTC';
     let alignedLocale = 'en_US.UTF-8';
+    let hostHomeDirOverride: string | undefined;
 
     if (Array.isArray(mountsOrOptions)) {
       authorizedMounts = mountsOrOptions;
@@ -235,25 +252,48 @@ export class JailedProjectBridge {
       if (opts.alignedLocale !== undefined) {
         alignedLocale = opts.alignedLocale;
       }
+      hostHomeDirOverride = opts.hostHomeDir;
     }
 
     if (!scratchToolDir || scratchToolDir.trim() === '' || scratchToolDir.trim() === '/') {
       throw new Error('JailedProjectBridge requires a dedicated non-root scratchToolDir.');
     }
 
-    this.hostHomeRaw = normalizeNoTrailingSep(os.homedir());
+    const osHomeRaw = normalizeNoTrailingSep(os.homedir());
+    const osHomeCanonical = canonicalizeSafe(osHomeRaw);
+    this.hostHomeRaw = normalizeNoTrailingSep(hostHomeDirOverride ?? osHomeRaw);
     this.hostHomeCanonical = canonicalizeSafe(this.hostHomeRaw);
 
     const resolvedScratch = normalizeNoTrailingSep(scratchToolDir);
     const canonicalScratch = canonicalizeSafe(resolvedScratch);
     if (
       resolvedScratch === this.hostHomeRaw ||
-      canonicalScratch === this.hostHomeCanonical
+      canonicalScratch === this.hostHomeCanonical ||
+      resolvedScratch === osHomeRaw ||
+      canonicalScratch === osHomeCanonical
     ) {
       throw new MountSecurityError(
         'JailedProjectBridge scratchToolDir must not equal the host HOME directory.',
       );
     }
+
+    const rawOsTmp = normalizeNoTrailingSep(os.tmpdir());
+    const canonicalOsTmp = canonicalizeSafe(rawOsTmp);
+    const isSafeTmpScratch =
+      (isSameOrSubPath(rawOsTmp, resolvedScratch) ||
+        isSameOrSubPath(canonicalOsTmp, canonicalScratch)) &&
+      !isSameOrSubPath(this.hostHomeRaw, resolvedScratch) &&
+      !isSameOrSubPath(this.hostHomeCanonical, canonicalScratch) &&
+      !isSameOrSubPath(osHomeRaw, resolvedScratch) &&
+      !isSameOrSubPath(osHomeCanonical, canonicalScratch);
+    const scratchHash = crypto
+      .createHash('sha256')
+      .update(resolvedScratch)
+      .digest('hex')
+      .slice(0, 16);
+    this.scratchHomeDir = isSafeTmpScratch
+      ? resolvedScratch
+      : path.join(os.tmpdir(), 'claudedeck-scratch', `jailed-bridge-${scratchHash}`);
 
     if (!isValidIanaTimezone(alignedTz)) {
       throw new MountSecurityError(`Invalid alignedTz "${alignedTz}" for JailedProjectBridge.`);
@@ -280,21 +320,45 @@ export class JailedProjectBridge {
     this.alignedTz = alignedTz;
     this.alignedLocale = alignedLocale;
 
+    const validatedMounts: AuthorizedMount[] = [];
+    const seenAliasesLower = new Set<string>();
     for (const mount of authorizedMounts) {
       toGuestMountPath(mount.guestAlias);
-      if (this.mountsByAlias.has(mount.guestAlias)) {
+      const aliasLower = mount.guestAlias.toLowerCase();
+      if (seenAliasesLower.has(aliasLower)) {
         throw new MountSecurityError(`Duplicate guestAlias "${mount.guestAlias}" in bridge.`);
       }
-      this.mountsByAlias.set(mount.guestAlias, { ...mount });
+      const validated = validateAuthorizedMount(
+        {
+          hostPath: mount.hostPath,
+          guestAlias: mount.guestAlias,
+          readOnly: mount.readOnly,
+        },
+        validatedMounts,
+        {
+          id: mount.id,
+          homeDir: this.hostHomeRaw,
+        },
+      );
+      validatedMounts.push(validated);
+      seenAliasesLower.add(aliasLower);
+
+      const originalHostPath = normalizeNoTrailingSep(mount.hostPath);
+      const pinnedCanonicalRoot = normalizeNoTrailingSep(fs.realpathSync.native(validated.hostPath));
+      this.mountsByAlias.set(validated.guestAlias, {
+        mount: { ...validated, hostPath: pinnedCanonicalRoot },
+        originalHostPath,
+        pinnedCanonicalRoot,
+      });
     }
   }
 
-  private getAuthorizedMount(guestAlias: string): AuthorizedMount {
-    const mount = this.mountsByAlias.get(guestAlias);
-    if (!mount) {
+  private getAuthorizedMount(guestAlias: string): PinnedAuthorizedMount {
+    const entry = this.mountsByAlias.get(guestAlias);
+    if (!entry) {
       throw new MountSecurityError(`Unauthorized or unknown project alias "${guestAlias}".`);
     }
-    return mount;
+    return entry;
   }
 
   /**
@@ -309,28 +373,38 @@ export class JailedProjectBridge {
     if (!text) return text;
 
     const replacements: Array<[string, string]> = [];
-    const addMountPair = (m: AuthorizedMount) => {
+    const addMountPair = (m: AuthorizedMount, extraOriginalPath?: string) => {
       const guestPath = toGuestMountPath(m.guestAlias);
       replacements.push([canonicalizeSafe(m.hostPath), guestPath]);
       replacements.push([normalizeNoTrailingSep(m.hostPath), guestPath]);
+      if (extraOriginalPath) {
+        replacements.push([extraOriginalPath, guestPath]);
+      }
     };
 
     if (focusMount) {
-      addMountPair(focusMount);
+      const pinned = this.mountsByAlias.get(focusMount.guestAlias);
+      addMountPair(focusMount, pinned?.originalHostPath);
     }
-    for (const m of this.mountsByAlias.values()) {
-      if (!focusMount || m.guestAlias !== focusMount.guestAlias) {
-        addMountPair(m);
+    for (const entry of this.mountsByAlias.values()) {
+      if (!focusMount || entry.mount.guestAlias !== focusMount.guestAlias) {
+        addMountPair(entry.mount, entry.originalHostPath);
       }
     }
 
     if (options?.redactScratchToolDir) {
       replacements.push([canonicalizeSafe(this.scratchToolDir), '/tmp/claudedeck-tool-home']);
       replacements.push([this.scratchToolDir, '/tmp/claudedeck-tool-home']);
+      replacements.push([canonicalizeSafe(this.scratchHomeDir), '/tmp/claudedeck-tool-home']);
+      replacements.push([this.scratchHomeDir, '/tmp/claudedeck-tool-home']);
     }
 
+    const osHomeRaw = normalizeNoTrailingSep(os.homedir());
+    const osHomeCanonical = canonicalizeSafe(osHomeRaw);
     replacements.push([this.hostHomeCanonical, '/home/claudedeck']);
     replacements.push([this.hostHomeRaw, '/home/claudedeck']);
+    replacements.push([osHomeCanonical, '/home/claudedeck']);
+    replacements.push([osHomeRaw, '/home/claudedeck']);
 
     // Replace longest host paths first so nested paths map cleanly to their deepest guest alias
     replacements.sort((a, b) => b[0].length - a[0].length);
@@ -378,16 +452,43 @@ export class JailedProjectBridge {
     );
   }
 
-  private resolveCheckedPath(mount: AuthorizedMount, relativeSubpath: string): string {
-    const resolved = resolveJailedProjectPath(mount, relativeSubpath);
-    const canonicalMountRoot = canonicalizeSafe(mount.hostPath);
-    assertNoSymlinkEscapeAlongPath(canonicalMountRoot, resolved, mount.guestAlias);
+  private assertPinnedMountRootIntact(entry: PinnedAuthorizedMount): void {
+    const guestRoot = toGuestMountPath(entry.mount.guestAlias);
+    let liveFromOriginal: string;
+    let liveFromPinned: string;
+    let pinnedLstat: fs.Stats;
+    try {
+      liveFromOriginal = normalizeNoTrailingSep(fs.realpathSync.native(entry.originalHostPath));
+      liveFromPinned = normalizeNoTrailingSep(fs.realpathSync.native(entry.pinnedCanonicalRoot));
+      pinnedLstat = fs.lstatSync(entry.pinnedCanonicalRoot);
+    } catch {
+      throw new MountSecurityError(
+        `Authorized project root "${guestRoot}" is no longer accessible or was replaced.`,
+      );
+    }
+
+    if (
+      liveFromOriginal !== entry.pinnedCanonicalRoot ||
+      liveFromPinned !== entry.pinnedCanonicalRoot ||
+      pinnedLstat.isSymbolicLink() ||
+      !pinnedLstat.isDirectory()
+    ) {
+      throw new MountSecurityError(
+        `Post-start mount swap detected for "${guestRoot}": canonical root no longer matches pinned directory.`,
+      );
+    }
+  }
+
+  private resolveCheckedPath(entry: PinnedAuthorizedMount, relativeSubpath: string): string {
+    this.assertPinnedMountRootIntact(entry);
+    const resolved = resolveJailedProjectPath(entry.mount, relativeSubpath);
+    assertNoSymlinkEscapeAlongPath(entry.pinnedCanonicalRoot, resolved, entry.mount.guestAlias);
     return resolved;
   }
 
   public listMounts(): JailedMountInfo[] {
     const list: JailedMountInfo[] = [];
-    for (const mount of this.mountsByAlias.values()) {
+    for (const { mount } of this.mountsByAlias.values()) {
       list.push({
         guestAlias: mount.guestAlias,
         guestPath: toGuestMountPath(mount.guestAlias),
@@ -401,10 +502,10 @@ export class JailedProjectBridge {
     guestAlias: string,
     relativePath = '.',
   ): Promise<JailedStatResult> {
-    const mount = this.getAuthorizedMount(guestAlias);
+    const entry = this.getAuthorizedMount(guestAlias);
     const normalizedRel = relativePath.trim() === '' ? '.' : relativePath;
     try {
-      const targetPath = this.resolveCheckedPath(mount, normalizedRel);
+      const targetPath = this.resolveCheckedPath(entry, normalizedRel);
       const st = await fs.promises.stat(targetPath);
       if (!st.isFile() && !st.isDirectory()) {
         throw new MountSecurityError(
@@ -417,7 +518,7 @@ export class JailedProjectBridge {
         mtimeMs: st.mtimeMs,
       };
     } catch (err) {
-      throw this.sanitizeBridgeError(err, mount, normalizedRel);
+      throw this.sanitizeBridgeError(err, entry.mount, normalizedRel);
     }
   }
 
@@ -425,11 +526,11 @@ export class JailedProjectBridge {
     guestAlias: string,
     relativePath = '.',
   ): Promise<JailedDirEntry[]> {
-    const mount = this.getAuthorizedMount(guestAlias);
+    const entry = this.getAuthorizedMount(guestAlias);
     const normalizedRel = relativePath.trim() === '' ? '.' : relativePath;
 
     try {
-      const targetDir = this.resolveCheckedPath(mount, normalizedRel);
+      const targetDir = this.resolveCheckedPath(entry, normalizedRel);
 
       const dirStat = await fs.promises.stat(targetDir);
       if (!dirStat.isDirectory()) {
@@ -445,7 +546,7 @@ export class JailedProjectBridge {
         const childRel = path.join(normalizedRel, dirent.name);
         let resolvedChild: string;
         try {
-          resolvedChild = this.resolveCheckedPath(mount, childRel);
+          resolvedChild = this.resolveCheckedPath(entry, childRel);
         } catch {
           // Omit entries whose symlinks escape outside the jailed project root
           continue;
@@ -473,7 +574,7 @@ export class JailedProjectBridge {
       entries.sort((a, b) => a.name.localeCompare(b.name));
       return entries;
     } catch (err) {
-      throw this.sanitizeBridgeError(err, mount, normalizedRel);
+      throw this.sanitizeBridgeError(err, entry.mount, normalizedRel);
     }
   }
 
@@ -481,13 +582,13 @@ export class JailedProjectBridge {
     guestAlias: string,
     relativePath: string,
   ): Promise<JailedReadResult> {
-    const mount = this.getAuthorizedMount(guestAlias);
+    const entry = this.getAuthorizedMount(guestAlias);
     if (!relativePath || relativePath.trim() === '') {
       throw new MountSecurityError('File relativePath must not be empty.');
     }
 
     try {
-      const targetFile = this.resolveCheckedPath(mount, relativePath);
+      const targetFile = this.resolveCheckedPath(entry, relativePath);
       if (fs.constants.O_NOFOLLOW === undefined) {
         const lst = await fs.promises.lstat(targetFile);
         if (lst.isSymbolicLink()) {
@@ -554,7 +655,7 @@ export class JailedProjectBridge {
         await fh.close();
       }
     } catch (err) {
-      throw this.sanitizeBridgeError(err, mount, relativePath);
+      throw this.sanitizeBridgeError(err, entry.mount, relativePath);
     }
   }
 
@@ -563,7 +664,8 @@ export class JailedProjectBridge {
     relativePath: string,
     contentBase64: string,
   ): Promise<void> {
-    const mount = this.getAuthorizedMount(guestAlias);
+    const entry = this.getAuthorizedMount(guestAlias);
+    const mount = entry.mount;
     if (mount.readOnly) {
       throw new MountSecurityError(
         `Mount "${guestAlias}" is read-only; writing "${formatGuestDisplayPath(guestAlias, relativePath)}" is forbidden.`,
@@ -582,13 +684,13 @@ export class JailedProjectBridge {
       }
 
       // Validate full destination path and parent directory within jail
-      this.resolveCheckedPath(mount, relativePath);
+      this.resolveCheckedPath(entry, relativePath);
       const parentRel = path.dirname(relativePath);
-      const resolvedParent = this.resolveCheckedPath(mount, parentRel);
+      const resolvedParent = this.resolveCheckedPath(entry, parentRel);
       await fs.promises.mkdir(resolvedParent, { recursive: true });
 
       // Re-verify canonical parent after mkdir and keep leaf un-dereferenced so lstat + O_NOFOLLOW catch symlinks
-      const verifiedParent = this.resolveCheckedPath(mount, parentRel);
+      const verifiedParent = this.resolveCheckedPath(entry, parentRel);
       const leafName = path.basename(relativePath);
       if (!leafName || leafName === '.' || leafName === '..') {
         throw new MountSecurityError('Target relativePath for writeFile must name a file.');
@@ -666,7 +768,8 @@ export class JailedProjectBridge {
       );
     }
 
-    const mount = this.getAuthorizedMount(guestAlias);
+    const entry = this.getAuthorizedMount(guestAlias);
+    const mount = entry.mount;
     const cwdRel = options?.relativeCwd?.trim() ? options.relativeCwd.trim() : '.';
 
     try {
@@ -704,8 +807,8 @@ export class JailedProjectBridge {
         );
       }
 
-      const canonicalMountRoot = canonicalizeSafe(mount.hostPath);
-      const jailedCwd = this.resolveCheckedPath(mount, cwdRel);
+      const canonicalMountRoot = entry.pinnedCanonicalRoot;
+      const jailedCwd = this.resolveCheckedPath(entry, cwdRel);
       const cwdStat = await fs.promises.stat(jailedCwd);
       if (!cwdStat.isDirectory()) {
         throw new MountSecurityError(
@@ -762,41 +865,73 @@ export class JailedProjectBridge {
             );
           }
           const relFromRoot = path.relative(canonicalMountRoot, candidateAbs) || '.';
-          this.resolveCheckedPath(mount, relFromRoot);
+          this.resolveCheckedPath(entry, relFromRoot);
         }
       }
 
-      // Ensure scratch HOME, TMPDIR, and clean tool bin directory exist with restricted permissions
-      const scratchTmp = path.join(this.scratchToolDir, 'tmp');
-      const scratchBin = path.join(this.scratchToolDir, 'bin');
+      // Ensure scratch HOME, TMPDIR, and clean tool bin directory exist under os.tmpdir() with restricted permissions
+      const scratchTmp = path.join(this.scratchHomeDir, 'tmp');
+      const scratchBin = path.join(this.scratchHomeDir, 'bin');
       await Promise.all([
         fs.promises.mkdir(scratchTmp, { recursive: true, mode: 0o700 }),
         fs.promises.mkdir(scratchBin, { recursive: true, mode: 0o700 }),
       ]);
 
-      if (this.allowedCommands.has('node')) {
+      const execBaseName = path.basename(process.execPath).toLowerCase();
+      if (
+        this.allowedCommands.has('node') &&
+        (execBaseName === 'node' || execBaseName === 'node.exe')
+      ) {
         const nodeShimPath = path.join(scratchBin, 'node');
+        let needsSymlink = true;
         try {
-          await fs.promises.symlink(process.execPath, nodeShimPath);
+          const existingStat = await fs.promises.lstat(nodeShimPath);
+          if (existingStat.isSymbolicLink()) {
+            const existingTarget = await fs.promises.readlink(nodeShimPath);
+            if (existingTarget === process.execPath) {
+              needsSymlink = false;
+            } else {
+              await fs.promises.unlink(nodeShimPath);
+            }
+          } else {
+            needsSymlink = false;
+          }
         } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
             throw err;
+          }
+        }
+
+        if (needsSymlink) {
+          try {
+            await fs.promises.symlink(process.execPath, nodeShimPath);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+              throw err;
+            }
           }
         }
       }
 
       // Strictly lock TZ and LANG/LC_ALL to bridge's aligned profile configuration
       const isolatedEnv = buildIsolatedHostToolEnv({
-        scratchHomeDir: this.scratchToolDir,
+        scratchHomeDir: this.scratchHomeDir,
         tz: this.alignedTz,
         posixLocale: this.alignedLocale,
         extraPathDirs: [scratchBin],
       });
 
+      const hostUsername = getHostUsernameSafe();
       assertZeroHostEnvLeak(isolatedEnv, {
         hostHomeDir: os.homedir(),
-        hostUsername: getHostUsernameSafe(),
+        hostUsername,
       });
+      if (this.hostHomeRaw !== normalizeNoTrailingSep(os.homedir())) {
+        assertZeroHostEnvLeak(isolatedEnv, {
+          hostHomeDir: this.hostHomeRaw,
+          hostUsername,
+        });
+      }
 
       const timeoutMs = options?.timeoutMs ?? 30_000;
 
@@ -829,6 +964,15 @@ export class JailedProjectBridge {
               killed?: boolean;
               signal?: NodeJS.Signals | null;
             };
+
+            if (execErr.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+              reject(
+                new Error(
+                  `Command "${command}" output exceeded maximum buffer limit (4 MiB).`,
+                ),
+              );
+              return;
+            }
 
             if (typeof execErr.code === 'number') {
               resolve({

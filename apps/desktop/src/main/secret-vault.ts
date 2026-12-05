@@ -16,6 +16,8 @@ interface StoredSecretRecordSafeStorage {
 
 interface StoredSecretRecordAesGcm {
   scheme: 'aes-256-gcm';
+  v?: 1 | 2;
+  aadBound?: boolean;
   iv: string;
   tag: string;
   payload: string;
@@ -47,7 +49,10 @@ export class SecretVault {
   private readonly vaultFilePath: string;
   private readonly keyFilePath: string;
   private readonly safeStorage: SafeStorageAdapter | null;
-  private records: Record<string, StoredSecretRecord> = {};
+  private records: Record<string, StoredSecretRecord> = Object.create(null) as Record<
+    string,
+    StoredSecretRecord
+  >;
   private cachedFallbackKey: Buffer | null = null;
 
   constructor(options: SecretVaultOptions) {
@@ -87,11 +92,14 @@ export class SecretVault {
       const key = this.getOrCreateFallbackKey();
       const iv = crypto.randomBytes(12);
       const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      cipher.setAAD(Buffer.from(id, 'utf8'));
       const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
       const tag = cipher.getAuthTag();
 
       this.records[id] = {
         scheme: 'aes-256-gcm',
+        v: 2,
+        aadBound: true,
         iv: iv.toString('base64'),
         tag: tag.toString('base64'),
         payload: ciphertext.toString('base64'),
@@ -104,6 +112,9 @@ export class SecretVault {
   }
 
   public getSecret(secretId: string): string | null {
+    if (!Object.prototype.hasOwnProperty.call(this.records, secretId)) {
+      return null;
+    }
     const record = this.records[secretId];
     if (!record) {
       return null;
@@ -125,13 +136,16 @@ export class SecretVault {
     const ciphertext = Buffer.from(record.payload, 'base64');
 
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    if (record.v === 2 || record.aadBound === true) {
+      decipher.setAAD(Buffer.from(secretId, 'utf8'));
+    }
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return decrypted.toString('utf8');
   }
 
   public deleteSecret(secretId: string): boolean {
-    if (!this.hasSecret(secretId)) {
+    if (!Object.prototype.hasOwnProperty.call(this.records, secretId)) {
       return false;
     }
     delete this.records[secretId];
@@ -146,10 +160,13 @@ export class SecretVault {
 
     if (fs.existsSync(this.keyFilePath)) {
       const raw = fs.readFileSync(this.keyFilePath);
-      if (raw.length === 32) {
-        this.cachedFallbackKey = raw;
-        return raw;
+      if (raw.length !== 32) {
+        throw new Error(
+          `Corrupted fallback vault key at "${this.keyFilePath}": expected 32 bytes, found ${raw.length} bytes. Refusing to overwrite existing keyfile.`,
+        );
       }
+      this.cachedFallbackKey = raw;
+      return raw;
     }
 
     const freshKey = crypto.randomBytes(32);
@@ -162,17 +179,29 @@ export class SecretVault {
   }
 
   private loadFromDisk(): void {
+    const cleanRecords = Object.create(null) as Record<string, StoredSecretRecord>;
     if (!fs.existsSync(this.vaultFilePath)) {
-      this.records = {};
+      this.records = cleanRecords;
       return;
     }
     const raw = fs.readFileSync(this.vaultFilePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<SecretsEnvelopeFile>;
-    if (parsed && typeof parsed === 'object' && parsed.records && typeof parsed.records === 'object') {
-      this.records = { ...parsed.records };
-    } else {
-      this.records = {};
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      parsed.records &&
+      typeof parsed.records === 'object' &&
+      !Array.isArray(parsed.records)
+    ) {
+      for (const [key, value] of Object.entries(parsed.records)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+          continue;
+        }
+        cleanRecords[key] = value;
+      }
     }
+    this.records = cleanRecords;
   }
 
   private persistAtomically(): void {

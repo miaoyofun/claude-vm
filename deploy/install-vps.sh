@@ -20,6 +20,14 @@ CONTAINER_GID="10001"
 ROTATE_TOKEN=0
 ROTATE_CERT=0
 NO_START=0
+TEMP_OPENSSL_CNF=""
+
+cleanup_temp_files() {
+  if [[ -n "${TEMP_OPENSSL_CNF:-}" && -f "${TEMP_OPENSSL_CNF}" ]]; then
+    rm -f -- "${TEMP_OPENSSL_CNF}"
+  fi
+}
+trap cleanup_temp_files EXIT
 
 usage() {
   cat <<'EOF'
@@ -117,6 +125,10 @@ if ! command -v openssl >/dev/null 2>&1; then
 fi
 
 if [[ "${NO_START}" -eq 0 ]]; then
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "Error: install-vps.sh must run as root (e.g. via sudo) unless --no-start is set, so '${DATA_DIR}' secrets can be chowned to root:${CONTAINER_GID} (0640) for container UID ${CONTAINER_GID}." >&2
+    exit 1
+  fi
   if ! command -v docker >/dev/null 2>&1; then
     echo "Error: docker is required to start the ClaudeDeck VPS stack." >&2
     exit 1
@@ -145,16 +157,96 @@ detect_public_host() {
   printf '%s' "${detected}"
 }
 
+is_valid_ipv4() {
+  local candidate="$1"
+  if [[ ! "${candidate}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    return 1
+  fi
+  local o1="${BASH_REMATCH[1]}"
+  local o2="${BASH_REMATCH[2]}"
+  local o3="${BASH_REMATCH[3]}"
+  local o4="${BASH_REMATCH[4]}"
+  (( 10#${o1} <= 255 && 10#${o2} <= 255 && 10#${o3} <= 255 && 10#${o4} <= 255 ))
+}
+
+is_valid_ipv6() {
+  local candidate="$1"
+  if [[ ! "${candidate}" =~ ^[0-9A-Fa-f:]+$ ]]; then
+    return 1
+  fi
+  if [[ "${candidate}" != *:*:* || "${candidate}" == *:::* ]]; then
+    return 1
+  fi
+  if [[ "${candidate}" == :[^:]* || "${candidate}" == *[^:]: ]]; then
+    return 1
+  fi
+  local without_double="${candidate//::/}"
+  local double_count=$(( (${#candidate} - ${#without_double}) / 2 ))
+  if (( double_count > 1 )); then
+    return 1
+  fi
+  local IFS=':'
+  local -a groups=()
+  read -r -a groups <<< "${candidate}"
+  local non_empty=0
+  local grp
+  for grp in "${groups[@]}"; do
+    if [[ -z "${grp}" ]]; then
+      continue
+    fi
+    if [[ ! "${grp}" =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+      return 1
+    fi
+    non_empty=$((non_empty + 1))
+  done
+  if (( double_count == 0 )); then
+    (( non_empty == 8 ))
+  else
+    (( non_empty <= 7 ))
+  fi
+}
+
+is_valid_dns_hostname() {
+  local candidate="$1"
+  if [[ -z "${candidate}" || "${#candidate}" -gt 253 ]]; then
+    return 1
+  fi
+  if [[ "${candidate}" == *:* || "${candidate}" == .* || "${candidate}" == *. || "${candidate}" == *..* ]]; then
+    return 1
+  fi
+  # Pure numeric dotted values must pass IPv4 validation rather than DNS fallback
+  if [[ "${candidate}" =~ ^[0-9.]+$ ]]; then
+    return 1
+  fi
+  local IFS='.'
+  local -a labels=()
+  read -r -a labels <<< "${candidate}"
+  local label
+  for label in "${labels[@]}"; do
+    if [[ ! "${label}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 if [[ -z "${PUBLIC_HOST}" ]]; then
   PUBLIC_HOST="$(detect_public_host)"
 fi
 
-if [[ ! "${PUBLIC_HOST}" =~ ^[A-Za-z0-9.:-]+$ ]]; then
-  echo "Error: invalid --public-host '${PUBLIC_HOST}'" >&2
+PUBLIC_HOST_IS_IP=0
+if is_valid_ipv4 "${PUBLIC_HOST}" || is_valid_ipv6 "${PUBLIC_HOST}"; then
+  PUBLIC_HOST_IS_IP=1
+elif ! is_valid_dns_hostname "${PUBLIC_HOST}"; then
+  echo "Error: invalid --public-host '${PUBLIC_HOST}' (must be a valid IPv4, IPv6, or RFC-1123 DNS hostname without port)" >&2
   exit 2
 fi
 
 PARENT_DIR="$(dirname -- "${DATA_DIR}")"
+if [[ -z "${PARENT_DIR}" || "${PARENT_DIR}" == "/" ]]; then
+  echo "Error: --data-dir '${DATA_DIR}' must not have '/' as its parent directory (refusing to write '/.env')." >&2
+  exit 2
+fi
 ENV_FILE="${PARENT_DIR}/.env"
 
 reject_if_symlink() {
@@ -193,14 +285,10 @@ else
 fi
 
 generate_persistent_tls_cert() {
-  local cnf_file
-  cnf_file="$(mktemp)"
-  trap "rm -f -- $(printf '%q' "${cnf_file}"); trap - RETURN" RETURN
+  TEMP_OPENSSL_CNF="$(mktemp)"
+  local cnf_file="${TEMP_OPENSSL_CNF}"
 
-  local is_ip=0
-  if [[ "${PUBLIC_HOST}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || "${PUBLIC_HOST}" == *:* ]]; then
-    is_ip=1
-  fi
+  local is_ip="${PUBLIC_HOST_IS_IP}"
 
   {
     echo "[req]"
@@ -232,15 +320,27 @@ generate_persistent_tls_cert() {
   } > "${cnf_file}"
 
   echo "[claudedeck-vps] Generating persistent ECDSA P-256 TLS certificate (SAN: ${PUBLIC_HOST})..."
-  openssl req -x509 \
-    -newkey ec \
-    -pkeyopt ec_paramgen_curve:prime256v1 \
-    -nodes \
-    -days "${CERT_DAYS}" \
-    -keyout "${KEY_FILE}" \
-    -out "${CERT_FILE}" \
-    -config "${cnf_file}" \
-    -extensions v3_server >/dev/null 2>&1
+  local openssl_err=""
+  if ! openssl_err="$(
+    openssl req -x509 \
+      -newkey ec \
+      -pkeyopt ec_paramgen_curve:prime256v1 \
+      -nodes \
+      -days "${CERT_DAYS}" \
+      -keyout "${KEY_FILE}" \
+      -out "${CERT_FILE}" \
+      -config "${cnf_file}" \
+      -extensions v3_server 2>&1 >/dev/null
+  )"; then
+    echo "Error: openssl failed to generate persistent TLS certificate:" >&2
+    printf '%s\n' "${openssl_err}" >&2
+    rm -f -- "${cnf_file}"
+    TEMP_OPENSSL_CNF=""
+    exit 1
+  fi
+
+  rm -f -- "${cnf_file}"
+  TEMP_OPENSSL_CNF=""
 
   chmod 0600 "${KEY_FILE}"
   chmod 0644 "${CERT_FILE}"
@@ -273,6 +373,7 @@ cat > "${ENV_FILE}" <<EOF
 CLAUDEDECK_DATA_DIR=${DATA_DIR}
 CLAUDEDECK_PUBLIC_HOST=${PUBLIC_HOST}
 CLAUDEDECK_PORT=${PORT}
+CLAUDEDECK_PUBLIC_PORT=${PORT}
 EOF
 chmod 0600 "${ENV_FILE}"
 

@@ -14,6 +14,7 @@ const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
 const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
 const MAX_TRACKED_AUTH_IPS = 4096;
 const REJECTION_DESTROY_FALLBACK_MS = 250;
+const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 
 export interface WsVncBridgeOptions {
   targetHost?: string;
@@ -25,6 +26,7 @@ export interface WsVncBridgeOptions {
   allowedOrigins?: readonly string[];
   maxFailedAuthAttempts?: number;
   authLockoutWindowMs?: number;
+  connectTimeoutMs?: number;
 }
 
 export interface WsVncBridgeEndpoint {
@@ -58,10 +60,10 @@ function isAllowedOrigin(
     return true;
   }
   const trimmed = rawOrigin.trim();
-  if (trimmed.length === 0) {
-    return true;
+  if (trimmed.length === 0 || trimmed.toLowerCase() === 'null') {
+    return false;
   }
-  if (trimmed === 'null' || trimmed === 'file://' || trimmed.startsWith('file://')) {
+  if (trimmed === 'file://' || trimmed.startsWith('file://')) {
     return true;
   }
   if (extraAllowedOrigins.has(trimmed)) {
@@ -73,13 +75,16 @@ function isAllowedOrigin(
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'http:') {
-    return false;
-  }
   if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
     return false;
   }
   if (parsed.pathname !== '/' && parsed.pathname !== '') {
+    return false;
+  }
+  if (parsed.protocol === 'app:') {
+    return parsed.hostname.length > 0;
+  }
+  if (parsed.protocol !== 'http:') {
     return false;
   }
   const hostname = parsed.hostname.toLowerCase();
@@ -173,6 +178,7 @@ export class WsVncBridge {
   private readonly allowedOrigins: ReadonlySet<string>;
   private readonly maxFailedAuthAttempts: number;
   private readonly authLockoutWindowMs: number;
+  private readonly connectTimeoutMs: number;
   private token: string | null;
 
   private httpServer: http.Server | null = null;
@@ -223,6 +229,11 @@ export class WsVncBridge {
       this.token = null;
     }
 
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs < 50) {
+      throw new Error(`Invalid WsVncBridge connectTimeoutMs: ${String(connectTimeoutMs)}`);
+    }
+
     this.targetHost = host;
     this.targetPort = options.targetPort;
     this.maxConnections = maxConnections;
@@ -239,6 +250,7 @@ export class WsVncBridge {
       250,
       options.authLockoutWindowMs ?? DEFAULT_AUTH_LOCKOUT_WINDOW_MS,
     );
+    this.connectTimeoutMs = connectTimeoutMs;
   }
 
   private pruneFailedAuthMap(now: number): void {
@@ -449,6 +461,7 @@ export class WsVncBridge {
     let closed = false;
     let tcpPaused = false;
     let wsPaused = false;
+    let connectTimer: NodeJS.Timeout | null = null;
 
     const session: ActiveBridgeSession = {
       ws,
@@ -456,6 +469,10 @@ export class WsVncBridge {
       cleanup: (isError: boolean) => {
         if (closed) return;
         closed = true;
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
         this.activeSessions.delete(session);
 
         try {
@@ -485,6 +502,19 @@ export class WsVncBridge {
     };
 
     this.activeSessions.add(session);
+
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      session.cleanup(true);
+    }, this.connectTimeoutMs);
+    connectTimer.unref?.();
+
+    tcp.once('connect', () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    });
 
     // Persistent error handlers on both ws and tcp so errors never become uncaught exceptions
     ws.on('error', () => {

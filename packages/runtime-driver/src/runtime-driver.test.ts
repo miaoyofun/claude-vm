@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PreflightGateError,
   ProfileRuntimeManager,
+  deriveProfileNetworkAllocation,
   materializeProfileBundle,
 } from './index.js';
 
@@ -634,14 +635,28 @@ describe('@claudedeck/runtime-driver', () => {
     const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
     const initScriptContent = await fs.promises.readFile(initScriptPath, 'utf8');
 
-    // Zero `source` or `. <file>` shell evaluation and zero `su -c` string interpolation
+    // Zero `source` or `. <file>` shell evaluation, zero `su -c` string interpolation,
+    // zero `-SecurityTypes None`, zero `chown -R` as root in user homes, root-owned bin dir,
+    // VncAuth + rfbauth, --mount-proc --kill-child=SIGKILL, X11 socket poll, 0750 /workspace/projects
     expect(initScriptContent).not.toMatch(/\bsource\b/);
     expect(initScriptContent).not.toMatch(/\bsu\s+-/);
+    expect(initScriptContent).not.toContain('-SecurityTypes None');
+    expect(initScriptContent).not.toContain('chown -R');
     expect(initScriptContent).toContain("while IFS='=' read -r key val");
     expect(initScriptContent).toContain('runuser -u "${WORKSPACE_USER}" -- env -i');
     expect(initScriptContent).toContain('runuser -u "${BROWSER_USER}" -- env -i');
     expect(initScriptContent).toContain('peer name eth0 netns "${NETNS_NAME}"');
     expect(initScriptContent).toContain('CHROMIUM_FLAGS_PATH');
+    expect(initScriptContent).toContain('install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"');
+    expect(initScriptContent).toContain('-SecurityTypes VncAuth');
+    expect(initScriptContent).toContain('-rfbauth "${WS_VNC_PASS}"');
+    expect(initScriptContent).toContain('-rfbauth "${BR_VNC_PASS}"');
+    expect(initScriptContent).toContain('--mount-proc --kill-child=SIGKILL');
+    expect(initScriptContent).toContain('wait_for_x11_socket');
+    expect(initScriptContent).toContain('chown "root:${WORKSPACE_USER}" /workspace/projects');
+    expect(initScriptContent).toContain('chmod 0750 /workspace/projects');
+    expect(initScriptContent).toContain('safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime');
+    expect(initScriptContent).toContain('--state-dir');
 
     // Verify bash -n syntax check passes cleanly
     const { stderr } = await execFileAsync('bash', ['-n', initScriptPath]);
@@ -965,5 +980,137 @@ describe('@claudedeck/runtime-driver', () => {
       pingSpy.mockRestore();
       closeSpy.mockRestore();
     }
+  });
+
+  it('uses @claudedeck/fingerprint Chromium args, supports baseImageDigest/stateDirOverride, avoids gateway IP collisions, and enforces 0600 file modes', async () => {
+    const profile = createValidTestProfile();
+    profile.fingerprint = {
+      ...profile.fingerprint,
+      browserPolicy: {
+        ...profile.fingerprint.browserPolicy,
+        webgl: 'disabled',
+        graphicsBackend: 'swiftshader',
+      },
+    };
+    const alignedGeo = resolveAlignedGeoLocale(
+      { timezone: 'America/Los_Angeles', countryCode: 'US' },
+      'en_US',
+    );
+    const guestEnv = {
+      HOME: profile.fingerprint.guestUsers.workspaceHome,
+      USER: profile.fingerprint.guestUsers.workspaceUser,
+      TZ: 'America/Los_Angeles',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+    };
+
+    // 1. Default unpinned lima-base.yaml includes clear warning comment & fingerprint Chromium args (--disable-3d-apis, --enable-unsafe-swiftshader)
+    const unpinnedBundle = await materializeProfileBundle(workRootDir, profile, alignedGeo, guestEnv, {
+      hostHomeDir: fakeHomeDir,
+    });
+    expect(unpinnedBundle.chromiumArgs).toContain('--disable-3d-apis');
+    expect(unpinnedBundle.chromiumArgs).toContain('--enable-unsafe-swiftshader');
+    const unpinnedLima = await fs.promises.readFile(unpinnedBundle.limaYamlPath, 'utf8');
+    expect(unpinnedLima).toContain('WARNING: Using unpinned Debian 13 cloud image URL');
+
+    // Pre-loosen permissions to 0o644 and verify re-materialization tightens explicitly back to 0o600
+    await fs.promises.chmod(unpinnedBundle.bootstrapEnvPath, 0o644);
+    const validDigest = `sha512:${'a'.repeat(128)}`;
+    const pinnedBundle = await materializeProfileBundle(workRootDir, profile, alignedGeo, guestEnv, {
+      hostHomeDir: fakeHomeDir,
+      stateDirOverride: unpinnedBundle.bundleDir,
+      baseImageDigest: validDigest,
+      baseImageLocation: 'https://cloud.debian.org/images/cloud/trixie/pinned.qcow2',
+    });
+    const bootStat = await fs.promises.stat(pinnedBundle.bootstrapEnvPath);
+    expect(bootStat.mode & 0o777).toBe(0o600);
+
+    const pinnedLima = await fs.promises.readFile(pinnedBundle.limaYamlPath, 'utf8');
+    expect(pinnedLima).not.toContain('WARNING: Using unpinned');
+    expect(pinnedLima).toContain(`digest: ${validDigest}`);
+    expect(pinnedLima).toContain('https://cloud.debian.org/images/cloud/trixie/pinned.qcow2');
+
+    const bootContent = await fs.promises.readFile(pinnedBundle.bootstrapEnvPath, 'utf8');
+    expect(bootContent).toContain(`PROFILE_STATE_DIR=${pinnedBundle.bundleDir}\n`);
+    expect(bootContent).toContain(`NFT_CONF_PATH=${pinnedBundle.bundleDir}/nftables.conf\n`);
+    expect(bootContent).toContain(`CHROMIUM_FLAGS_PATH=${pinnedBundle.bundleDir}/chromium-flags.json\n`);
+
+    // Invalid baseImageDigest and insecure http:// baseImageLocation fail closed
+    await expect(
+      materializeProfileBundle(workRootDir, profile, alignedGeo, guestEnv, {
+        hostHomeDir: fakeHomeDir,
+        baseImageDigest: 'sha256:deadbeef',
+      }),
+    ).rejects.toThrow(/baseImageDigest/i);
+    await expect(
+      materializeProfileBundle(workRootDir, profile, alignedGeo, guestEnv, {
+        hostHomeDir: fakeHomeDir,
+        baseImageLocation: 'http://insecure.example.com/debian.qcow2',
+      }),
+    ).rejects.toThrow(/insecure URL/i);
+
+    // deriveProfileNetworkAllocation avoids .2 self-collision and 127.0.0.1 loopback collision
+    const dotTwoAlloc = deriveProfileNetworkAllocation(24100, '10.200.5.2');
+    expect(dotTwoAlloc.proxyGatewayIp).toBe('10.200.5.2');
+    expect(dotTwoAlloc.guestIp).toBe('10.200.5.1');
+    expect(dotTwoAlloc.guestIp).not.toBe(dotTwoAlloc.proxyGatewayIp);
+
+    const loopbackAlloc = deriveProfileNetworkAllocation(24100, '127.0.0.1');
+    expect(loopbackAlloc.proxyGatewayIp).toBe('127.0.0.1');
+    expect(loopbackAlloc.guestIp).toBe('10.200.1.2');
+    expect(loopbackAlloc.gatewayCidr).toBe('10.200.1.1/30');
+    expect(loopbackAlloc.guestCidr).toBe('10.200.1.2/30');
+  });
+
+  it('reports live tunnelConnected=false in getStatus() and inspectDiagnostics() after remote tunnel drops and serializes openSurface()', async () => {
+    const serverToken = 'live-status-secret-token-123456';
+    const tunnelServer = new TunnelServer({ token: serverToken });
+    activeServers.push(tunnelServer);
+    const endpoint = await tunnelServer.start();
+
+    const remoteProfile = createValidTestProfile({
+      runtimeMode: 'remote-vps',
+      remoteVps: {
+        endpointUrl: endpoint.endpointUrl,
+        pinnedCertSha256: endpoint.fingerprintSha256,
+        credentialSecretId: 'sec-live-status',
+      },
+    });
+
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      secretLookup: () => serverToken,
+    });
+    activeManagers.push(manager);
+
+    const started = await manager.start(remoteProfile);
+    expect(started.tunnelConnected).toBe(true);
+    expect(manager.getStatus(remoteProfile.id)?.tunnelConnected).toBe(true);
+    expect(
+      manager
+        .inspectDiagnostics(remoteProfile)
+        .securityChecks.find((c) => c.id === 'runtime-bundle-readiness')?.passed,
+    ).toBe(true);
+
+    // Serialize openSurface() cleanly
+    const updated = await manager.openSurface(remoteProfile.id, 'diagnostics');
+    expect(updated.activeSurfaces).toContain('diagnostics');
+    expect(updated.tunnelConnected).toBe(true);
+
+    // Drop the remote TunnelServer while ProfileRuntimeManager still holds the running runtime
+    await tunnelServer.stop();
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && manager.getStatus(remoteProfile.id)?.tunnelConnected) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    expect(manager.getStatus(remoteProfile.id)?.tunnelConnected).toBe(false);
+    const afterDropDiag = manager.inspectDiagnostics(remoteProfile);
+    expect(afterDropDiag.runtime?.tunnelConnected).toBe(false);
+    const readiness = afterDropDiag.securityChecks.find((c) => c.id === 'runtime-bundle-readiness');
+    expect(readiness?.passed).toBe(false);
+    expect(readiness?.detail).toMatch(/disconnected/i);
   });
 });

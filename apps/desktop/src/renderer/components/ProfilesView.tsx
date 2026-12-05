@@ -38,6 +38,7 @@ export interface ProfilesViewProps {
   proxyNodes: readonly ProxyNode[];
   proxyChains: readonly ProxyChain[];
   busyProfileIds: ReadonlySet<string>;
+  seedingDemo?: boolean;
   api: ClaudeDeckBridgeApi;
   onOpenCreateModal: () => void;
   onOpenEditModal: (profile: Profile) => void;
@@ -69,6 +70,7 @@ export function ProfilesView({
   proxyNodes,
   proxyChains,
   busyProfileIds,
+  seedingDemo = false,
   api,
   onOpenCreateModal,
   onOpenEditModal,
@@ -357,9 +359,14 @@ export function ProfilesView({
         </div>
         <div className="toolbar-group">
           {proxyNodes.length === 0 ? (
-            <button type="button" className="btn" onClick={onSeedDemoSetup}>
+            <button
+              type="button"
+              className="btn"
+              disabled={seedingDemo}
+              onClick={onSeedDemoSetup}
+            >
               <Sparkles size={14} aria-hidden="true" />
-              快速注入示例节点 (Seed Demo Proxy)
+              {seedingDemo ? '注入中...' : '快速注入示例节点 (Seed Demo Proxy)'}
             </button>
           ) : null}
           <button type="button" className="btn" onClick={openImportBackupModal}>
@@ -513,9 +520,14 @@ export function ProfilesView({
             指纹隔离工作环境。每个环境均强制执行 MATCH,REJECT 防泄漏、出口时区对齐与 en_US.UTF-8 锁定。
           </p>
           <div className="toolbar-group">
-            <button type="button" className="btn" onClick={onSeedDemoSetup}>
+            <button
+              type="button"
+              className="btn"
+              disabled={seedingDemo}
+              onClick={onSeedDemoSetup}
+            >
               <Sparkles size={14} aria-hidden="true" />
-              一键创建演示代理与示例环境 (Quick Guide Seed)
+              {seedingDemo ? '创建中...' : '一键创建演示代理与示例环境 (Quick Guide Seed)'}
             </button>
             <button type="button" className="btn btn--primary" onClick={onOpenCreateModal}>
               <Plus size={14} aria-hidden="true" />+ 新建隔离环境 (New Profile)
@@ -876,6 +888,7 @@ export function ProfilesView({
       {/* Export Encrypted .cdeck Backup Modal */}
       <ModalDialog
         open={exportModalOpen}
+        disableClose={exportBusy}
         title="导出加密备份 .cdeck · Export Encrypted Profiles Backup"
         subtitle="使用 scrypt + AES-256-GCM 加密打包所选环境配置，支持跨设备安全迁移"
         onClose={closeExportBackupModal}
@@ -884,6 +897,7 @@ export function ProfilesView({
             <button
               type="button"
               className="btn"
+              disabled={exportBusy}
               onClick={closeExportBackupModal}
             >
               关闭 (Close)
@@ -934,6 +948,7 @@ export function ProfilesView({
             value={exportPassphrase}
             onChange={(e) => setExportPassphrase(e.target.value)}
             autoFocus
+            data-autofocus="true"
           />
         </div>
 
@@ -980,6 +995,7 @@ export function ProfilesView({
       {/* Import Encrypted .cdeck Backup Modal */}
       <ModalDialog
         open={importModalOpen}
+        disableClose={importBusy}
         title="导入加密 .cdeck 备份 · Import Encrypted Profiles Backup"
         subtitle="解密导入环境配置并自动分配不冲突的独立代理端口；可选强制重新生成全部防关联硬件指纹"
         onClose={closeImportBackupModal}
@@ -988,6 +1004,7 @@ export function ProfilesView({
             <button
               type="button"
               className="btn"
+              disabled={importBusy}
               onClick={closeImportBackupModal}
             >
               关闭 (Close)
@@ -1031,6 +1048,7 @@ export function ProfilesView({
             value={importPassphrase}
             onChange={(e) => setImportPassphrase(e.target.value)}
             autoFocus
+            data-autofocus="true"
           />
         </div>
 

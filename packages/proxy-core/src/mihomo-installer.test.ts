@@ -154,6 +154,23 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
         }),
       ).rejects.toThrow(/dot path segments/i);
 
+      // 1. Default URL (no downloadUrl) without expectedSha256 MUST fail closed
+      await expect(
+        installMihomoBinary({
+          workDir,
+          platform: 'darwin',
+          arch: 'arm64',
+        }),
+      ).rejects.toThrow(/expectedSha256/i);
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          platform: 'linux',
+          arch: 'x64',
+        }),
+      ).rejects.toThrow(/expectedSha256/i);
+
       // Custom downloadUrl requires non-empty 64-hex expectedSha256 when !allowInsecureTestUrl
       await expect(
         installMihomoBinary({
@@ -198,6 +215,7 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
     it('rejects .zip URLs BEFORE downloading and enforces a single wall-clock deadline across redirect hops', async () => {
       const workDir = await makeTempDir('claudedeck-mihomo-zip-deadline-');
       let requestCount = 0;
+      let slowRequestCount = 0;
 
       const server = http.createServer((req, res) => {
         requestCount += 1;
@@ -206,12 +224,15 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
           res.end();
           return;
         }
-        if (req.url === '/slow/0' || req.url === '/slow/1' || req.url === '/slow/2') {
+        if (req.url?.startsWith('/slow/')) {
+          slowRequestCount += 1;
           const hop = Number.parseInt(req.url.slice('/slow/'.length), 10);
           setTimeout(() => {
-            res.writeHead(302, { Location: `/slow/${hop + 1}` });
-            res.end();
-          }, 90);
+            if (!res.destroyed) {
+              res.writeHead(302, { Location: `/slow/${hop + 1}` });
+              res.end();
+            }
+          }, 55);
           return;
         }
         res.writeHead(200);
@@ -249,7 +270,7 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       ).rejects.toThrow(/ZIP archives are not supported/i);
       expect(requestCount).toBe(1);
 
-      // 4. Single wall-clock deadline across redirect hops (3 x 90ms > 180ms timeout)
+      // 4. Single wall-clock deadline across redirect hops (multiple 55ms hops exceed 180ms total budget)
       await expect(
         installMihomoBinary({
           workDir,
@@ -258,17 +279,32 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
           allowInsecureTestUrl: true,
         }),
       ).rejects.toThrow(/timed out/i);
+      expect(slowRequestCount).toBeGreaterThanOrEqual(2);
     });
 
-    it('validates native executable magic bytes for Linux ELF, macOS Mach-O, and Windows PE', () => {
-      const elfBuf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]);
-      const peBuf = Buffer.from([0x4d, 0x5a, 0x90, 0x00]);
+    it('validates native executable magic bytes for Linux ELF, macOS Mach-O, and Windows PE (unit + installMihomoBinary E2E)', async () => {
+      const elfBuf = Buffer.concat([
+        Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]),
+        Buffer.alloc(56, 0x00),
+      ]);
+      const machO64Buf = Buffer.concat([
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]),
+        Buffer.alloc(56, 0x00),
+      ]);
+      const peBuf = Buffer.concat([
+        Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+        Buffer.alloc(56, 0x00),
+      ]);
       const shellScriptBuf = Buffer.from('#!/bin/sh\necho pwned\n', 'utf8');
+      const htmlErrorBuf = Buffer.from('<!DOCTYPE html><html><body>404</body></html>', 'utf8');
 
       // Linux ELF
       expect(isValidNativeExecutableMagic(elfBuf, 'linux')).toBe(true);
+      expect(isValidNativeExecutableMagic(machO64Buf, 'linux')).toBe(false);
       expect(isValidNativeExecutableMagic(peBuf, 'linux')).toBe(false);
       expect(isValidNativeExecutableMagic(shellScriptBuf, 'linux')).toBe(false);
+      expect(isValidNativeExecutableMagic(htmlErrorBuf, 'linux')).toBe(false);
+      expect(isValidNativeExecutableMagic(Buffer.from([0x7f, 0x45]), 'linux')).toBe(false);
 
       // macOS Mach-O (all 6 variants: 64-bit, 32-bit, FAT, both endiannesses)
       for (const magic of [
@@ -286,11 +322,36 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       expect(isValidNativeExecutableMagic(elfBuf, 'darwin')).toBe(false);
       expect(isValidNativeExecutableMagic(peBuf, 'darwin')).toBe(false);
       expect(isValidNativeExecutableMagic(shellScriptBuf, 'darwin')).toBe(false);
+      expect(isValidNativeExecutableMagic(htmlErrorBuf, 'darwin')).toBe(false);
 
       // Windows MZ
       expect(isValidNativeExecutableMagic(peBuf, 'win32')).toBe(true);
       expect(isValidNativeExecutableMagic(elfBuf, 'win32')).toBe(false);
+      expect(isValidNativeExecutableMagic(machO64Buf, 'win32')).toBe(false);
       expect(isValidNativeExecutableMagic(shellScriptBuf, 'win32')).toBe(false);
+      expect(isValidNativeExecutableMagic(Buffer.from([0x4d]), 'win32')).toBe(false);
+
+      // E2E installMihomoBinary rejects non-native payload even with valid matching SHA-256
+      const workDir = await makeTempDir('claudedeck-mihomo-magic-e2e-');
+      const badGz = zlib.gzipSync(shellScriptBuf);
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/gzip' });
+        res.end(badGz);
+      });
+      serversToClose.push(server);
+      const port = await listenOnRandomLocalPort(server);
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          downloadUrl: `http://127.0.0.1:${port}/mihomo-darwin-arm64.gz`,
+          expectedSha256: sha256Hex(badGz),
+          platform: 'darwin',
+          arch: 'arm64',
+          allowInsecureTestUrl: true,
+        }),
+      ).rejects.toThrow(/magic-byte verification/i);
+      expect(fs.existsSync(path.join(workDir, 'bin', 'mihomo'))).toBe(false);
     });
 
     it('re-validates the host allowlist on every redirect hop and enforces the 5-redirect cap', async () => {
@@ -335,7 +396,11 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
   describe('download, SHA-256 verification, decompression, and atomic install', () => {
     it('downloads a gzipped mock binary via local fixture server, verifies SHA-256, and installs executable 0o755 binary', async () => {
       const workDir = await makeTempDir('claudedeck-mihomo-ok-');
-      const rawBinary = Buffer.from('#!/bin/sh\necho "mihomo mock v1.19"\n', 'utf8');
+      // Realistic Mach-O 64-bit little-endian header + mock payload
+      const rawBinary = Buffer.concat([
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]),
+        Buffer.from('mihomo-mock-v1.19-darwin-arm64', 'utf8'),
+      ]);
       const gzippedPayload = zlib.gzipSync(rawBinary);
       const expectedSha = sha256Hex(gzippedPayload);
 

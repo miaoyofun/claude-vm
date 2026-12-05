@@ -39,20 +39,102 @@ const SYSTEM_FORBIDDEN_PREFIXES = [
 
 const SYSTEM_EXACT_OR_ANCESTOR_ONLY = ['/var', '/private/var', '/tmp', '/private/tmp'];
 
-function normalizeNoTrailingSep(p: string): string {
-  const resolved = path.resolve(p);
-  if (resolved === path.parse(resolved).root) {
+const WINDOWS_SYSTEM_FORBIDDEN_PREFIXES = [
+  'C:\\Windows',
+  'C:\\ProgramData',
+  'C:\\Program Files',
+  'C:\\Program Files (x86)',
+];
+
+function isCaseInsensitivePlatform(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'darwin' || platform === 'win32';
+}
+
+function getPathApi(platform: NodeJS.Platform = process.platform): typeof path.posix {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function normalizeForComparison(p: string, platform: NodeJS.Platform = process.platform): string {
+  return isCaseInsensitivePlatform(platform) ? p.toLowerCase() : p;
+}
+
+function realpathSyncCanonical(targetPath: string): string {
+  if (typeof fs.realpathSync.native === 'function') {
+    return fs.realpathSync.native(targetPath);
+  }
+  return fs.realpathSync(targetPath);
+}
+
+function getSystemForbiddenPrefixes(platform: NodeJS.Platform = process.platform): readonly string[] {
+  if (platform === 'win32') {
+    const prefixes = [...WINDOWS_SYSTEM_FORBIDDEN_PREFIXES];
+    const sysRoot = process.env.SystemRoot?.trim();
+    if (sysRoot) {
+      const seenLower = new Set(prefixes.map((p) => p.toLowerCase()));
+      if (!seenLower.has(sysRoot.toLowerCase())) {
+        prefixes.push(sysRoot);
+      }
+    }
+    return prefixes;
+  }
+  return SYSTEM_FORBIDDEN_PREFIXES;
+}
+
+function normalizeNoTrailingSep(p: string, platform: NodeJS.Platform = process.platform): string {
+  const pathApi = getPathApi(platform);
+  const resolved = pathApi.resolve(p);
+  if (resolved === pathApi.parse(resolved).root) {
     return resolved;
   }
   return resolved.replace(/[\\/]+$/, '');
 }
 
-function isSameOrParentPath(parentCandidate: string, childCandidate: string): boolean {
-  const rel = path.relative(parentCandidate, childCandidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+function isSameOrParentPath(
+  parentCandidate: string,
+  childCandidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathApi = getPathApi(platform);
+  const parent = normalizeForComparison(normalizeNoTrailingSep(parentCandidate, platform), platform);
+  const child = normalizeForComparison(normalizeNoTrailingSep(childCandidate, platform), platform);
+  const rel = pathApi.relative(parent, child);
+  if (rel === '') return true;
+  if (pathApi.isAbsolute(rel)) return false;
+  if (
+    rel === '..' ||
+    rel.startsWith(`..${pathApi.sep}`) ||
+    (platform === 'win32' && rel.startsWith('../'))
+  ) {
+    return false;
+  }
+  return true;
 }
 
-function safeCanonicalizeExistingDir(targetPath: string): string {
+function relativeFromSameOrParent(
+  parent: string,
+  child: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathApi = getPathApi(platform);
+  const normParent = normalizeNoTrailingSep(parent, platform);
+  const normChild = normalizeNoTrailingSep(child, platform);
+  if (!isCaseInsensitivePlatform(platform)) {
+    return pathApi.relative(normParent, normChild);
+  }
+  const cmpParent = normParent.toLowerCase();
+  const cmpChild = normChild.toLowerCase();
+  if (cmpChild === cmpParent) return '';
+  const prefix = cmpParent.endsWith(pathApi.sep) ? cmpParent : `${cmpParent}${pathApi.sep}`;
+  if (cmpChild.startsWith(prefix)) {
+    return normChild.slice(prefix.length);
+  }
+  return pathApi.relative(cmpParent, cmpChild);
+}
+
+function safeCanonicalizeExistingDir(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(targetPath);
@@ -62,14 +144,17 @@ function safeCanonicalizeExistingDir(targetPath: string): string {
   if (!stat.isDirectory()) {
     throw new MountSecurityError('Authorized project path must be a directory.');
   }
-  return normalizeNoTrailingSep(fs.realpathSync(targetPath));
+  return normalizeNoTrailingSep(realpathSyncCanonical(targetPath), platform);
 }
 
-function canonicalizeOptionalDir(dirPath: string): string {
+function canonicalizeOptionalDir(
+  dirPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   try {
-    return normalizeNoTrailingSep(fs.realpathSync(dirPath));
+    return normalizeNoTrailingSep(realpathSyncCanonical(dirPath), platform);
   } catch {
-    return normalizeNoTrailingSep(dirPath);
+    return normalizeNoTrailingSep(dirPath, platform);
   }
 }
 
@@ -84,6 +169,7 @@ export function toGuestMountPath(guestAlias: string): string {
 export interface ValidateMountOptions {
   homeDir?: string;
   id?: string;
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -106,38 +192,50 @@ export function validateAuthorizedMount(
     );
   }
 
-  const realHostPath = safeCanonicalizeExistingDir(input.hostPath);
-  const rootPath = path.parse(realHostPath).root;
-  if (realHostPath === rootPath) {
+  const platform = options.platform ?? process.platform;
+  const pathApi = getPathApi(platform);
+  const realHostPath = safeCanonicalizeExistingDir(input.hostPath, platform);
+  const rootPath = pathApi.parse(realHostPath).root;
+  if (
+    normalizeForComparison(realHostPath, platform) ===
+    normalizeForComparison(rootPath, platform)
+  ) {
     throw new MountSecurityError('Mounting filesystem root is strictly forbidden.');
   }
 
   const rawHome = options.homeDir ?? os.homedir();
-  const realHome = canonicalizeOptionalDir(rawHome);
+  const realHome = canonicalizeOptionalDir(rawHome, platform);
 
-  // 1. Block $HOME itself and any ancestor of $HOME (e.g. /Users, /home)
-  if (isSameOrParentPath(realHostPath, realHome)) {
+  // 1. Block $HOME itself and any ancestor of $HOME (e.g. /Users, /home, C:\Users)
+  if (isSameOrParentPath(realHostPath, realHome, platform)) {
     throw new MountSecurityError(
       'Mounting the host home directory or any of its parent directories is strictly forbidden.',
     );
   }
 
-  // 1b. Block sibling user home directories under /Users or /home
-  const homeParent = path.dirname(realHome);
+  // 1b. Block sibling user home directories under /Users, /home, or <drive>:\Users on win32
+  const homeParent = pathApi.dirname(realHome);
+  const homeParentCmp = normalizeForComparison(homeParent, platform);
+  const isPosixUsersRoot =
+    platform !== 'win32' &&
+    (homeParentCmp === normalizeForComparison('/Users', platform) ||
+      homeParentCmp === normalizeForComparison('/home', platform));
+  const isWinUsersRoot =
+    platform === 'win32' && /^[a-z]:[\\/]users$/i.test(homeParent);
   if (
-    (homeParent === '/Users' || homeParent === '/home') &&
-    isSameOrParentPath(homeParent, realHostPath) &&
-    !isSameOrParentPath(realHome, realHostPath)
+    (isPosixUsersRoot || isWinUsersRoot) &&
+    isSameOrParentPath(homeParent, realHostPath, platform) &&
+    !isSameOrParentPath(realHome, realHostPath, platform)
   ) {
     throw new MountSecurityError('Mounting another user home directory is strictly forbidden.');
   }
 
   // 2. Block OS system directories
-  for (const sysPrefix of SYSTEM_FORBIDDEN_PREFIXES) {
-    const canonicalSys = canonicalizeOptionalDir(sysPrefix);
+  for (const sysPrefix of getSystemForbiddenPrefixes(platform)) {
+    const canonicalSys = canonicalizeOptionalDir(sysPrefix, platform);
     if (
-      isSameOrParentPath(canonicalSys, realHostPath) ||
-      isSameOrParentPath(realHostPath, canonicalSys)
+      isSameOrParentPath(canonicalSys, realHostPath, platform) ||
+      isSameOrParentPath(realHostPath, canonicalSys, platform)
     ) {
       throw new MountSecurityError(
         `Mounting system directory "${sysPrefix}" is strictly forbidden.`,
@@ -145,31 +243,34 @@ export function validateAuthorizedMount(
     }
   }
 
-  for (const exactOrAncestor of SYSTEM_EXACT_OR_ANCESTOR_ONLY) {
-    const canonicalDir = canonicalizeOptionalDir(exactOrAncestor);
-    if (isSameOrParentPath(realHostPath, canonicalDir)) {
-      throw new MountSecurityError(
-        `Mounting broad system/temp directory "${exactOrAncestor}" directly is strictly forbidden.`,
-      );
+  if (platform !== 'win32') {
+    for (const exactOrAncestor of SYSTEM_EXACT_OR_ANCESTOR_ONLY) {
+      const canonicalDir = canonicalizeOptionalDir(exactOrAncestor, platform);
+      if (isSameOrParentPath(realHostPath, canonicalDir, platform)) {
+        throw new MountSecurityError(
+          `Mounting broad system/temp directory "${exactOrAncestor}" directly is strictly forbidden.`,
+        );
+      }
     }
   }
-  const canonicalOsTmp = canonicalizeOptionalDir(os.tmpdir());
-  if (isSameOrParentPath(realHostPath, canonicalOsTmp)) {
+  const canonicalOsTmp = canonicalizeOptionalDir(os.tmpdir(), platform);
+  if (isSameOrParentPath(realHostPath, canonicalOsTmp, platform)) {
     throw new MountSecurityError(
       'Mounting the OS temp root directory directly is strictly forbidden.',
     );
   }
 
   // 3. Checks specific to paths inside $HOME
-  if (isSameOrParentPath(realHome, realHostPath)) {
-    const relFromHome = path.relative(realHome, realHostPath);
-    const segments = relFromHome.split(path.sep).filter(Boolean);
+  if (isSameOrParentPath(realHome, realHostPath, platform)) {
+    const relFromHome = relativeFromSameOrParent(realHome, realHostPath, platform);
+    const segments = relFromHome.split(pathApi.sep).filter(Boolean);
     const topSegment = segments[0] ?? '';
+    const topSegmentCmp = normalizeForComparison(topSegment, platform);
 
     if (
-      topSegment === 'Library' ||
-      topSegment === 'AppData' ||
-      topSegment === 'Applications'
+      topSegmentCmp === normalizeForComparison('Library', platform) ||
+      topSegmentCmp === normalizeForComparison('AppData', platform) ||
+      topSegmentCmp === normalizeForComparison('Applications', platform)
     ) {
       throw new MountSecurityError(
         `Mounting "$HOME/${topSegment}" or any subdirectory inside it is strictly forbidden.`,
@@ -184,7 +285,7 @@ export function validateAuthorizedMount(
     }
   } else {
     // Even outside $HOME, reject hidden dot-segments at mount root (e.g. /data/.ssh)
-    const segments = realHostPath.split(path.sep).filter(Boolean);
+    const segments = realHostPath.split(pathApi.sep).filter(Boolean);
     if (segments.some((seg) => seg.startsWith('.'))) {
       throw new MountSecurityError(
         'Mounting hidden dot-directories is strictly forbidden.',
@@ -198,10 +299,10 @@ export function validateAuthorizedMount(
     if (existing.guestAlias.toLowerCase() === input.guestAlias.toLowerCase()) {
       throw new MountSecurityError(`Duplicate guest project alias "${input.guestAlias}".`);
     }
-    const existingReal = canonicalizeOptionalDir(existing.hostPath);
+    const existingReal = canonicalizeOptionalDir(existing.hostPath, platform);
     if (
-      isSameOrParentPath(existingReal, realHostPath) ||
-      isSameOrParentPath(realHostPath, existingReal)
+      isSameOrParentPath(existingReal, realHostPath, platform) ||
+      isSameOrParentPath(realHostPath, existingReal, platform)
     ) {
       throw new MountSecurityError(
         `Project path overlaps with already authorized mount "${existing.guestAlias}".`,
@@ -237,7 +338,7 @@ export function resolveJailedProjectPath(
     );
   }
 
-  const relFromRoot = path.relative(canonicalMountRoot, candidate);
+  const relFromRoot = relativeFromSameOrParent(canonicalMountRoot, candidate);
   const queue: string[] = relFromRoot ? relFromRoot.split(path.sep).filter(Boolean) : [];
 
   let cur = canonicalMountRoot;
@@ -290,7 +391,7 @@ export function resolveJailedProjectPath(
       let resolvedTarget: string;
       let targetExists = false;
       try {
-        resolvedTarget = normalizeNoTrailingSep(fs.realpathSync(nextCur));
+        resolvedTarget = normalizeNoTrailingSep(realpathSyncCanonical(nextCur));
         targetExists = true;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -312,7 +413,7 @@ export function resolveJailedProjectPath(
       if (targetExists) {
         cur = resolvedTarget;
       } else {
-        const targetRel = path.relative(canonicalMountRoot, resolvedTarget);
+        const targetRel = relativeFromSameOrParent(canonicalMountRoot, resolvedTarget);
         const targetSegments = targetRel ? targetRel.split(path.sep).filter(Boolean) : [];
         cur = canonicalMountRoot;
         queue.unshift(...targetSegments);

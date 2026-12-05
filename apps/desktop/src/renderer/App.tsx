@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -48,16 +48,29 @@ export function App() {
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
   const [selectedWorkbenchProfileId, setSelectedWorkbenchProfileId] = useState<string | null>(null);
   const [notice, setNotice] = useState<BannerNotice | null>(null);
+  const [seeding, setSeeding] = useState(false);
+
+  const reloadReqSeqRef = useRef(0);
+  const seedingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      reloadReqSeqRef.current += 1;
+    };
+  }, []);
 
   const reloadAll = useCallback(async () => {
+    const reqId = ++reloadReqSeqRef.current;
     try {
       const [loadedProfiles, loadedProxies] = await Promise.all([
         api.listProfiles(),
         api.getProxiesState(),
       ]);
+      if (reqId !== reloadReqSeqRef.current) return;
       setProfiles(loadedProfiles);
       setProxiesState(loadedProxies);
     } catch (err) {
+      if (reqId !== reloadReqSeqRef.current) return;
       setNotice({
         tone: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -89,7 +102,11 @@ export function App() {
   );
 
   const handleSeedDemoSetup = async () => {
+    if (seedingRef.current) return;
+    seedingRef.current = true;
+    setSeeding(true);
     try {
+      const existingProfiles = await api.listProfiles();
       const imported = await api.importProxyContent({
         sourceName: 'Demo Residential Pool',
         kind: 'uri-list',
@@ -100,7 +117,7 @@ export function App() {
       });
       setProxiesState(imported);
 
-      if (profiles.length === 0 && imported.nodes.length > 0) {
+      if (existingProfiles.length === 0 && imported.nodes.length > 0) {
         const exitNode = imported.nodes[imported.nodes.length - 1]!;
         await api.createProfile({
           name: 'Claude-US-Residential-01',
@@ -126,6 +143,9 @@ export function App() {
         tone: 'error',
         message: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      seedingRef.current = false;
+      setSeeding(false);
     }
   };
 
@@ -603,6 +623,7 @@ export function App() {
             proxyNodes={proxiesState.nodes}
             proxyChains={proxiesState.chains}
             busyProfileIds={busyProfileIds}
+            seedingDemo={seeding}
             api={api}
             onOpenCreateModal={() => {
               setEditingProfile(null);
@@ -668,6 +689,7 @@ export function App() {
             onSelectProfileId={setSelectedWorkbenchProfileId}
             onLaunchProfile={(id) => void handleLaunchProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
+            onStateChanged={reloadAll}
           />
         ) : null}
 

@@ -7,7 +7,6 @@ import {
   useState,
   type KeyboardEvent,
   type MouseEvent,
-  type WheelEvent,
 } from 'react';
 import { Lock, Maximize2, Minimize2, Monitor, Plug, Unplug } from 'lucide-react';
 import type { RuntimeMode } from '@claudedeck/shared';
@@ -33,9 +32,68 @@ export interface VncCanvasViewerProps {
   isRunning: boolean;
 }
 
+export interface CanvasClientRectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Maps DOM client pointer coordinates to exact RFB framebuffer pixel coordinates.
+ * Accounts for `object-fit: contain` aspect-ratio scaling and letterbox/pillarbox centering offsets,
+ * clamping cleanly to `[0, fbWidth - 1]` and `[0, fbHeight - 1]`.
+ */
+export function mapClientPointToFramebuffer(
+  clientX: number,
+  clientY: number,
+  rect: CanvasClientRectLike,
+  fbWidth: number,
+  fbHeight: number,
+  objectFitContain = true,
+): { x: number; y: number } {
+  if (fbWidth <= 0 || fbHeight <= 0) {
+    return { x: 0, y: 0 };
+  }
+  const maxX = Math.max(0, Math.floor(fbWidth) - 1);
+  const maxY = Math.max(0, Math.floor(fbHeight) - 1);
+
+  if (rect.width <= 0 || rect.height <= 0) {
+    return {
+      x: Math.max(0, Math.min(maxX, Math.round(clientX))),
+      y: Math.max(0, Math.min(maxY, Math.round(clientY))),
+    };
+  }
+
+  if (!objectFitContain) {
+    const rawX = ((clientX - rect.left) / rect.width) * fbWidth;
+    const rawY = ((clientY - rect.top) / rect.height) * fbHeight;
+    return {
+      x: Math.max(0, Math.min(maxX, Math.round(rawX))),
+      y: Math.max(0, Math.min(maxY, Math.round(rawY))),
+    };
+  }
+
+  const scale = Math.min(rect.width / fbWidth, rect.height / fbHeight);
+  const renderedWidth = fbWidth * scale;
+  const renderedHeight = fbHeight * scale;
+  const offsetX = (rect.width - renderedWidth) / 2;
+  const offsetY = (rect.height - renderedHeight) / 2;
+
+  const localX = clientX - rect.left - offsetX;
+  const localY = clientY - rect.top - offsetY;
+  const rawX = renderedWidth > 0 ? (localX / renderedWidth) * fbWidth : 0;
+  const rawY = renderedHeight > 0 ? (localY / renderedHeight) * fbHeight : 0;
+
+  return {
+    x: Math.max(0, Math.min(maxX, Math.round(rawX))),
+    y: Math.max(0, Math.min(maxY, Math.round(rawY))),
+  };
+}
+
 function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === '127.0.0.1' || normalized === 'localhost';
 }
 
 function sanitizeVncDisplayUrl(rawUrl: string): string {
@@ -122,7 +180,7 @@ export function VncCanvasViewer({
   wsEndpoint = null,
   wsToken = null,
   hostname,
-  profileName,
+  profileName: _profileName,
   runtimeMode,
   screenWidth,
   screenHeight,
@@ -158,6 +216,7 @@ export function VncCanvasViewer({
   autoWsTokenRef.current = wsToken;
   const activeButtonsMaskRef = useRef(0);
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pressedKeysRef = useRef<Map<string, number>>(new Map());
   const blobQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBlobCountRef = useRef(0);
   const rfbReadyRef = useRef(false);
@@ -242,7 +301,26 @@ export function VncCanvasViewer({
     }
   }, []);
 
+  const releaseAllHeldKeys = useCallback((sendKeyUp: boolean) => {
+    if (pressedKeysRef.current.size === 0) return;
+    const heldKeysyms = Array.from(pressedKeysRef.current.values());
+    pressedKeysRef.current.clear();
+    if (!sendKeyUp) return;
+    const ws = wsRef.current;
+    if (!rfbReadyRef.current || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    for (const keysym of heldKeysyms) {
+      try {
+        ws.send(encodeKeyEvent(false, keysym));
+      } catch {
+        // Ignore send errors during teardown
+      }
+    }
+  }, []);
+
   const closeActiveSocket = useCallback(() => {
+    releaseAllHeldKeys(true);
     clearTelemetryTimers();
     rfbReadyRef.current = false;
     pendingBlobCountRef.current = 0;
@@ -271,7 +349,7 @@ export function VncCanvasViewer({
         // Ignore teardown errors
       }
     }
-  }, [clearTelemetryTimers]);
+  }, [clearTelemetryTimers, releaseAllHeldKeys]);
 
   // Sync default endpoint, clear optional override token & clean up previous socket on prop changes
   useEffect(() => {
@@ -300,7 +378,6 @@ export function VncCanvasViewer({
     hasRuntimeEndpoint,
     wsToken,
     hostname,
-    profileName,
     isRunning,
     closeActiveSocket,
     resetTelemetryCounters,
@@ -403,7 +480,7 @@ export function VncCanvasViewer({
     if (parsed.protocol === 'ws:' && !loopback) {
       setStatus('Disconnected');
       setStatusDetail(
-        'Security policy blocked cleartext ws:// to a remote host. Remote VNC streams require encrypted wss:// (ws:// is allowed only for loopback 127.0.0.1, localhost, or [::1]).',
+        'Security policy blocked cleartext ws:// to a non-loopback or unsupported IPv6 host. Remote VNC streams require encrypted wss:// (cleartext ws:// is allowed only for 127.0.0.1 or localhost per CSP).',
       );
       return;
     }
@@ -423,9 +500,12 @@ export function VncCanvasViewer({
       try {
         const expected = new URL(effectiveEndpoint);
         autoTokenMatchesTarget =
-          parsed.origin === expected.origin && parsed.pathname === expected.pathname;
+          (expected.protocol === 'ws:' || expected.protocol === 'wss:') &&
+          parsed.origin === expected.origin &&
+          parsed.pathname === expected.pathname;
       } catch {
-        autoTokenMatchesTarget = true;
+        // Fail-closed: never attach auto-wired token if expected endpoint cannot be parsed
+        autoTokenMatchesTarget = false;
       }
     }
     const tokenToAttach = loopback
@@ -591,6 +671,7 @@ export function VncCanvasViewer({
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        releaseAllHeldKeys(true);
         clearTelemetryTimers();
         pendingBlobCountRef.current = 0;
         blobQueueRef.current = Promise.resolve();
@@ -628,25 +709,51 @@ export function VncCanvasViewer({
     setDesktopName(null);
   };
 
-  const getCanvasCoords = (
-    e: MouseEvent<HTMLCanvasElement> | WheelEvent<HTMLCanvasElement>,
-  ): { x: number; y: number } => {
+  const getCanvasCoords = useCallback(
+    (point: { clientX: number; clientY: number }): { x: number; y: number } => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: 0, y: 0 };
+      const rect = canvas.getBoundingClientRect();
+      return mapClientPointToFramebuffer(
+        point.clientX,
+        point.clientY,
+        rect,
+        canvas.width,
+        canvas.height,
+        scaleMode === 'fit',
+      );
+    },
+    [scaleMode],
+  );
+
+  // Attach a non-passive native wheel listener so e.preventDefault() cleanly prevents page scroll
+  useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
-      return {
-        x: Math.max(0, Math.min(canvas.width - 1, Math.round(e.clientX))),
-        y: Math.max(0, Math.min(canvas.height - 1, Math.round(e.clientY))),
-      };
-    }
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    return {
-      x: Math.max(0, Math.min(canvas.width - 1, Math.round((e.clientX - rect.left) * scaleX))),
-      y: Math.max(0, Math.min(canvas.height - 1, Math.round((e.clientY - rect.top) * scaleY))),
+    if (!canvas) return;
+
+    const handleNativeWheel = (e: globalThis.WheelEvent) => {
+      if (!rfbReadyRef.current || e.deltaY === 0) return;
+      e.preventDefault();
+      const { x, y } = getCanvasCoords(e);
+      const wheelBit = e.deltaY < 0 ? 8 : 16;
+      const baseMask = domButtonsToRfbMask(e.buttons);
+      activeButtonsMaskRef.current = baseMask;
+      lastPointerPosRef.current = { x, y };
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(encodePointerEvent(baseMask | wheelBit, x, y));
+        ws.send(encodePointerEvent(baseMask, x, y));
+      } catch {
+        // Ignore send errors during teardown
+      }
     };
-  };
+
+    canvas.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', handleNativeWheel);
+    };
+  }, [getCanvasCoords]);
 
   const sendBinaryFrame = (frame: Uint8Array) => {
     const ws = wsRef.current;
@@ -691,22 +798,13 @@ export function VncCanvasViewer({
   };
 
   const handleCanvasBlur = () => {
-    if (!rfbReady || activeButtonsMaskRef.current === 0) return;
-    activeButtonsMaskRef.current = 0;
-    const { x, y } = lastPointerPosRef.current;
-    sendBinaryFrame(encodePointerEvent(0, x, y));
-  };
-
-  const handleCanvasWheel = (e: WheelEvent<HTMLCanvasElement>) => {
-    if (!rfbReady || e.deltaY === 0) return;
-    e.preventDefault();
-    const { x, y } = getCanvasCoords(e);
-    const wheelBit = e.deltaY < 0 ? 8 : 16;
-    const baseMask = domButtonsToRfbMask(e.buttons);
-    activeButtonsMaskRef.current = baseMask;
-    lastPointerPosRef.current = { x, y };
-    sendBinaryFrame(encodePointerEvent(baseMask | wheelBit, x, y));
-    sendBinaryFrame(encodePointerEvent(baseMask, x, y));
+    if (!rfbReady) return;
+    if (activeButtonsMaskRef.current !== 0) {
+      activeButtonsMaskRef.current = 0;
+      const { x, y } = lastPointerPosRef.current;
+      sendBinaryFrame(encodePointerEvent(0, x, y));
+    }
+    releaseAllHeldKeys(true);
   };
 
   const handleCanvasContextMenu = (e: MouseEvent<HTMLCanvasElement>) => {
@@ -720,11 +818,25 @@ export function VncCanvasViewer({
     const keysym = mapDomKeyToX11Keysym(e.key);
     if (keysym === null) return;
     e.preventDefault();
+    const keyId = e.code || e.key;
+    const prevKeysym = pressedKeysRef.current.get(keyId);
+    if (prevKeysym !== undefined && prevKeysym !== keysym) {
+      sendBinaryFrame(encodeKeyEvent(false, prevKeysym));
+    }
+    pressedKeysRef.current.set(keyId, keysym);
     sendBinaryFrame(encodeKeyEvent(true, keysym));
   };
 
   const handleCanvasKeyUp = (e: KeyboardEvent<HTMLCanvasElement>) => {
     if (!rfbReady) return;
+    const keyId = e.code || e.key;
+    const trackedKeysym = pressedKeysRef.current.get(keyId);
+    if (trackedKeysym !== undefined) {
+      pressedKeysRef.current.delete(keyId);
+      e.preventDefault();
+      sendBinaryFrame(encodeKeyEvent(false, trackedKeysym));
+      return;
+    }
     const keysym = mapDomKeyToX11Keysym(e.key);
     if (keysym === null) return;
     e.preventDefault();
@@ -861,8 +973,8 @@ export function VncCanvasViewer({
           <span>
             Override tokens are never appended to remote <code>wss://</code> URL query strings.
             Tokens are attached only for local loopback bridges (<code>127.0.0.1</code>,{' '}
-            <code>localhost</code>, <code>[::1]</code>); authenticate remote endpoints via TLS
-            client cert or encrypted tunnel instead.
+            <code>localhost</code>); authenticate remote endpoints via TLS client cert or encrypted
+            tunnel instead.
           </span>
         </div>
       ) : null}
@@ -882,7 +994,6 @@ export function VncCanvasViewer({
           onMouseDown={handleCanvasMouseDown}
           onMouseUp={handleCanvasMouseUp}
           onBlur={handleCanvasBlur}
-          onWheel={handleCanvasWheel}
           onContextMenu={handleCanvasContextMenu}
           onKeyDown={handleCanvasKeyDown}
           onKeyUp={handleCanvasKeyUp}

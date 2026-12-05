@@ -38,6 +38,50 @@ function buildDiscoveryId(configPath: string): string {
   return `local-${digest}`;
 }
 
+function isRelativePathEscaping(rel: string): boolean {
+  return (
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith('../') ||
+    rel.startsWith('..\\') ||
+    path.isAbsolute(rel)
+  );
+}
+
+function redactHomeDirInText(text: string): string {
+  const rawHome = os.homedir();
+  if (!rawHome || rawHome === '/') {
+    return text;
+  }
+  const cleanHome = rawHome.replace(/[\\/]+$/, '');
+  if (!cleanHome) {
+    return text;
+  }
+
+  const variants = new Set<string>([cleanHome]);
+  try {
+    const realHome = (
+      typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(cleanHome)
+        : fs.realpathSync(cleanHome)
+    ).replace(/[\\/]+$/, '');
+    if (realHome && realHome !== '/') {
+      variants.add(realHome);
+    }
+  } catch {
+    // ignore if homedir cannot be canonicalized
+  }
+
+  const isCaseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+  let redacted = text;
+  for (const variant of variants) {
+    const escaped = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(escaped, isCaseInsensitive ? 'gi' : 'g');
+    redacted = redacted.replace(rx, '<HOME>');
+  }
+  return redacted;
+}
+
 function detectEncryptedHeader(buffer: Buffer): string | null {
   if (buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'FLEN') {
     return 'FLEN';
@@ -444,7 +488,7 @@ export function discoverLocalProxyClients(
       }
 
       const rel = path.relative(realTargetDir, realCandidate);
-      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      if (!rel || isRelativePathEscaping(rel)) {
         continue;
       }
 
@@ -476,14 +520,18 @@ export function readDiscoveredProxyClientContent(
 ): ReadDiscoveredProxyClientResult {
   if (!discovery.importable) {
     throw new Error(
-      discovery.reason ??
-        `Discovered proxy configuration "${discovery.profileName}" is not importable.`,
+      redactHomeDirInText(
+        discovery.reason ??
+          `Discovered proxy configuration "${discovery.profileName}" is not importable.`,
+      ),
     );
   }
 
   if (discovery.format !== 'clash-yaml' && discovery.format !== 'surge-conf') {
     throw new Error(
-      `Unsupported discovered proxy format "${discovery.format}" for "${discovery.profileName}".`,
+      redactHomeDirInText(
+        `Unsupported discovered proxy format "${discovery.format}" for "${discovery.profileName}".`,
+      ),
     );
   }
 
@@ -491,30 +539,31 @@ export function readDiscoveredProxyClientContent(
     discovery.configPath,
     MAX_LOCAL_DISCOVERY_FILE_BYTES,
   );
+  const redactedPath = redactHomeDirInText(discovery.configPath);
   if (readRes.kind === 'symlink') {
-    throw new Error(
-      `Refusing to read symbolic link proxy configuration: ${discovery.configPath}`,
-    );
+    throw new Error(`Refusing to read symbolic link proxy configuration: ${redactedPath}`);
   }
   if (readRes.kind === 'not-regular-file') {
-    throw new Error(`Discovered proxy path is not a regular file: ${discovery.configPath}`);
+    throw new Error(`Discovered proxy path is not a regular file: ${redactedPath}`);
   }
   if (readRes.kind === 'too-large') {
     throw new Error(
-      `Discovered proxy file exceeds 4 MiB limit (${readRes.observedSize} bytes): ${discovery.configPath}`,
+      `Discovered proxy file exceeds 4 MiB limit (${readRes.observedSize} bytes): ${redactedPath}`,
     );
   }
   if (readRes.kind === 'error') {
-    throw readRes.err instanceof Error
-      ? readRes.err
-      : new Error(`Failed to read discovered proxy configuration: ${discovery.configPath}`);
+    const rawDetail =
+      readRes.err instanceof Error
+        ? readRes.err.message
+        : `Failed to read discovered proxy configuration: ${discovery.configPath}`;
+    throw new Error(redactHomeDirInText(rawDetail));
   }
 
   const rawBuffer = readRes.buffer;
   const encryptedFormat = detectEncryptedHeader(rawBuffer);
   if (encryptedFormat !== null) {
     throw new Error(
-      `Refusing to import encrypted proxy configuration (${encryptedFormat}): ${discovery.configPath}`,
+      `Refusing to import encrypted proxy configuration (${encryptedFormat}): ${redactedPath}`,
     );
   }
 

@@ -1,8 +1,24 @@
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
 import WebSocket from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WsVncBridge } from './index.js';
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+  intervalMs = 15,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  if (!predicate()) {
+    throw new Error(`Condition did not become true within ${timeoutMs}ms`);
+  }
+}
 
 interface MockRfbServer {
   port: number;
@@ -287,8 +303,8 @@ describe('WsVncBridge', () => {
       ws.once('error', () => resolve());
     });
 
-    // Wait one tick for session cleanup after TCP ECONNREFUSED
-    await new Promise((r) => setTimeout(r, 50));
+    // Wait for session cleanup after TCP ECONNREFUSED
+    await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
     expect(bridge.getActiveConnectionCount()).toBe(0);
     await bridge.stop();
   });
@@ -374,8 +390,8 @@ describe('WsVncBridge', () => {
       }, 2_000);
     });
 
-    // Give event loop a tick, then verify maxConnections=1 slot was NOT leaked!
-    await new Promise((r) => setTimeout(r, 30));
+    // Verify maxConnections=1 slot was NOT leaked after malformed upgrade closed
+    await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
     const ws = new WebSocket(ep1.wsUrl, {
       headers: { Authorization: `Bearer ${ep1.token}` },
     });
@@ -438,12 +454,25 @@ describe('WsVncBridge', () => {
     });
     expect(spoofOriginStatus).toBe(403);
 
-    // Allowed Origins (http://localhost:*, http://127.0.0.1:*, file://, null) succeed
+    // Sandboxed/opaque Origin: null MUST be rejected with 403 Forbidden
+    const nullOriginStatus = await expectWsUpgradeRejected(endpoint.wsUrl, {
+      Authorization: `Bearer ${endpoint.token}`,
+      Origin: 'null',
+    });
+    expect(nullOriginStatus).toBe(403);
+
+    const emptyOriginStatus = await expectWsUpgradeRejected(endpoint.wsUrl, {
+      Authorization: `Bearer ${endpoint.token}`,
+      Origin: '',
+    });
+    expect(emptyOriginStatus).toBe(403);
+
+    // Allowed Origins (http://localhost:*, http://127.0.0.1:*, app://, file://) succeed
     for (const allowedOrigin of [
       'http://localhost:5173',
       'http://127.0.0.1:8080',
+      'app://claudedeck',
       'file://',
-      'null',
     ]) {
       const ws = new WebSocket(endpoint.wsUrl, {
         headers: {
@@ -456,7 +485,7 @@ describe('WsVncBridge', () => {
         ws.once('error', reject);
       });
       ws.terminate();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
     }
 
     // Two bad tokens return 401; third triggers 429 Too Many Requests
@@ -471,5 +500,58 @@ describe('WsVncBridge', () => {
         Authorization: `Bearer ${endpoint.token}`,
       }),
     ).toBe(429);
+  });
+
+  it('releases maxConnections slot promptly when outbound TCP connect times out', async () => {
+    const bridge = new WsVncBridge({
+      targetHost: '192.0.2.1',
+      targetPort: 5902,
+      allowNonLoopbackTarget: true,
+      maxConnections: 1,
+      connectTimeoutMs: 120,
+    });
+    bridges.push(bridge);
+    const endpoint = await bridge.start();
+
+    let destroyedCount = 0;
+    const fakeHangingSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writable: false,
+      setNoDelay: () => fakeHangingSocket,
+      pause: () => fakeHangingSocket,
+      resume: () => fakeHangingSocket,
+      write: () => false,
+      destroy: () => {
+        if (!fakeHangingSocket.destroyed) {
+          fakeHangingSocket.destroyed = true;
+          destroyedCount += 1;
+          fakeHangingSocket.emit('close');
+        }
+        return fakeHangingSocket;
+      },
+    });
+
+    const spy = vi
+      .spyOn(net, 'createConnection')
+      .mockReturnValueOnce(fakeHangingSocket as unknown as net.Socket);
+
+    try {
+      const ws = new WebSocket(endpoint.wsUrl, {
+        headers: { Authorization: `Bearer ${endpoint.token}` },
+      });
+      openSockets.push(ws);
+
+      const closed = new Promise<void>((resolve) => {
+        ws.once('close', () => resolve());
+        ws.once('error', () => resolve());
+      });
+      await closed;
+      await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+
+      expect(destroyedCount).toBe(1);
+      expect(bridge.getActiveConnectionCount()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

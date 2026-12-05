@@ -253,19 +253,33 @@ const DOM_KEY_TO_X11_KEYSYM: Readonly<Record<string, number>> = {
 
 /**
  * Maps a DOM `KeyboardEvent.key` string to an X11 KeySym per RFC 6143 §7.5.4.
- * Supports printable ASCII (0x20..0x7e), Latin-1 (0xa0..0xff), and standard control/navigation/modifier/function keys.
+ * Supports printable ASCII (0x20..0x7e), Latin-1 (0xa0..0xff), Unicode code points
+ * > 0xff (0x01000000 | codePoint), and standard control/navigation/modifier/function keys.
  */
 export function mapDomKeyToX11Keysym(key: string): number | null {
   if (!key) return null;
-  const named = DOM_KEY_TO_X11_KEYSYM[key];
-  if (named !== undefined) {
-    return named;
+  if (Object.hasOwn(DOM_KEY_TO_X11_KEYSYM, key)) {
+    return DOM_KEY_TO_X11_KEYSYM[key]!;
   }
-  if (key.length === 1) {
-    const code = key.charCodeAt(0);
-    if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff)) {
-      return code;
-    }
+  const codePoint = key.codePointAt(0);
+  if (codePoint === undefined) {
+    return null;
+  }
+  // Accept only a single Unicode scalar value (1 UTF-16 unit for BMP, or 1 surrogate pair > 0xffff)
+  const expectedLength = codePoint > 0xffff ? 2 : 1;
+  if (key.length !== expectedLength) {
+    return null;
+  }
+  if ((codePoint >= 0x20 && codePoint <= 0x7e) || (codePoint >= 0xa0 && codePoint <= 0xff)) {
+    return codePoint;
+  }
+  // RFC 6143 / X11 Unicode keysym encoding for code points 0x0100..0x10ffff (excluding lone surrogates)
+  if (
+    codePoint > 0xff &&
+    codePoint <= 0x10ffff &&
+    (codePoint < 0xd800 || codePoint > 0xdfff)
+  ) {
+    return 0x01000000 | codePoint;
   }
   return null;
 }

@@ -14,6 +14,7 @@ function printUsage(): void {
     '  --host <addr>         Listen address (default: 0.0.0.0)',
     '  --port <port>         Listen TCP port (default: 8443)',
     '  --public-host <host>  Public IP/DNS advertised in wss:// URL',
+    '  --public-port <port>  Public port advertised in wss:// URL (or CLAUDEDECK_PUBLIC_PORT)',
     '  --token <secret>      Shared Bearer auth token (>= 8 chars; prefer --token-file)',
     '  --token-file <path>   Read shared Bearer auth token from file (or CLAUDEDECK_TUNNEL_TOKEN_FILE)',
     '  --cert <path>         Path to TLS X.509 certificate PEM',
@@ -23,6 +24,7 @@ function printUsage(): void {
     '',
     'Environment:',
     '  CLAUDEDECK_TUNNEL_TOKEN_FILE  Path to file containing shared Bearer auth token (>= 8 chars)',
+    '  CLAUDEDECK_PUBLIC_PORT        Public port advertised in wss:// URL when behind NAT/port mapping',
   ].join('\n');
   process.stdout.write(`${text}\n`);
 }
@@ -66,7 +68,12 @@ async function main(): Promise<void> {
     );
   }
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     if (!cfg.json) {
       process.stderr.write(`\nReceived ${signal}, shutting down ClaudeDeck Remote Server...\n`);
     }
@@ -74,12 +81,16 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
-  process.once('SIGINT', () => {
-    void shutdown('SIGINT');
-  });
-  process.once('SIGTERM', () => {
-    void shutdown('SIGTERM');
-  });
+  const handleSignal = (signal: string) => {
+    void shutdown(signal).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`claudedeck-server shutdown error: ${message}\n`);
+      process.exit(1);
+    });
+  };
+
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
 }
 
 main().catch((err: unknown) => {

@@ -11,11 +11,14 @@ import {
 const BACKUP_FORMAT = 'claudedeck-backup';
 const BACKUP_VERSION_V1 = 1;
 const BACKUP_VERSION_V2 = 2;
+const BACKUP_VERSION_V3 = 3;
 const BACKUP_AAD_V1 = Buffer.from('claudedeck-backup-v1', 'utf8');
 const MAX_BACKUP_PAYLOAD_BYTES = 16 * 1024 * 1024;
-const SCRYPT_N = 16384;
+const SCRYPT_N_LEGACY = 16384;
+const SCRYPT_N_V3 = 131072;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
+const SCRYPT_MAXMEM_V3 = 256 * 1024 * 1024;
 const SCRYPT_KEY_BYTES = 32;
 const SALT_BYTES = 32;
 const IV_BYTES = 12;
@@ -24,12 +27,17 @@ const MIN_PASSPHRASE_LENGTH = 8;
 const MAX_PASSPHRASE_LENGTH = 256;
 const MAX_BACKUP_PROFILES = 200;
 
+type SupportedBackupVersion =
+  | typeof BACKUP_VERSION_V1
+  | typeof BACKUP_VERSION_V2
+  | typeof BACKUP_VERSION_V3;
+
 interface EncryptedBackupEnvelope {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION_V1 | typeof BACKUP_VERSION_V2;
+  version: SupportedBackupVersion;
   kdf: 'scrypt';
   kdfParams: {
-    N: typeof SCRYPT_N;
+    N: typeof SCRYPT_N_LEGACY | typeof SCRYPT_N_V3;
     r: typeof SCRYPT_R;
     p: typeof SCRYPT_P;
   };
@@ -41,17 +49,17 @@ interface EncryptedBackupEnvelope {
 }
 
 interface BackupPlaintextPayload {
-  version: typeof BACKUP_VERSION_V1 | typeof BACKUP_VERSION_V2;
+  version: SupportedBackupVersion;
   exportedAt: string;
   profiles: Profile[];
 }
 
-function buildCanonicalEnvelopeAadV2(header: {
+function buildCanonicalEnvelopeAad(header: {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION_V2;
+  version: typeof BACKUP_VERSION_V2 | typeof BACKUP_VERSION_V3;
   kdf: 'scrypt';
   kdfParams: {
-    N: typeof SCRYPT_N;
+    N: typeof SCRYPT_N_LEGACY | typeof SCRYPT_N_V3;
     r: typeof SCRYPT_R;
     p: typeof SCRYPT_P;
   };
@@ -232,7 +240,7 @@ export function exportEncryptedProfilesBackup(
 
   const sanitizedProfiles = profiles.map((profile) => sanitizeProfileForBackup(profile));
   const plaintextDoc: BackupPlaintextPayload = {
-    version: BACKUP_VERSION_V2,
+    version: BACKUP_VERSION_V3,
     exportedAt: new Date().toISOString(),
     profiles: sanitizedProfiles,
   };
@@ -243,13 +251,13 @@ export function exportEncryptedProfilesBackup(
   const saltB64 = salt.toString('base64');
   const ivB64 = iv.toString('base64');
   const kdfParams = {
-    N: SCRYPT_N,
+    N: SCRYPT_N_V3,
     r: SCRYPT_R,
     p: SCRYPT_P,
   } as const;
-  const aad = buildCanonicalEnvelopeAadV2({
+  const aad = buildCanonicalEnvelopeAad({
     format: BACKUP_FORMAT,
-    version: BACKUP_VERSION_V2,
+    version: BACKUP_VERSION_V3,
     kdf: 'scrypt',
     kdfParams,
     cipher: 'aes-256-gcm',
@@ -258,9 +266,10 @@ export function exportEncryptedProfilesBackup(
   });
 
   const key = crypto.scryptSync(passphrase, salt, SCRYPT_KEY_BYTES, {
-    N: SCRYPT_N,
+    N: SCRYPT_N_V3,
     r: SCRYPT_R,
     p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM_V3,
   });
 
   try {
@@ -271,7 +280,7 @@ export function exportEncryptedProfilesBackup(
 
     const envelope: EncryptedBackupEnvelope = {
       format: BACKUP_FORMAT,
-      version: BACKUP_VERSION_V2,
+      version: BACKUP_VERSION_V3,
       kdf: 'scrypt',
       kdfParams: { ...kdfParams },
       cipher: 'aes-256-gcm',
@@ -324,7 +333,9 @@ export function importEncryptedProfilesBackup(
   const env = rawEnvelope as Partial<EncryptedBackupEnvelope>;
   if (
     env.format !== BACKUP_FORMAT ||
-    (env.version !== BACKUP_VERSION_V1 && env.version !== BACKUP_VERSION_V2)
+    (env.version !== BACKUP_VERSION_V1 &&
+      env.version !== BACKUP_VERSION_V2 &&
+      env.version !== BACKUP_VERSION_V3)
   ) {
     throw new Error(
       `Unsupported backup format or version (got format="${String(env.format)}", version="${String(env.version)}").`,
@@ -334,9 +345,11 @@ export function importEncryptedProfilesBackup(
   if (env.kdf !== 'scrypt' || env.cipher !== 'aes-256-gcm') {
     throw new Error('Unsupported backup KDF or cipher algorithm.');
   }
+  const expectedScryptN: typeof SCRYPT_N_LEGACY | typeof SCRYPT_N_V3 =
+    envelopeVersion === BACKUP_VERSION_V3 ? SCRYPT_N_V3 : SCRYPT_N_LEGACY;
   if (
     !env.kdfParams ||
-    env.kdfParams.N !== SCRYPT_N ||
+    env.kdfParams.N !== expectedScryptN ||
     env.kdfParams.r !== SCRYPT_R ||
     env.kdfParams.p !== SCRYPT_P
   ) {
@@ -353,27 +366,39 @@ export function importEncryptedProfilesBackup(
   }
 
   const aad =
-    envelopeVersion === BACKUP_VERSION_V2
-      ? buildCanonicalEnvelopeAadV2({
+    envelopeVersion === BACKUP_VERSION_V1
+      ? BACKUP_AAD_V1
+      : buildCanonicalEnvelopeAad({
           format: BACKUP_FORMAT,
-          version: BACKUP_VERSION_V2,
+          version: envelopeVersion,
           kdf: 'scrypt',
           kdfParams: {
-            N: SCRYPT_N,
+            N: expectedScryptN,
             r: SCRYPT_R,
             p: SCRYPT_P,
           },
           cipher: 'aes-256-gcm',
           salt: env.salt as string,
           iv: env.iv as string,
-        })
-      : BACKUP_AAD_V1;
+        });
 
-  const key = crypto.scryptSync(params.passphrase, salt, SCRYPT_KEY_BYTES, {
-    N: SCRYPT_N,
-    r: SCRYPT_R,
-    p: SCRYPT_P,
-  });
+  const key = crypto.scryptSync(
+    params.passphrase,
+    salt,
+    SCRYPT_KEY_BYTES,
+    envelopeVersion === BACKUP_VERSION_V3
+      ? {
+          N: SCRYPT_N_V3,
+          r: SCRYPT_R,
+          p: SCRYPT_P,
+          maxmem: SCRYPT_MAXMEM_V3,
+        }
+      : {
+          N: SCRYPT_N_LEGACY,
+          r: SCRYPT_R,
+          p: SCRYPT_P,
+        },
+  );
 
   let decryptedJson: string;
   try {

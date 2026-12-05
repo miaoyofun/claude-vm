@@ -7,10 +7,14 @@ export interface CompileMihomoParams {
   profileBindings: ReadonlyArray<{
     profileId: string;
     binding: ProxyBinding;
+    listenAddress?: string;
   }>;
+  listenAddress?: string;
   controlPort?: number;
   secret?: string;
 }
+
+export type CompileMihomoConfigParams = CompileMihomoParams;
 
 const MIXED_PORT_START = 24100;
 const MIXED_PORT_END = 28999;
@@ -93,6 +97,12 @@ function allocateUniqueProxyName(
   return candidate;
 }
 
+const INLINE_PEM_CERTIFICATE_RE =
+  /^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----\s*$/;
+
+const INLINE_PEM_PRIVATE_KEY_RE =
+  /^-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]+-----END [A-Z0-9 ]+PRIVATE KEY-----\s*$/;
+
 const DISALLOWED_COMPILER_OUTBOUND_KEYS = new Set([
   'name',
   'type',
@@ -104,7 +114,17 @@ const DISALLOWED_COMPILER_OUTBOUND_KEYS = new Set([
   'tfo',
   'mptcp',
   'ip-version',
+  'ca',
+  'tls',
+  'skip-cert-verify',
 ]);
+
+function formatListenHostPort(host: string, port: number): string {
+  const trimmed = host.trim() || '127.0.0.1';
+  const bracketed =
+    trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+  return `${bracketed}:${port}`;
+}
 
 function buildMihomoProxyObject(
   node: ProxyNode,
@@ -120,6 +140,28 @@ function buildMihomoProxyObject(
 
   for (const [k, v] of Object.entries(node.outboundConfig)) {
     if (DISALLOWED_COMPILER_OUTBOUND_KEYS.has(k)) {
+      continue;
+    }
+    if (k === 'ca-str') {
+      if (
+        typeof v !== 'string' ||
+        v.includes('\0') ||
+        !INLINE_PEM_CERTIFICATE_RE.test(v.trim())
+      ) {
+        continue;
+      }
+      entry[k] = v.trim();
+      continue;
+    }
+    if (k === 'private-key') {
+      if (
+        typeof v !== 'string' ||
+        v.includes('\0') ||
+        !INLINE_PEM_PRIVATE_KEY_RE.test(v.trim())
+      ) {
+        continue;
+      }
+      entry[k] = v.trim();
       continue;
     }
     entry[k] = v;
@@ -231,12 +273,16 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
     chainExitProxyNameById.set(chain.id, previousHopProxyName);
   }
 
+  const defaultListenAddress = params.listenAddress?.trim() || '127.0.0.1';
   const usedListenerNames = new Set<string>();
   const usedMixedPorts = new Set<number>();
+  const usedDnsPorts = new Set<number>();
   const listeners: Array<Record<string, unknown>> = [];
 
   for (let i = 0; i < params.profileBindings.length; i++) {
-    const { profileId, binding } = params.profileBindings[i]!;
+    const { profileId, binding, listenAddress } = params.profileBindings[i]!;
+    const effectiveListenAddress = listenAddress?.trim() || defaultListenAddress;
+
     if (
       !Number.isInteger(binding.dedicatedMixedPort) ||
       binding.dedicatedMixedPort < 1024 ||
@@ -251,7 +297,33 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
         `Duplicate dedicatedMixedPort ${binding.dedicatedMixedPort} across profile bindings.`,
       );
     }
+
+    if (
+      !Number.isInteger(binding.dedicatedDnsPort) ||
+      binding.dedicatedDnsPort < 1 ||
+      binding.dedicatedDnsPort > 65535
+    ) {
+      throw new Error(
+        `Invalid dedicatedDnsPort ${String(binding.dedicatedDnsPort)} for profile "${profileId}".`,
+      );
+    }
+    if (usedDnsPorts.has(binding.dedicatedDnsPort)) {
+      throw new Error(
+        `Duplicate dedicatedDnsPort ${binding.dedicatedDnsPort} across profile bindings.`,
+      );
+    }
+    if (
+      binding.dedicatedMixedPort === binding.dedicatedDnsPort ||
+      usedMixedPorts.has(binding.dedicatedDnsPort) ||
+      usedDnsPorts.has(binding.dedicatedMixedPort)
+    ) {
+      throw new Error(
+        `Port collision between dedicatedMixedPort and dedicatedDnsPort for profile "${profileId}".`,
+      );
+    }
+
     usedMixedPorts.add(binding.dedicatedMixedPort);
+    usedDnsPorts.add(binding.dedicatedDnsPort);
 
     const sanitizedId = profileId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || `p${i + 1}`;
     const baseListenerName = `listener-${sanitizedId}`;
@@ -259,6 +331,12 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
       ? `${baseListenerName}-${i + 1}`
       : baseListenerName;
     usedListenerNames.add(listenerName);
+
+    const baseDnsListenerName = `dns-${sanitizedId}`;
+    const dnsListenerName = usedListenerNames.has(baseDnsListenerName)
+      ? `${baseDnsListenerName}-${i + 1}`
+      : baseDnsListenerName;
+    usedListenerNames.add(dnsListenerName);
 
     let resolvedTarget = 'REJECT';
     if (binding.targetId) {
@@ -278,27 +356,40 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
       name: listenerName,
       type: 'mixed',
       port: binding.dedicatedMixedPort,
-      listen: '127.0.0.1',
+      listen: effectiveListenAddress,
       udp: true,
+      proxy: resolvedTarget,
+    });
+
+    listeners.push({
+      name: dnsListenerName,
+      type: 'dns',
+      port: binding.dedicatedDnsPort,
+      listen: effectiveListenAddress,
       proxy: resolvedTarget,
     });
   }
 
   const hasActiveBindings = params.profileBindings.length > 0;
+  const firstBindingListenAddress =
+    params.profileBindings[0]?.listenAddress?.trim() || defaultListenAddress;
   const dnsListen = hasActiveBindings
-    ? `127.0.0.1:${params.profileBindings[0]!.binding.dedicatedDnsPort}`
-    : '127.0.0.1:0';
+    ? formatListenHostPort(
+        firstBindingListenAddress,
+        params.profileBindings[0]!.binding.dedicatedDnsPort,
+      )
+    : formatListenHostPort(defaultListenAddress, 0);
 
   const configObject: Record<string, unknown> = {
     'allow-lan': false,
-    'bind-address': '127.0.0.1',
+    'bind-address': defaultListenAddress,
     ipv6: false,
     mode: 'rule',
     'log-level': 'warning',
     'unified-delay': true,
     'tcp-concurrent': false,
     ...(params.controlPort !== undefined
-      ? { 'external-controller': `127.0.0.1:${params.controlPort}` }
+      ? { 'external-controller': formatListenHostPort('127.0.0.1', params.controlPort) }
       : {}),
     ...(params.secret !== undefined ? { secret: params.secret } : {}),
     dns: {

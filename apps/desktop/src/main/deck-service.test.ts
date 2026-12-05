@@ -122,6 +122,11 @@ describe('DeckStateStore & DeckService', () => {
             desktopAuthorized: false,
             codeAuthorized: false,
             autoDispatch: false,
+            priority: 100,
+            fiveHourUsagePercent: 0,
+            sevenDayUsagePercent: 0,
+            quotaResetAt: null,
+            activeSessionCount: 0,
           },
           status: 'running',
           lastError: null,
@@ -394,16 +399,10 @@ describe('DeckStateStore & DeckService', () => {
     expect(stateJsonRaw).not.toContain(superSecretPass);
     expect(stateJsonRaw).not.toContain('BEGIN OPENSSH PRIVATE KEY');
 
-    // 3. Verify Mihomo received fully rehydrated credentials in-memory
-    const vlessApplied = lastMihomoNodes.find((n) => n.name === 'VLESS-Secret-Node');
-    const trojanApplied = lastMihomoNodes.find((n) => n.name === 'Trojan-Secret-Node');
-    const sshApplied = lastMihomoNodes.find((n) => n.name === 'SSH-Bastion-Node');
-    expect(vlessApplied?.outboundConfig.uuid).toBe(superSecretUuid);
-    expect(trojanApplied?.outboundConfig.password).toBe(superSecretPass);
-    expect(sshApplied?.outboundConfig.password).toBe(superSecretPass);
-    expect(sshApplied?.outboundConfig['private-key']).toBe(superSecretPem);
+    // 3. High Security #5: Unbound pool nodes MUST NOT be passed to Mihomo until referenced by a profile binding!
+    expect(lastMihomoNodes).toHaveLength(0);
 
-    // 4. Verify startProfileRuntime only syncs Mihomo once (via preflight verifyProfileEgress)
+    // Bind profiles to the 3 nodes (and verify startProfileRuntime only syncs Mihomo once via preflight)
     const profile = await service.createProfile({
       name: 'Single-Sync-Profile',
       group: 'Default',
@@ -417,6 +416,49 @@ describe('DeckStateStore & DeckService', () => {
       expectedCountryCode: 'US',
       initialMounts: [],
     });
+    // Only VLESS-Secret-Node is bound -> Trojan and SSH secrets must NOT be sent to Mihomo yet
+    expect(lastMihomoNodes.map((n) => n.name)).toEqual(['VLESS-Secret-Node']);
+    expect(lastMihomoNodes[0]?.outboundConfig.uuid).toBe(superSecretUuid);
+
+    const trojanProfile = await service.createProfile({
+      name: 'Trojan-Bound-Profile',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: snapshot.nodes[1]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const sshProfile = await service.createProfile({
+      name: 'SSH-Bound-Profile',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: snapshot.nodes[2]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    expect(trojanProfile.id).toBeTruthy();
+    expect(sshProfile.id).toBeTruthy();
+
+    // Verify Mihomo received fully rehydrated credentials in-memory for bound nodes
+    const vlessApplied = lastMihomoNodes.find((n) => n.name === 'VLESS-Secret-Node');
+    const trojanApplied = lastMihomoNodes.find((n) => n.name === 'Trojan-Secret-Node');
+    const sshApplied = lastMihomoNodes.find((n) => n.name === 'SSH-Bastion-Node');
+    expect(vlessApplied?.outboundConfig.uuid).toBe(superSecretUuid);
+    expect(trojanApplied?.outboundConfig.password).toBe(superSecretPass);
+    expect(sshApplied?.outboundConfig.password).toBe(superSecretPass);
+    expect(sshApplied?.outboundConfig['private-key']).toBe(superSecretPem);
+
+    // 4. Verify startProfileRuntime only syncs Mihomo once (via preflight verifyProfileEgress)
     const countBeforeStart = applyCount;
     await service.startProfileRuntime(profile.id);
     expect(applyCount - countBeforeStart).toBe(1);
@@ -688,7 +730,54 @@ describe('DeckStateStore & DeckService', () => {
     expect(rawState).not.toContain(surgeSecretPass);
     expect(rawState).not.toContain(clashSecretPass);
 
-    // Mihomo receives rehydrated credentials & imported Surge chains in-memory
+    // High Security #5: Unbound nodes/chains are NOT passed to Mihomo until a profile binds them
+    expect(appliedNodes).toHaveLength(0);
+    expect(appliedChains).toHaveLength(0);
+
+    const surgeChain1 = afterPasteSurge.chains[0]!;
+    const surgeChain2 = afterPasteSurge.chains[1]!;
+    const clashNode = afterPasteSurge.nodes.find((n) => n.name === 'DE-Edge-Trojan')!;
+    await service.createProfile({
+      name: 'Surge-Chain-1-Profile',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'chain',
+      proxyTargetId: surgeChain1.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    await service.createProfile({
+      name: 'Surge-Chain-2-Profile',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'chain',
+      proxyTargetId: surgeChain2.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    await service.createProfile({
+      name: 'Clash-Node-Profile',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: clashNode.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
+    // Mihomo receives rehydrated credentials & bound Surge chains in-memory
     const mihomoJp = appliedNodes.find((n) => n.name === 'JP-Relay');
     const mihomoDe = appliedNodes.find((n) => n.name === 'DE-Edge-Trojan');
     expect(mihomoJp?.outboundConfig.password).toBe(surgeSecretPass);
@@ -1240,11 +1329,44 @@ describe('DeckStateStore & DeckService', () => {
     expect(rawState).not.toContain('secret-cookie-666');
     expect(rawState).not.toContain('cHJveHk6c2VjcmV0');
 
+    // Unbound nodes are not passed to Mihomo until bound by profiles
+    expect(lastMihomoNodes).toHaveLength(0);
+    await service.createProfile({
+      name: 'Bind-Nested-WS',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: ipcWsNode.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    await service.createProfile({
+      name: 'Bind-SS-PluginRaw',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: ipcSsNode.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
     const mihomoWsNode = lastMihomoNodes.find((n) => n.name === 'Nested-WS-Node');
     const mihomoSsNode = lastMihomoNodes.find((n) => n.name === 'SS-PluginRaw-Node');
     expect(mihomoWsNode).toBeDefined();
-    expect(mihomoSsNode?.outboundConfig['plugin-raw']).toBe(
-      'obfs-local;obfs=tls;password=raw-plugin-secret-999',
+    expect(mihomoSsNode?.outboundConfig.plugin).toBe('obfs');
+    expect((mihomoSsNode?.outboundConfig['plugin-opts'] as Record<string, unknown>)?.mode).toBe(
+      'tls',
+    );
+    expect((mihomoSsNode?.outboundConfig['plugin-opts'] as Record<string, unknown>)?.password).toBe(
+      'raw-plugin-secret-999',
     );
     expect((mihomoWsNode?.outboundConfig['plugin-opts'] as Record<string, unknown>)?.password).toBe(
       'plugin-opt-secret-888',
@@ -1624,6 +1746,7 @@ describe('DeckStateStore & DeckService', () => {
     const importedFresh = await freshService.importProfilesBackup({
       payload: exported.payload,
       passphrase: 'backup-secret-passphrase-2026',
+      regenerateFingerprints: false,
     });
     expect(importedFresh).toHaveLength(1);
     expect(importedFresh[0]!.proxy.targetId).toBeNull();
@@ -2545,6 +2668,8 @@ describe('DeckStateStore & DeckService', () => {
     expect(afterChainEdit.geo.resolvedCity).toBeNull();
     expect(afterChainEdit.geo.resolvedAsn).toBeNull();
     expect(afterChainEdit.geo.resolvedTimezone).toBeNull();
+    expect(afterChainEdit.geo.resolvedLocale).toBe('en_US.UTF-8');
+    expect(afterChainEdit.geo.resolvedBrowserLang).toBe('en-US');
     expect(afterChainEdit.geo.lastVerifiedAt).toBeNull();
 
     // 4. Stopped runtime with empty appliedEnv: {} must NOT fail diagnostics once egress is verified
@@ -2594,17 +2719,448 @@ describe('DeckStateStore & DeckService', () => {
     );
     expect(clearPartitionCalls).toBe(clearBeforeUnknown);
 
-    const scratchDir = path.join(dataDir, 'scratch-tools', profile.id);
-    fs.mkdirSync(scratchDir, { recursive: true });
+    const tmpScratchDir = path.join(os.tmpdir(), 'claudedeck-scratch', 'scratch-tools', profile.id);
+    const legacyScratchDir = path.join(dataDir, 'scratch-tools', profile.id);
+    fs.mkdirSync(tmpScratchDir, { recursive: true });
+    fs.mkdirSync(legacyScratchDir, { recursive: true });
     await service.resetProfileIdentity(profile.id, 'full');
-    expect(fs.existsSync(scratchDir)).toBe(false);
+    expect(fs.existsSync(tmpScratchDir)).toBe(false);
+    expect(fs.existsSync(legacyScratchDir)).toBe(false);
 
-    fs.mkdirSync(scratchDir, { recursive: true });
+    fs.mkdirSync(tmpScratchDir, { recursive: true });
+    fs.mkdirSync(legacyScratchDir, { recursive: true });
     await service.deleteProfile(profile.id);
-    expect(fs.existsSync(scratchDir)).toBe(false);
+    expect(fs.existsSync(tmpScratchDir)).toBe(false);
+    expect(fs.existsSync(legacyScratchDir)).toBe(false);
 
     // 10. shutdown() invokes runtimeManager.stopAll()
     await service.shutdown();
     expect(stopAllCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it('enforces Stream C security hardenings: pre-validated vault mutations, stale egress race rejection, active-session drift kill-switch, Mihomo install guards, and non-entry chain hop probe skip', async () => {
+    const dataDir = makeWorkspaceTemp('svc-streamc-hardening-');
+
+    let mihomoStopCalls = 0;
+    let mihomoRunning = true;
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => mihomoRunning,
+      async applyConfig() {
+        mihomoRunning = true;
+        return {
+          running: true,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        mihomoStopCalls += 1;
+        mihomoRunning = false;
+      },
+    };
+
+    const statuses = new Map<string, ReturnType<RuntimeDriverLike['getStatus']>>();
+    const spyRuntime: RuntimeDriverLike = {
+      async start(profile) {
+        const info = {
+          profileId: profile.id,
+          status: 'running' as const,
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics' as const],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profile.id.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: {
+            TZ: profile.geo.resolvedTimezone ?? 'America/Los_Angeles',
+            LANG: profile.geo.resolvedLocale,
+            LC_ALL: profile.geo.resolvedLocale,
+            HOME: profile.fingerprint.guestUsers.workspaceHome,
+            USER: profile.fingerprint.guestUsers.workspaceUser,
+            LOGNAME: profile.fingerprint.guestUsers.workspaceUser,
+            PATH: '/usr/local/bin:/usr/bin:/bin',
+          },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        statuses.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        const stopped = {
+          profileId,
+          status: 'stopped' as const,
+          runtimeMode: 'preview-sandbox' as const,
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+        statuses.set(profileId, stopped);
+        return stopped;
+      },
+      async openSurface(profileId) {
+        return statuses.get(profileId)!;
+      },
+      getStatus(profileId) {
+        return statuses.get(profileId) ?? null;
+      },
+    };
+
+    let nextWinId = 2000;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    const probedServers: string[] = [];
+    let verifyResponder: () => Promise<{
+      ok: boolean;
+      exitIp: string | null;
+      countryCode: string | null;
+      countryName: string | null;
+      city: string | null;
+      asn: string | null;
+      timezone: string | null;
+      alignedLocale: string | null;
+      alignedBrowserLang: string | null;
+      latencyMs: number | null;
+      checkedAt: string;
+      error: string | null;
+    }> = async () => ({
+      ok: true,
+      exitIp: '198.51.100.10',
+      countryCode: 'US',
+      countryName: 'United States',
+      city: 'Los Angeles',
+      asn: 'AS15169',
+      timezone: 'America/Los_Angeles',
+      alignedLocale: 'en_US.UTF-8',
+      alignedBrowserLang: 'en-US',
+      latencyMs: 20,
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+      runtimeManager: spyRuntime,
+      isolatedWindowManager,
+      probeLatencyFn: async (target) => {
+        probedServers.push(target.server);
+        return 42;
+      },
+      verifyExitFn: async () => verifyResponder(),
+      installMihomoFn: async (opts) => ({
+        installed: true,
+        binaryPath: path.join(opts.workDir, 'bin', 'mihomo'),
+        sha256: 'b'.repeat(64),
+        bytesWritten: 1024,
+        installedAt: new Date().toISOString(),
+      }),
+    });
+
+    const proxies = await service.importProxyContent({
+      sourceName: 'Chain Probe Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u1:p1@entry-hop.example.net:1080#Entry-Hop',
+        'socks5://u2:p2@exit-only-hop.example.net:1080#Exit-Only-Hop',
+        'socks5://u3:p3@standalone.example.net:1080#Standalone-Node',
+      ].join('\n'),
+    });
+    const entryNode = proxies.nodes.find((n) => n.name === 'Entry-Hop')!;
+    const exitOnlyNode = proxies.nodes.find((n) => n.name === 'Exit-Only-Hop')!;
+    const standaloneNode = proxies.nodes.find((n) => n.name === 'Standalone-Node')!;
+
+    await service.saveProxyChain({
+      name: 'Two-Hop-Residential',
+      hopNodeIds: [entryNode.id, exitOnlyNode.id],
+    });
+
+    // 1. High Security #7: probeNodesLatency MUST skip direct TCP probe for non-entry-only chain hop
+    const afterProbe = await service.probeNodesLatency();
+    expect(probedServers).toContain('entry-hop.example.net');
+    expect(probedServers).toContain('standalone.example.net');
+    expect(probedServers).not.toContain('exit-only-hop.example.net');
+
+    const probedExitOnly = afterProbe.nodes.find((n) => n.id === exitOnlyNode.id)!;
+    expect(probedExitOnly.latencyMs).toBeNull();
+    expect(probedExitOnly.lastError).toMatch(/skipped.*non-entry/i);
+
+    // 2. Important #8: Invalid RemoteVpsConfig in createProfile & updateProfile MUST NOT leak or delete SecretVault entries
+    const vaultPath = path.join(dataDir, 'secrets.enc.json');
+    const vaultCountBeforeCreate = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    ).length;
+
+    await expect(
+      service.createProfile({
+        name: 'Bad-VPS-Create',
+        group: 'Test',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'remote-vps',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: standaloneNode.id,
+        expectedCountryCode: 'US',
+        remoteVps: {
+          endpointUrl: 'wss://vps.example.com:8443/tunnel',
+          pinnedCertSha256: 'not-valid-64-hex',
+          credentialToken: 'super-secret-token-should-not-persist',
+        },
+        initialMounts: [],
+      }),
+    ).rejects.toThrow();
+
+    const vaultCountAfterBadCreate = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    ).length;
+    expect(vaultCountAfterBadCreate).toBe(vaultCountBeforeCreate);
+
+    const validProfile = await service.createProfile({
+      name: 'Valid-VPS-Profile',
+      group: 'Test',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'remote-vps',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: standaloneNode.id,
+      expectedCountryCode: 'US',
+      remoteVps: {
+        endpointUrl: 'wss://vps.example.com:8443/tunnel',
+        pinnedCertSha256: 'a'.repeat(64),
+        credentialToken: 'initial-valid-token-1234',
+      },
+      initialMounts: [],
+    });
+    const originalSecretId = validProfile.remoteVps!.credentialSecretId;
+    expect(service.vault.getSecret(originalSecretId)).toBe('initial-valid-token-1234');
+
+    // Failed updateProfile with invalid pinnedCertSha256 MUST preserve original vault secret and write zero orphans
+    const vaultKeysBeforeBadUpdate = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    );
+    await expect(
+      service.updateProfile({
+        id: validProfile.id,
+        remoteVps: {
+          endpointUrl: 'wss://vps2.example.com:8443/tunnel',
+          pinnedCertSha256: 'bad-sha',
+          credentialToken: 'new-token-must-not-write',
+        },
+      }),
+    ).rejects.toThrow();
+    expect(service.vault.getSecret(originalSecretId)).toBe('initial-valid-token-1234');
+    const vaultKeysAfterBadUpdate = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    );
+    expect(vaultKeysAfterBadUpdate).toEqual(vaultKeysBeforeBadUpdate);
+
+    // Valid credential rotation writes new secret and deletes superseded secret ONLY after commit
+    const rotatedProfile = await service.updateProfile({
+      id: validProfile.id,
+      remoteVps: {
+        endpointUrl: 'wss://vps2.example.com:8443/tunnel',
+        pinnedCertSha256: 'b'.repeat(64),
+        credentialToken: 'rotated-valid-token-5678',
+      },
+    });
+    const rotatedSecretId = rotatedProfile.remoteVps!.credentialSecretId;
+    expect(rotatedSecretId).not.toBe(originalSecretId);
+    expect(service.vault.getSecret(rotatedSecretId)).toBe('rotated-valid-token-5678');
+    expect(service.vault.hasSecret(originalSecretId)).toBe(false);
+
+    // 3. Important #9: verifyProfileEgress discards stale result when proxy binding changes mid-flight
+    let releaseVerify!: () => void;
+    verifyResponder = () =>
+      new Promise((resolve) => {
+        releaseVerify = () =>
+          resolve({
+            ok: true,
+            exitIp: '198.51.100.99',
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'Los Angeles',
+            asn: 'AS15169',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 15,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          });
+      });
+
+    const inFlightVerify = service.verifyProfileEgress(validProfile.id);
+    await new Promise((r) => setTimeout(r, 10));
+    await service.updateProfile({
+      id: validProfile.id,
+      proxyTargetId: entryNode.id,
+    });
+    releaseVerify();
+    await expect(inFlightVerify).rejects.toThrow(/binding changed during egress verification/i);
+    const afterStaleDiscard = (await service.listProfiles()).find((p) => p.id === validProfile.id)!;
+    expect(afterStaleDiscard.geo.resolvedExitIp).toBeNull();
+    expect(afterStaleDiscard.geo.resolvedTimezone).toBeNull();
+
+    // 4. Medium #13: installMihomoBinary refuses when runtime running OR isolated window open OR missing expectedSha256
+    verifyResponder = async () => ({
+      ok: true,
+      exitIp: '198.51.100.10',
+      countryCode: 'US',
+      countryName: 'United States',
+      city: 'Los Angeles',
+      asn: 'AS15169',
+      timezone: 'America/Los_Angeles',
+      alignedLocale: 'en_US.UTF-8',
+      alignedBrowserLang: 'en-US',
+      latencyMs: 20,
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
+    await service.verifyProfileEgress(validProfile.id);
+    await service.openIsolatedWindow({ profileId: validProfile.id, target: 'self-test' });
+    await service.startProfileRuntime(validProfile.id);
+
+    const stopsBeforeBlockedInstall = mihomoStopCalls;
+    await expect(
+      service.installMihomoBinary({ expectedSha256: 'b'.repeat(64) }),
+    ).rejects.toThrow(/while a profile runtime is running or an isolated window is open/i);
+    expect(mihomoStopCalls).toBe(stopsBeforeBlockedInstall);
+
+    // 5. Medium #13: verifyProfileEgress detects timezone/country drift while running/open -> fail-closed stop + close window!
+    verifyResponder = async () => ({
+      ok: true,
+      exitIp: '81.2.69.160',
+      countryCode: 'GB',
+      countryName: 'United Kingdom',
+      city: 'London',
+      asn: 'AS2856',
+      timezone: 'Europe/London',
+      alignedLocale: 'en_GB.UTF-8',
+      alignedBrowserLang: 'en-GB',
+      latencyMs: 25,
+      checkedAt: new Date().toISOString(),
+      error: null,
+    });
+    await service.verifyProfileEgress(validProfile.id);
+    expect(spyRuntime.getStatus(validProfile.id)?.status).toBe('stopped');
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // Also test failure while running/open -> fail-closed stop + close window
+    await service.updateProfile({
+      id: validProfile.id,
+      expectedCountryCode: 'GB',
+    });
+    await service.verifyProfileEgress(validProfile.id);
+    await service.openIsolatedWindow({ profileId: validProfile.id, target: 'self-test' });
+    await service.startProfileRuntime(validProfile.id);
+    expect(spyRuntime.getStatus(validProfile.id)?.status).toBe('running');
+    expect(await service.listIsolatedWindows()).toHaveLength(1);
+
+    verifyResponder = async () => ({
+      ok: false,
+      exitIp: null,
+      countryCode: null,
+      countryName: null,
+      city: null,
+      asn: null,
+      timezone: null,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: null,
+      checkedAt: new Date().toISOString(),
+      error: 'Proxy timed out',
+    });
+    await service.verifyProfileEgress(validProfile.id);
+    expect(spyRuntime.getStatus(validProfile.id)?.status).toBe('stopped');
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // Missing expectedSha256 rejected BEFORE touching live Mihomo sidecar
+    const stopsBeforeMissingSha = mihomoStopCalls;
+    await expect(service.installMihomoBinary({})).rejects.toThrow(/expectedSha256/i);
+    expect(mihomoStopCalls).toBe(stopsBeforeMissingSha);
+
+    await service.shutdown();
   });
 });

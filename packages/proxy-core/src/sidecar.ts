@@ -5,19 +5,22 @@ import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import type * as stream from 'node:stream';
 import * as tls from 'node:tls';
-import { SocksProxyAgent } from 'socks-proxy-agent';
 import { buildIsolatedHostToolEnv, type ProxyNode } from '@claudedeck/shared';
 import { compileMihomoConfig, type CompileMihomoParams } from './compiler.js';
 
 const DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_PORT_READY_TIMEOUT_MS = 2_500;
 const MAX_STDERR_RING_BYTES = 16 * 1024;
 
 export interface MihomoSidecarOptions {
   workDir: string;
   binaryPath?: string;
   bridgeHandshakeTimeoutMs?: number;
+  portReadyTimeoutMs?: number;
   onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
 }
 
@@ -195,18 +198,42 @@ function getUpstreamCredentials(node: ProxyNode): {
   return { username, password };
 }
 
+function stripHostBrackets(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '');
+}
+
+function isSafeProxyTargetHost(targetHost: string): boolean {
+  if (!targetHost || targetHost.length > 255) {
+    return false;
+  }
+  for (let i = 0; i < targetHost.length; i++) {
+    const code = targetHost.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x2f || // '/'
+      code === 0x40 || // '@'
+      code === 0x5c // '\\'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function openRawUpstreamSocket(node: ProxyNode, timeoutMs: number): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    const rawHost = stripHostBrackets(node.server);
     const rawSocket: net.Socket = node.tls
       ? tls.connect({
-          host: node.server,
+          host: rawHost,
           port: node.port,
-          servername: node.sni || (net.isIP(node.server) ? undefined : node.server),
+          servername: node.sni || (net.isIP(rawHost) ? undefined : rawHost),
           rejectUnauthorized: !node.skipCertVerify,
         })
       : net.connect({
-          host: node.server,
+          host: rawHost,
           port: node.port,
         });
 
@@ -241,6 +268,14 @@ async function connectTunnelViaHttpUpstream(
   targetPort: number,
   timeoutMs = 8000,
 ): Promise<net.Socket> {
+  if (
+    !isSafeProxyTargetHost(targetHost) ||
+    !Number.isInteger(targetPort) ||
+    targetPort < 1 ||
+    targetPort > 65535
+  ) {
+    throw new Error('Invalid proxy CONNECT target host or port.');
+  }
   const socket = await openRawUpstreamSocket(node, timeoutMs);
   const reader = new SocketByteReader(socket);
 
@@ -279,20 +314,55 @@ async function connectTunnelViaHttpUpstream(
   }
 }
 
-function encodeIpv6Bytes(ipv6: string): Buffer {
-  // Expand IPv6 string into 16 bytes
-  const parts = ipv6.split('::');
+export function encodeIpv6Bytes(ipv6: string): Buffer {
+  // Expand IPv6 literal (including IPv4-mapped/embedded dotted-quad suffixes like ::ffff:192.0.2.1) into 16 bytes
+  const withoutBrackets = stripHostBrackets(ipv6);
+  const withoutZone = withoutBrackets.split('%')[0] ?? withoutBrackets;
+  let normalized = withoutZone.toLowerCase();
+
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1) {
+    const tail = normalized.slice(lastColon + 1);
+    if (tail.includes('.')) {
+      const octets = tail.split('.').map((o) => Number.parseInt(o, 10));
+      if (
+        octets.length !== 4 ||
+        octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)
+      ) {
+        throw new Error(`Invalid IPv4-embedded IPv6 address "${ipv6}".`);
+      }
+      const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+      const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+      normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+  }
+
+  const parts = normalized.split('::');
+  if (parts.length > 2) {
+    throw new Error(`Invalid IPv6 address "${ipv6}".`);
+  }
   const left = parts[0] ? parts[0].split(':').filter(Boolean) : [];
   const right = parts[1] ? parts[1].split(':').filter(Boolean) : [];
-  const missing = 8 - (left.length + right.length);
+  const missing = parts.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (
+    (parts.length === 1 && left.length !== 8) ||
+    (parts.length === 2 && missing < 1)
+  ) {
+    throw new Error(`Invalid IPv6 address "${ipv6}".`);
+  }
+
   const groups = [
     ...left,
-    ...Array.from({ length: Math.max(0, missing) }, () => '0'),
+    ...Array.from({ length: missing }, () => '0'),
     ...right,
   ];
   const buf = Buffer.alloc(16);
   for (let i = 0; i < 8; i++) {
-    buf.writeUInt16BE(Number.parseInt(groups[i] ?? '0', 16) || 0, i * 2);
+    const groupHex = groups[i] ?? '0';
+    if (!/^[0-9a-f]{1,4}$/.test(groupHex)) {
+      throw new Error(`Invalid IPv6 group "${groupHex}" in "${ipv6}".`);
+    }
+    buf.writeUInt16BE(Number.parseInt(groupHex, 16), i * 2);
   }
   return buf;
 }
@@ -303,6 +373,14 @@ async function connectTunnelViaSocks5Upstream(
   targetPort: number,
   timeoutMs = 8000,
 ): Promise<net.Socket> {
+  if (
+    !isSafeProxyTargetHost(targetHost) ||
+    !Number.isInteger(targetPort) ||
+    targetPort < 1 ||
+    targetPort > 65535
+  ) {
+    throw new Error('Invalid proxy SOCKS5 target host or port.');
+  }
   const socket = await openRawUpstreamSocket(node, timeoutMs);
   const reader = new SocketByteReader(socket);
 
@@ -389,6 +467,80 @@ async function connectTunnelViaSocks5Upstream(
     reader.detachAndUnshiftRemainder();
     socket.destroy();
     throw err;
+  }
+}
+
+class Socks5UpstreamAgent extends http.Agent {
+  private destroyed = false;
+
+  constructor(
+    private readonly upstreamNode: ProxyNode,
+    private readonly targetHost: string,
+    private readonly targetPort: number,
+    private readonly isHttpsTarget: boolean,
+    private readonly timeoutMs: number,
+  ) {
+    super({ keepAlive: false });
+  }
+
+  override destroy(): void {
+    this.destroyed = true;
+    super.destroy();
+  }
+
+  override createConnection(
+    _options: http.ClientRequestArgs,
+    callback?: (err: Error | null, stream: stream.Duplex) => void,
+  ): stream.Duplex | null | undefined {
+    const notifyError = (err: Error) => {
+      (callback as ((error: Error) => void) | undefined)?.(err);
+    };
+
+    void connectTunnelViaSocks5Upstream(
+      this.upstreamNode,
+      this.targetHost,
+      this.targetPort,
+      this.timeoutMs,
+    )
+      .then((tunnelSocket) => {
+        if (this.destroyed) {
+          tunnelSocket.destroy();
+          notifyError(new Error('SOCKS5 upstream agent was destroyed before tunnel completed.'));
+          return;
+        }
+        if (!this.isHttpsTarget) {
+          callback?.(null, tunnelSocket);
+          return;
+        }
+        const tlsSocket = tls.connect({
+          socket: tunnelSocket,
+          servername: net.isIP(this.targetHost) ? undefined : this.targetHost,
+        });
+        let tlsDone = false;
+        const onTlsError = (tlsErr: Error) => {
+          if (tlsDone) return;
+          tlsDone = true;
+          tunnelSocket.destroy();
+          notifyError(tlsErr);
+        };
+        tlsSocket.once('error', onTlsError);
+        tlsSocket.once('secureConnect', () => {
+          if (tlsDone) return;
+          tlsDone = true;
+          tlsSocket.off('error', onTlsError);
+          if (this.destroyed) {
+            tlsSocket.destroy();
+            notifyError(new Error('SOCKS5 upstream agent was destroyed during TLS handshake.'));
+            return;
+          }
+          callback?.(null, tlsSocket);
+        });
+      })
+      .catch((err: unknown) => {
+        notifyError(err instanceof Error ? err : new Error(String(err)));
+      });
+
+    return undefined;
   }
 }
 
@@ -480,6 +632,16 @@ async function handleInboundSocks5Client(
     const portBuf = await reader.readExact(2, handshakeTimeoutMs);
     const targetPort = portBuf.readUInt16BE(0);
 
+    if (!isSafeProxyTargetHost(targetHost) || targetPort < 1 || targetPort > 65535) {
+      clearTimeout(handshakeTimer);
+      reader.detachAndUnshiftRemainder();
+      if (!clientSocket.destroyed) {
+        clientSocket.write(Buffer.from([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        clientSocket.end();
+      }
+      return;
+    }
+
     const upstreamSocket = await connectViaUpstreamNode(
       upstreamNode,
       targetHost,
@@ -488,6 +650,10 @@ async function handleInboundSocks5Client(
     );
 
     clearTimeout(handshakeTimer);
+    if (clientSocket.destroyed) {
+      upstreamSocket.destroy();
+      return;
+    }
     reader.detachAndUnshiftRemainder();
     clientSocket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
     pipeBidirectional(clientSocket, upstreamSocket, activeSockets);
@@ -506,22 +672,37 @@ async function handleInboundSocks5Client(
   }
 }
 
-function parseConnectAuthority(rawUrl: string): { host: string; port: number } | null {
+export function parseConnectAuthority(rawUrl: string): { host: string; port: number } | null {
   const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
   if (trimmed.startsWith('[')) {
     const closeIdx = trimmed.indexOf(']');
     if (closeIdx === -1) return null;
     const host = trimmed.slice(1, closeIdx);
-    const port = Number.parseInt(trimmed.slice(closeIdx + 2), 10) || 443;
+    if (!host || !isSafeProxyTargetHost(host) || !net.isIPv6(host)) {
+      return null;
+    }
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest.startsWith(':')) return null;
+    const portStr = rest.slice(1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const port = Number.parseInt(portStr, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
     return { host, port };
   }
+
   const colonIdx = trimmed.lastIndexOf(':');
   if (colonIdx === -1) {
+    if (!isSafeProxyTargetHost(trimmed)) return null;
     return { host: trimmed, port: 443 };
   }
   const host = trimmed.slice(0, colonIdx);
-  const port = Number.parseInt(trimmed.slice(colonIdx + 1), 10);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const portStr = trimmed.slice(colonIdx + 1);
+  if (!isSafeProxyTargetHost(host) || host.includes(':')) return null;
+  if (!/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
   return { host, port };
@@ -563,10 +744,11 @@ function startLocalMixedBridge(
           forwardHeaders['Proxy-Authorization'] = `Basic ${auth}`;
         }
 
+        const upstreamHost = stripHostBrackets(upstreamNode.server);
         const transport = upstreamNode.tls ? https : http;
         const upstreamReq = transport.request(
           {
-            host: upstreamNode.server,
+            host: upstreamHost,
             port: upstreamNode.port,
             method: req.method ?? 'GET',
             path: targetUrl.href,
@@ -576,13 +758,22 @@ function startLocalMixedBridge(
               ? {
                   servername:
                     upstreamNode.sni ||
-                    (net.isIP(upstreamNode.server) ? undefined : upstreamNode.server),
+                    (net.isIP(upstreamHost) ? undefined : upstreamHost),
                   rejectUnauthorized: !upstreamNode.skipCertVerify,
                 }
               : {}),
           },
           (upstreamRes) => {
             clearTimeout(upstreamHandshakeTimer);
+            upstreamRes.on('error', () => {
+              clearTimeout(upstreamHandshakeTimer);
+              if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'text/plain' });
+                res.end('Bad Gateway via upstream HTTP proxy');
+              } else {
+                res.destroy();
+              }
+            });
             res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
             upstreamRes.pipe(res);
           },
@@ -590,25 +781,48 @@ function startLocalMixedBridge(
         const upstreamHandshakeTimer = setTimeout(() => {
           upstreamReq.destroy(new Error('Timed out waiting for upstream HTTP proxy response'));
         }, handshakeTimeoutMs);
+        res.once('close', () => {
+          upstreamReq.destroy();
+        });
+        req.on('error', () => {
+          upstreamReq.destroy();
+        });
         upstreamReq.once('close', () => clearTimeout(upstreamHandshakeTimer));
         upstreamReq.on('error', (err) => {
           clearTimeout(upstreamHandshakeTimer);
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'text/plain' });
+            res.end(`Bad Gateway via upstream HTTP proxy: ${err.message}`);
+          } else {
+            res.destroy();
           }
-          res.end(`Bad Gateway via upstream HTTP proxy: ${err.message}`);
         });
         req.pipe(upstreamReq);
       } else {
-        // Upstream SOCKS5 proxy
-        const { username, password } = getUpstreamCredentials(upstreamNode);
-        const authPrefix =
-          username !== undefined || password !== undefined
-            ? `${encodeURIComponent(username ?? '')}:${encodeURIComponent(password ?? '')}@`
-            : '';
-        const socksAgent = new SocksProxyAgent(
-          `socks5h://${authPrefix}${upstreamNode.server}:${upstreamNode.port}`,
-          { timeout: handshakeTimeoutMs },
+        // Upstream SOCKS5 / SOCKS5-TLS proxy via custom http.Agent using connectTunnelViaSocks5Upstream
+        const targetHost = stripHostBrackets(targetUrl.hostname);
+        const targetPort = targetUrl.port
+          ? Number.parseInt(targetUrl.port, 10)
+          : targetUrl.protocol === 'https:'
+            ? 443
+            : 80;
+        if (
+          !isSafeProxyTargetHost(targetHost) ||
+          !Number.isInteger(targetPort) ||
+          targetPort < 1 ||
+          targetPort > 65535
+        ) {
+          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.end('Bad proxy target host or port');
+          return;
+        }
+
+        const socksAgent = new Socks5UpstreamAgent(
+          upstreamNode,
+          targetHost,
+          targetPort,
+          targetUrl.protocol === 'https:',
+          handshakeTimeoutMs,
         );
         let agentDestroyed = false;
         const destroySocksAgent = () => {
@@ -616,7 +830,6 @@ function startLocalMixedBridge(
           agentDestroyed = true;
           socksAgent.destroy();
         };
-        res.once('close', destroySocksAgent);
 
         const client = targetUrl.protocol === 'https:' ? https : http;
         const upstreamReq = client.request(
@@ -630,6 +843,16 @@ function startLocalMixedBridge(
             clearTimeout(upstreamHandshakeTimer);
             upstreamRes.once('end', destroySocksAgent);
             upstreamRes.once('close', destroySocksAgent);
+            upstreamRes.on('error', () => {
+              clearTimeout(upstreamHandshakeTimer);
+              destroySocksAgent();
+              if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'text/plain' });
+                res.end('Bad Gateway via upstream SOCKS5 proxy');
+              } else {
+                res.destroy();
+              }
+            });
             res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
             upstreamRes.pipe(res);
           },
@@ -638,14 +861,24 @@ function startLocalMixedBridge(
           upstreamReq.destroy(new Error('Timed out waiting for upstream SOCKS5 proxy response'));
           destroySocksAgent();
         }, handshakeTimeoutMs);
+        res.once('close', () => {
+          upstreamReq.destroy();
+          destroySocksAgent();
+        });
+        req.on('error', () => {
+          upstreamReq.destroy();
+          destroySocksAgent();
+        });
         upstreamReq.once('close', () => clearTimeout(upstreamHandshakeTimer));
         upstreamReq.on('error', (err) => {
           clearTimeout(upstreamHandshakeTimer);
           destroySocksAgent();
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'text/plain' });
+            res.end(`Bad Gateway via upstream SOCKS5 proxy: ${err.message}`);
+          } else {
+            res.destroy();
           }
-          res.end(`Bad Gateway via upstream SOCKS5 proxy: ${err.message}`);
         });
         req.pipe(upstreamReq);
       }
@@ -724,11 +957,16 @@ function startLocalMixedBridge(
       });
     });
 
-    netServer.once('error', (err) => {
+    const onInitialError = (err: Error) => {
       reject(err);
-    });
+    };
+    netServer.once('error', onInitialError);
 
     netServer.listen(dedicatedPort, '127.0.0.1', () => {
+      netServer.off('error', onInitialError);
+      netServer.on('error', () => {
+        // Keep bridge running on transient accept/socket errors after listen
+      });
       resolve({
         port: dedicatedPort,
         close: () =>
@@ -748,37 +986,56 @@ function startLocalMixedBridge(
 async function waitForPortsReady(
   ports: readonly number[],
   isAlive: () => boolean,
-  maxWaitMs = 2500,
-): Promise<void> {
+  maxWaitMs = DEFAULT_PORT_READY_TIMEOUT_MS,
+): Promise<boolean> {
   if (ports.length === 0) {
     await new Promise((r) => setTimeout(r, 120));
-    return;
+    return isAlive();
   }
 
   const deadline = Date.now() + maxWaitMs;
   for (const port of ports) {
+    let portReady = false;
     while (Date.now() < deadline && isAlive()) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const probeTimeoutMs = Math.max(1, Math.min(250, remainingMs));
       const reachable = await new Promise<boolean>((resolve) => {
+        let done = false;
+        const finishProbe = (ok: boolean) => {
+          if (done) return;
+          done = true;
+          clearTimeout(probeTimer);
+          probe.destroy();
+          resolve(ok);
+        };
         const probe = net.createConnection({ host: '127.0.0.1', port });
-        probe.once('connect', () => {
-          probe.destroy();
-          resolve(true);
-        });
-        probe.once('error', () => {
-          probe.destroy();
-          resolve(false);
-        });
+        const probeTimer = setTimeout(() => finishProbe(false), probeTimeoutMs);
+        probe.once('connect', () => finishProbe(true));
+        probe.once('error', () => finishProbe(false));
+        probe.once('close', () => finishProbe(false));
       });
-      if (reachable) break;
-      await new Promise((r) => setTimeout(r, 40));
+      if (reachable) {
+        portReady = true;
+        break;
+      }
+      const sleepMs = Math.min(40, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
+    }
+    if (!portReady) {
+      return false;
     }
   }
+  return isAlive();
 }
 
 export class MihomoSidecarManager {
   private readonly workDir: string;
   private readonly explicitBinaryPath: string | undefined;
   private readonly bridgeHandshakeTimeoutMs: number;
+  private readonly portReadyTimeoutMs: number;
   private readonly onUnexpectedExit:
     | ((code: number | null, signal: NodeJS.Signals | null) => void)
     | undefined;
@@ -794,6 +1051,8 @@ export class MihomoSidecarManager {
     this.explicitBinaryPath = options.binaryPath;
     this.bridgeHandshakeTimeoutMs =
       options.bridgeHandshakeTimeoutMs ?? DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS;
+    this.portReadyTimeoutMs =
+      options.portReadyTimeoutMs ?? DEFAULT_PORT_READY_TIMEOUT_MS;
     this.onUnexpectedExit = options.onUnexpectedExit;
   }
 
@@ -867,10 +1126,11 @@ export class MihomoSidecarManager {
       .update(`${binaryIdentity}::${compiled.yaml}`)
       .digest('hex');
 
+    const configFileReady = binaryPath === null ? true : fs.existsSync(configPath);
     if (
       this.lastAppliedHash === configHash &&
       this.isRunning() &&
-      fs.existsSync(configPath)
+      configFileReady
     ) {
       return {
         running: true,
@@ -882,18 +1142,21 @@ export class MihomoSidecarManager {
 
     await this.stopUnlocked();
 
-    await fsp.mkdir(this.workDir, { recursive: true, mode: 0o700 });
-    await fsp.mkdir(path.join(this.workDir, 'tmp'), { recursive: true, mode: 0o700 });
-
-    await fsp.writeFile(configPath, compiled.yaml, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await fsp.chmod(configPath, 0o600);
-
     if (binaryPath !== null) {
+      await fsp.mkdir(this.workDir, { recursive: true, mode: 0o700 });
+      await fsp.writeFile(configPath, compiled.yaml, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await fsp.chmod(configPath, 0o600);
+
+      // Keep Mihomo's scratch HOME/TMPDIR strictly under os.tmpdir(), never under workDir/$HOME
+      const workDirHash = createHash('sha256').update(this.workDir).digest('hex').slice(0, 16);
+      const scratchHomeDir = path.join(os.tmpdir(), 'claudedeck-mihomo-home', workDirHash);
+      await fsp.mkdir(path.join(scratchHomeDir, 'tmp'), { recursive: true, mode: 0o700 });
+
       const isolatedEnv = buildIsolatedHostToolEnv({
-        scratchHomeDir: this.workDir,
+        scratchHomeDir,
       });
 
       this.recentStderr = '';
@@ -948,20 +1211,31 @@ export class MihomoSidecarManager {
       const boundPorts = params.profileBindings.map(
         (pb) => pb.binding.dedicatedMixedPort,
       );
-      await waitForPortsReady(
+      const portsReady = await waitForPortsReady(
         boundPorts,
         () =>
           this.childProcess === proc &&
           proc.exitCode === null &&
           !proc.killed,
+        this.portReadyTimeoutMs,
       );
 
-      const running = this.isRunning();
-      this.activeBinaryPath = running ? binaryPath : null;
-      this.lastAppliedHash = running ? configHash : null;
+      const running = portsReady && this.isRunning();
+      if (!running) {
+        await this.stopUnlocked();
+        return {
+          running: false,
+          binaryPath,
+          configPath,
+          fallbackBridgePorts: [],
+        };
+      }
+
+      this.activeBinaryPath = binaryPath;
+      this.lastAppliedHash = configHash;
 
       return {
-        running,
+        running: true,
         binaryPath,
         configPath,
         fallbackBridgePorts: [],
@@ -969,6 +1243,9 @@ export class MihomoSidecarManager {
     }
 
     // Fallback mode when Mihomo binary is absent:
+    // Never write plaintext credentials to mihomo.yaml on disk (and clean up any stale file).
+    await fsp.rm(configPath, { force: true }).catch(() => {});
+
     // Start pure-Node local 127.0.0.1:<dedicatedMixedPort> mixed proxy bridges ONLY for
     // profiles directly bound to a single standard `http` or `socks5` ProxyNode.
     // Profiles bound to encrypted protocols (VLESS/VMess/Trojan/Hysteria2/TUIC/SS) or missing targets
@@ -1044,24 +1321,39 @@ export class MihomoSidecarManager {
     if (proc && proc.exitCode === null && !proc.killed) {
       await new Promise<void>((resolve) => {
         let done = false;
+        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
         const finish = () => {
           if (done) return;
           done = true;
           clearTimeout(killTimer);
+          if (postKillTimer !== undefined) {
+            clearTimeout(postKillTimer);
+          }
           resolve();
         };
         proc.once('exit', finish);
+        proc.once('close', finish);
         proc.once('error', finish);
-        proc.kill('SIGTERM');
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          finish();
+          return;
+        }
         const killTimer = setTimeout(() => {
           try {
             proc.kill('SIGKILL');
           } catch {
-            // ignore
+            finish();
+            return;
           }
-          finish();
+          // Wait briefly after SIGKILL for the kernel to reap the process before resolving
+          postKillTimer = setTimeout(finish, 500);
         }, 1500);
       });
     }
+
+    // Unlink mihomo.yaml so plaintext proxy credentials never linger on disk after stop
+    await fsp.rm(path.join(this.workDir, 'mihomo.yaml'), { force: true }).catch(() => {});
   }
 }

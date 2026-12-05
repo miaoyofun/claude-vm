@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   FolderOpen,
@@ -89,9 +89,33 @@ export function ProfileFormModal({
 
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const fpReqSeqRef = useRef(0);
+  const savingRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    return () => {
+      fpReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadFingerprintPreview = async (showError: boolean) => {
+    const reqId = ++fpReqSeqRef.current;
+    try {
+      const fresh = await api.previewFingerprint();
+      if (reqId !== fpReqSeqRef.current) return;
+      setFpPreview(fresh);
+    } catch (err) {
+      if (showError && reqId === fpReqSeqRef.current) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      fpReqSeqRef.current += 1;
+      return;
+    }
     setSubmitError(null);
     setMountError(null);
     setMountHostPath('');
@@ -99,6 +123,7 @@ export function ProfileFormModal({
     setMountReadOnly(false);
 
     if (editingProfile) {
+      fpReqSeqRef.current += 1;
       setName(editingProfile.name);
       setGroup(editingProfile.group);
       setTagsInput(editingProfile.tags.join(', '));
@@ -146,7 +171,7 @@ export function ProfileFormModal({
       setVpsEndpoint('wss://vps-edge.example.com:8443');
       setVpsCertPin('');
       setVpsToken('');
-      void api.previewFingerprint().then(setFpPreview).catch(() => undefined);
+      void loadFingerprintPreview(false);
     }
     // Intentionally depend only on [open, editingProfile?.id] so background refreshes don't wipe active form edits
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -256,15 +281,11 @@ export function ProfileFormModal({
   };
 
   const handleRandomizeFingerprint = async () => {
-    try {
-      const fresh = await api.previewFingerprint();
-      setFpPreview(fresh);
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err));
-    }
+    await loadFingerprintPreview(true);
   };
 
   const handleSave = async () => {
+    if (savingRef.current) return;
     if (!name.trim()) {
       setSubmitError('请输入隔离环境名称 (Profile Name is required).');
       return;
@@ -275,6 +296,7 @@ export function ProfileFormModal({
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setSubmitError(null);
     try {
@@ -346,6 +368,7 @@ export function ProfileFormModal({
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -354,6 +377,7 @@ export function ProfileFormModal({
     <ModalDialog
       open={open}
       wide
+      disableClose={saving}
       title={
         editingProfile
           ? `编辑隔离环境 · Edit Profile (${editingProfile.name})`
@@ -363,7 +387,7 @@ export function ProfileFormModal({
       onClose={onClose}
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={saving} onClick={onClose}>
             取消 (Cancel)
           </button>
           <button
@@ -401,6 +425,7 @@ export function ProfileFormModal({
             value={name}
             onChange={(e) => setName(e.target.value)}
             autoFocus
+            data-autofocus="true"
           />
         </div>
         <div className="field">

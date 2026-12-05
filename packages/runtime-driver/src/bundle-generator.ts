@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
 import {
   computeProfileSubnetSlot,
   toGuestMountPath,
@@ -20,6 +21,17 @@ export interface MaterializeBundleOptions {
   proxyGatewayIp?: string;
   hostHomeDir?: string;
   buildChromiumArgs?: BuildChromiumArgsFn;
+  /**
+   * Optional override for `PROFILE_STATE_DIR` written into `bootstrap.env` and `launch-manifest.json`
+   * (defaults to `/var/lib/claudedeck/<profile.id>` for VM/WSL2 staging; pass the actual materialized
+   * `bundleDir` for native Linux netns execution so `NFT_CONF_PATH` and `CHROMIUM_FLAGS_PATH` match
+   * existing files on disk).
+   */
+  stateDirOverride?: string;
+  /** Optional pinned SHA-512 image digest (`sha512:<128 hex chars>`) emitted in `lima-base.yaml`. */
+  baseImageDigest?: string;
+  /** Optional custom HTTPS URL or absolute local path for the base Debian 13 qcow2 image. */
+  baseImageLocation?: string;
 }
 
 export interface ProfileNetworkAllocation {
@@ -36,6 +48,7 @@ export interface ProfileNetworkAllocation {
 
 export interface MaterializedProfileBundle {
   bundleDir: string;
+  profileStateDir: string;
   nftablesPath: string;
   guestEnvPath: string;
   limaYamlPath: string;
@@ -58,16 +71,47 @@ export interface MaterializedProfileBundle {
 const IPV4_REGEX = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const SAFE_BOOTSTRAP_KEY_REGEX = /^[A-Z][A-Z0-9_]*$/;
 const SAFE_BOOTSTRAP_VALUE_REGEX = /^[A-Za-z0-9 ._:()/+-]+$/;
+const SHA512_DIGEST_REGEX = /^sha512:[0-9a-f]{128}$/i;
+
+export function resolveProfileBundleDir(workRootDir: string, profileId: string): string {
+  return path.join(path.resolve(workRootDir), 'runtimes', profileId);
+}
 
 export function deriveProfileNetworkAllocation(
   dedicatedMixedPort: number,
   overrideGatewayIp?: string,
 ): ProfileNetworkAllocation {
   const slot = computeProfileSubnetSlot(dedicatedMixedPort);
-  const proxyGatewayIp = overrideGatewayIp ?? `10.200.${slot}.1`;
-  const guestIp = overrideGatewayIp
-    ? overrideGatewayIp.replace(/\.\d+$/, '.2')
-    : `10.200.${slot}.2`;
+  const defaultGatewayIp = `10.200.${slot}.1`;
+  const defaultGuestIp = `10.200.${slot}.2`;
+
+  let proxyGatewayIp = defaultGatewayIp;
+  let guestIp = defaultGuestIp;
+  let gatewayCidr = `${defaultGatewayIp}/30`;
+  let guestCidr = `${defaultGuestIp}/30`;
+
+  if (overrideGatewayIp !== undefined) {
+    const trimmed = overrideGatewayIp.trim();
+    if (!IPV4_REGEX.test(trimmed)) {
+      throw new Error(`Invalid IPv4 overrideGatewayIp "${overrideGatewayIp}".`);
+    }
+    proxyGatewayIp = trimmed;
+    const octets = trimmed.split('.').map((part) => Number.parseInt(part, 10));
+    const [o1, o2, o3, o4] = octets as [number, number, number, number];
+    const mod4 = o4 % 4;
+    if (o1 === 127 || mod4 === 0 || mod4 === 3) {
+      // Avoid 127.0.0.0/8 loopback collision or invalid /30 network/broadcast host octets
+      guestIp = defaultGuestIp;
+      gatewayCidr = `${defaultGatewayIp}/30`;
+      guestCidr = `${defaultGuestIp}/30`;
+    } else {
+      const peerOctet = mod4 === 1 ? o4 + 1 : o4 - 1;
+      guestIp = `${o1}.${o2}.${o3}.${peerOctet}`;
+      gatewayCidr = `${proxyGatewayIp}/30`;
+      guestCidr = `${guestIp}/30`;
+    }
+  }
+
   const workspaceVncPort = 5900 + slot * 2;
   const browserVncPort = 5900 + slot * 2 + 1;
 
@@ -75,13 +119,73 @@ export function deriveProfileNetworkAllocation(
     slot,
     proxyGatewayIp,
     guestIp,
-    gatewayCidr: `${proxyGatewayIp}/30`,
-    guestCidr: `${guestIp}/30`,
+    gatewayCidr,
+    guestCidr,
     workspaceVncDisplayNum: workspaceVncPort - 5900,
     workspaceVncPort,
     browserVncDisplayNum: browserVncPort - 5900,
     browserVncPort,
   };
+}
+
+function validateStateDirOverride(rawStateDir: string): string {
+  const trimmed = rawStateDir.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!trimmed || !trimmed.startsWith('/') || trimmed === '/') {
+    throw new Error(`Invalid stateDirOverride "${rawStateDir}": must be a non-root absolute path.`);
+  }
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('\r') ||
+    trimmed.includes('\n') ||
+    trimmed.split('/').includes('..') ||
+    !SAFE_BOOTSTRAP_VALUE_REGEX.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid stateDirOverride "${rawStateDir}": contains forbidden characters or '..' traversal.`,
+    );
+  }
+  return trimmed;
+}
+
+function validateBaseImageLocation(rawLocation: string): string {
+  const trimmed = rawLocation.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('\0') ||
+    trimmed.includes('\r') ||
+    trimmed.includes('\n') ||
+    /\s/.test(trimmed)
+  ) {
+    throw new Error('Invalid baseImageLocation: must be a non-empty HTTPS URL or absolute file path.');
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid baseImageLocation URL: "${rawLocation}".`);
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Invalid baseImageLocation: only HTTPS URLs or absolute local paths are allowed.');
+    }
+    return trimmed;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    throw new Error(
+      'Invalid baseImageLocation: insecure URL schemes (such as http://) are forbidden; use https:// or an absolute local path.',
+    );
+  }
+  if (!trimmed.startsWith('/') || trimmed.split('/').includes('..')) {
+    throw new Error(
+      'Invalid baseImageLocation: local image path must be an absolute path without ".." segments.',
+    );
+  }
+  return trimmed;
+}
+
+async function writePrivateFile(filePath: string, content: string): Promise<void> {
+  await fs.promises.writeFile(filePath, content, { mode: 0o600 });
+  await fs.promises.chmod(filePath, 0o600);
 }
 
 function formatSafeBootstrapLine(key: string, value: string): string {
@@ -101,48 +205,7 @@ function formatSafeBootstrapLine(key: string, value: string): string {
   return `${key}=${value}`;
 }
 
-export function defaultBuildChromiumArgs(
-  fp: FingerprintIdentity,
-  geo: { tz: string; browserLang: string },
-): string[] {
-  const args: string[] = [
-    `--user-data-dir=${fp.guestUsers.browserHome}/.config/chromium`,
-    `--lang=${geo.browserLang}`,
-    `--window-size=${fp.display.windowWidth},${fp.display.windowHeight}`,
-    `--force-device-scale-factor=${fp.display.pixelRatio}`,
-    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-    '--enforce-webrtc-ip-permission-check',
-    '--disable-ipv6',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-background-networking',
-    '--disable-sync',
-  ];
-
-  if (fp.browserPolicy.webgl === 'disabled') {
-    args.push('--disable-webgl', '--disable-webgl2');
-  }
-
-  switch (fp.browserPolicy.graphicsBackend) {
-    case 'swiftshader':
-      args.push('--use-gl=angle', '--use-angle=swiftshader');
-      break;
-    case 'angle-opengl':
-      args.push('--use-gl=angle', '--use-angle=gl');
-      break;
-    case 'angle-vulkan':
-      args.push('--use-gl=angle', '--use-angle=vulkan');
-      break;
-    case 'auto':
-      break;
-  }
-
-  if (fp.browserPolicy.canvas === 'block-readback') {
-    args.push('--disable-reading-from-canvas');
-  }
-
-  return args;
-}
+export const defaultBuildChromiumArgs: BuildChromiumArgsFn = buildChromiumFingerprintArgs;
 
 export function renderFailClosedNftables(params: {
   proxyGatewayIp: string;
@@ -239,8 +302,9 @@ export async function materializeProfileBundle(
     browserVncPort,
   } = netAlloc;
 
-  const bundleDir = path.join(path.resolve(workRootDir), 'runtimes', profile.id);
+  const bundleDir = resolveProfileBundleDir(workRootDir, profile.id);
   await fs.promises.mkdir(bundleDir, { recursive: true, mode: 0o700 });
+  await fs.promises.chmod(bundleDir, 0o700);
 
   // 1. Render fail-closed nftables.conf (with DNS :53 DNAT to dedicated Mihomo DNS port)
   const nftablesContent = renderFailClosedNftables({
@@ -295,28 +359,65 @@ export async function materializeProfileBundle(
     });
   }
 
+  let normalizedBaseImageDigest: string | undefined;
+  if (options.baseImageDigest !== undefined) {
+    const trimmedDigest = options.baseImageDigest.trim();
+    if (!SHA512_DIGEST_REGEX.test(trimmedDigest)) {
+      throw new Error(
+        `Invalid baseImageDigest "${options.baseImageDigest}": expected "sha512:<128 hex chars>".`,
+      );
+    }
+    normalizedBaseImageDigest = trimmedDigest.toLowerCase();
+  }
+
+  const customImageLocation =
+    options.baseImageLocation !== undefined
+      ? validateBaseImageLocation(options.baseImageLocation)
+      : undefined;
+
   const useVz = process.platform === 'darwin' && process.arch === 'arm64';
+  const hostLimaArch: 'aarch64' | 'x86_64' = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const defaultDebianImages: Array<{ location: string; arch: 'aarch64' | 'x86_64' }> = [
+    {
+      location:
+        'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2',
+      arch: 'aarch64',
+    },
+    {
+      location:
+        'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2',
+      arch: 'x86_64',
+    },
+  ];
+
+  const limaImages: Array<{ location: string; arch: 'aarch64' | 'x86_64'; digest?: string }> =
+    customImageLocation
+      ? [
+          {
+            location: customImageLocation,
+            arch: hostLimaArch,
+            ...(normalizedBaseImageDigest ? { digest: normalizedBaseImageDigest } : {}),
+          },
+        ]
+      : normalizedBaseImageDigest
+        ? defaultDebianImages
+            .filter((img) => img.arch === hostLimaArch)
+            .map((img) => ({
+              ...img,
+              digest: normalizedBaseImageDigest,
+            }))
+        : defaultDebianImages;
+
   const limaSpec = {
     vmType: useVz ? 'vz' : 'qemu',
     os: 'Linux',
-    arch: process.arch === 'arm64' ? 'aarch64' : 'x86_64',
-    images: [
-      {
-        location:
-          'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2',
-        arch: 'aarch64',
-      },
-      {
-        location:
-          'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2',
-        arch: 'x86_64',
-      },
-    ],
+    arch: hostLimaArch,
+    images: limaImages,
     cpus: 4,
     memory: '6GiB',
     disk: '32GiB',
     mountType: useVz ? 'virtiofs' : '9p',
-    // Strictly project-only mounts; empty array by default (NEVER ~ or /Users)
+    // Strictly project-only mounts; empty array by default (NEVER host home or /Users)
     mounts: limaMounts,
     ssh: {
       loadDotSSHPubKeys: false,
@@ -333,11 +434,18 @@ export async function materializeProfileBundle(
     env: {},
   };
 
-  const limaYamlContent = stringifyYaml(limaSpec);
+  const unpinnedImageWarning = normalizedBaseImageDigest
+    ? ''
+    : [
+        '# WARNING: Using unpinned Debian 13 cloud image URL without a verified sha512 digest.',
+        '# For hardened production runs, supply baseImageLocation and baseImageDigest (sha512:...).',
+        '',
+      ].join('\n');
+  const limaYamlContent = `${unpinnedImageWarning}${stringifyYaml(limaSpec)}`;
   const limaYamlPath = path.join(bundleDir, 'lima-base.yaml');
 
   // 4. Chromium anti-leak flags
-  const baseChromiumArgs = (options.buildChromiumArgs ?? defaultBuildChromiumArgs)(
+  const baseChromiumArgs = (options.buildChromiumArgs ?? buildChromiumFingerprintArgs)(
     profile.fingerprint,
     {
       tz: alignedGeo.tz,
@@ -367,7 +475,10 @@ export async function materializeProfileBundle(
   // 5. Guest launch-manifest.json & plain KEY=VALUE bootstrap.env (never sourced by bash)
   const shortId = profile.id.replace(/-/g, '').slice(0, 8);
   const netnsName = `cd_prof_${shortId}`;
-  const profileStateDir = `/var/lib/claudedeck/${profile.id}`;
+  const profileStateDir =
+    options.stateDirOverride !== undefined
+      ? validateStateDirOverride(options.stateDirOverride)
+      : `/var/lib/claudedeck/${profile.id}`;
 
   const launchManifest = {
     profileId: profile.id,
@@ -417,7 +528,7 @@ export async function materializeProfileBundle(
       claudeCodeCli: {
         user: profile.fingerprint.guestUsers.workspaceUser,
         cwd: mountedPaths[0]?.guestPath ?? '/workspace/projects',
-        executable: `${profile.fingerprint.guestUsers.workspaceHome}/.local/bin/claudedeck-code-shell`,
+        executable: `${profileStateDir}/bin/claudedeck-code-shell`,
         args: [],
       },
       chromium: {
@@ -470,24 +581,23 @@ export async function materializeProfileBundle(
   const bootstrapEnvPath = path.join(bundleDir, 'bootstrap.env');
 
   await Promise.all([
-    fs.promises.writeFile(nftablesPath, nftablesContent, { mode: 0o600 }),
-    fs.promises.writeFile(guestEnvPath, guestEnvContent, { mode: 0o600 }),
-    fs.promises.writeFile(limaYamlPath, limaYamlContent, { mode: 0o600 }),
-    fs.promises.writeFile(
+    writePrivateFile(nftablesPath, nftablesContent),
+    writePrivateFile(guestEnvPath, guestEnvContent),
+    writePrivateFile(limaYamlPath, limaYamlContent),
+    writePrivateFile(
       chromiumFlagsPath,
       `${JSON.stringify(chromiumFlagsPayload, null, 2)}\n`,
-      { mode: 0o600 },
     ),
-    fs.promises.writeFile(
+    writePrivateFile(
       launchManifestPath,
       `${JSON.stringify(launchManifest, null, 2)}\n`,
-      { mode: 0o600 },
     ),
-    fs.promises.writeFile(bootstrapEnvPath, bootstrapEnvLines, { mode: 0o600 }),
+    writePrivateFile(bootstrapEnvPath, bootstrapEnvLines),
   ]);
 
   return {
     bundleDir,
+    profileStateDir,
     nftablesPath,
     guestEnvPath,
     limaYamlPath,

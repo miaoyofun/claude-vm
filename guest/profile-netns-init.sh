@@ -13,7 +13,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: profile-netns-init.sh --env-file <path-to-bootstrap.env>
+Usage: profile-netns-init.sh --env-file <path-to-bootstrap.env> [--state-dir <path>]
 
 Required plain KEY=VALUE lines in bootstrap.env:
   PROFILE_ID           UUID of the ClaudeDeck profile
@@ -50,6 +50,7 @@ EOF
 }
 
 ENV_FILE=""
+STATE_DIR_OVERRIDE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --env-file)
@@ -58,6 +59,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       ENV_FILE="$2"
+      shift 2
+      ;;
+    --state-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --state-dir requires a path argument" >&2
+        exit 2
+      fi
+      STATE_DIR_OVERRIDE="$2"
       shift 2
       ;;
     -h|--help)
@@ -189,6 +198,13 @@ for var_name in "${required_vars[@]}"; do
   fi
 done
 
+# Apply optional --state-dir override (e.g. native Linux bundle directory)
+if [[ -n "${STATE_DIR_OVERRIDE}" ]]; then
+  PROFILE_STATE_DIR="${STATE_DIR_OVERRIDE%/}"
+  NFT_CONF_PATH="${PROFILE_STATE_DIR}/nftables.conf"
+  CHROMIUM_FLAGS_PATH="${PROFILE_STATE_DIR}/chromium-flags.json"
+fi
+
 # Derive safe non-colliding defaults if optional browser VNC or chromium flags path were omitted
 if [[ -z "${BROWSER_VNC_PORT}" && "${VNC_PORT}" =~ ^[0-9]+$ ]]; then
   BROWSER_VNC_PORT="$((VNC_PORT + 1))"
@@ -287,23 +303,30 @@ if [[ ! -f "${CHROMIUM_FLAGS_PATH}" ]]; then
 fi
 
 # 1. Create isolated Linux users with mode 0700 homes so browser and workspace cannot cross-read
+#    Never run recursive chown as root inside user-writable home directories.
 if ! id -u "${WORKSPACE_USER}" >/dev/null 2>&1; then
   useradd --create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group "${WORKSPACE_USER}"
 fi
 chmod 0700 "${WORKSPACE_HOME}"
-chown -R "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WORKSPACE_HOME}"
+chown -h "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WORKSPACE_HOME}"
 
 if ! id -u "${BROWSER_USER}" >/dev/null 2>&1; then
   useradd --create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group "${BROWSER_USER}"
 fi
 chmod 0700 "${BROWSER_HOME}"
-chown -R "${BROWSER_USER}:${BROWSER_USER}" "${BROWSER_HOME}"
+chown -h "${BROWSER_USER}:${BROWSER_USER}" "${BROWSER_HOME}"
 
-# 2. Prepare synthetic /etc identity & geo-aligned time/DNS files
+# 2. Prepare synthetic /etc identity, root-owned helper bin dir, and geo-aligned time/DNS files
 ETC_OVERLAY_DIR="${PROFILE_STATE_DIR}/etc"
 RUN_LOG_DIR="${PROFILE_STATE_DIR}/logs"
+PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
+PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
 mkdir -p "${ETC_OVERLAY_DIR}" "${RUN_LOG_DIR}" /workspace/projects
-chmod 0755 "${PROFILE_STATE_DIR}" "${ETC_OVERLAY_DIR}" /workspace /workspace/projects
+install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
+install -d -m 0755 -o root -g root "${PROFILE_AUTH_DIR}"
+chmod 0755 "${PROFILE_STATE_DIR}" "${ETC_OVERLAY_DIR}" /workspace
+chown "root:${WORKSPACE_USER}" /workspace/projects
+chmod 0750 /workspace/projects
 chmod 0700 "${RUN_LOG_DIR}"
 
 printf '%s\n' "${MACHINE_ID}" > "${ETC_OVERLAY_DIR}/machine-id"
@@ -311,12 +334,14 @@ printf '%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hostname"
 printf '%s\n' "${TZ_IANA}" > "${ETC_OVERLAY_DIR}/timezone"
 printf '127.0.0.1\tlocalhost\n127.0.1.1\t%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hosts"
 printf 'nameserver %s\noptions edns0 trust-ad single-request\n' "${PROXY_GATEWAY_IP}" > "${ETC_OVERLAY_DIR}/resolv.conf"
+cp -L "${ZONEINFO_PATH}" "${ETC_OVERLAY_DIR}/localtime"
 chmod 0644 \
   "${ETC_OVERLAY_DIR}/machine-id" \
   "${ETC_OVERLAY_DIR}/hostname" \
   "${ETC_OVERLAY_DIR}/timezone" \
   "${ETC_OVERLAY_DIR}/hosts" \
-  "${ETC_OVERLAY_DIR}/resolv.conf"
+  "${ETC_OVERLAY_DIR}/resolv.conf" \
+  "${ETC_OVERLAY_DIR}/localtime"
 
 # 3. Create clean network namespace, attach veth directly inside netns (never colliding with root eth0),
 #    disable IPv6, and load fail-closed nftables + DNS :53 DNAT
@@ -357,29 +382,72 @@ table ip claudedeck_dns_nat {
 NFT_DNAT_EOF
 fi
 
-# 4. Write inner namespace init payload executed under unshare --uts --mount --pid --fork
+# 4. Write inner namespace init payload executed under unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
 INNER_SCRIPT="${PROFILE_STATE_DIR}/ns-inner-boot.sh"
 cat > "${INNER_SCRIPT}" <<'INNER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
 mount --make-rprivate /
-mount -t proc proc /proc
+if ! mountpoint -q /proc 2>/dev/null; then
+  mount -t proc proc /proc
+fi
 
-mount --bind "${ETC_OVERLAY_DIR}/machine-id" /etc/machine-id
-mount --bind "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
-mount --bind "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
-mount --bind "${ETC_OVERLAY_DIR}/hosts" /etc/hosts
-mount --bind "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
-mount --bind "${ZONEINFO_PATH}" /etc/localtime
+# Never follow symlinks when bind-mounting /etc files (prevents clobbering /usr/share/zoneinfo/Etc/UTC)
+safe_bind_etc() {
+  local src_file="$1"
+  local dst_file="$2"
+  if [[ -e "${dst_file}" && ! -L "${dst_file}" ]]; then
+    mount --bind "${src_file}" "${dst_file}"
+  else
+    echo "Warning: skipping bind-mount on symlink or missing '${dst_file}'; relying on explicit env isolation." >&2
+  fi
+}
+
+safe_bind_etc "${ETC_OVERLAY_DIR}/machine-id" /etc/machine-id
+safe_bind_etc "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
+safe_bind_etc "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
+safe_bind_etc "${ETC_OVERLAY_DIR}/hosts" /etc/hosts
+safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
+safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
 
 hostname "${GUEST_HOSTNAME}"
 
 PROXY_HTTP_URL="http://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 PROXY_SOCKS_URL="socks5h://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 
-WS_XAUTH="${WORKSPACE_HOME}/.Xauthority"
-BR_XAUTH="${BROWSER_HOME}/.Xauthority"
+PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
+PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
+install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
+install -d -m 0755 -o root -g root "${PROFILE_AUTH_DIR}"
+
+# Write clean-room wrapper for Claude Code CLI in root-owned PROFILE_STATE_DIR/bin (never inside WORKSPACE_HOME)
+CODE_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-code-shell"
+cat > "${CODE_WRAPPER_PATH}" <<WRAPPER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cd /workspace/projects
+exec env -i \
+  HOME="${WORKSPACE_HOME}" \
+  USER="${WORKSPACE_USER}" \
+  LOGNAME="${WORKSPACE_USER}" \
+  SHELL="/bin/bash" \
+  TERM="xterm-256color" \
+  PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  TZ="${TZ_IANA}" \
+  LANG="${POSIX_LOCALE}" \
+  LC_ALL="${POSIX_LOCALE}" \
+  HTTP_PROXY="${PROXY_HTTP_URL}" \
+  HTTPS_PROXY="${PROXY_HTTP_URL}" \
+  ALL_PROXY="${PROXY_SOCKS_URL}" \
+  NO_PROXY="127.0.0.1,localhost" \
+  claude "\$@"
+WRAPPER_EOF
+chown root:root "${CODE_WRAPPER_PATH}"
+chmod 0755 "${CODE_WRAPPER_PATH}"
+
+WS_XAUTH="${PROFILE_AUTH_DIR}/workspace.Xauthority"
+BR_XAUTH="${PROFILE_AUTH_DIR}/browser.Xauthority"
 WS_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 BR_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 
@@ -403,8 +471,45 @@ if command -v xauth >/dev/null 2>&1; then
     xauth -f "${BR_XAUTH}" add "${BROWSER_VNC_DISPLAY}" . "${BR_COOKIE}" >/dev/null 2>&1 || true
 fi
 
-# Start isolated Xvnc displays per user (separating BROWSER_USER from WORKSPACE_USER X11)
+wait_for_x11_socket() {
+  local display_val="$1"
+  local display_num="${display_val#:}"
+  local sock_path="/tmp/.X11-unix/X${display_num}"
+  local attempts=50
+  while (( attempts > 0 )); do
+    if [[ -S "${sock_path}" ]]; then
+      return 0
+    fi
+    sleep 0.1
+    attempts=$((attempts - 1))
+  done
+  echo "Warning: X11 socket '${sock_path}' did not become ready within 5s" >&2
+  return 1
+}
+
+# Start authenticated isolated Xvnc displays per user (VncAuth with distinct 0600 password files)
+XVNC_STARTED=0
 if command -v Xvnc >/dev/null 2>&1; then
+  if ! command -v vncpasswd >/dev/null 2>&1; then
+    echo "Error: vncpasswd is required to enforce VncAuth on Xvnc displays; refusing unauthenticated VNC." >&2
+    exit 1
+  fi
+
+  WS_VNC_PASS="${PROFILE_AUTH_DIR}/workspace.vncpasswd"
+  BR_VNC_PASS="${PROFILE_AUTH_DIR}/browser.vncpasswd"
+  WS_VNC_SECRET="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  BR_VNC_SECRET="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+
+  rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}"
+  install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_VNC_PASS}"
+  install -m 0600 -o "${BROWSER_USER}" -g "${BROWSER_USER}" /dev/null "${BR_VNC_PASS}"
+  printf '%s\n' "${WS_VNC_SECRET}" | vncpasswd -f > "${WS_VNC_PASS}"
+  printf '%s\n' "${BR_VNC_SECRET}" | vncpasswd -f > "${BR_VNC_PASS}"
+  chown "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WS_VNC_PASS}"
+  chmod 0600 "${WS_VNC_PASS}"
+  chown "${BROWSER_USER}:${BROWSER_USER}" "${BR_VNC_PASS}"
+  chmod 0600 "${BR_VNC_PASS}"
+
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
@@ -419,7 +524,8 @@ if command -v Xvnc >/dev/null 2>&1; then
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
       -localhost \
-      -SecurityTypes None \
+      -SecurityTypes VncAuth \
+      -rfbauth "${WS_VNC_PASS}" \
       -rfbport "${VNC_PORT}" >/dev/null 2>&1 &
 
   runuser -u "${BROWSER_USER}" -- env -i \
@@ -436,8 +542,11 @@ if command -v Xvnc >/dev/null 2>&1; then
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
       -localhost \
-      -SecurityTypes None \
+      -SecurityTypes VncAuth \
+      -rfbauth "${BR_VNC_PASS}" \
       -rfbport "${BROWSER_VNC_PORT}" >/dev/null 2>&1 &
+
+  XVNC_STARTED=1
 fi
 
 # Start PulseAudio with synthetic USB audio sink description for workspaceUser without shell eval
@@ -485,8 +594,11 @@ if [[ "${#CHROMIUM_ARGS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-# Launch Chromium under isolated browserUser on isolated BROWSER_VNC_DISPLAY
+# Launch Chromium under isolated browserUser after browser X11 socket is ready
 if command -v chromium >/dev/null 2>&1; then
+  if [[ "${XVNC_STARTED}" -eq 1 ]]; then
+    wait_for_x11_socket "${BROWSER_VNC_DISPLAY}" || true
+  fi
   runuser -u "${BROWSER_USER}" -- env -i \
     HOME="${BROWSER_HOME}" \
     USER="${BROWSER_USER}" \
@@ -504,15 +616,18 @@ if command -v chromium >/dev/null 2>&1; then
     chromium "${CHROMIUM_ARGS[@]}" >/dev/null 2>&1 &
 fi
 
-# Launch Claude Desktop under isolated workspaceUser on WORKSPACE VNC_DISPLAY
+# Launch Claude Desktop under isolated workspaceUser after workspace X11 socket is ready
 if command -v claude-desktop >/dev/null 2>&1; then
+  if [[ "${XVNC_STARTED}" -eq 1 ]]; then
+    wait_for_x11_socket "${VNC_DISPLAY}" || true
+  fi
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
     LOGNAME="${WORKSPACE_USER}" \
     DISPLAY="${VNC_DISPLAY}" \
     XAUTHORITY="${WS_XAUTH}" \
-    PATH="${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
@@ -523,31 +638,6 @@ if command -v claude-desktop >/dev/null 2>&1; then
     claude-desktop >/dev/null 2>&1 &
 fi
 
-# Write clean-room wrapper for Claude Code CLI invocations inside /workspace/projects
-mkdir -p "${WORKSPACE_HOME}/.local/bin"
-cat > "${WORKSPACE_HOME}/.local/bin/claudedeck-code-shell" <<WRAPPER_EOF
-#!/usr/bin/env bash
-set -euo pipefail
-cd /workspace/projects
-exec env -i \
-  HOME="${WORKSPACE_HOME}" \
-  USER="${WORKSPACE_USER}" \
-  LOGNAME="${WORKSPACE_USER}" \
-  SHELL="/bin/bash" \
-  TERM="xterm-256color" \
-  PATH="${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-  TZ="${TZ_IANA}" \
-  LANG="${POSIX_LOCALE}" \
-  LC_ALL="${POSIX_LOCALE}" \
-  HTTP_PROXY="${PROXY_HTTP_URL}" \
-  HTTPS_PROXY="${PROXY_HTTP_URL}" \
-  ALL_PROXY="${PROXY_SOCKS_URL}" \
-  NO_PROXY="127.0.0.1,localhost" \
-  claude "\$@"
-WRAPPER_EOF
-chmod 0755 "${WORKSPACE_HOME}/.local/bin/claudedeck-code-shell"
-chown -R "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WORKSPACE_HOME}/.local"
-
 # Keep PID 1 of the profile namespace alive until stopped
 exec sleep infinity
 INNER_EOF
@@ -557,6 +647,7 @@ chmod 0700 "${INNER_SCRIPT}"
 nohup ip netns exec "${NETNS_NAME}" \
   env -i \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    PROFILE_STATE_DIR="${PROFILE_STATE_DIR}" \
     ETC_OVERLAY_DIR="${ETC_OVERLAY_DIR}" \
     ZONEINFO_PATH="${ZONEINFO_PATH}" \
     GUEST_HOSTNAME="${GUEST_HOSTNAME}" \
@@ -578,7 +669,7 @@ nohup ip netns exec "${NETNS_NAME}" \
     BROWSER_VNC_DISPLAY="${BROWSER_VNC_DISPLAY}" \
     BROWSER_VNC_PORT="${BROWSER_VNC_PORT}" \
     CHROMIUM_FLAGS_PATH="${CHROMIUM_FLAGS_PATH}" \
-  unshare --uts --mount --pid --fork "${INNER_SCRIPT}" \
+  unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL "${INNER_SCRIPT}" \
   > "${RUN_LOG_DIR}/namespace.log" 2>&1 &
 
 echo $! > "${PROFILE_STATE_DIR}/namespace.pid"

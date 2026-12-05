@@ -402,13 +402,20 @@ export function runFleetIsolationAudit(
           validatedMounts.push(checked);
           passedChecks += 1;
         } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
+          const guestPath = `/workspace/projects/${mount.guestAlias}`;
+          let detail = err instanceof Error ? err.message : String(err);
+          if (mount.hostPath) {
+            detail = detail.split(mount.hostPath).join(guestPath);
+          }
+          if (options.homeDir) {
+            detail = detail.split(options.homeDir).join('<host-home>');
+          }
           findings.push({
             id: `mount-invalid-${profile.id}-${mount.id}`,
             severity: 'critical',
             category: 'mount-isolation',
             profileIds: [profile.id],
-            summary: `Profile "${profile.name}" mount "${mount.guestAlias}" (${mount.hostPath}) failed isolation guard: ${detail}`,
+            summary: `Profile "${profile.name}" mount "${mount.guestAlias}" (${guestPath}) failed isolation guard: ${detail}`,
             remediation:
               'Remove this authorized mount and replace it with an explicit non-sensitive project directory.',
           });

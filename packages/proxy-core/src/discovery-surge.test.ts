@@ -555,6 +555,53 @@ Exit = socks5, 203.0.113.2, 1080, username=u, password=p, underlying-proxy=Relay
       expect(uriWarnings).not.toContain('TOP_SECRET_SOCKS_PW');
       expect(uriWarnings).not.toContain('11111111-2222-3333-4444-555555555555');
     });
+
+    it('preserves positional credentials/SS-2022 keys ending in single =, validates SSH inline PEM private-key, and allows ..prefixed include filenames', async () => {
+      const rootDir = await makeTempDir('claudedeck-surge-hardening-');
+      const baseDir = path.join(rootDir, 'profiles');
+      await fsp.mkdir(baseDir, { recursive: true });
+
+      // Valid filename starting with ".." inside baseDir must NOT be falsely rejected
+      await fsp.writeFile(
+        path.join(baseDir, '..extra.conf'),
+        `[Proxy]\nDotDotFileNode = http, 203.0.113.88, 8080\n`,
+        'utf8',
+      );
+
+      const inlinePem =
+        '-----BEGIN OPENSSH PRIVATE KEY-----\nMIIEowIBAAKCAQEAtEst\n-----END OPENSSH PRIVATE KEY-----';
+
+      const surgeConf = [
+        '[Proxy]',
+        'HTTP-SingleEq = http, 203.0.113.80, 8080, my-user, my-secret-key=',
+        'SS2022-Pos = ss, 203.0.113.81, 8388, 2022-blake3-aes-128-gcm, aB3_dE5-fG7=',
+        'SSH-BadPath = ssh, 203.0.113.82, 22, username=ops, private-key=/Users/victim/.ssh/id_ed25519',
+        `SSH-InlinePem = ssh, 203.0.113.83, 22, username=ops, private-key="${inlinePem.replace(/\n/g, ' ')}"`,
+        '#!include ..extra.conf',
+      ].join('\n');
+
+      const res = parseSurgeConfig({
+        sourceId: 'surge-hardening',
+        content: surgeConf,
+        baseDir,
+      });
+
+      const byName = new Map(res.nodes.map((n) => [n.name, n]));
+      expect(byName.get('HTTP-SingleEq')?.outboundConfig).toEqual({
+        username: 'my-user',
+        password: 'my-secret-key=',
+      });
+      expect(byName.get('SS2022-Pos')?.outboundConfig).toMatchObject({
+        cipher: '2022-blake3-aes-128-gcm',
+        password: 'aB3_dE5-fG7=',
+      });
+      expect(byName.get('SSH-BadPath')?.outboundConfig['private-key']).toBeUndefined();
+      expect(res.warnings.some((w) => w.includes('private-key'))).toBe(true);
+      expect(byName.get('SSH-InlinePem')?.outboundConfig['private-key']).toBe(
+        inlinePem.replace(/\n/g, ' '),
+      );
+      expect(byName.has('DotDotFileNode')).toBe(true);
+    });
   });
 
   describe('discoverLocalProxyClients & readDiscoveredProxyClientContent', () => {
@@ -862,6 +909,30 @@ Tokyo = ss, 203.0.113.90, 8388, encrypt-method=aes-256-gcm, password=tokyopass
       await fsp.unlink(legitFile);
       await fsp.symlink(outsideSecret, legitFile);
       expect(() => readDiscoveredProxyClientContent(discovered[0]!)).toThrow(/symbolic link/i);
+    });
+
+    it('redacts os.homedir() from error messages in readDiscoveredProxyClientContent', () => {
+      const realHome = os.homedir();
+      const missingInHome = path.join(realHome, '.config', 'clash', 'nonexistent-secret-12345.yaml');
+      const fakeDiscovery: LocalProxyClientDiscovery = {
+        id: 'local-redact-test',
+        clientName: 'ClashX',
+        profileName: 'nonexistent-secret-12345',
+        configPath: missingInHome,
+        format: 'clash-yaml',
+        importable: true,
+        estimatedNodeCount: 1,
+        reason: null,
+      };
+
+      try {
+        readDiscoveredProxyClientContent(fakeDiscovery);
+        throw new Error('Expected readDiscoveredProxyClientContent to throw');
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).not.toContain(realHome);
+        expect(msg).toContain('<HOME>');
+      }
     });
   });
 

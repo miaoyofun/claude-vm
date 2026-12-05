@@ -125,14 +125,32 @@ export function isForbiddenPrivateIp(rawIp: string): boolean {
     if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 (deprecated site-local)
     if ((first & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
 
-    // IPv4-mapped (::ffff:a.b.c.d) or IPv4-translated (::ffff:0:a.b.c.d) or 64:ff9b::
+    // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48 is non-global / private
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) {
+      return true;
+    }
+
+    // 6to4 (2002::/16) embeds an IPv4 address in g[1] and g[2]
+    if (g[0] === 0x2002) {
+      const a = (g[1]! >> 8) & 0xff;
+      const b = g[1]! & 0xff;
+      const c = (g[2]! >> 8) & 0xff;
+      if (isForbiddenIpv4Octets(a, b, c)) {
+        return true;
+      }
+    }
+
+    // IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d),
+    // IPv4-compatible (::a.b.c.d), or RFC 6052 well-known NAT64 (64:ff9b::a.b.c.d)
     const isMappedV4 =
       g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isTranslatedV4 =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
     const isCompatV4 =
       g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
     const isNat64 =
       g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
-    if (isMappedV4 || isCompatV4 || isNat64) {
+    if (isMappedV4 || isTranslatedV4 || isCompatV4 || isNat64) {
       const a = (g[6]! >> 8) & 0xff;
       const b = g[6]! & 0xff;
       const c = (g[7]! >> 8) & 0xff;
@@ -165,8 +183,14 @@ export function isPrivateOrLocalHostname(hostname: string): boolean {
     return true;
   }
 
-  // Catch numeric/hex/octal obfuscated IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  // Catch numeric/hex/octal obfuscated IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 0x7f.0.0.1, 0xa9.0xfe.0xa9.0xfe)
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(lower)) {
+    return true;
+  }
+  if (
+    /^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/i.test(lower) &&
+    detectIpVersion(lower) === 0
+  ) {
     return true;
   }
   if (/^[0-9.x]+$/i.test(lower) && detectIpVersion(lower) === 0) {
@@ -182,19 +206,89 @@ export function isPrivateOrLocalHostname(hostname: string): boolean {
 }
 
 /**
+ * Parses standard or BSD inet_aton obfuscated IPv4 literals (1..4 parts in decimal, octal, or hex)
+ * into an unsigned 32-bit integer, or returns null.
+ */
+function parseObfuscatedIpv4ToUint32(host: string): number | null {
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+
+  const values: number[] = [];
+  for (const part of parts) {
+    if (!part) return null;
+    let parsed: number;
+    if (/^0x[0-9a-f]+$/i.test(part)) {
+      parsed = Number.parseInt(part.slice(2), 16);
+    } else if (/^0[0-7]+$/.test(part)) {
+      parsed = Number.parseInt(part, 8);
+    } else if (/^(?:0|[1-9]\d*)$/.test(part)) {
+      parsed = Number.parseInt(part, 10);
+    } else {
+      return null;
+    }
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 0xffffffff) {
+      return null;
+    }
+    values.push(parsed);
+  }
+
+  if (values.length === 1) {
+    return values[0]! >>> 0;
+  }
+  if (values.length === 2) {
+    const [a, b] = values as [number, number];
+    if (a > 0xff || b > 0xffffff) return null;
+    return (((a << 24) >>> 0) | b) >>> 0;
+  }
+  if (values.length === 3) {
+    const [a, b, c] = values as [number, number, number];
+    if (a > 0xff || b > 0xff || c > 0xffff) return null;
+    return (((a << 24) >>> 0) | (b << 16) | c) >>> 0;
+  }
+  const [a, b, c, d] = values as [number, number, number, number];
+  if (a > 0xff || b > 0xff || c > 0xff || d > 0xff) return null;
+  return (((a << 24) >>> 0) | (b << 16) | (c << 8) | d) >>> 0;
+}
+
+function isLoopbackOrUnspecifiedHost(host: string): boolean {
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return true;
+  }
+
+  const ipv4Num = parseObfuscatedIpv4ToUint32(host);
+  if (ipv4Num !== null) {
+    const firstOctet = (ipv4Num >>> 24) & 0xff;
+    return firstOctet === 127 || firstOctet === 0;
+  }
+
+  const g = expandIpv6Groups(host);
+  if (g !== null) {
+    if (g.every((x) => x === 0)) return true; // :: / 0:0:0:0:0:0:0:0
+    if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1 / 0:0:0:0:0:0:0:1
+
+    const isMappedV4 =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isTranslatedV4 =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+    const isCompatV4 =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if (isMappedV4 || isTranslatedV4 || isCompatV4) {
+      const firstOctet = (g[6]! >> 8) & 0xff;
+      return firstOctet === 127 || firstOctet === 0;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Returns true if `(server, port)` points back to local Clash/Mihomo/ClaudeDeck listener ports
  * on host loopback, preventing proxy self-loops.
  */
 export function isSelfReferentialProxyLoopback(server: string, port: number): boolean {
   const host = normalizeHostnameForGuard(server).split('%')[0] ?? '';
-  const isLoopback =
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host === '::1' ||
-    host === '::' ||
-    host === '0.0.0.0' ||
-    host.startsWith('127.');
-  if (!isLoopback) return false;
+  if (!isLoopbackOrUnspecifiedHost(host)) return false;
 
   if (port >= 7890 && port <= 7899) return true;
   if (port === 9090 || port === 9097) return true;

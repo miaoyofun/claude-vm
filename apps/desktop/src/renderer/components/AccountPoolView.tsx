@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -165,6 +165,15 @@ export function AccountPoolView({
   const [savingAccount, setSavingAccount] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
+  const dispatchReqSeqRef = useRef(0);
+  const savingAccountRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      dispatchReqSeqRef.current += 1;
+    };
+  }, []);
+
   const strategySelectId = useId();
   const max5hInputId = useId();
   const max7dInputId = useId();
@@ -218,9 +227,11 @@ export function AccountPoolView({
     return profiles.find((p) => p.id === dispatchDecision.selectedProfileId) ?? null;
   }, [dispatchDecision, profiles]);
 
-  // Clear stale dispatch decisions whenever profiles change (edited, toggled, verified, or deleted)
+  // Clear stale dispatch decisions and invalidate in-flight dispatches whenever profiles change
   useEffect(() => {
+    dispatchReqSeqRef.current += 1;
     setDispatchDecision(null);
+    setDispatching(false);
   }, [profiles]);
 
   const openEditModal = (profile: Profile) => {
@@ -310,6 +321,8 @@ export function AccountPoolView({
       return;
     }
 
+    if (savingAccountRef.current) return;
+    savingAccountRef.current = true;
     setSavingAccount(true);
     setEditError(null);
     try {
@@ -335,6 +348,7 @@ export function AccountPoolView({
     } catch (err) {
       setEditError(err instanceof Error ? err.message : String(err));
     } finally {
+      savingAccountRef.current = false;
       setSavingAccount(false);
     }
   };
@@ -356,6 +370,7 @@ export function AccountPoolView({
       return;
     }
 
+    const reqId = ++dispatchReqSeqRef.current;
     setDispatching(true);
     setDispatchError(null);
     try {
@@ -365,11 +380,15 @@ export function AccountPoolView({
         maxFiveHourPercent: parsedMax5h,
         maxSevenDayPercent: parsedMax7d,
       });
+      if (reqId !== dispatchReqSeqRef.current) return;
       setDispatchDecision(decision);
     } catch (err) {
+      if (reqId !== dispatchReqSeqRef.current) return;
       setDispatchError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDispatching(false);
+      if (reqId === dispatchReqSeqRef.current) {
+        setDispatching(false);
+      }
     }
   };
 
@@ -926,6 +945,7 @@ export function AccountPoolView({
       {/* Native <dialog> Edit Account & Quota Modal */}
       <ModalDialog
         open={Boolean(editingProfile)}
+        disableClose={savingAccount}
         title={
           editingProfile
             ? `编辑额度与账号 · ${editingProfile.name}`
@@ -973,6 +993,8 @@ export function AccountPoolView({
               placeholder="account@example.com"
               value={form.email}
               onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))}
+              autoFocus
+              data-autofocus="true"
             />
           </div>
 

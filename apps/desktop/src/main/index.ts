@@ -90,6 +90,23 @@ let mainWindow: BrowserWindow | null = null;
 let deckService: DeckService | null = null;
 let shuttingDown = false;
 
+let hasSingleInstanceLock = true;
+if (!isSmokeTest) {
+  hasSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.focus();
+      }
+    });
+  }
+}
+
 function resolveTrustedDevRendererUrl(): { href: string; origin: string } | null {
   if (app.isPackaged || isSmokeTest) {
     return null;
@@ -273,8 +290,14 @@ interface IsolatedWindowProofReport {
     cdpOverridesApplied: boolean;
     expectedScreenWidth: number;
     expectedScreenHeight: number;
+    webglPolicy: string;
+    canvasPolicy: string;
     observedTimeZone: string;
     observedLanguage: string;
+    observedUserAgent: string;
+    observedWorkerTimeZone: string;
+    observedWorkerLanguage: string;
+    observedWorkerUserAgent: string;
     hasClaudeDeckBridge: boolean;
     hasNodeRequire: boolean;
     observedScreenWidth: number;
@@ -307,7 +330,7 @@ async function runLiveIsolatedWindowSmokeProof(
     throw new Error('Smoke assertion failed: manual HTTP proxy node was not persisted.');
   }
 
-  // 2. Create Profile bound to that proxy node & enable autoDispatch + desktopAuthorized
+  // 2. Create Profile bound to that proxy node & enable autoDispatch + desktopAuthorized + strict WebGL/Canvas isolation
   const profile = await service.createProfile({
     name: 'Smoke-Isolated-LA',
     group: 'Smoke',
@@ -319,6 +342,10 @@ async function runLiveIsolatedWindowSmokeProof(
     proxyMode: 'node',
     proxyTargetId: smokeNode.id,
     expectedCountryCode: 'US',
+    fingerprintOverrides: {
+      webgl: 'disabled',
+      canvas: 'block-readback',
+    },
     initialMounts: [],
   });
 
@@ -387,6 +414,28 @@ async function runLiveIsolatedWindowSmokeProof(
       `Smoke assertion failed: observedLanguage="${inspection.observedLanguage}" !== "en-US"`,
     );
   }
+  if (
+    !inspection.observedUserAgent ||
+    /Electron\//i.test(inspection.observedUserAgent) ||
+    /claudedeck-desktop\//i.test(inspection.observedUserAgent)
+  ) {
+    throw new Error(
+      `Smoke assertion failed: observedUserAgent leaked Electron or app identifier: "${inspection.observedUserAgent}"`,
+    );
+  }
+  if (inspection.observedWorkerTimeZone !== 'America/Los_Angeles') {
+    throw new Error(
+      `Smoke assertion failed: observedWorkerTimeZone="${inspection.observedWorkerTimeZone}" !== "America/Los_Angeles"`,
+    );
+  }
+  if (
+    /Electron\//i.test(inspection.observedWorkerUserAgent) ||
+    /claudedeck-desktop\//i.test(inspection.observedWorkerUserAgent)
+  ) {
+    throw new Error(
+      `Smoke assertion failed: observedWorkerUserAgent leaked Electron or app identifier: "${inspection.observedWorkerUserAgent}"`,
+    );
+  }
   if (inspection.hasClaudeDeckBridge !== false) {
     throw new Error(
       'Smoke assertion failed: window.claudedeck was exposed inside isolated BrowserWindow.',
@@ -407,11 +456,13 @@ async function runLiveIsolatedWindowSmokeProof(
       `Smoke assertion failed: observedScreenHeight=${inspection.observedScreenHeight} !== expected ${profile.fingerprint.display.screenHeight}`,
     );
   }
-  const statusValues = Object.values(inspection.selfTestStatuses);
-  if (statusValues.length === 0 || !statusValues.every((s) => s === 'PASS')) {
-    throw new Error(
-      `Smoke assertion failed: selfTestStatuses did not all PASS: ${JSON.stringify(inspection.selfTestStatuses)}`,
-    );
+  const requiredProbes = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
+  for (const probeKey of requiredProbes) {
+    if (inspection.selfTestStatuses[probeKey] !== 'PASS') {
+      throw new Error(
+        `Smoke assertion failed: selfTestStatuses["${probeKey}"]="${String(inspection.selfTestStatuses[probeKey])}" !== "PASS" (${JSON.stringify(inspection.selfTestStatuses)})`,
+      );
+    }
   }
 
   // 7. Close isolated window & run full identity reset (verifying clearProfilePartition directly via resetProfileIdentity('full'))
@@ -461,8 +512,14 @@ async function runLiveIsolatedWindowSmokeProof(
       cdpOverridesApplied: windowInfo.cdpOverridesApplied,
       expectedScreenWidth: profile.fingerprint.display.screenWidth,
       expectedScreenHeight: profile.fingerprint.display.screenHeight,
+      webglPolicy: profile.fingerprint.browserPolicy.webgl,
+      canvasPolicy: profile.fingerprint.browserPolicy.canvas,
       observedTimeZone: inspection.observedTimeZone,
       observedLanguage: inspection.observedLanguage,
+      observedUserAgent: inspection.observedUserAgent,
+      observedWorkerTimeZone: inspection.observedWorkerTimeZone,
+      observedWorkerLanguage: inspection.observedWorkerLanguage,
+      observedWorkerUserAgent: inspection.observedWorkerUserAgent,
       hasClaudeDeckBridge: inspection.hasClaudeDeckBridge,
       hasNodeRequire: inspection.hasNodeRequire,
       observedScreenWidth: inspection.observedScreenWidth,
@@ -742,99 +799,101 @@ function createMainWindow(options?: {
   return win;
 }
 
-void app
-  .whenReady()
-  .then(() => {
-    if (isSmokeTest && process.platform === 'darwin') {
-      app.dock?.hide();
-    }
+if (hasSingleInstanceLock) {
+  void app
+    .whenReady()
+    .then(() => {
+      if (isSmokeTest && process.platform === 'darwin') {
+        app.dock?.hide();
+      }
 
-    // Enforce strict Content-Security-Policy on non-dev renderer responses
-    if (!resolveTrustedDevRendererUrl()) {
-      session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            'Content-Security-Policy': [
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self';",
-            ],
-          },
+      // Enforce strict Content-Security-Policy on non-dev renderer responses
+      if (!resolveTrustedDevRendererUrl()) {
+        session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+          callback({
+            responseHeaders: {
+              ...details.responseHeaders,
+              'Content-Security-Policy': [
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';",
+              ],
+            },
+          });
         });
+      }
+
+      if (isSmokeTest && !rawEnvDataDir) {
+        throw new Error('CLAUDEDECK_DATA_DIR must be explicitly set when CLAUDEDECK_SMOKE_TEST=1.');
+      }
+
+      const dataDir =
+        !app.isPackaged && rawEnvDataDir
+          ? path.resolve(rawEnvDataDir)
+          : path.join(app.getPath('userData'), 'claudedeck-data');
+
+      const smokeLocalProxy = resolveSmokeLocalProxyConfig();
+
+      const isolatedWindowManager = new IsolatedWindowManager({
+        preloadPath: path.resolve(__dirname, '..', 'preload', 'isolated-window.cjs'),
+        show: !isSmokeTest,
       });
-    }
 
-    if (isSmokeTest && !rawEnvDataDir) {
-      throw new Error('CLAUDEDECK_DATA_DIR must be explicitly set when CLAUDEDECK_SMOKE_TEST=1.');
-    }
+      deckService = new DeckService({
+        dataDir,
+        safeStorage: isSmokeTest ? null : safeStorage,
+        isolatedWindowManager,
+        ...(isSmokeTest && smokeLocalProxy
+          ? { egressEndpointUrls: [smokeLocalProxy.geoIpUrl] }
+          : {}),
+        directoryPicker: async () => {
+          const result = mainWindow
+            ? await dialog.showOpenDialog(mainWindow, {
+                title: 'Select Authorized Project Folder (Mounted to /workspace/projects/<alias>)',
+                properties: ['openDirectory', 'dontAddToRecent'],
+              })
+            : await dialog.showOpenDialog({
+                title: 'Select Authorized Project Folder (Mounted to /workspace/projects/<alias>)',
+                properties: ['openDirectory', 'dontAddToRecent'],
+              });
+          if (result.canceled || result.filePaths.length === 0) {
+            return null;
+          }
+          return result.filePaths[0] ?? null;
+        },
+      });
 
-    const dataDir =
-      !app.isPackaged && rawEnvDataDir
-        ? path.resolve(rawEnvDataDir)
-        : path.join(app.getPath('userData'), 'claudedeck-data');
+      registerIpcHandlers(deckService);
+      mainWindow = createMainWindow({
+        show: !isSmokeTest,
+        smokeService: isSmokeTest ? deckService : undefined,
+        smokeIsolatedWindowManager: isSmokeTest ? isolatedWindowManager : undefined,
+        smokeLocalProxy: isSmokeTest ? smokeLocalProxy : null,
+      });
 
-    const smokeLocalProxy = resolveSmokeLocalProxyConfig();
-
-    const isolatedWindowManager = new IsolatedWindowManager({
-      preloadPath: path.resolve(__dirname, '..', 'preload', 'isolated-window.cjs'),
-      show: !isSmokeTest,
-    });
-
-    deckService = new DeckService({
-      dataDir,
-      safeStorage: isSmokeTest ? null : safeStorage,
-      isolatedWindowManager,
-      ...(isSmokeTest && smokeLocalProxy
-        ? { egressEndpointUrls: [smokeLocalProxy.geoIpUrl] }
-        : {}),
-      directoryPicker: async () => {
-        const result = mainWindow
-          ? await dialog.showOpenDialog(mainWindow, {
-              title: 'Select Authorized Project Folder (Mounted to /workspace/projects/<alias>)',
-              properties: ['openDirectory', 'dontAddToRecent'],
-            })
-          : await dialog.showOpenDialog({
-              title: 'Select Authorized Project Folder (Mounted to /workspace/projects/<alias>)',
-              properties: ['openDirectory', 'dontAddToRecent'],
-            });
-        if (result.canceled || result.filePaths.length === 0) {
-          return null;
+      app.on('activate', () => {
+        if (!isSmokeTest && (!mainWindow || mainWindow.isDestroyed())) {
+          mainWindow = createMainWindow();
         }
-        return result.filePaths[0] ?? null;
-      },
-    });
-
-    registerIpcHandlers(deckService);
-    mainWindow = createMainWindow({
-      show: !isSmokeTest,
-      smokeService: isSmokeTest ? deckService : undefined,
-      smokeIsolatedWindowManager: isSmokeTest ? isolatedWindowManager : undefined,
-      smokeLocalProxy: isSmokeTest ? smokeLocalProxy : null,
-    });
-
-    app.on('activate', () => {
-      if (!isSmokeTest && (!mainWindow || mainWindow.isDestroyed())) {
-        mainWindow = createMainWindow();
+      });
+    })
+    .catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isSmokeTest) {
+        process.stderr.write(`CLAUDEDECK_SMOKE_FAIL Startup error: ${message}\n`);
+      } else {
+        process.stderr.write(`ClaudeDeck main startup error: ${message}\n`);
+      }
+      if (deckService) {
+        void deckService
+          .shutdown()
+          .catch(() => undefined)
+          .finally(() => {
+            app.exit(1);
+          });
+      } else {
+        app.exit(1);
       }
     });
-  })
-  .catch((err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    if (isSmokeTest) {
-      process.stderr.write(`CLAUDEDECK_SMOKE_FAIL Startup error: ${message}\n`);
-    } else {
-      process.stderr.write(`ClaudeDeck main startup error: ${message}\n`);
-    }
-    if (deckService) {
-      void deckService
-        .shutdown()
-        .catch(() => undefined)
-        .finally(() => {
-          app.exit(1);
-        });
-    } else {
-      app.exit(1);
-    }
-  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

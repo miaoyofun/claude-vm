@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,5 +77,159 @@ describe('SecretVault', () => {
     expect(rawDisk).not.toContain('wss-pin-token-xyz');
 
     expect(vault.getSecret(id)).toBe('wss-pin-token-xyz');
+  });
+
+  it('guards Object.prototype property names so getSecret("toString") returns null without throwing TypeError', () => {
+    const dataDir = makeTempDir();
+    const vault = new SecretVault({ dataDir });
+    vault.putSecret('real-secret');
+
+    for (const protoKey of ['toString', 'valueOf', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect(vault.hasSecret(protoKey)).toBe(false);
+      expect(vault.getSecret(protoKey)).toBeNull();
+      expect(vault.deleteSecret(protoKey)).toBe(false);
+    }
+
+    const reloaded = new SecretVault({ dataDir });
+    expect(reloaded.getSecret('toString')).toBeNull();
+    expect(reloaded.hasSecret('constructor')).toBe(false);
+  });
+
+  it('fails closed on corrupted or truncated .vault.key without overwriting the keyfile', () => {
+    const dataDir = makeTempDir();
+    const keyPath = path.join(dataDir, '.vault.key');
+    const truncatedBytes = Buffer.from('corrupt-short-key', 'utf8');
+    fs.writeFileSync(keyPath, truncatedBytes, { mode: 0o600 });
+
+    const vault = new SecretVault({ dataDir });
+    expect(() => vault.putSecret('should-fail-closed')).toThrow(/Corrupted fallback vault key/i);
+
+    // Keyfile on disk MUST NOT be overwritten
+    const afterBytes = fs.readFileSync(keyPath);
+    expect(afterBytes.equals(truncatedBytes)).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, 'secrets.enc.json'))).toBe(false);
+
+    // Also test oversized (> 32 bytes) corrupted keyfile
+    const oversizedBytes = Buffer.alloc(64, 0xaa);
+    fs.writeFileSync(keyPath, oversizedBytes, { mode: 0o600 });
+    expect(() => vault.putSecret('should-also-fail')).toThrow(/Corrupted fallback vault key/i);
+    expect(fs.readFileSync(keyPath).equals(oversizedBytes)).toBe(true);
+  });
+
+  it('detects AES-GCM ciphertext tampering, cross-secretId AAD swap tampering, and still decrypts legacy v1 records', () => {
+    const dataDir = makeTempDir();
+    const vault = new SecretVault({ dataDir });
+    const idA = vault.putSecret('secret-alpha-111');
+    const idB = vault.putSecret('secret-beta-222');
+
+    const vaultPath = path.join(dataDir, 'secrets.enc.json');
+    const originalRaw = fs.readFileSync(vaultPath, 'utf8');
+    const parsed = JSON.parse(originalRaw) as {
+      version: 1;
+      records: Record<
+        string,
+        {
+          scheme: 'aes-256-gcm';
+          v?: number;
+          aadBound?: boolean;
+          iv: string;
+          tag: string;
+          payload: string;
+          updatedAt: string;
+        }
+      >;
+    };
+
+    expect(parsed.records[idA]?.v).toBe(2);
+    expect(parsed.records[idA]?.aadBound).toBe(true);
+
+    // 1. Ciphertext byte flip MUST fail GCM authentication
+    const tamperedCt = structuredClone(parsed);
+    const ctBuf = Buffer.from(tamperedCt.records[idA]!.payload, 'base64');
+    ctBuf[0] = ctBuf[0]! ^ 0xff;
+    tamperedCt.records[idA]!.payload = ctBuf.toString('base64');
+    fs.writeFileSync(vaultPath, JSON.stringify(tamperedCt, null, 2), 'utf8');
+    const reloadedCt = new SecretVault({ dataDir });
+    expect(() => reloadedCt.getSecret(idA)).toThrow();
+
+    // 2. Cross-secretId record swap (putting idA's ciphertext under idB) MUST fail AAD check
+    const swapped = structuredClone(parsed);
+    swapped.records[idB] = structuredClone(parsed.records[idA]!);
+    fs.writeFileSync(vaultPath, JSON.stringify(swapped, null, 2), 'utf8');
+    const reloadedSwapped = new SecretVault({ dataDir });
+    expect(() => reloadedSwapped.getSecret(idB)).toThrow();
+
+    // 3. Stripping v/aadBound metadata from a v2 record under idB STILL fails GCM auth
+    const downgraded = structuredClone(swapped);
+    delete downgraded.records[idB]!.v;
+    delete downgraded.records[idB]!.aadBound;
+    fs.writeFileSync(vaultPath, JSON.stringify(downgraded, null, 2), 'utf8');
+    const reloadedDowngraded = new SecretVault({ dataDir });
+    expect(() => reloadedDowngraded.getSecret(idB)).toThrow();
+
+    // 4. Legacy v1 record (encrypted without AAD, no v/aadBound field) still decrypts cleanly
+    const key = fs.readFileSync(path.join(dataDir, '.vault.key'));
+    const legacyIv = crypto.randomBytes(12);
+    const legacyCipher = crypto.createCipheriv('aes-256-gcm', key, legacyIv);
+    const legacyCt = Buffer.concat([
+      legacyCipher.update('legacy-v1-plaintext', 'utf8'),
+      legacyCipher.final(),
+    ]);
+    const legacyTag = legacyCipher.getAuthTag();
+
+    const withLegacy = structuredClone(parsed);
+    withLegacy.records.sec_legacy_v1 = {
+      scheme: 'aes-256-gcm',
+      iv: legacyIv.toString('base64'),
+      tag: legacyTag.toString('base64'),
+      payload: legacyCt.toString('base64'),
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(vaultPath, JSON.stringify(withLegacy, null, 2), 'utf8');
+    const reloadedLegacy = new SecretVault({ dataDir });
+    expect(reloadedLegacy.getSecret('sec_legacy_v1')).toBe('legacy-v1-plaintext');
+    expect(reloadedLegacy.getSecret(idA)).toBe('secret-alpha-111');
+  });
+
+  it('falls back cleanly when safeStorage is unavailable or throws, and fails closed reading safe-storage records without keychain', () => {
+    const dataDir = makeTempDir();
+
+    // 1. Unavailable / throwing safeStorage falls back to AES-256-GCM
+    const throwingSafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => {
+        throw new Error('Keyring daemon offline');
+      },
+      encryptString: () => {
+        throw new Error('Should not be called');
+      },
+      decryptString: () => {
+        throw new Error('Should not be called');
+      },
+    };
+    const fallbackVault = new SecretVault({ dataDir, safeStorage: throwingSafeStorage });
+    expect(fallbackVault.usingSafeStorage()).toBe(false);
+    const fallbackId = fallbackVault.putSecret('fallback-secret-token');
+    expect(fallbackVault.getSecret(fallbackId)).toBe('fallback-secret-token');
+
+    // 2. Record encrypted with safeStorage fails closed when reloaded without safeStorage
+    const keychainDir = makeTempDir();
+    const workingSafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text: string) => Buffer.from(text, 'utf8'),
+      decryptString: (buf: Buffer) => buf.toString('utf8'),
+    };
+    const kcVault = new SecretVault({ dataDir: keychainDir, safeStorage: workingSafeStorage });
+    const kcId = kcVault.putSecret('keychain-only-secret');
+
+    const unavailableSafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => false,
+      encryptString: () => Buffer.alloc(0),
+      decryptString: () => '',
+    };
+    const lockedVault = new SecretVault({
+      dataDir: keychainDir,
+      safeStorage: unavailableSafeStorage,
+    });
+    expect(() => lockedVault.getSecret(kcId)).toThrow(/safeStorage keychain/i);
   });
 });

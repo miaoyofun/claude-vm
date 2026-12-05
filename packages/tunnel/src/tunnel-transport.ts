@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { MountSecurityError } from '@claudedeck/shared';
-import WebSocket, { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer, type RawData } from 'ws';
 import {
   TunnelTlsPinError,
   computeCertSha256,
@@ -56,6 +56,7 @@ export class TunnelRpcError extends Error {
 }
 
 interface PendingRpc {
+  ws: WebSocket;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -115,6 +116,27 @@ function extractBearerToken(req: IncomingMessage): string | null {
   return null;
 }
 
+export function decodeWsFrameUtf8(rawData: RawData | string): string {
+  if (typeof rawData === 'string') {
+    return rawData;
+  }
+  if (Buffer.isBuffer(rawData)) {
+    return rawData.toString('utf8');
+  }
+  if (Array.isArray(rawData)) {
+    return Buffer.concat(rawData).toString('utf8');
+  }
+  return Buffer.from(rawData).toString('utf8');
+}
+
+function formatEndpointHost(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.includes(':') && !trimmed.startsWith('[')) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 function sendJsonFrame(ws: WebSocket, frame: TunnelFrame): void {
   if (ws.readyState !== WebSocket.OPEN) {
     throw new Error('Tunnel WebSocket is not open.');
@@ -158,6 +180,8 @@ export class TunnelServer {
   private httpsServer: https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private endpointInfo: TunnelEndpointInfo | null = null;
+  private inFlightStartPromise: Promise<TunnelEndpointInfo> | null = null;
+  private readonly activeRawSockets = new Set<Duplex>();
 
   private readonly sessions = new Map<string, RegisteredClientSession>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -240,14 +264,37 @@ export class TunnelServer {
 
   public async start(): Promise<TunnelEndpointInfo> {
     if (this.endpointInfo) {
-      return this.endpointInfo;
+      return { ...this.endpointInfo };
+    }
+    if (this.inFlightStartPromise) {
+      return { ...(await this.inFlightStartPromise) };
     }
 
+    const startPromise = this.startInternal().finally(() => {
+      if (this.inFlightStartPromise === startPromise) {
+        this.inFlightStartPromise = null;
+      }
+    });
+    this.inFlightStartPromise = startPromise;
+    return { ...(await startPromise) };
+  }
+
+  private async startInternal(): Promise<TunnelEndpointInfo> {
     if (!this.certPem || !this.keyPem) {
+      const strippedHost = this.host.trim().replace(/^\[|\]$/g, '');
+      const sanIps = ['127.0.0.1'];
+      if (
+        net.isIP(strippedHost) !== 0 &&
+        strippedHost !== '0.0.0.0' &&
+        strippedHost !== '::' &&
+        !sanIps.includes(strippedHost)
+      ) {
+        sanIps.push(strippedHost);
+      }
       const generated = await generateSelfSignedTlsCert({
         commonName: 'claudedeck-tunnel-server',
         sanDns: ['localhost'],
-        sanIps: ['127.0.0.1'],
+        sanIps,
       });
       this.certPem = generated.certPem;
       this.keyPem = generated.keyPem;
@@ -288,6 +335,13 @@ export class TunnelServer {
         res.end(JSON.stringify({ error: 'Upgrade Required: WSS tunnel only' }));
       },
     );
+
+    httpsServer.on('connection', (sock: Duplex) => {
+      this.activeRawSockets.add(sock);
+      sock.once('close', () => {
+        this.activeRawSockets.delete(sock);
+      });
+    });
 
     httpsServer.on('tlsClientError', (_err, tlsSocket) => {
       try {
@@ -380,6 +434,8 @@ export class TunnelServer {
 
     const addr = httpsServer.address();
     if (!addr || typeof addr === 'string') {
+      httpsServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
       throw new Error('Failed to bind TunnelServer TCP port.');
     }
 
@@ -387,7 +443,7 @@ export class TunnelServer {
     const info: TunnelEndpointInfo = {
       host: this.host,
       port: addr.port,
-      endpointUrl: `wss://${connectHost}:${addr.port}/tunnel`,
+      endpointUrl: `wss://${formatEndpointHost(connectHost)}:${addr.port}/tunnel`,
       fingerprintSha256: this.fingerprintSha256,
     };
 
@@ -421,12 +477,7 @@ export class TunnelServer {
     ws.on('message', (rawData) => {
       let parsedJson: unknown;
       try {
-        const text =
-          typeof rawData === 'string'
-            ? rawData
-            : Buffer.isBuffer(rawData)
-              ? rawData.toString('utf8')
-              : Buffer.from(rawData as ArrayBuffer).toString('utf8');
+        const text = decodeWsFrameUtf8(rawData);
         parsedJson = JSON.parse(text);
       } catch {
         try {
@@ -471,7 +522,10 @@ export class TunnelServer {
           return;
         }
         if (registeredSessionId && registeredSessionId !== frame.sessionId) {
-          this.sessions.delete(registeredSessionId);
+          const existing = this.sessions.get(registeredSessionId);
+          if (existing?.ws === ws) {
+            this.sessions.delete(registeredSessionId);
+          }
         }
         registeredSessionId = frame.sessionId;
         this.registerSession(frame.sessionId, ws);
@@ -489,7 +543,7 @@ export class TunnelServer {
 
       if (frame.type === 'rpc_response') {
         const pending = this.pendingRpcs.get(frame.id);
-        if (!pending) return;
+        if (!pending || pending.ws !== ws) return;
         this.pendingRpcs.delete(frame.id);
         clearTimeout(pending.timer);
         if (frame.ok) {
@@ -510,6 +564,18 @@ export class TunnelServer {
         const current = this.sessions.get(registeredSessionId);
         if (current?.ws === ws) {
           this.sessions.delete(registeredSessionId);
+        }
+      }
+      for (const [id, pending] of this.pendingRpcs.entries()) {
+        if (pending.ws === ws) {
+          clearTimeout(pending.timer);
+          this.pendingRpcs.delete(id);
+          pending.reject(
+            new TunnelRpcError(
+              'CONNECTION_CLOSED',
+              'Tunnel client disconnected before RPC completed.',
+            ),
+          );
         }
       }
     });
@@ -663,6 +729,7 @@ export class TunnelServer {
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {
+        ws,
         resolve: (val) => resolve(val as T),
         reject,
         timer,
@@ -757,6 +824,10 @@ export class TunnelServer {
   }
 
   public async stop(): Promise<void> {
+    if (this.inFlightStartPromise) {
+      await this.inFlightStartPromise.catch(() => undefined);
+    }
+
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new TunnelRpcError('SERVER_STOPPING', 'TunnelServer is shutting down.'));
@@ -781,13 +852,32 @@ export class TunnelServer {
     if (this.wss) {
       const wss = this.wss;
       this.wss = null;
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore socket cleanup errors
+        }
+      }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
+
+    for (const sock of Array.from(this.activeRawSockets)) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore raw socket destroy errors
+      }
+    }
+    this.activeRawSockets.clear();
 
     if (this.httpsServer) {
       const server = this.httpsServer;
       this.httpsServer = null;
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const closePromise = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+      await closePromise;
     }
 
     this.endpointInfo = null;
@@ -817,6 +907,7 @@ export class TunnelClient {
   private readonly handshakeTimeoutMs: number;
 
   private ws: WebSocket | null = null;
+  private inFlightConnectPromise: Promise<void> | null = null;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
 
   constructor(options: TunnelClientOptions) {
@@ -860,6 +951,23 @@ export class TunnelClient {
     if (this.isConnected()) {
       return;
     }
+    if (this.inFlightConnectPromise) {
+      return await this.inFlightConnectPromise;
+    }
+
+    const connectPromise = this.connectInternal().finally(() => {
+      if (this.inFlightConnectPromise === connectPromise) {
+        this.inFlightConnectPromise = null;
+      }
+    });
+    this.inFlightConnectPromise = connectPromise;
+    return await connectPromise;
+  }
+
+  private async connectInternal(): Promise<void> {
+    if (this.isConnected()) {
+      return;
+    }
 
     const parsedUrl = new URL(this.endpointUrl);
     const rawHostname = parsedUrl.hostname.startsWith('[')
@@ -879,12 +987,6 @@ export class TunnelClient {
         rejectUnauthorized: false,
         ALPNProtocols: ['http/1.1'],
         minVersion: 'TLSv1.2',
-        checkServerIdentity: (_host, cert) => {
-          if (!cert?.raw || !verifyPinnedCertSha256(cert.raw, this.normalizedPin)) {
-            return new TunnelTlsPinError('Server certificate failed SHA-256 pin check.');
-          }
-          return undefined;
-        },
       });
 
       const timer = setTimeout(() => {
@@ -944,18 +1046,29 @@ export class TunnelClient {
     await new Promise<void>((resolve, reject) => {
       let handshakeDone = false;
 
-      const ws = new WebSocket(this.endpointUrl, {
-        handshakeTimeout: this.handshakeTimeoutMs,
-        maxPayload: 16 * 1024 * 1024,
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          'x-claudedeck-session-id': this.sessionId,
-        },
-        createConnection: () => {
-          verifiedTlsSocket.resume();
-          return verifiedTlsSocket;
-        },
-      });
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.endpointUrl, {
+          handshakeTimeout: this.handshakeTimeoutMs,
+          maxPayload: 16 * 1024 * 1024,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            'x-claudedeck-session-id': this.sessionId,
+          },
+          createConnection: () => {
+            verifiedTlsSocket.resume();
+            return verifiedTlsSocket;
+          },
+        });
+      } catch (err) {
+        try {
+          verifiedTlsSocket.destroy();
+        } catch {
+          // ignore cleanup errors
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
 
       const timer = setTimeout(() => {
         if (handshakeDone) return;
@@ -1018,12 +1131,7 @@ export class TunnelClient {
       ws.on('message', (rawData) => {
         let parsedJson: unknown;
         try {
-          const text =
-            typeof rawData === 'string'
-              ? rawData
-              : Buffer.isBuffer(rawData)
-                ? rawData.toString('utf8')
-                : Buffer.from(rawData as ArrayBuffer).toString('utf8');
+          const text = decodeWsFrameUtf8(rawData);
           parsedJson = JSON.parse(text);
         } catch {
           return;
@@ -1045,7 +1153,7 @@ export class TunnelClient {
 
         if (frame.type === 'rpc_response') {
           const pending = this.pendingRpcs.get(frame.id);
-          if (!pending) return;
+          if (!pending || pending.ws !== ws) return;
           this.pendingRpcs.delete(frame.id);
           clearTimeout(pending.timer);
           if (frame.ok) {
@@ -1076,9 +1184,11 @@ export class TunnelClient {
           this.ws = null;
         }
         for (const [id, pending] of this.pendingRpcs.entries()) {
-          clearTimeout(pending.timer);
-          pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
-          this.pendingRpcs.delete(id);
+          if (pending.ws === ws) {
+            clearTimeout(pending.timer);
+            pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
+            this.pendingRpcs.delete(id);
+          }
         }
       });
     });
@@ -1225,6 +1335,7 @@ export class TunnelClient {
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {
+        ws,
         resolve: (val) => resolve(val as T),
         reject,
         timer,

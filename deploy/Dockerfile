@@ -20,6 +20,7 @@ COPY packages/fingerprint/package.json ./packages/fingerprint/package.json
 COPY packages/proxy-core/package.json ./packages/proxy-core/package.json
 COPY packages/tunnel/package.json ./packages/tunnel/package.json
 COPY packages/runtime-driver/package.json ./packages/runtime-driver/package.json
+COPY packages/cli/package.json ./packages/cli/package.json
 COPY apps/server/package.json ./apps/server/package.json
 COPY apps/desktop/package.json ./apps/desktop/package.json
 

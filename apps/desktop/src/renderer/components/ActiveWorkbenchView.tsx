@@ -38,6 +38,7 @@ export interface ActiveWorkbenchViewProps {
   onSelectProfileId: (profileId: string) => void;
   onLaunchProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
+  onStateChanged?: () => Promise<void> | void;
 }
 
 const SURFACE_TABS: ReadonlyArray<{
@@ -174,6 +175,7 @@ export function ActiveWorkbenchView({
   onSelectProfileId,
   onLaunchProfile,
   onStopProfile,
+  onStateChanged,
 }: ActiveWorkbenchViewProps) {
   const runningProfiles = profiles.filter((p) => p.status === 'running');
   const activeProfile =
@@ -187,10 +189,12 @@ export function ActiveWorkbenchView({
   const [diagnostics, setDiagnostics] = useState<ProfileDiagnosticsReport | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
 
-  // Isolated Anti-Detect Window state
+  // Isolated Anti-Detect Window state (scoped per profile ID so switching profiles never leaks state or freezes controls)
   const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
-  const [windowBusy, setWindowBusy] = useState(false);
-  const [windowError, setWindowError] = useState<string | null>(null);
+  const [busyWindowProfileIds, setBusyWindowProfileIds] = useState<Set<string>>(() => new Set());
+  const [windowError, setWindowError] = useState<{ profileId: string; message: string } | null>(
+    null,
+  );
 
   // Jailed Project File Explorer state
   const [selectedMountAlias, setSelectedMountAlias] = useState<string | null>(null);
@@ -207,9 +211,25 @@ export function ActiveWorkbenchView({
   const telemetryReqSeqRef = useRef(0);
   const dirReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
+  const busyWindowProfileIdsRef = useRef<Set<string>>(new Set());
+  const prevProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
 
   activeProfileIdRef.current = activeProfile?.id ?? null;
+
+  const setProfileWindowBusy = (profileId: string, busy: boolean) => {
+    if (busy) {
+      busyWindowProfileIdsRef.current.add(profileId);
+    } else {
+      busyWindowProfileIdsRef.current.delete(profileId);
+    }
+    setBusyWindowProfileIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(profileId);
+      else next.delete(profileId);
+      return next;
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -232,8 +252,8 @@ export function ActiveWorkbenchView({
       if (reqId !== telemetryReqSeqRef.current || activeProfileIdRef.current !== profileId) {
         return;
       }
-      setRuntimeInfo(rt);
-      setDiagnostics(diag);
+      setRuntimeInfo(rt && rt.profileId === profileId ? rt : null);
+      setDiagnostics(diag && diag.profile.id === profileId ? diag : null);
       setIsolatedWindowInfo(openWindows.find((w) => w.profileId === profileId) ?? null);
     } catch {
       // Handled gracefully if profile was deleted concurrently
@@ -245,6 +265,10 @@ export function ActiveWorkbenchView({
   };
 
   useEffect(() => {
+    const nextProfileId = activeProfile?.id ?? null;
+    const profileChanged = prevProfileIdRef.current !== nextProfileId;
+    prevProfileIdRef.current = nextProfileId;
+
     dirReqSeqRef.current += 1;
     fileReqSeqRef.current += 1;
     setSelectedMountAlias(null);
@@ -254,13 +278,16 @@ export function ActiveWorkbenchView({
     setFilePreview(null);
     setLoadingFile(false);
     setExplorerError(null);
-    setWindowError(null);
 
-    if (!activeProfile) {
+    if (profileChanged || !activeProfile) {
       telemetryReqSeqRef.current += 1;
       setRuntimeInfo(null);
       setDiagnostics(null);
       setIsolatedWindowInfo(null);
+      setWindowError(null);
+    }
+
+    if (!activeProfile) {
       setLoadingDiag(false);
       return;
     }
@@ -270,46 +297,77 @@ export function ActiveWorkbenchView({
 
   const handleOpenIsolatedWindow = async (target: IsolatedWindowTarget) => {
     if (!activeProfile) return;
+    const targetProfileId = activeProfile.id;
     if (!api.openIsolatedWindow) {
-      setWindowError('Current Electron bridge does not expose openIsolatedWindow.');
+      setWindowError({
+        profileId: targetProfileId,
+        message: 'Current Electron bridge does not expose openIsolatedWindow.',
+      });
       return;
     }
-    const targetProfileId = activeProfile.id;
-    setWindowBusy(true);
-    setWindowError(null);
+    if (busyWindowProfileIdsRef.current.has(targetProfileId)) {
+      return;
+    }
+    setProfileWindowBusy(targetProfileId, true);
+    setWindowError((prev) => (prev?.profileId === targetProfileId ? null : prev));
     try {
       const info = await api.openIsolatedWindow({
         profileId: targetProfileId,
         target,
       });
       if (activeProfileIdRef.current === targetProfileId) {
-        setIsolatedWindowInfo(info);
+        setIsolatedWindowInfo(info.profileId === targetProfileId ? info : null);
       }
+      await Promise.all([
+        onStateChanged ? Promise.resolve(onStateChanged()) : Promise.resolve(),
+        activeProfileIdRef.current === targetProfileId
+          ? refreshTelemetry(targetProfileId)
+          : Promise.resolve(),
+      ]);
     } catch (err) {
       if (activeProfileIdRef.current === targetProfileId) {
-        setWindowError(err instanceof Error ? err.message : String(err));
+        setWindowError({
+          profileId: targetProfileId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      void Promise.resolve(onStateChanged?.()).catch(() => undefined);
+      if (activeProfileIdRef.current === targetProfileId) {
+        void refreshTelemetry(targetProfileId);
       }
     } finally {
-      setWindowBusy(false);
+      setProfileWindowBusy(targetProfileId, false);
     }
   };
 
   const handleCloseIsolatedWindow = async () => {
     if (!activeProfile || !api.closeIsolatedWindow) return;
     const targetProfileId = activeProfile.id;
-    setWindowBusy(true);
-    setWindowError(null);
+    if (busyWindowProfileIdsRef.current.has(targetProfileId)) {
+      return;
+    }
+    setProfileWindowBusy(targetProfileId, true);
+    setWindowError((prev) => (prev?.profileId === targetProfileId ? null : prev));
     try {
       await api.closeIsolatedWindow(targetProfileId);
       if (activeProfileIdRef.current === targetProfileId) {
         setIsolatedWindowInfo(null);
       }
+      await Promise.all([
+        onStateChanged ? Promise.resolve(onStateChanged()) : Promise.resolve(),
+        activeProfileIdRef.current === targetProfileId
+          ? refreshTelemetry(targetProfileId)
+          : Promise.resolve(),
+      ]);
     } catch (err) {
       if (activeProfileIdRef.current === targetProfileId) {
-        setWindowError(err instanceof Error ? err.message : String(err));
+        setWindowError({
+          profileId: targetProfileId,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
     } finally {
-      setWindowBusy(false);
+      setProfileWindowBusy(targetProfileId, false);
     }
   };
 
@@ -475,6 +533,27 @@ export function ActiveWorkbenchView({
 
   const breadcrumbSegments = explorerRelPath ? explorerRelPath.split('/').filter(Boolean) : [];
   const isActiveBusy = activeProfile ? Boolean(busyProfileIds?.has(activeProfile.id)) : false;
+  const activeRuntimeInfo =
+    activeProfile && runtimeInfo && runtimeInfo.profileId === activeProfile.id ? runtimeInfo : null;
+  const activeDiagnostics =
+    activeProfile && diagnostics && diagnostics.profile.id === activeProfile.id
+      ? diagnostics
+      : null;
+  const activeIsolatedWindowInfo =
+    activeProfile && isolatedWindowInfo && isolatedWindowInfo.profileId === activeProfile.id
+      ? isolatedWindowInfo
+      : null;
+  const activeWindowError =
+    activeProfile && windowError && windowError.profileId === activeProfile.id
+      ? windowError.message
+      : null;
+  const isActiveWindowBusy = activeProfile
+    ? busyWindowProfileIds.has(activeProfile.id)
+    : false;
+  const activeProfileIsRunning = Boolean(
+    activeProfile && runningProfiles.some((p) => p.id === activeProfile.id),
+  );
+  const profilePanelId = `${baseTabId}-prof-panel`;
 
   return (
     <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
@@ -542,6 +621,7 @@ export function ActiveWorkbenchView({
                 type="button"
                 role="tab"
                 id={`${baseTabId}-prof-${prof.id}`}
+                aria-controls={profilePanelId}
                 aria-selected={selected}
                 tabIndex={selected ? 0 : -1}
                 onClick={() => onSelectProfileId(prof.id)}
@@ -561,7 +641,13 @@ export function ActiveWorkbenchView({
       ) : null}
 
       {activeProfile ? (
-        <div>
+        <div
+          id={activeProfileIsRunning ? profilePanelId : undefined}
+          role={activeProfileIsRunning ? 'tabpanel' : undefined}
+          aria-labelledby={
+            activeProfileIsRunning ? `${baseTabId}-prof-${activeProfile.id}` : undefined
+          }
+        >
           {/* Workbench Surface Sub-Tabs */}
           <div
             role="tablist"
@@ -580,6 +666,7 @@ export function ActiveWorkbenchView({
                   type="button"
                   role="tab"
                   id={`${baseTabId}-surf-${surf.id}`}
+                  aria-controls={`${baseTabId}-surf-panel-${surf.id}`}
                   aria-selected={selected}
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void handleActivateSurface(surf.id)}
@@ -593,6 +680,7 @@ export function ActiveWorkbenchView({
 
           {/* Panel 1: Claude Desktop */}
           <div
+            id={`${baseTabId}-surf-panel-claude-desktop`}
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-claude-desktop`}
             hidden={activeSurface !== 'claude-desktop'}
@@ -609,17 +697,17 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
                 <span className="badge badge--ok">
-                  {runtimeInfo?.vncWsEndpoint ??
-                    runtimeInfo?.vncEndpoint ??
+                  {activeRuntimeInfo?.vncWsEndpoint ??
+                    activeRuntimeInfo?.vncEndpoint ??
                     'Isolated Xvnc / Wayland Compositor Ready'}
                 </span>
               </div>
 
               <IsolatedWindowControlBar
                 profile={activeProfile}
-                windowInfo={isolatedWindowInfo}
-                busy={windowBusy}
-                error={windowError}
+                windowInfo={activeIsolatedWindowInfo}
+                busy={isActiveWindowBusy}
+                error={activeWindowError}
                 onOpen={(target) => void handleOpenIsolatedWindow(target)}
                 onClose={() => void handleCloseIsolatedWindow()}
               />
@@ -643,22 +731,24 @@ export function ActiveWorkbenchView({
                 <div className="kv-item">
                   <span className="kv-item__key">Locked Guest TZ</span>
                   <span className="kv-item__val">
-                    {runtimeInfo?.appliedEnv.TZ ?? activeProfile.geo.resolvedTimezone ?? 'Unverified'}
+                    {activeRuntimeInfo?.appliedEnv.TZ ??
+                      activeProfile.geo.resolvedTimezone ??
+                      'Unverified'}
                   </span>
                 </div>
                 <div className="kv-item">
                   <span className="kv-item__key">Locked Guest Locale</span>
                   <span className="kv-item__val">
-                    {runtimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}
+                    {activeRuntimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}
                   </span>
                 </div>
               </div>
 
               <VncCanvasViewer
                 key={activeProfile.id}
-                endpoint={runtimeInfo?.vncEndpoint ?? null}
-                wsEndpoint={runtimeInfo?.vncWsEndpoint ?? null}
-                wsToken={runtimeInfo?.vncWsToken ?? null}
+                endpoint={activeRuntimeInfo?.vncEndpoint ?? null}
+                wsEndpoint={activeRuntimeInfo?.vncWsEndpoint ?? null}
+                wsToken={activeRuntimeInfo?.vncWsToken ?? null}
                 hostname={activeProfile.fingerprint.hostname}
                 profileName={activeProfile.name}
                 runtimeMode={activeProfile.runtimeMode}
@@ -673,7 +763,7 @@ export function ActiveWorkbenchView({
                   `Host Machine-ID : ${activeProfile.fingerprint.machineId}`,
                   `SMBIOS Hardware : ${activeProfile.fingerprint.smbios.vendor} ${activeProfile.fingerprint.smbios.productModel} (SN: ${activeProfile.fingerprint.smbios.systemSerial})`,
                   `USB Audio Sink  : ${activeProfile.fingerprint.audioDevice.description} (${activeProfile.fingerprint.audioDevice.sinkName})`,
-                  `Active Surfaces : ${runtimeInfo?.activeSurfaces.join(', ') || 'claude-desktop'}`,
+                  `Active Surfaces : ${activeRuntimeInfo?.activeSurfaces.join(', ') || 'claude-desktop'}`,
                 ].join('\n')}
               </pre>
             </div>
@@ -681,6 +771,7 @@ export function ActiveWorkbenchView({
 
           {/* Panel 2: Dedicated Auth Browser */}
           <div
+            id={`${baseTabId}-surf-panel-auth-browser`}
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-auth-browser`}
             hidden={activeSurface !== 'auth-browser'}
@@ -703,9 +794,9 @@ export function ActiveWorkbenchView({
 
               <IsolatedWindowControlBar
                 profile={activeProfile}
-                windowInfo={isolatedWindowInfo}
-                busy={windowBusy}
-                error={windowError}
+                windowInfo={activeIsolatedWindowInfo}
+                busy={isActiveWindowBusy}
+                error={activeWindowError}
                 onOpen={(target) => void handleOpenIsolatedWindow(target)}
                 onClose={() => void handleCloseIsolatedWindow()}
               />
@@ -732,6 +823,7 @@ export function ActiveWorkbenchView({
 
           {/* Panel 3: Claude Code Clean-Room CLI */}
           <div
+            id={`${baseTabId}-surf-panel-claude-code`}
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-claude-code`}
             hidden={activeSurface !== 'claude-code'}
@@ -747,13 +839,13 @@ export function ActiveWorkbenchView({
                   </span>
                 </div>
                 <span className="badge mono">
-                  Session: {runtimeInfo?.codeSessionId ?? 'Standby'}
+                  Session: {activeRuntimeInfo?.codeSessionId ?? 'Standby'}
                 </span>
               </div>
 
-              {runtimeInfo && Object.keys(runtimeInfo.appliedEnv).length > 0 ? (
+              {activeRuntimeInfo && Object.keys(activeRuntimeInfo.appliedEnv).length > 0 ? (
                 <div className="kv-list">
-                  {Object.entries(runtimeInfo.appliedEnv).map(([k, v]) => (
+                  {Object.entries(activeRuntimeInfo.appliedEnv).map(([k, v]) => (
                     <div key={k} className="kv-item">
                       <span className="kv-item__key">{k}</span>
                       <span className="kv-item__val" title={v}>
@@ -772,6 +864,7 @@ export function ActiveWorkbenchView({
 
           {/* Panel 4: Project Mounts & Jailed Project File Explorer */}
           <div
+            id={`${baseTabId}-surf-panel-project-files`}
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-project-files`}
             hidden={activeSurface !== 'project-files'}
@@ -789,11 +882,11 @@ export function ActiveWorkbenchView({
                 {activeProfile.runtimeMode === 'remote-vps' ? (
                   <span
                     className={
-                      runtimeInfo?.tunnelConnected ? 'badge badge--ok' : 'badge badge--warn'
+                      activeRuntimeInfo?.tunnelConnected ? 'badge badge--ok' : 'badge badge--warn'
                     }
                   >
                     WSS Cert-Pinned Tunnel:{' '}
-                    {runtimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}
+                    {activeRuntimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}
                   </span>
                 ) : null}
               </div>
@@ -976,15 +1069,15 @@ export function ActiveWorkbenchView({
                 </>
               )}
 
-              {runtimeInfo?.bundleDir ? (
+              {activeRuntimeInfo?.bundleDir ? (
                 <pre className="code-pre">
                   {[
                     `# Materialized Isolation Bundle Artifacts`,
-                    `${runtimeInfo.bundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
-                    `${runtimeInfo.bundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
-                    `${runtimeInfo.bundleDir}/guest-env.json       #Clean-room TZ + en_US.UTF-8 snapshot`,
-                    `${runtimeInfo.bundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
-                    `${runtimeInfo.bundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
+                    `${activeRuntimeInfo.bundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
+                    `${activeRuntimeInfo.bundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
+                    `${activeRuntimeInfo.bundleDir}/guest-env.json       #Clean-room TZ + en_US.UTF-8 snapshot`,
+                    `${activeRuntimeInfo.bundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
+                    `${activeRuntimeInfo.bundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
                   ].join('\n')}
                 </pre>
               ) : null}
@@ -993,6 +1086,7 @@ export function ActiveWorkbenchView({
 
           {/* Panel 5: 5-Point Security & Fingerprint Audit */}
           <div
+            id={`${baseTabId}-surf-panel-diagnostics`}
             role="tabpanel"
             aria-labelledby={`${baseTabId}-surf-diagnostics`}
             hidden={activeSurface !== 'diagnostics'}
@@ -1003,9 +1097,9 @@ export function ActiveWorkbenchView({
                 <span className="badge badge--cyan">Preflight &amp; Live Invariants</span>
               </div>
 
-              {diagnostics ? (
+              {activeDiagnostics ? (
                 <div className="cell-stack">
-                  {diagnostics.securityChecks.map((chk) => (
+                  {activeDiagnostics.securityChecks.map((chk) => (
                     <div key={chk.id} className="check-row">
                       <div className="cell-stack">
                         <div className="badge-row">

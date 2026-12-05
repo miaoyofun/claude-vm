@@ -38,6 +38,8 @@ import {
 export const CLI_VERSION = '0.1.0';
 
 const EN_UTF8_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
+const REDACTED_HOME_PLACEHOLDER = '<redacted-home>';
+const MAX_GEO_VERIFICATION_AGE_MS = 30 * 60 * 1000;
 
 function getSafeHostUsername(): string | undefined {
   try {
@@ -45,10 +47,6 @@ function getSafeHostUsername(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function getHomePrefixesToRedact(hostHomeDir: string): string[] {
@@ -60,27 +58,83 @@ function getHomePrefixesToRedact(hostHomeDir: string): string[] {
     if (cleaned.length <= 1 || /^[A-Za-z]:$/.test(cleaned)) return;
     prefixes.add(cleaned);
   };
-  addPrefix(hostHomeDir);
-  if (path.isAbsolute(hostHomeDir)) {
-    const resolved = path.resolve(hostHomeDir);
-    addPrefix(resolved);
-    try {
-      addPrefix(fs.realpathSync(resolved));
-    } catch {
-      // homeDir may be virtual/non-existent in unit tests
+  const addWithResolvedAndReal = (dir: string) => {
+    addPrefix(dir);
+    if (path.isAbsolute(dir)) {
+      const resolved = path.resolve(dir);
+      addPrefix(resolved);
+      try {
+        addPrefix(fs.realpathSync(resolved));
+      } catch {
+        // homeDir may be virtual/non-existent in unit tests
+      }
     }
-  }
+  };
+
+  addWithResolvedAndReal(hostHomeDir);
+  addWithResolvedAndReal(os.homedir());
   return Array.from(prefixes).sort((a, b) => b.length - a.length);
 }
 
+function replaceLiteralAll(haystack: string, needle: string, replacement: string): string {
+  if (!needle || needle === '/' || !haystack.includes(needle)) {
+    return haystack;
+  }
+  return haystack.split(needle).join(replacement);
+}
+
+function safeGuestMountDisplayPath(guestAlias: string): string {
+  try {
+    return toGuestMountPath(guestAlias);
+  } catch {
+    return `/workspace/projects/${guestAlias}`;
+  }
+}
+
 function redactHostHome(text: string, hostHomeDir: string): string {
+  if (!text) return text;
   const prefixes = getHomePrefixesToRedact(hostHomeDir);
   let output = text;
   for (const prefix of prefixes) {
-    const pattern = new RegExp(`${escapeRegExp(prefix)}(?=$|[\\\\/\\s"')\\],;:])`, 'g');
-    output = output.replace(pattern, '~');
+    output = replaceLiteralAll(output, prefix, REDACTED_HOME_PLACEHOLDER);
   }
   return output;
+}
+
+function redactHostPaths(
+  text: string,
+  hostHomeDir: string,
+  mounts: readonly Pick<AuthorizedMount, 'hostPath' | 'guestAlias'>[] = [],
+): string {
+  if (!text) return text;
+  const replacements: Array<[string, string]> = [];
+  for (const mount of mounts) {
+    const guestPath = safeGuestMountDisplayPath(mount.guestAlias);
+    const raw = mount.hostPath.trim().replace(/[\\/]+$/, '');
+    if (raw && raw.length > 1 && !/^[A-Za-z]:$/.test(raw)) {
+      replacements.push([raw, guestPath]);
+      if (path.isAbsolute(raw)) {
+        const resolved = path.resolve(raw).replace(/[\\/]+$/, '');
+        if (resolved.length > 1) {
+          replacements.push([resolved, guestPath]);
+        }
+        try {
+          const real = fs.realpathSync(resolved).replace(/[\\/]+$/, '');
+          if (real.length > 1) {
+            replacements.push([real, guestPath]);
+          }
+        } catch {
+          // ignore non-existent or dangling paths during redaction
+        }
+      }
+    }
+  }
+  replacements.sort((a, b) => b[0].length - a[0].length);
+  let output = text;
+  for (const [needle, replacement] of replacements) {
+    output = replaceLiteralAll(output, needle, replacement);
+  }
+  return redactHostHome(output, hostHomeDir);
 }
 
 function parseStringRecordEnv(raw: unknown): Record<string, string> {
@@ -110,6 +164,7 @@ export interface ParsedCliArgs {
   maxFiveHourPercent?: number;
   maxSevenDayPercent?: number;
   allowUnverifiedEgress: boolean;
+  writeBundle: boolean;
   help: boolean;
   version: boolean;
   errors: string[];
@@ -234,7 +289,8 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  audit [--json]                             Run cross-profile collision & Hard Invariant audit (exit 1 on critical findings)',
     '  verify <profileIdOrName> [--endpoint <url>] [--json]',
     '                                             Verify live egress through the profile dedicated mixed port (fail-closed)',
-    '  inspect <profileIdOrName> [--json]         Materialize or inspect isolation config (guest-env, nftables, lima, chromium, mounts)',
+    '  inspect <profileIdOrName> [--write-bundle] [--json]',
+    '                                             Inspect isolation config (read-only by default; pass --write-bundle to write files)',
     '  dispatch [--strategy balanced|priority-order] [--json]',
     '                                             Run deterministic account eligibility & quota ranking',
     '  help                                       Show this help message',
@@ -245,6 +301,9 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --json                                     Emit machine-readable JSON to stdout',
     '  -h, --help                                 Show help',
     '  -v, --version                              Show version',
+    '',
+    'Inspect Options:',
+    '  --write-bundle                             Explicitly materialize bundle files to disk (requires valid proxy, matching country, and fresh <=30m geo verification)',
     '',
     'Verify Options:',
     '  --endpoint <url>                           Override GeoIP check endpoint URL',
@@ -279,6 +338,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     positionals: [],
     json: false,
     allowUnverifiedEgress: false,
+    writeBundle: false,
     help: false,
     version: false,
     errors: [],
@@ -354,6 +414,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         break;
       case '--allow-unverified-egress':
         result.allowUnverifiedEgress = true;
+        break;
+      case '--write-bundle':
+        result.writeBundle = true;
         break;
       case '--data-dir': {
         const val = readFlagValue('--data-dir', inlineValue, indexRef);
@@ -834,14 +897,16 @@ export function runFleetAudit(
           passedChecks += 1;
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
+          const guestPath = safeGuestMountDisplayPath(mount.guestAlias);
           findings.push({
             id: `mount-invalid-${profile.id}-${mount.id}`,
             severity: 'critical',
             category: 'mount-isolation',
             profileIds: [profile.id],
-            summary: redactHostHome(
-              `Profile "${profile.name}" mount "${mount.guestAlias}" (${mount.hostPath}) failed isolation guard: ${detail}`,
+            summary: redactHostPaths(
+              `Profile "${profile.name}" mount "${mount.guestAlias}" (${guestPath}) failed isolation guard: ${detail}`,
               effectiveHomeDir,
+              [mount],
             ),
             remediation:
               'Remove this authorized mount and replace it with an explicit non-sensitive project directory.',
@@ -1211,7 +1276,7 @@ async function handleInspectCommand(
     return {
       exitCode: 2,
       stdout: '',
-      stderr: 'Usage: claudedeck inspect <profileIdOrName> [--json]\n',
+      stderr: 'Usage: claudedeck inspect <profileIdOrName> [--write-bundle] [--json]\n',
     };
   }
 
@@ -1235,18 +1300,15 @@ async function handleInspectCommand(
   const displayBundleDir = redactHostHome(bundleDir, hostHomeDir);
   const warnings: string[] = [];
 
-  // Validate authorized mounts and map every alias to /workspace/projects/<alias>
+  // Validate authorized mounts and map every alias strictly to /workspace/projects/<alias>
   const inspectedMounts: InspectedMountEntry[] = [];
   const validatedMounts: AuthorizedMount[] = [];
+  const allMountsForRedaction: Array<Pick<AuthorizedMount, 'hostPath' | 'guestAlias'>> = [];
   let allMountsValid = true;
 
   for (const mount of profile.authorizedMounts) {
-    let guestPath: string;
-    try {
-      guestPath = toGuestMountPath(mount.guestAlias);
-    } catch {
-      guestPath = `/workspace/projects/${mount.guestAlias}`;
-    }
+    const guestPath = safeGuestMountDisplayPath(mount.guestAlias);
+    allMountsForRedaction.push({ hostPath: mount.hostPath, guestAlias: mount.guestAlias });
 
     try {
       const checked = validateAuthorizedMount(
@@ -1262,27 +1324,31 @@ async function handleInspectCommand(
         },
       );
       validatedMounts.push(checked);
+      allMountsForRedaction.push({ hostPath: checked.hostPath, guestAlias: checked.guestAlias });
       inspectedMounts.push({
         id: checked.id,
         guestAlias: checked.guestAlias,
         guestPath,
-        hostPath: redactHostHome(checked.hostPath, hostHomeDir),
+        // Redact raw host path to guest mount path across all CLI outputs
+        hostPath: guestPath,
         readOnly: checked.readOnly,
         valid: true,
         validationError: null,
       });
     } catch (err) {
       allMountsValid = false;
-      const detail = redactHostHome(
+      const detail = redactHostPaths(
         err instanceof Error ? err.message : String(err),
         hostHomeDir,
+        [mount],
       );
       warnings.push(`Mount "${mount.guestAlias}" failed validation: ${detail}`);
       inspectedMounts.push({
         id: mount.id,
         guestAlias: mount.guestAlias,
         guestPath,
-        hostPath: redactHostHome(mount.hostPath, hostHomeDir),
+        // Redact raw host path to guest mount path across all CLI outputs
+        hostPath: guestPath,
         readOnly: mount.readOnly,
         valid: false,
         validationError: detail,
@@ -1303,9 +1369,10 @@ async function handleInspectCommand(
       );
     } catch (err) {
       warnings.push(
-        redactHostHome(
+        redactHostPaths(
           `Geo alignment failed: ${err instanceof Error ? err.message : String(err)}`,
           hostHomeDir,
+          allMountsForRedaction,
         ),
       );
     }
@@ -1331,17 +1398,45 @@ async function handleInspectCommand(
       guestEnv = candidateEnv;
     } catch (err) {
       warnings.push(
-        redactHostHome(
+        redactHostPaths(
           `Guest env isolation check failed: ${err instanceof Error ? err.message : String(err)}`,
           hostHomeDir,
+          allMountsForRedaction,
         ),
       );
     }
   }
 
+  const expectedCountry = profile.proxy.expectedCountryCode?.trim().toUpperCase() || null;
+  const observedCountry = profile.geo.resolvedCountryCode?.trim().toUpperCase() || null;
+  const countryMatches = !expectedCountry || observedCountry === expectedCountry;
+
+  const lastVerifiedMs = profile.geo.lastVerifiedAt
+    ? Date.parse(profile.geo.lastVerifiedAt)
+    : Number.NaN;
+  const nowMs = Date.now();
+  const geoVerificationFresh =
+    Number.isFinite(lastVerifiedMs) &&
+    lastVerifiedMs <= nowMs + 60_000 &&
+    nowMs - lastVerifiedMs <= MAX_GEO_VERIFICATION_AGE_MS;
+
   if (profile.proxy.targetId === null) {
     warnings.push(
       'Profile has no bound proxy (fail-closed); skipping bundle file materialization and showing preview.',
+    );
+  } else if (boundProxy.missingTarget) {
+    warnings.push(
+      `Profile references missing proxy ${boundProxy.mode} "${boundProxy.targetId ?? ''}" (fail-closed); skipping bundle file materialization.`,
+    );
+  }
+  if (!countryMatches) {
+    warnings.push(
+      `Profile resolved country "${observedCountry ?? 'unverified'}" does not match expectedCountryCode "${expectedCountry ?? ''}"; skipping bundle file materialization.`,
+    );
+  }
+  if (args.writeBundle && !geoVerificationFresh) {
+    warnings.push(
+      'Profile geo.lastVerifiedAt is missing or stale (> 30 minutes old); re-verify proxy egress before materializing bundle files with --write-bundle.',
     );
   }
   if (profile.status === 'running') {
@@ -1356,13 +1451,17 @@ async function handleInspectCommand(
   let chromiumFlagsObj: ProfileInspectionReport['artifacts']['chromium-flags.json'] | null = null;
   let diskGuestEnv: Record<string, string> | null = guestEnv;
 
-  // Materialize real isolation bundle on disk ONLY when geo is verified, all mounts are valid,
-  // a proxy is bound (fail-closed), and the profile is NOT currently running
+  // Strictly read-only by default: write bundle files to disk ONLY when --write-bundle is explicitly passed
+  // AND every fail-closed preflight invariant holds (bound non-missing proxy, country match, fresh <=30m geo, valid mounts, stopped profile).
   if (
+    args.writeBundle &&
     alignedGeo &&
     guestEnv &&
     allMountsValid &&
     profile.proxy.targetId !== null &&
+    !boundProxy.missingTarget &&
+    countryMatches &&
+    geoVerificationFresh &&
     profile.status !== 'running'
   ) {
     try {
@@ -1390,15 +1489,16 @@ async function handleInspectCommand(
       ) as ProfileInspectionReport['artifacts']['chromium-flags.json'];
     } catch (err) {
       warnings.push(
-        redactHostHome(
+        redactHostPaths(
           `Could not write or verify materialized bundle on disk (${err instanceof Error ? err.message : String(err)}); showing computed isolation preview.`,
           hostHomeDir,
+          allMountsForRedaction,
         ),
       );
     }
   }
 
-  // Fallback to inspecting existing on-disk bundle or computing deterministic preview
+  // Inspect existing on-disk bundle (safely wrapped in try/catch) or compute deterministic preview
   if (!bundleMaterialized) {
     const existingNftPath = path.join(bundleDir, 'nftables.conf');
     const existingLimaPath = path.join(bundleDir, 'lima-base.yaml');
@@ -1406,10 +1506,30 @@ async function handleInspectCommand(
     const existingChromiumPath = path.join(bundleDir, 'chromium-flags.json');
 
     if (fs.existsSync(existingNftPath)) {
-      nftablesConf = fs.readFileSync(existingNftPath, 'utf8');
+      try {
+        nftablesConf = fs.readFileSync(existingNftPath, 'utf8');
+      } catch (err) {
+        warnings.push(
+          redactHostPaths(
+            `Could not read on-disk nftables.conf: ${err instanceof Error ? err.message : String(err)}`,
+            hostHomeDir,
+            allMountsForRedaction,
+          ),
+        );
+      }
     }
     if (fs.existsSync(existingLimaPath)) {
-      limaBaseYaml = fs.readFileSync(existingLimaPath, 'utf8');
+      try {
+        limaBaseYaml = fs.readFileSync(existingLimaPath, 'utf8');
+      } catch (err) {
+        warnings.push(
+          redactHostPaths(
+            `Could not read on-disk lima-base.yaml: ${err instanceof Error ? err.message : String(err)}`,
+            hostHomeDir,
+            allMountsForRedaction,
+          ),
+        );
+      }
     }
     if (fs.existsSync(existingGuestEnvPath)) {
       try {
@@ -1420,9 +1540,10 @@ async function handleInspectCommand(
       } catch (err) {
         diskGuestEnv = null;
         warnings.push(
-          redactHostHome(
+          redactHostPaths(
             `On-disk guest-env.json failed isolation check: ${err instanceof Error ? err.message : String(err)}`,
             hostHomeDir,
+            allMountsForRedaction,
           ),
         );
       }
@@ -1432,8 +1553,14 @@ async function handleInspectCommand(
         chromiumFlagsObj = JSON.parse(
           fs.readFileSync(existingChromiumPath, 'utf8'),
         ) as ProfileInspectionReport['artifacts']['chromium-flags.json'];
-      } catch {
-        // ignore corrupt existing file
+      } catch (err) {
+        warnings.push(
+          redactHostPaths(
+            `Could not read on-disk chromium-flags.json: ${err instanceof Error ? err.message : String(err)}`,
+            hostHomeDir,
+            allMountsForRedaction,
+          ),
+        );
       }
     }
   }
@@ -1455,7 +1582,11 @@ async function handleInspectCommand(
     });
   }
 
-  const redactedLimaBaseYaml = redactHostHome(limaBaseYaml, hostHomeDir);
+  const redactedLimaBaseYaml = redactHostPaths(
+    limaBaseYaml,
+    hostHomeDir,
+    allMountsForRedaction,
+  );
 
   if (chromiumFlagsObj === null) {
     const previewBrowserLang = alignedGeo?.browserLang ?? profile.geo.resolvedBrowserLang;

@@ -14,6 +14,7 @@ import {
   TunnelServer,
   TunnelTlsPinError,
   computeCertSha256,
+  decodeWsFrameUtf8,
   generateSelfSignedTlsCert,
   normalizeCertFingerprintSha256,
   verifyPinnedCertSha256,
@@ -568,5 +569,308 @@ describe('@claudedeck/tunnel', () => {
     // Server must still be alive and serving RPCs on healthyClient
     const pong = await server.pingClient('healthy-session');
     expect(pong.pong).toBe(true);
+  });
+
+  it('decodes fragmented Buffer[] WebSocket frames cleanly without corruption on both server and client', async () => {
+    const payloadObj = { type: 'hello_ack', sessionId: 'frag-session', serverTime: new Date().toISOString() };
+    const fullUtf8 = JSON.stringify(payloadObj);
+    const chunks = [
+      Buffer.from(fullUtf8.slice(0, 11), 'utf8'),
+      Buffer.from(fullUtf8.slice(11, 29), 'utf8'),
+      Buffer.from(fullUtf8.slice(29), 'utf8'),
+    ];
+    expect(decodeWsFrameUtf8(chunks)).toBe(fullUtf8);
+    expect(decodeWsFrameUtf8(new Uint8Array(Buffer.from('{"ok":true}')).buffer)).toBe('{"ok":true}');
+
+    const token = 'fragmented-frame-token-123456';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+    const info = await server.start();
+
+    // Send a genuinely multi-fragment WebSocket message (fin: false -> fin: true) over WSS
+    const ackPayload = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const ws = new WebSocket(info.endpointUrl, {
+        rejectUnauthorized: false,
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error('Timed out waiting for hello_ack after fragmented hello'));
+      }, 5_000);
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      ws.on('message', (data) => {
+        clearTimeout(timer);
+        const parsed = JSON.parse(decodeWsFrameUtf8(data)) as Record<string, unknown>;
+        ws.close();
+        resolve(parsed);
+      });
+      ws.on('open', () => {
+        const helloJson = JSON.stringify({
+          type: 'hello',
+          sessionId: 'wire-frag-session',
+          token,
+          timestamp: new Date().toISOString(),
+        });
+        const mid = Math.floor(helloJson.length / 2);
+        ws.send(Buffer.from(helloJson.slice(0, mid), 'utf8'), { fin: false });
+        ws.send(Buffer.from(helloJson.slice(mid), 'utf8'), { fin: true });
+      });
+    });
+
+    expect(ackPayload.type).toBe('hello_ack');
+    expect(ackPayload.sessionId).toBe('wire-frag-session');
+  });
+
+  it('deduplicates concurrent start()/connect(), stops promptly with idle TLS and pre-hello sockets, rejects pending RPCs on disconnect, guards session eviction, and brackets IPv6 URLs', async () => {
+    const token = 'hardening-transport-token-123456';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+
+    // 1. Concurrent start() deduplicates onto a single bound server
+    const [ep1, ep2] = await Promise.all([server.start(), server.start()]);
+    expect(ep1).toEqual(ep2);
+
+    // 2. Concurrent client.connect() deduplicates onto a single connected socket
+    const client = new TunnelClient({
+      endpointUrl: ep1.endpointUrl,
+      pinnedCertSha256: ep1.fingerprintSha256,
+      token,
+      sessionId: 'dedup-session',
+    });
+    activeClients.push(client);
+    await Promise.all([client.connect(), client.connect()]);
+    expect(client.isConnected()).toBe(true);
+    expect((await client.ping()).pong).toBe(true);
+
+    // 3. Evicted socket sending hello for another sessionId MUST NOT delete newer socket's session
+    const socketA = new WebSocket(ep1.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-claudedeck-session-id': 'evict-target',
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      socketA.once('open', () => resolve());
+      socketA.once('error', reject);
+    });
+    expect(server.isClientConnected('evict-target')).toBe(true);
+
+    const socketB = new WebSocket(ep1.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-claudedeck-session-id': 'evict-target',
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      socketB.once('open', () => resolve());
+      socketB.once('error', reject);
+    });
+
+    // Even if socketA attempts to re-hello under another sessionId during eviction, socketB's session stays registered
+    try {
+      socketA.send(
+        JSON.stringify({
+          type: 'hello',
+          sessionId: 'other-session',
+          token,
+          timestamp: new Date().toISOString(),
+        }),
+      );
+    } catch {
+      // socketA may already be closing
+    }
+    await new Promise<void>((resolve) => {
+      if (socketA.readyState === WebSocket.CLOSED) {
+        resolve();
+        return;
+      }
+      socketA.once('close', () => resolve());
+      setTimeout(() => {
+        socketA.terminate();
+        resolve();
+      }, 500);
+    });
+    expect(server.isClientConnected('evict-target')).toBe(true);
+
+    // 4. Pending RPC immediately rejects when client socket closes (does not wait for 30s timeout)
+    const rpcStartedAt = Date.now();
+    const pendingRpc = server.callRpc('session.ping', {}, { sessionId: 'evict-target', timeoutMs: 30_000 });
+    socketB.terminate();
+    await expect(pendingRpc).rejects.toMatchObject({
+      name: 'TunnelRpcError',
+      code: 'CONNECTION_CLOSED',
+    });
+    expect(Date.now() - rpcStartedAt).toBeLessThan(3_000);
+
+    // 5. TunnelServer.stop() completes promptly even with an idle TLS socket AND a pre-hello WS socket
+    const idleTls = tls.connect({
+      host: '127.0.0.1',
+      port: ep1.port,
+      rejectUnauthorized: false,
+    });
+    await new Promise<void>((resolve, reject) => {
+      idleTls.once('secureConnect', () => resolve());
+      idleTls.once('error', reject);
+    });
+    idleTls.on('error', () => {
+      // expected on server stop
+    });
+
+    const preHelloWs = new WebSocket(ep1.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      preHelloWs.once('open', () => resolve());
+      preHelloWs.once('error', reject);
+    });
+    preHelloWs.on('error', () => {
+      // expected on server stop
+    });
+
+    const stopStartedAt = Date.now();
+    await server.stop();
+    expect(Date.now() - stopStartedAt).toBeLessThan(3_000);
+    idleTls.destroy();
+    preHelloWs.terminate();
+
+    // 6. IPv6 bare host is bracketed in endpointUrl
+    const ipv6Server = new TunnelServer({ host: '::1', token });
+    activeServers.push(ipv6Server);
+    const ipv6Info = await ipv6Server.start();
+    expect(ipv6Info.endpointUrl).toMatch(/^wss:\/\/\[::1\]:\d+\/tunnel$/);
+    const ipv6Client = new TunnelClient({
+      endpointUrl: ipv6Info.endpointUrl,
+      pinnedCertSha256: ipv6Info.fingerprintSha256,
+      token,
+      sessionId: 'ipv6-session',
+    });
+    activeClients.push(ipv6Client);
+    await ipv6Client.connect();
+    expect((await ipv6Client.ping()).pong).toBe(true);
+  });
+
+  it('hardens JailedProjectBridge against unvalidated mounts, case-insensitive alias dupes, post-start symlink swaps, ..env false negatives, maxBuffer errors, and $HOME scratch dirs', async () => {
+    // 1. Constructor validates mounts via validateAuthorizedMount (rejects $HOME / /etc)
+    expect(
+      () =>
+        new JailedProjectBridge({
+          authorizedMounts: [
+            { id: 'bad-home', hostPath: os.homedir(), guestAlias: 'bad-home', readOnly: true },
+          ],
+          scratchToolDir,
+        }),
+    ).toThrow(MountSecurityError);
+
+    // 2. Constructor deduplicates guestAlias case-insensitively
+    const m1 = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'MyRepo',
+      readOnly: false,
+    });
+    const m2 = validateAuthorizedMount(
+      {
+        hostPath: roProjectDir,
+        guestAlias: 'docs-alias',
+        readOnly: true,
+      },
+      [m1],
+    );
+    expect(
+      () =>
+        new JailedProjectBridge({
+          authorizedMounts: [m1, { ...m2, guestAlias: 'myrepo' }],
+          scratchToolDir,
+        }),
+    ).toThrow(MountSecurityError);
+
+    // 3. Files named `..env` and `..config` inside project are accessible (no `!rel.startsWith('..')` false negative)
+    await fs.promises.writeFile(path.join(rwProjectDir, '..env'), 'DOTDOT_OK=1\n', 'utf8');
+    await fs.promises.writeFile(path.join(rwProjectDir, '..config'), 'cfg=ok\n', 'utf8');
+
+    // Pass a scratchToolDir under $HOME to verify bridge relocates scratchHomeDir under os.tmpdir()
+    const homeLikeScratch = path.join(os.homedir(), '.claudedeck-nonexistent-test-scratch');
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [m1],
+      scratchToolDir: homeLikeScratch,
+      allowExec: true,
+      alignedTz: 'America/New_York',
+      alignedLocale: 'en_US.UTF-8',
+    });
+
+    const dotDotEnv = await bridge.readFile('MyRepo', '..env');
+    expect(Buffer.from(dotDotEnv.contentBase64, 'base64').toString('utf8')).toBe('DOTDOT_OK=1\n');
+    const dotDotConfig = await bridge.stat('MyRepo', '..config');
+    expect(dotDotConfig.kind).toBe('file');
+
+    // 4. Verify execInProject places scratch HOME/TMPDIR under os.tmpdir(), NEVER under os.homedir(),
+    //    and safely replaces a stale scratchBin/node symlink
+    const envCheck = await bridge.execInProject('MyRepo', 'node', [
+      '-e',
+      'console.log(JSON.stringify({ home: process.env.HOME, tmp: process.env.TMPDIR }))',
+    ]);
+    expect(envCheck.exitCode).toBe(0);
+    const envParsed = JSON.parse(envCheck.stdout.trim()) as { home: string; tmp: string };
+    expect(envParsed.home.startsWith(os.homedir())).toBe(false);
+    expect(envParsed.tmp.startsWith(os.homedir())).toBe(false);
+    expect(envParsed.home).toContain('claudedeck-scratch');
+
+    const staleShimPath = path.join(envParsed.home, 'bin', 'node');
+    await fs.promises.rm(staleShimPath, { force: true });
+    await fs.promises.symlink('/nonexistent/stale-node-binary', staleShimPath);
+    const afterStaleShim = await bridge.execInProject('MyRepo', 'node', [
+      '-e',
+      'process.stdout.write("SHIM_REFRESHED")',
+    ]);
+    expect(afterStaleShim.exitCode).toBe(0);
+    expect(afterStaleShim.stdout).toBe('SHIM_REFRESHED');
+    expect(await fs.promises.readlink(staleShimPath)).toBe(process.execPath);
+
+    // 5. Distinguish ERR_CHILD_PROCESS_STDIO_MAXBUFFER from command timeout
+    await expect(
+      bridge.execInProject('MyRepo', 'node', [
+        '-e',
+        'process.stdout.write("A".repeat(5 * 1024 * 1024));',
+      ]),
+    ).rejects.toThrow(/maximum buffer limit/i);
+
+    // 6. Post-start mount root symlink swap is detected and rejected fail-closed!
+    const swappableDir = path.join(sandboxRoot, 'swappable-root');
+    await fs.promises.mkdir(swappableDir, { recursive: true });
+    await fs.promises.writeFile(path.join(swappableDir, 'safe.txt'), 'safe\n', 'utf8');
+
+    const swapMount = validateAuthorizedMount({
+      hostPath: swappableDir,
+      guestAlias: 'swappable',
+      readOnly: false,
+    });
+    const swapBridge = new JailedProjectBridge({
+      authorizedMounts: [swapMount],
+      scratchToolDir,
+    });
+
+    // Before swap: succeeds
+    const beforeSwap = await swapBridge.readFile('swappable', 'safe.txt');
+    expect(Buffer.from(beforeSwap.contentBase64, 'base64').toString('utf8')).toBe('safe\n');
+
+    // Swap directory with symlink pointing to outsideSecretDir AFTER bridge construction
+    await fs.promises.rm(swappableDir, { recursive: true, force: true });
+    await fs.promises.symlink(outsideSecretDir, swappableDir);
+
+    await expect(swapBridge.readFile('swappable', 'id_ed25519')).rejects.toBeInstanceOf(
+      MountSecurityError,
+    );
+    await expect(swapBridge.stat('swappable', '.')).rejects.toBeInstanceOf(MountSecurityError);
+    await expect(swapBridge.listDirectory('swappable', '.')).rejects.toBeInstanceOf(
+      MountSecurityError,
+    );
+    await expect(
+      swapBridge.writeFile('swappable', 'pwn.txt', Buffer.from('nope').toString('base64')),
+    ).rejects.toBeInstanceOf(MountSecurityError);
   });
 });

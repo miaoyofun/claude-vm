@@ -63,6 +63,41 @@ interface StateFixtureInput {
   proxyChains?: ProxyChain[];
 }
 
+function generateUniqueTestFingerprint(
+  existingProfiles: readonly Profile[],
+): Profile['fingerprint'] {
+  const usedHostnames = new Set(existingProfiles.map((p) => p.fingerprint.hostname.toLowerCase()));
+  const usedMacs = new Set(
+    existingProfiles.flatMap((p) => [
+      p.fingerprint.macAddress.toLowerCase(),
+      p.fingerprint.gatewayMacAddress.toLowerCase(),
+    ]),
+  );
+  const usedUsers = new Set(
+    existingProfiles.flatMap((p) => [
+      p.fingerprint.guestUsers.workspaceUser.toLowerCase(),
+      p.fingerprint.guestUsers.browserUser.toLowerCase(),
+    ]),
+  );
+  const usedSinks = new Set(
+    existingProfiles.map((p) => p.fingerprint.audioDevice.sinkName.toLowerCase()),
+  );
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const candidate = generateFingerprint();
+    if (
+      !usedHostnames.has(candidate.hostname.toLowerCase()) &&
+      !usedMacs.has(candidate.macAddress.toLowerCase()) &&
+      !usedMacs.has(candidate.gatewayMacAddress.toLowerCase()) &&
+      !usedUsers.has(candidate.guestUsers.workspaceUser.toLowerCase()) &&
+      !usedUsers.has(candidate.guestUsers.browserUser.toLowerCase()) &&
+      !usedSinks.has(candidate.audioDevice.sinkName.toLowerCase())
+    ) {
+      return candidate;
+    }
+  }
+  return generateFingerprint();
+}
+
 function makeProfile(overrides: {
   id?: string;
   name: string;
@@ -77,6 +112,7 @@ function makeProfile(overrides: {
   countryCode?: string | null;
   timezone?: string | null;
   locale?: string;
+  lastVerifiedAt?: string | null;
   email?: string | null;
   autoDispatch?: boolean;
   priority?: number;
@@ -89,7 +125,7 @@ function makeProfile(overrides: {
   existingProfiles?: readonly Profile[];
 }): Profile {
   const now = new Date().toISOString();
-  const fp = generateFingerprint(overrides.existingProfiles ?? []);
+  const fp = generateUniqueTestFingerprint(overrides.existingProfiles ?? []);
 
   return {
     id: overrides.id ?? crypto.randomUUID(),
@@ -111,7 +147,12 @@ function makeProfile(overrides: {
         overrides.timezone !== undefined ? overrides.timezone : 'America/Los_Angeles',
       resolvedLocale: overrides.locale ?? 'en_US.UTF-8',
       resolvedBrowserLang: 'en-US',
-      lastVerifiedAt: overrides.exitIp === null ? null : now,
+      lastVerifiedAt:
+        overrides.lastVerifiedAt !== undefined
+          ? overrides.lastVerifiedAt
+          : overrides.exitIp === null
+            ? null
+            : now,
     },
     proxy: {
       mode: overrides.proxyMode ?? 'node',
@@ -428,23 +469,25 @@ describe('@claudedeck/cli', () => {
       expect(criticalFindings.some((f) => f.summary.includes('/30 virtual subnet slot'))).toBe(true);
       expect(criticalFindings.some((f) => f.category === 'mount-isolation')).toBe(true);
 
-      // Text mode also exits 1, surfaces critical findings, and redacts raw host $HOME to ~
+      // Text mode also exits 1, surfaces critical findings, and redacts raw mount paths & host $HOME
       const realFakeHome = await fsp.realpath(fakeHome);
       expect(jsonRes.stdout).not.toContain(fakeHome);
       expect(jsonRes.stdout).not.toContain(realFakeHome);
-      expect(jsonRes.stdout).toContain('~/.ssh');
+      expect(jsonRes.stdout).not.toContain(fakeSsh);
+      expect(jsonRes.stdout).toContain('/workspace/projects/ssh-keys');
 
       const textRes = await runCliCommand(['audit'], { dataDir, homeDir: fakeHome });
       expect(textRes.exitCode).toBe(1);
       expect(textRes.stdout).toContain('[CRITICAL]');
       expect(textRes.stdout).not.toContain(fakeHome);
       expect(textRes.stdout).not.toContain(realFakeHome);
-      expect(textRes.stdout).toContain('~/.ssh');
+      expect(textRes.stdout).not.toContain(fakeSsh);
+      expect(textRes.stdout).toContain('/workspace/projects/ssh-keys');
     });
   });
 
   describe('inspect command', () => {
-    it('materializes isolation artifacts, maps mounts to /workspace/projects/<alias>, and exposes zero proxy or VPS secrets', async () => {
+    it('is strictly read-only by default, materializes only with --write-bundle, redacts raw host paths to /workspace/projects/<alias>, and exposes zero secrets', async () => {
       const dataDir = await makeTempDir('claudedeck-cli-inspect-');
       const projectDir = await makeTempDir('claudedeck-proj-api-');
       const realProjectDir = await fsp.realpath(projectDir);
@@ -474,16 +517,33 @@ describe('@claudedeck/cli', () => {
 
       await writeStateFixture(dataDir, { profiles: [profile] });
 
-      const jsonRes = await runCliCommand(['inspect', 'aaaaaaaa', '--json'], { dataDir });
+      // 1. Default inspect is strictly READ-ONLY (never writes runtimes/<id>)
+      const readOnlyRes = await runCliCommand(['inspect', 'aaaaaaaa', '--json'], { dataDir });
+      expect(readOnlyRes.exitCode).toBe(0);
+      expect(readOnlyRes.stderr).toBe('');
+      expect(fs.existsSync(path.join(dataDir, 'runtimes', profile.id))).toBe(false);
+      expect(readOnlyRes.stdout).not.toContain(projectDir);
+      expect(readOnlyRes.stdout).not.toContain(realProjectDir);
+      const readOnlyReport = JSON.parse(readOnlyRes.stdout) as ProfileInspectionReport;
+      expect(readOnlyReport.bundleMaterialized).toBe(false);
+      expect(readOnlyReport.authorizedMounts[0]?.hostPath).toBe('/workspace/projects/backend-api');
+
+      // 2. Explicit --write-bundle materializes files to disk while still redacting raw hostPath in CLI output
+      const jsonRes = await runCliCommand(['inspect', 'aaaaaaaa', '--write-bundle', '--json'], {
+        dataDir,
+      });
       expect(jsonRes.exitCode).toBe(0);
       expect(jsonRes.stderr).toBe('');
+      expect(fs.existsSync(path.join(dataDir, 'runtimes', profile.id, 'nftables.conf'))).toBe(true);
 
-      // Strict zero-secret-leak assertion across serialized JSON
+      // Strict zero-secret-leak & zero-raw-host-path assertions across serialized JSON
       expect(jsonRes.stdout).not.toContain('SUPER_SECRET_VLESS_UUID_DO_NOT_LEAK');
       expect(jsonRes.stdout).not.toContain('SUPER_SECRET_PROXY_PASSWORD_999');
       expect(jsonRes.stdout).not.toContain('SECRET_REALITY_PUBKEY_XYZ');
       expect(jsonRes.stdout).not.toContain('vault-secret-ref-proxy-001');
       expect(jsonRes.stdout).not.toContain('vault-secret-vps-token-DO-NOT-EXPOSE');
+      expect(jsonRes.stdout).not.toContain(projectDir);
+      expect(jsonRes.stdout).not.toContain(realProjectDir);
 
       const report = JSON.parse(jsonRes.stdout) as ProfileInspectionReport;
       expect(report.bundleMaterialized).toBe(true);
@@ -491,7 +551,7 @@ describe('@claudedeck/cli', () => {
       expect(report.authorizedMounts[0]).toMatchObject({
         guestAlias: 'backend-api',
         guestPath: '/workspace/projects/backend-api',
-        hostPath: realProjectDir,
+        hostPath: '/workspace/projects/backend-api',
         valid: true,
         validationError: null,
       });
@@ -510,8 +570,10 @@ describe('@claudedeck/cli', () => {
         `dnat ip to ${report.network.proxyGatewayIp}:34105`,
       );
 
-      // Verify lima-base.yaml contains strictly /workspace/projects/backend-api and hostResolver disabled
+      // Verify lima-base.yaml contains strictly /workspace/projects/backend-api (redacted) and hostResolver disabled
       expect(report.artifacts['lima-base.yaml']).toContain('/workspace/projects/backend-api');
+      expect(report.artifacts['lima-base.yaml']).not.toContain(projectDir);
+      expect(report.artifacts['lima-base.yaml']).not.toContain(realProjectDir);
       expect(report.artifacts['lima-base.yaml']).toContain('loadDotSSHPubKeys: false');
       expect(report.artifacts['lima-base.yaml']).toContain('enabled: false');
 
@@ -523,10 +585,12 @@ describe('@claudedeck/cli', () => {
         '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
       );
 
-      // Text output also contains /workspace/projects/backend-api and zero secrets
+      // Text output also contains /workspace/projects/backend-api and zero secrets or raw host paths
       const textRes = await runCliCommand(['inspect', 'Inspect-US'], { dataDir });
       expect(textRes.exitCode).toBe(0);
       expect(textRes.stdout).toContain('/workspace/projects/backend-api');
+      expect(textRes.stdout).not.toContain(projectDir);
+      expect(textRes.stdout).not.toContain(realProjectDir);
       expect(textRes.stdout).toContain('--- guest-env.json ---');
       expect(textRes.stdout).toContain('--- nftables.conf ---');
       expect(textRes.stdout).toContain('--- lima-base.yaml ---');
@@ -535,7 +599,78 @@ describe('@claudedeck/cli', () => {
       expect(textRes.stdout).not.toContain('vault-secret-vps-token-DO-NOT-EXPOSE');
     });
 
-    it('skips bundle writes for unbound or running profiles, audits on-disk guest-env.json with hostUsername, and redacts raw host $HOME to ~ across list/inspect', async () => {
+    it('blocks --write-bundle on missing proxy target, country mismatch, stale geo verification, or unreadable existing files cleanly', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-write-gates-');
+      const staleIso = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+
+      const pMissingProxy = makeProfile({
+        id: 'ffff1111-1111-4111-8111-111111111111',
+        name: 'Gate-Missing-Proxy',
+        mixedPort: 24130,
+        dnsPort: 34130,
+        proxyTargetId: 'deleted-node-999',
+      });
+      const pWrongCountry = makeProfile({
+        id: 'ffff2222-2222-4222-8222-222222222222',
+        name: 'Gate-Wrong-Country',
+        mixedPort: 24131,
+        dnsPort: 34131,
+        expectedCountryCode: 'US',
+        countryCode: 'DE',
+        existingProfiles: [pMissingProxy],
+      });
+      const pStaleGeo = makeProfile({
+        id: 'ffff3333-3333-4333-8333-333333333333',
+        name: 'Gate-Stale-Geo',
+        mixedPort: 24132,
+        dnsPort: 34132,
+        lastVerifiedAt: staleIso,
+        existingProfiles: [pMissingProxy, pWrongCountry],
+      });
+      const pUnreadableDisk = makeProfile({
+        id: 'ffff4444-4444-4444-8444-444444444444',
+        name: 'Gate-Unreadable-Disk',
+        mixedPort: 24133,
+        dnsPort: 34133,
+        existingProfiles: [pMissingProxy, pWrongCountry, pStaleGeo],
+      });
+
+      await writeStateFixture(dataDir, {
+        profiles: [pMissingProxy, pWrongCountry, pStaleGeo, pUnreadableDisk],
+      });
+
+      for (const name of ['Gate-Missing-Proxy', 'Gate-Wrong-Country', 'Gate-Stale-Geo']) {
+        const res = await runCliCommand(['inspect', name, '--write-bundle', '--json'], { dataDir });
+        expect(res.exitCode).toBe(0);
+        const report = JSON.parse(res.stdout) as ProfileInspectionReport;
+        expect(report.bundleMaterialized).toBe(false);
+        expect(report.warnings.length).toBeGreaterThan(0);
+      }
+      expect(fs.existsSync(path.join(dataDir, 'runtimes', pMissingProxy.id))).toBe(false);
+      expect(fs.existsSync(path.join(dataDir, 'runtimes', pWrongCountry.id))).toBe(false);
+      expect(fs.existsSync(path.join(dataDir, 'runtimes', pStaleGeo.id))).toBe(false);
+
+      // Put directories at nftables.conf and lima-base.yaml so readFileSync throws EISDIR -> caught as warnings!
+      const badBundleDir = path.join(dataDir, 'runtimes', pUnreadableDisk.id);
+      await fsp.mkdir(path.join(badBundleDir, 'nftables.conf'), { recursive: true });
+      await fsp.mkdir(path.join(badBundleDir, 'lima-base.yaml'), { recursive: true });
+
+      const unreadableRes = await runCliCommand(['inspect', 'Gate-Unreadable-Disk', '--json'], {
+        dataDir,
+      });
+      expect(unreadableRes.exitCode).toBe(0);
+      const unreadableReport = JSON.parse(unreadableRes.stdout) as ProfileInspectionReport;
+      expect(
+        unreadableReport.warnings.some((w) => /Could not read on-disk nftables\.conf/i.test(w)),
+      ).toBe(true);
+      expect(
+        unreadableReport.warnings.some((w) => /Could not read on-disk lima-base\.yaml/i.test(w)),
+      ).toBe(true);
+      expect(unreadableReport.artifacts['nftables.conf']).toContain('policy drop');
+      expect(unreadableReport.artifacts['lima-base.yaml']).toContain('hostResolver:');
+    });
+
+    it('skips bundle writes for unbound or running profiles, audits on-disk guest-env.json with hostUsername, and redacts raw host $HOME to <redacted-home> across list/inspect', async () => {
       const fakeHome = await makeTempDir('claudedeck-cli-home-redact-');
       const realFakeHome = await fsp.realpath(fakeHome);
       const dataDir = path.join(fakeHome, 'claudedeck-data');
@@ -573,12 +708,12 @@ describe('@claudedeck/cli', () => {
 
       await writeStateFixture(dataDir, { profiles: [pUnbound, pRunning] });
 
-      // 1. list --json redacts raw host $HOME prefix to ~ in dataDir
+      // 1. list --json redacts raw host $HOME substring to <redacted-home> in dataDir
       const listJson = await runCliCommand(['list', '--json'], { dataDir, homeDir: fakeHome });
       expect(listJson.exitCode).toBe(0);
       expect(listJson.stdout).not.toContain(fakeHome);
       expect(listJson.stdout).not.toContain(realFakeHome);
-      expect(listJson.stdout).toContain('~/claudedeck-data');
+      expect(listJson.stdout).toContain('<redacted-home>/claudedeck-data');
 
       // 2. Empty list text output also redacts stateFilePath under $HOME
       const emptyDataDir = path.join(fakeHome, 'empty-data');
@@ -589,20 +724,23 @@ describe('@claudedeck/cli', () => {
       expect(emptyList.exitCode).toBe(0);
       expect(emptyList.stdout).not.toContain(fakeHome);
       expect(emptyList.stdout).not.toContain(realFakeHome);
-      expect(emptyList.stdout).toContain('~/empty-data/state.json');
+      expect(emptyList.stdout).toContain('<redacted-home>/empty-data/state.json');
 
-      // 3. Unbound profile MUST skip writing bundle files to disk
-      const unboundInspect = await runCliCommand(['inspect', 'Inspect-Unbound', '--json'], {
-        dataDir,
-        homeDir: fakeHome,
-      });
+      // 3. Unbound profile MUST skip writing bundle files to disk even with --write-bundle
+      const unboundInspect = await runCliCommand(
+        ['inspect', 'Inspect-Unbound', '--write-bundle', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+        },
+      );
       expect(unboundInspect.exitCode).toBe(0);
       const unboundReport = JSON.parse(unboundInspect.stdout) as ProfileInspectionReport;
       expect(unboundReport.bundleMaterialized).toBe(false);
       expect(fs.existsSync(path.join(dataDir, 'runtimes', pUnbound.id))).toBe(false);
       expect(unboundInspect.stdout).not.toContain(fakeHome);
       expect(unboundInspect.stdout).not.toContain(realFakeHome);
-      expect(unboundReport.bundleDir).toBe(`~/claudedeck-data/runtimes/${pUnbound.id}`);
+      expect(unboundReport.bundleDir).toBe(`<redacted-home>/claudedeck-data/runtimes/${pUnbound.id}`);
 
       // 4. Running profile skips writing bundle files AND runs assertZeroHostEnvLeak (with hostUsername) on on-disk guest-env.json
       const runningBundleDir = path.join(dataDir, 'runtimes', pRunning.id);
@@ -627,13 +765,17 @@ describe('@claudedeck/cli', () => {
         'utf8',
       );
 
-      const runningInspect = await runCliCommand(['inspect', 'Inspect-Running', '--json'], {
-        dataDir,
-        homeDir: fakeHome,
-      });
+      const runningInspect = await runCliCommand(
+        ['inspect', 'Inspect-Running', '--write-bundle', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+        },
+      );
       expect(runningInspect.exitCode).toBe(0);
       expect(runningInspect.stdout).not.toContain(fakeHome);
       expect(runningInspect.stdout).not.toContain(realFakeHome);
+      expect(runningInspect.stdout).not.toContain(projectInHome);
       expect(runningInspect.stdout).not.toContain('sk-ant-tainted-disk-secret');
 
       const runningReport = JSON.parse(runningInspect.stdout) as ProfileInspectionReport;
@@ -645,10 +787,10 @@ describe('@claudedeck/cli', () => {
       expect(
         runningReport.warnings.some((w) => /On-disk guest-env\.json failed isolation check/i.test(w)),
       ).toBe(true);
-      expect(runningReport.authorizedMounts[0]?.hostPath).toBe('~/projects/demo-app');
-      expect(runningReport.artifacts['lima-base.yaml']).toContain('~/projects/demo-app');
+      expect(runningReport.authorizedMounts[0]?.hostPath).toBe('/workspace/projects/demo-app');
+      expect(runningReport.artifacts['lima-base.yaml']).toContain('/workspace/projects/demo-app');
 
-      // Also verify text inspect output contains zero raw host $HOME
+      // Also verify text inspect output contains zero raw host $HOME or raw mount paths
       const runningText = await runCliCommand(['inspect', 'Inspect-Running'], {
         dataDir,
         homeDir: fakeHome,
@@ -656,7 +798,8 @@ describe('@claudedeck/cli', () => {
       expect(runningText.exitCode).toBe(0);
       expect(runningText.stdout).not.toContain(fakeHome);
       expect(runningText.stdout).not.toContain(realFakeHome);
-      expect(runningText.stdout).toContain('~/projects/demo-app');
+      expect(runningText.stdout).not.toContain(projectInHome);
+      expect(runningText.stdout).toContain('/workspace/projects/demo-app');
 
       // Verify tainted file on disk was NOT overwritten by inspect
       const stillOnDisk = await fsp.readFile(taintedEnvPath, 'utf8');

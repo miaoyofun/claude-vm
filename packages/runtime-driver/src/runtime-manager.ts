@@ -232,13 +232,14 @@ export class ProfileRuntimeManager {
       },
     );
 
-    const bridgeScratchDir = path.join(bundle.bundleDir, 'bridge-scratch-home');
+    const bridgeScratchDir = path.join(os.tmpdir(), 'claudedeck-scratch', 'bridge', profile.id);
     const bridge = new JailedProjectBridge({
       authorizedMounts: preflight.validatedMounts,
       scratchToolDir: bridgeScratchDir,
       allowExec: false,
       alignedTz: preflight.alignedGeo.tz,
       alignedLocale: preflight.alignedGeo.posixLocale,
+      hostHomeDir: this.hostHomeDir,
     });
 
     let tunnelClient: TunnelClient | null = null;
@@ -272,7 +273,7 @@ export class ProfileRuntimeManager {
         let vncTargetPort: number | null = null;
         const limactlBin = detectLimactlBinary();
         if (limactlBin && this.autoExecLima) {
-          const limaScratch = path.join(bundle.bundleDir, 'lima-scratch-home');
+          const limaScratch = path.join(os.tmpdir(), 'claudedeck-scratch', 'lima', profile.id);
           await fs.promises.mkdir(path.join(limaScratch, 'tmp'), {
             recursive: true,
             mode: 0o700,
@@ -468,32 +469,41 @@ export class ProfileRuntimeManager {
     }
   }
 
+  private snapshotRuntimeInfo(active: ActiveManagedRuntime): RuntimeInstanceInfo {
+    const cloned = cloneRuntimeInfo(active.info);
+    cloned.tunnelConnected =
+      active.info.status === 'running' && Boolean(active.tunnelClient?.isConnected());
+    return cloned;
+  }
+
   public async openSurface(
     profileId: string,
     surface: WorkbenchSurface,
   ): Promise<RuntimeInstanceInfo> {
     const parsedSurface = WorkbenchSurfaceSchema.parse(surface);
-    const active = this.runtimes.get(profileId);
-    if (!active || active.info.status !== 'running') {
-      throw new Error(
-        `Cannot open surface "${parsedSurface}": profile "${profileId}" runtime is not running.`,
-      );
-    }
+    return this.runExclusiveForProfile(profileId, async () => {
+      const active = this.runtimes.get(profileId);
+      if (!active || active.info.status !== 'running') {
+        throw new Error(
+          `Cannot open surface "${parsedSurface}": profile "${profileId}" runtime is not running.`,
+        );
+      }
 
-    if (!active.info.activeSurfaces.includes(parsedSurface)) {
-      active.info.activeSurfaces.push(parsedSurface);
-    }
-    if (parsedSurface === 'claude-code' && !active.info.codeSessionId) {
-      active.info.codeSessionId = `code-${profileId.slice(0, 8)}`;
-    }
+      if (!active.info.activeSurfaces.includes(parsedSurface)) {
+        active.info.activeSurfaces.push(parsedSurface);
+      }
+      if (parsedSurface === 'claude-code' && !active.info.codeSessionId) {
+        active.info.codeSessionId = `code-${profileId.slice(0, 8)}`;
+      }
 
-    return cloneRuntimeInfo(active.info);
+      return this.snapshotRuntimeInfo(active);
+    });
   }
 
   public getStatus(profileId: string): RuntimeInstanceInfo | null {
     const active = this.runtimes.get(profileId);
     if (!active) return null;
-    return cloneRuntimeInfo(active.info);
+    return this.snapshotRuntimeInfo(active);
   }
 
   public getProjectBridge(profileId: string): JailedProjectBridge | null {
@@ -526,6 +536,17 @@ export class ProfileRuntimeManager {
 
       await fs.promises.rm(targetDir, { recursive: true, force: true });
 
+      const scratchBridgeRoot = path.resolve(os.tmpdir(), 'claudedeck-scratch', 'bridge');
+      const scratchLimaRoot = path.resolve(os.tmpdir(), 'claudedeck-scratch', 'lima');
+      const targetBridgeScratch = path.resolve(scratchBridgeRoot, profileId);
+      const targetLimaScratch = path.resolve(scratchLimaRoot, profileId);
+      if (path.dirname(targetBridgeScratch) === scratchBridgeRoot) {
+        await fs.promises.rm(targetBridgeScratch, { recursive: true, force: true });
+      }
+      if (path.dirname(targetLimaScratch) === scratchLimaRoot) {
+        await fs.promises.rm(targetLimaScratch, { recursive: true, force: true });
+      }
+
       this.runtimes.delete(profileId);
       this.lastEgressByProfile.delete(profileId);
     });
@@ -540,7 +561,7 @@ export class ProfileRuntimeManager {
         ? lastEgress
         : (this.lastEgressByProfile.get(profile.id) ?? null);
     const managed = this.runtimes.get(profile.id);
-    const runtimeInfo = managed ? cloneRuntimeInfo(managed.info) : null;
+    const runtimeInfo = managed ? this.snapshotRuntimeInfo(managed) : null;
     const isRuntimeRunning = runtimeInfo?.status === 'running';
 
     // Check 1: Fail-Closed Proxy Guard
@@ -635,9 +656,11 @@ export class ProfileRuntimeManager {
       runtimeReadyDetail =
         isRuntimeRunning && runtimeInfo.tunnelConnected
           ? `Connected to remote VPS ${profile.remoteVps?.endpointUrl ?? ''} with SHA-256 certificate pin verified.`
-          : profile.remoteVps
-            ? `Configured for remote VPS ${profile.remoteVps.endpointUrl} (tunnel currently stopped).`
-            : 'Remote VPS mode selected without endpoint/pin configuration.';
+          : isRuntimeRunning
+            ? `Remote VPS tunnel to ${profile.remoteVps?.endpointUrl ?? 'unknown'} disconnected (fail-closed).`
+            : profile.remoteVps
+              ? `Configured for remote VPS ${profile.remoteVps.endpointUrl} (tunnel currently stopped).`
+              : 'Remote VPS mode selected without endpoint/pin configuration.';
     } else {
       const bundleSummary =
         hasNftables && hasLimaYaml

@@ -19,10 +19,26 @@ function stripNodeOnlyMountGuardForRenderer(): Plugin {
   };
 }
 
-export default defineConfig({
+function relaxCspForViteDevServer(isServe: boolean): Plugin {
+  return {
+    name: 'claudedeck-dev-csp-relax',
+    transformIndexHtml(html) {
+      if (!isServe) {
+        return html;
+      }
+      return html.replace("script-src 'self';", "script-src 'self' 'unsafe-inline';");
+    },
+  };
+}
+
+export default defineConfig(({ command }) => ({
   root: __dirname,
   base: './',
-  plugins: [stripNodeOnlyMountGuardForRenderer(), react()],
+  plugins: [
+    stripNodeOnlyMountGuardForRenderer(),
+    relaxCspForViteDevServer(command === 'serve'),
+    react(),
+  ],
   build: {
     outDir: 'dist-renderer',
     emptyOutDir: true,
@@ -37,4 +53,4 @@ export default defineConfig({
     port: 5179,
     strictPort: true,
   },
-});
+}));

@@ -1,10 +1,15 @@
+import { execFileSync } from 'node:child_process';
+import * as dns from 'node:dns';
+import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import * as tls from 'node:tls';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
+import { assertZeroHostEnvLeak } from '@claudedeck/shared';
 import {
   MihomoSidecarManager,
   allocateDedicatedPorts,
@@ -14,6 +19,7 @@ import {
   probeNodeTcpLatency,
   verifyExitThroughProxy,
 } from './index.js';
+import { encodeIpv6Bytes, parseConnectAuthority } from './sidecar.js';
 import { resolveRedirectUrl } from './verifier.js';
 
 function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<number> {
@@ -32,6 +38,9 @@ function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<numb
 
 function closeServer(server: net.Server | http.Server): Promise<void> {
   return new Promise((resolve) => {
+    if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
     server.close(() => resolve());
   });
 }
@@ -319,6 +328,157 @@ proxies:
         ).toThrow();
       }
     });
+
+    it('enforces High Security #4 (blocks ca/private-key file paths, validates inline PEM), omits raw tls/skip-cert-verify, preserves Base64 / credentials, parses SIP002 plugins, and rejects port garbage', () => {
+      const validCertPem =
+        '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest\n-----END CERTIFICATE-----';
+      const validKeyPem =
+        '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----';
+
+      const yamlSec = `
+proxies:
+  - name: "TLS-FilePath-Attack"
+    type: vless
+    server: 203.0.113.60
+    port: 443
+    uuid: "11111111-2222-4333-8444-555555555555"
+    tls: "true"
+    skip-cert-verify: "false"
+    ca: "/etc/passwd"
+    ca-str: "/etc/ssl/private.key"
+  - name: "TLS-Valid-Inline-CA"
+    type: vless
+    server: 203.0.113.61
+    port: 443
+    uuid: "11111111-2222-4333-8444-555555555555"
+    tls: true
+    ca-str: |
+      ${validCertPem.replace(/\n/g, '\n      ')}
+  - name: "SSH-FilePath-Key"
+    type: ssh
+    server: 203.0.113.62
+    port: 22
+    username: ops
+    private-key: "/Users/victim/.ssh/id_ed25519"
+  - name: "SSH-Inline-PEM-Key"
+    type: ssh
+    server: 203.0.113.63
+    port: 22
+    username: ops
+    private-key: |
+      ${validKeyPem.replace(/\n/g, '\n      ')}
+`;
+
+      const res = parseProxyContent({
+        sourceId: 'sec-pem',
+        sourceName: 'SecPEM',
+        content: yamlSec,
+      });
+
+      expect(res.nodes).toHaveLength(4);
+      expect(res.warnings.some((w) => w.includes('"ca"'))).toBe(true);
+      expect(res.warnings.some((w) => w.includes('"ca-str"'))).toBe(true);
+      expect(res.warnings.some((w) => w.includes('"private-key"'))).toBe(true);
+
+      const attackNode = res.nodes[0]!;
+      expect(attackNode.tls).toBe(true);
+      expect(attackNode.skipCertVerify).toBe(false);
+      // Raw tls / skip-cert-verify MUST NOT leak into outboundConfig
+      expect(attackNode.outboundConfig.tls).toBeUndefined();
+      expect(attackNode.outboundConfig['skip-cert-verify']).toBeUndefined();
+      expect(attackNode.outboundConfig.ca).toBeUndefined();
+      expect(attackNode.outboundConfig['ca-str']).toBeUndefined();
+
+      const validCaNode = res.nodes[1]!;
+      expect(validCaNode.outboundConfig['ca-str']).toBe(validCertPem);
+
+      const badSshNode = res.nodes[2]!;
+      expect(badSshNode.outboundConfig['private-key']).toBeUndefined();
+
+      const goodSshNode = res.nodes[3]!;
+      expect(goodSshNode.outboundConfig['private-key']).toBe(validKeyPem);
+
+      // Manual SSH proxy must reject file-path privateKeyPem and accept inline PEM
+      expect(() =>
+        createManualProxyNode('manual', {
+          name: 'SSH-Path',
+          protocol: 'ssh',
+          server: '203.0.113.64',
+          port: 22,
+          username: 'ops',
+          privateKeyPem: '/Users/alice/.ssh/id_rsa',
+          tls: false,
+        }),
+      ).toThrow(/inline PEM private key/i);
+
+      const manualSshOk = createManualProxyNode('manual', {
+        name: 'SSH-Inline',
+        protocol: 'ssh',
+        server: '203.0.113.64',
+        port: 22,
+        username: 'ops',
+        privateKeyPem: validKeyPem,
+        tls: false,
+      });
+      expect(manualSshOk.outboundConfig['private-key']).toBe(validKeyPem);
+
+      // Base64 credentials containing '/' before '@', '@' in trailing path, SIP002 ?plugin=, and port-garbage rejection
+      const b64WithSlash = Buffer.from('???user:pass', 'utf8').toString('base64');
+      expect(b64WithSlash).toContain('/');
+      const ssCreds = Buffer.from('aes-256-gcm:sspass', 'utf8').toString('base64');
+
+      const uriRes = parseProxyContent({
+        sourceId: 'uri-edge',
+        sourceName: 'UriEdge',
+        content: [
+          `socks5://${b64WithSlash}@198.51.100.41:1080#Socks-B64-Slash`,
+          'trojan://ab/cd@198.51.100.42:443?sni=ex.com#Trojan-Slash-Pass',
+          'http://alice:pw@198.51.100.43:8080/path@ignored#Http-At-Path',
+          `ss://${ssCreds}@198.51.100.44:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com%3Bobfs-uri%3D%2Fws#SS-Obfs`,
+          `ss://${ssCreds}@198.51.100.45:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bmux%3D0%3Bhost%3Dws.example.com%3Bpath%3D%2Fray#SS-V2ray`,
+          'hy2://pw@198.51.100.46:443,20000-20100#Hy2-ValidHop',
+          'hy2://pw@198.51.100.47:443,garbage#Hy2-BadGarbage',
+          'hy2://pw@198.51.100.48:30000-20000#Hy2-ReversedRange',
+          'vless://11111111-2222-4333-8444-555555555555@198.51.100.49:443,8443#VLESS-BadMultiPort',
+        ].join('\n'),
+      });
+
+      const byName = new Map(uriRes.nodes.map((n) => [n.name, n]));
+      expect(byName.get('Socks-B64-Slash')?.outboundConfig).toMatchObject({
+        username: '???user',
+        password: 'pass',
+      });
+      expect(byName.get('Trojan-Slash-Pass')?.outboundConfig.password).toBe('ab/cd');
+      expect(byName.get('Http-At-Path')?.outboundConfig).toEqual({
+        username: 'alice',
+        password: 'pw',
+      });
+
+      const ssObfs = byName.get('SS-Obfs')!;
+      expect(ssObfs.outboundConfig['plugin-raw']).toBeUndefined();
+      expect(ssObfs.outboundConfig.plugin).toBe('obfs');
+      expect(ssObfs.outboundConfig['plugin-opts']).toEqual({
+        mode: 'http',
+        host: 'cdn.example.com',
+        path: '/ws',
+      });
+
+      const ssV2ray = byName.get('SS-V2ray')!;
+      expect(ssV2ray.outboundConfig['plugin-raw']).toBeUndefined();
+      expect(ssV2ray.outboundConfig.plugin).toBe('v2ray-plugin');
+      expect(ssV2ray.outboundConfig['plugin-opts']).toEqual({
+        mode: 'websocket',
+        tls: true,
+        mux: false,
+        host: 'ws.example.com',
+        path: '/ray',
+      });
+
+      expect(byName.get('Hy2-ValidHop')?.outboundConfig.ports).toBe('443,20000-20100');
+      expect(byName.has('Hy2-BadGarbage')).toBe(false);
+      expect(byName.has('Hy2-ReversedRange')).toBe(false);
+      expect(byName.has('VLESS-BadMultiPort')).toBe(false);
+    });
   });
 
   describe('allocateDedicatedPorts & compileMihomoConfig fail-closed guarantees', () => {
@@ -415,16 +575,22 @@ proxies:
       // Verify DIRECT never appears in rules or listener proxy targets
       expect(JSON.stringify(parsed.rules)).not.toContain('DIRECT');
       const listeners = parsed.listeners as Array<Record<string, unknown>>;
-      expect(listeners).toHaveLength(3);
+      const mixedListeners = listeners.filter((l) => l.type === 'mixed');
+      const dnsListeners = listeners.filter((l) => l.type === 'dns');
+      expect(mixedListeners).toHaveLength(3);
+      expect(dnsListeners).toHaveLength(3);
       for (const l of listeners) {
         expect(l.listen).toBe('127.0.0.1');
         expect(String(l.proxy).toUpperCase()).not.toBe('DIRECT');
       }
 
-      // Profile 1 bound to 3-hop chain exit; Profile 2 & 3 fail closed to REJECT
-      expect(listeners[0]!.proxy).toBe('chain-chain-3hop-exit');
-      expect(listeners[1]!.proxy).toBe('REJECT');
-      expect(listeners[2]!.proxy).toBe('REJECT');
+      // Profile 1 bound to 3-hop chain exit; Profile 2 & 3 fail closed to REJECT (both mixed and dns listeners)
+      expect(mixedListeners[0]!.proxy).toBe('chain-chain-3hop-exit');
+      expect(mixedListeners[1]!.proxy).toBe('REJECT');
+      expect(mixedListeners[2]!.proxy).toBe('REJECT');
+      expect(dnsListeners[0]).toMatchObject({ type: 'dns', port: 34100, proxy: 'chain-chain-3hop-exit' });
+      expect(dnsListeners[1]).toMatchObject({ type: 'dns', port: 34101, proxy: 'REJECT' });
+      expect(dnsListeners[2]).toMatchObject({ type: 'dns', port: 34102, proxy: 'REJECT' });
 
       // Verify dialer-proxy chain linkage: hop0 <- hop1 <- exit
       const proxies = parsed.proxies as Array<Record<string, unknown>>;
@@ -476,23 +642,197 @@ proxies:
           ],
         }),
       ).toThrow(/Duplicate dedicatedMixedPort/);
+
+      // Reject invalid or duplicate dedicatedDnsPort and mixed/dns port collisions
+      expect(() =>
+        compileMihomoConfig({
+          nodes: [hop0],
+          chains: [],
+          profileBindings: [
+            {
+              profileId: '11111111-aaaa-4bbb-8ccc-000000000001',
+              binding: {
+                mode: 'node',
+                targetId: hop0.id,
+                expectedCountryCode: null,
+                dedicatedMixedPort: 24100,
+                dedicatedDnsPort: 70000,
+              },
+            },
+          ],
+        }),
+      ).toThrow(/Invalid dedicatedDnsPort/);
+
+      expect(() =>
+        compileMihomoConfig({
+          nodes: [hop0],
+          chains: [],
+          profileBindings: [
+            {
+              profileId: '11111111-aaaa-4bbb-8ccc-000000000001',
+              binding: {
+                mode: 'node',
+                targetId: hop0.id,
+                expectedCountryCode: null,
+                dedicatedMixedPort: 24100,
+                dedicatedDnsPort: 34100,
+              },
+            },
+            {
+              profileId: '22222222-aaaa-4bbb-8ccc-000000000002',
+              binding: {
+                mode: 'node',
+                targetId: hop0.id,
+                expectedCountryCode: null,
+                dedicatedMixedPort: 24101,
+                dedicatedDnsPort: 34100,
+              },
+            },
+          ],
+        }),
+      ).toThrow(/Duplicate dedicatedDnsPort/);
+
+      expect(() =>
+        compileMihomoConfig({
+          nodes: [hop0],
+          chains: [],
+          profileBindings: [
+            {
+              profileId: '11111111-aaaa-4bbb-8ccc-000000000001',
+              binding: {
+                mode: 'node',
+                targetId: hop0.id,
+                expectedCountryCode: null,
+                dedicatedMixedPort: 24100,
+                dedicatedDnsPort: 24100,
+              },
+            },
+          ],
+        }),
+      ).toThrow(/Port collision/);
+
+      // Support custom listenAddress globally and per binding, and defensively strip file-path ca/private-key
+      const craftedNode = {
+        ...hop0,
+        outboundConfig: {
+          ...hop0.outboundConfig,
+          ca: '/etc/passwd',
+          'ca-str': '/not/a/pem/cert',
+          'private-key': '/Users/victim/.ssh/id_rsa',
+          tls: 'false',
+          'skip-cert-verify': 'false',
+        },
+      };
+      const customListenCompiled = compileMihomoConfig({
+        nodes: [craftedNode],
+        chains: [],
+        listenAddress: '10.200.1.1',
+        profileBindings: [
+          {
+            profileId: 'aaaa1111-aaaa-4bbb-8ccc-000000000001',
+            binding: {
+              mode: 'node',
+              targetId: craftedNode.id,
+              expectedCountryCode: null,
+              dedicatedMixedPort: 24100,
+              dedicatedDnsPort: 34100,
+            },
+          },
+          {
+            profileId: 'bbbb2222-aaaa-4bbb-8ccc-000000000002',
+            listenAddress: '10.200.2.1',
+            binding: {
+              mode: 'node',
+              targetId: craftedNode.id,
+              expectedCountryCode: null,
+              dedicatedMixedPort: 24101,
+              dedicatedDnsPort: 34101,
+            },
+          },
+        ],
+      });
+      const customDoc = YAML.parse(customListenCompiled.yaml) as Record<string, unknown>;
+      expect(customDoc['bind-address']).toBe('10.200.1.1');
+      expect((customDoc.dns as Record<string, unknown>).listen).toBe('10.200.1.1:34100');
+      const customListeners = customDoc.listeners as Array<Record<string, unknown>>;
+      expect(customListeners.filter((l) => l.listen === '10.200.1.1')).toHaveLength(2);
+      expect(customListeners.filter((l) => l.listen === '10.200.2.1')).toHaveLength(2);
+      const customProxies = customDoc.proxies as Array<Record<string, unknown>>;
+      expect(customProxies[0]!.ca).toBeUndefined();
+      expect(customProxies[0]!['ca-str']).toBeUndefined();
+      expect(customProxies[0]!['private-key']).toBeUndefined();
+      expect(customProxies[0]!.tls).toBeUndefined();
+      expect(customProxies[0]!['skip-cert-verify']).toBeUndefined();
     });
   });
 
   describe('Live Local Proxy Bridge + verifyExitThroughProxy + probeNodeTcpLatency E2E', () => {
-    it('probes TCP latency on live and unreachable ports cleanly', async () => {
-      const tcpSrv = net.createServer((sock) => sock.end());
+    it('probes TCP latency on live and unreachable ports cleanly and blocks private/SSRF targets by default', async () => {
+      let connectionCount = 0;
+      let resolveAccepted!: () => void;
+      const acceptedOnce = new Promise<void>((r) => {
+        resolveAccepted = r;
+      });
+      const tcpSrv = net.createServer((sock) => {
+        connectionCount += 1;
+        resolveAccepted();
+        sock.end();
+      });
       serversToClose.push(tcpSrv);
       const livePort = await listenOnRandomLocalPort(tcpSrv);
 
-      const latency = await probeNodeTcpLatency({ server: '127.0.0.1', port: livePort }, 2000);
+      // Default (allowPrivateTestTarget omitted / false) MUST block loopback, metadata, obfuscated IPv4, and DNS-rebinding targets
+      for (const privateHost of [
+        '127.0.0.1',
+        'localhost',
+        '[::1]',
+        '169.254.169.254',
+        '10.0.0.1',
+        '::ffff:127.0.0.1',
+        '0x7f.0.0.1',
+        '0xa9.0xfe.0xa9.0xfe',
+      ]) {
+        const blocked = await probeNodeTcpLatency({ server: privateHost, port: livePort }, 500);
+        expect(blocked).toBeNull();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      expect(connectionCount).toBe(0);
+
+      // DNS-pinned SSRF guard: if ANY resolved record is private, reject BEFORE dialing!
+      const lookupSpy = vi
+        .spyOn(dns.promises, 'lookup')
+        .mockResolvedValueOnce([
+          { address: '93.184.216.34', family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ] as unknown as dns.LookupAddress[]);
+      try {
+        const rebindBlocked = await probeNodeTcpLatency(
+          { server: 'rebind.example.com', port: livePort },
+          500,
+        );
+        expect(rebindBlocked).toBeNull();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(connectionCount).toBe(0);
+      } finally {
+        lookupSpy.mockRestore();
+      }
+
+      // With explicit test-only allowPrivateTestTarget=true, loopback fixture probe succeeds
+      const latency = await probeNodeTcpLatency(
+        { server: '127.0.0.1', port: livePort },
+        2000,
+        { allowPrivateTestTarget: true },
+      );
       expect(latency).not.toBeNull();
       expect(latency!).toBeGreaterThanOrEqual(1);
+      await acceptedOnce;
+      expect(connectionCount).toBe(1);
 
       const closedPort = await getUnusedHighPort();
       const deadLatency = await probeNodeTcpLatency(
         { server: '127.0.0.1', port: closedPort },
         500,
+        { allowPrivateTestTarget: true },
       );
       expect(deadLatency).toBeNull();
     });
@@ -598,9 +938,8 @@ proxies:
       expect(applied.running).toBe(true);
       expect(applied.fallbackBridgePorts).toEqual([dedicatedPort]);
 
-      // Verify mihomo.yaml was written with 0600 permissions
-      const stat = await fsp.stat(applied.configPath);
-      expect(stat.mode & 0o777).toBe(0o600);
+      // High Security #5: fallback mode MUST NOT write plaintext credentials to mihomo.yaml on disk
+      expect(fs.existsSync(applied.configPath)).toBe(false);
 
       const endpointUrl = `http://127.0.0.1:${geoPort}/geo`;
 
@@ -862,13 +1201,31 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         expect(res.binaryPath).toBe(fakeMihomoPath);
         expect(res.fallbackBridgePorts).toEqual([]);
 
+        // Verify mihomo.yaml exists with 0600 permissions while binary is running
+        const cfgStat = await fsp.stat(res.configPath);
+        expect(cfgStat.mode & 0o777).toBe(0o600);
+
         const dumpedRaw = await fsp.readFile(envDumpPath, 'utf8');
         const spawnedEnv = JSON.parse(dumpedRaw) as Record<string, string>;
 
         expect(spawnedEnv.ANTHROPIC_API_KEY).toBeUndefined();
-        expect(spawnedEnv.HOME).toBe(workDir);
+        expect(spawnedEnv.HOME).toContain(path.join(os.tmpdir(), 'claudedeck-mihomo-home'));
+        expect(spawnedEnv.HOME).not.toBe(workDir);
         expect(spawnedEnv.LANG).toBe('en_US.UTF-8');
         expect(spawnedEnv.TZ).toBe('UTC');
+        // Exclude macOS CoreFoundation's OS-injected __CF_USER_TEXT_ENCODING when auditing the spawned child's env
+        const auditedEnv = Object.fromEntries(
+          Object.entries(spawnedEnv).filter(([k]) => k !== '__CF_USER_TEXT_ENCODING'),
+        );
+        expect(() =>
+          assertZeroHostEnvLeak(auditedEnv, {
+            hostHomeDir: os.homedir(),
+          }),
+        ).not.toThrow();
+
+        // High Security #5: stop() MUST unlink mihomo.yaml so plaintext credentials never linger on disk
+        await sidecar.stop();
+        expect(fs.existsSync(res.configPath)).toBe(false);
       } finally {
         if (prevSecret === undefined) {
           delete process.env.ANTHROPIC_API_KEY;
@@ -1091,7 +1448,11 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
 
       expect(bridgeSidecar.isRunning()).toBe(false);
       // Prove newFreePortA is NOT left open after rollback
-      const portALeaked = await probeNodeTcpLatency({ server: '127.0.0.1', port: newFreePortA }, 300);
+      const portALeaked = await probeNodeTcpLatency(
+        { server: '127.0.0.1', port: newFreePortA },
+        300,
+        { allowPrivateTestTarget: true },
+      );
       expect(portALeaked).toBeNull();
     });
 
@@ -1117,10 +1478,15 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
 
       const selfCrashScript = `#!${process.execPath}
 const net = require('node:net');
-const srv = net.createServer((s) => s.end());
-srv.listen(${crashPort}, '127.0.0.1', () => {
-  setTimeout(() => process.exit(42), 180);
+let scheduled = false;
+const srv = net.createServer((s) => {
+  s.end();
+  if (!scheduled) {
+    scheduled = true;
+    setTimeout(() => process.exit(42), 150);
+  }
 });
+srv.listen(${crashPort}, '127.0.0.1');
 `;
       await fsp.writeFile(crashBinPath, selfCrashScript, { mode: 0o755 });
       await fsp.chmod(crashBinPath, 0o755);
@@ -1263,6 +1629,359 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       expect(resV2.running).toBe(true);
       expect(await fsp.readFile(versionMarkerPath, 'utf8')).toBe('v2');
       await sidecar.stop();
+    });
+
+    it('rejects premature EOF without hanging, brackets bare IPv6 proxyHost, and enforces a single wall-clock deadline in verifyExitThroughProxy', async () => {
+      // 1. Raw TCP server that sends partial response headers + incomplete body then abruptly closes
+      const truncatedOrigin = net.createServer((sock) => {
+        sock.once('data', () => {
+          sock.write(
+            'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{"ip":"198.51.100.1"',
+          );
+          sock.destroy();
+        });
+      });
+      serversToClose.push(truncatedOrigin);
+      const truncPort = await listenOnRandomLocalPort(truncatedOrigin);
+
+      // Forward-only HTTP proxy (rejects CONNECT with 405, forwards plain HTTP -> exercises executeHttpForwardProxyRequest)
+      const forwardOnlyProxy = http.createServer((req, res) => {
+        const target = new URL(req.url!);
+        const pReq = http.request(target, { method: req.method }, (pRes) => {
+          res.writeHead(pRes.statusCode ?? 200, pRes.headers);
+          pRes.pipe(res);
+          pRes.on('aborted', () => res.destroy());
+        });
+        pReq.on('error', () => res.destroy());
+        req.pipe(pReq);
+      });
+      forwardOnlyProxy.on('connect', (_req, sock) => {
+        sock.write('HTTP/1.1 405 Method Not Allowed\r\n\r\n');
+        sock.destroy();
+      });
+      serversToClose.push(forwardOnlyProxy);
+      const forwardProxyPort = await listenOnRandomLocalPort(forwardOnlyProxy);
+
+      const startEof = Date.now();
+      const eofResult = await verifyExitThroughProxy({
+        mixedPort: forwardProxyPort,
+        proxyProtocol: 'http',
+        endpointUrls: [`http://127.0.0.1:${truncPort}/geo`],
+        timeoutMs: 2500,
+      });
+      expect(eofResult.ok).toBe(false);
+      // Must settle fast on premature EOF rather than hanging until full timeout
+      expect(Date.now() - startEof).toBeLessThan(1800);
+
+      // 2. Single wall-clock deadline across redirect + fallback endpoints
+      let slowHits = 0;
+      const slowServer = http.createServer((req, res) => {
+        slowHits += 1;
+        setTimeout(() => {
+          if (!res.destroyed) {
+            if (req.url === '/redir') {
+              res.writeHead(302, { Location: '/final' });
+              res.end();
+            } else {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ip: '198.51.100.1', timezone: 'UTC' }));
+            }
+          }
+        }, 120);
+      });
+      serversToClose.push(slowServer);
+      const slowPort = await listenOnRandomLocalPort(slowServer);
+
+      const deadlineStart = Date.now();
+      const deadlineRes = await verifyExitThroughProxy({
+        mixedPort: forwardProxyPort,
+        proxyProtocol: 'http',
+        endpointUrls: [
+          `http://127.0.0.1:${slowPort}/redir`,
+          `http://127.0.0.1:${slowPort}/fallback`,
+        ],
+        timeoutMs: 200,
+      });
+      const deadlineElapsed = Date.now() - deadlineStart;
+      expect(deadlineRes.ok).toBe(false);
+      expect(deadlineRes.error).toMatch(/timed out/i);
+      expect(slowHits).toBeGreaterThanOrEqual(1);
+      expect(deadlineElapsed).toBeLessThan(700);
+
+      // 3. Bare IPv6 proxyHost ('::1') is properly bracketed without ERR_INVALID_URL
+      const unusedPort = await getUnusedHighPort();
+      const ipv6Res = await verifyExitThroughProxy({
+        proxyHost: '::1',
+        mixedPort: unusedPort,
+        proxyProtocol: 'http',
+        endpointUrls: [`http://127.0.0.1:${truncPort}/geo`],
+        timeoutMs: 500,
+      });
+      expect(ipv6Res.ok).toBe(false);
+      expect(ipv6Res.error).not.toMatch(/ERR_INVALID_URL|Invalid URL/i);
+    });
+
+    it('hardens sidecar CONNECT/SOCKS5 authority parsing, IPv4-mapped IPv6 encoding, socks5-tls HTTP forwarding, stale mihomo.yaml cleanup, and port-ready failure handling', async () => {
+      // 1. parseConnectAuthority strict validation (blocks CRLF smuggling, empty IPv6 host, out-of-range ports)
+      expect(parseConnectAuthority('example.com:443')).toEqual({ host: 'example.com', port: 443 });
+      expect(parseConnectAuthority('[2001:db8::1]:443')).toEqual({ host: '2001:db8::1', port: 443 });
+      expect(parseConnectAuthority('[::ffff:192.0.2.1]:8443')).toEqual({
+        host: '::ffff:192.0.2.1',
+        port: 8443,
+      });
+      for (const badAuth of [
+        '',
+        '[]:443',
+        '[::1]',
+        '[::1]443',
+        '[::1]:0',
+        '[::1]:70000',
+        '[::1]:443extra',
+        'example.com:0',
+        'example.com:65536',
+        'example.com:443abc',
+        'evil.com\r\nX-Injected: 1:443',
+        'user@evil.com:443',
+        'evil.com/path:443',
+      ]) {
+        expect(parseConnectAuthority(badAuth)).toBeNull();
+      }
+
+      // 2. encodeIpv6Bytes accurately encodes IPv4-mapped IPv6 and standard IPv6 addresses
+      expect(encodeIpv6Bytes('::ffff:192.0.2.1').toString('hex')).toBe(
+        '00000000000000000000ffffc0000201',
+      );
+      expect(encodeIpv6Bytes('0:0:0:0:0:ffff:192.0.2.1').toString('hex')).toBe(
+        '00000000000000000000ffffc0000201',
+      );
+      expect(encodeIpv6Bytes('::1').toString('hex')).toBe(
+        '00000000000000000000000000000001',
+      );
+      expect(encodeIpv6Bytes('2001:db8::1').toString('hex')).toBe(
+        '20010db8000000000000000000000001',
+      );
+
+      // 3. Plain-HTTP forwarding through upstream SOCKS5-TLS proxy (honors tls, sni, skipCertVerify) + stale mihomo.yaml cleanup
+      const certDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-sockstls-'));
+      tempDirs.push(certDir);
+      const keyPath = path.join(certDir, 'key.pem');
+      const certPath = path.join(certDir, 'cert.pem');
+      execFileSync('openssl', [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=socks-tls.test',
+      ]);
+
+      const geoServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ip: '198.51.100.210',
+            country_code: 'JP',
+            timezone: 'Asia/Tokyo',
+          }),
+        );
+      });
+      serversToClose.push(geoServer);
+      const geoPort = await listenOnRandomLocalPort(geoServer);
+
+      let observedSni: string | undefined;
+      const socksTlsUpstream = tls.createServer(
+        {
+          key: await fsp.readFile(keyPath),
+          cert: await fsp.readFile(certPath),
+          SNICallback: (servername, cb) => {
+            observedSni = servername;
+            cb(null);
+          },
+        },
+        (sock) => {
+          let stage: 'greet' | 'cmd' | 'stream' = 'greet';
+          sock.on('data', (chunk: Buffer) => {
+            if (stage === 'greet') {
+              stage = 'cmd';
+              sock.write(Buffer.from([0x05, 0x00]));
+            } else if (stage === 'cmd') {
+              stage = 'stream';
+              const atyp = chunk[3];
+              let host = '127.0.0.1';
+              let portOff = 4;
+              if (atyp === 0x01) {
+                host = `${chunk[4]}.${chunk[5]}.${chunk[6]}.${chunk[7]}`;
+                portOff = 8;
+              } else if (atyp === 0x03) {
+                const len = chunk[4] ?? 0;
+                host = chunk.subarray(5, 5 + len).toString('utf8');
+                portOff = 5 + len;
+              }
+              const port = chunk.readUInt16BE(portOff);
+              const target = net.connect(port, host, () => {
+                sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+                target.pipe(sock);
+                sock.pipe(target);
+              });
+              target.on('error', () => sock.destroy());
+            }
+          });
+        },
+      );
+      serversToClose.push(socksTlsUpstream);
+      const socksTlsPort = await listenOnRandomLocalPort(socksTlsUpstream);
+
+      const bridgeWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-sockstls-work-'));
+      tempDirs.push(bridgeWorkDir);
+      // Plant a stale mihomo.yaml and verify fallback applyConfig cleans it up
+      const staleYamlPath = path.join(bridgeWorkDir, 'mihomo.yaml');
+      await fsp.writeFile(staleYamlPath, 'proxies:\n  - password: stale-secret\n', 'utf8');
+
+      const bridgeSidecar = new MihomoSidecarManager({
+        workDir: bridgeWorkDir,
+        binaryPath: path.join(bridgeWorkDir, 'no-mihomo'),
+      });
+      sidecarsToStop.push(bridgeSidecar);
+
+      const bridgePort = await getUnusedHighPort();
+      const socksTlsNode = {
+        ...createManualProxyNode('manual', {
+          name: 'JP-SOCKS5-TLS',
+          protocol: 'socks5',
+          server: '127.0.0.1',
+          port: socksTlsPort,
+          tls: true,
+          sni: 'socks-tls.test',
+        }),
+        skipCertVerify: true,
+      };
+
+      const appliedTls = await bridgeSidecar.applyConfig({
+        nodes: [socksTlsNode],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '33333333-3333-4333-8333-333333333333',
+            binding: {
+              mode: 'node',
+              targetId: socksTlsNode.id,
+              expectedCountryCode: 'JP',
+              dedicatedMixedPort: bridgePort,
+              dedicatedDnsPort: 34210,
+            },
+          },
+        ],
+      });
+      expect(appliedTls.running).toBe(true);
+      expect(fs.existsSync(staleYamlPath)).toBe(false);
+
+      // Plain-HTTP request through local bridge -> custom Socks5UpstreamAgent -> SOCKS5-over-TLS!
+      const plainHttpBody = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: bridgePort,
+            method: 'GET',
+            path: `http://127.0.0.1:${geoPort}/geo`,
+            headers: { Host: `127.0.0.1:${geoPort}` },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(JSON.parse(plainHttpBody)).toMatchObject({ ip: '198.51.100.210', country_code: 'JP' });
+      expect(observedSni).toBe('socks-tls.test');
+
+      // 4. Inbound SOCKS5 client with CRLF-smuggled hostname MUST be rejected cleanly
+      const socksRejectCode = await new Promise<number>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: bridgePort }, () => {
+          sock.write(Buffer.from([0x05, 0x01, 0x00]));
+        });
+        let step = 0;
+        sock.on('data', (chunk: Buffer) => {
+          if (step === 0) {
+            step = 1;
+            const evilHost = Buffer.from('evil.com\r\nX-Smuggled: 1', 'utf8');
+            sock.write(
+              Buffer.concat([
+                Buffer.from([0x05, 0x01, 0x00, 0x03, evilHost.length]),
+                evilHost,
+                Buffer.from([0x01, 0xbb]),
+              ]),
+            );
+          } else {
+            resolve(chunk[1] ?? 0xff);
+            sock.destroy();
+          }
+        });
+        sock.on('error', reject);
+      });
+      expect(socksRejectCode).not.toBe(0x00);
+
+      await bridgeSidecar.stop();
+
+      // 5. Important #12: if mihomo binary stays alive without opening its bound port,
+      //    applyConfig returns running=false, does NOT cache lastAppliedHash, and cleans up process + mihomo.yaml
+      const hungWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-hung-port-'));
+      tempDirs.push(hungWorkDir);
+      const hungBinDir = path.join(hungWorkDir, 'bin');
+      await fsp.mkdir(hungBinDir, { recursive: true });
+      const hungBinPath = path.join(hungBinDir, 'mihomo');
+      const neverBoundPort = await getUnusedHighPort();
+
+      await fsp.writeFile(
+        hungBinPath,
+        `#!${process.execPath}\nsetInterval(() => {}, 10000);\n`,
+        { mode: 0o755 },
+      );
+      await fsp.chmod(hungBinPath, 0o755);
+
+      const hungSidecar = new MihomoSidecarManager({
+        workDir: hungWorkDir,
+        portReadyTimeoutMs: 250,
+      });
+      sidecarsToStop.push(hungSidecar);
+
+      const hungCfg = {
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '44444444-4444-4444-8444-444444444444',
+            binding: {
+              mode: 'node' as const,
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: neverBoundPort,
+              dedicatedDnsPort: 34211,
+            },
+          },
+        ],
+      };
+
+      const hungRes1 = await hungSidecar.applyConfig(hungCfg);
+      expect(hungRes1.running).toBe(false);
+      expect(hungSidecar.isRunning()).toBe(false);
+      expect(fs.existsSync(hungRes1.configPath)).toBe(false);
+
+      // Second call must NOT hit stale cache returning running=true
+      const hungRes2 = await hungSidecar.applyConfig(hungCfg);
+      expect(hungRes2.running).toBe(false);
+      expect(hungSidecar.isRunning()).toBe(false);
     });
   });
 });

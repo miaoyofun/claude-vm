@@ -68,13 +68,20 @@ export interface IsolatedWindowSessionLike {
   clearStorageData?(options?: Record<string, unknown>): Promise<void>;
   clearCache?(): Promise<void>;
   clearAuthCache?(): Promise<void>;
+  clearHostResolverCache?(): Promise<void>;
+  closeAllConnections?(): Promise<void>;
+  clearCodeCaches?(options: Record<string, unknown>): Promise<void>;
 }
 
 export interface IsolatedWindowDebuggerLike {
   isAttached(): boolean;
   attach(protocolVersion?: string): void;
   detach(): void;
-  sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>;
+  sendCommand(
+    method: string,
+    commandParams?: Record<string, unknown>,
+    sessionId?: string,
+  ): Promise<unknown>;
   on?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
@@ -101,6 +108,10 @@ export interface IsolatedWindowWebContentsLike {
 export interface IsolatedWindowSmokeInspection {
   observedTimeZone: string;
   observedLanguage: string;
+  observedUserAgent: string;
+  observedWorkerTimeZone: string;
+  observedWorkerLanguage: string;
+  observedWorkerUserAgent: string;
   hasClaudeDeckBridge: boolean;
   hasNodeRequire: boolean;
   observedScreenWidth: number;
@@ -125,6 +136,7 @@ export interface IsolatedBrowserWindowLike {
 export interface ElectronRuntimeLike {
   app?: {
     isPackaged?: boolean;
+    getName?(): string;
   };
   BrowserWindow: new (options?: BrowserWindowConstructorOptions) => IsolatedBrowserWindowLike;
   session: {
@@ -179,6 +191,45 @@ export function isAllowedIsolatedNavigationUrl(rawUrl: string): boolean {
   return isAllowedIsolatedHttpsUrl(rawUrl);
 }
 
+const DEFAULT_CLEAN_CHROME_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+const ISOLATED_CHILD_TARGET_TYPES = new Set([
+  'worker',
+  'shared_worker',
+  'service_worker',
+  'iframe',
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function sanitizeIsolatedUserAgent(rawUa: string, appName?: string): string {
+  let cleaned = typeof rawUa === 'string' ? rawUa : '';
+  cleaned = cleaned
+    .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*claudedeck(?:-[a-z0-9._-]+)?\/[^\s]+/gi, '');
+
+  const trimmedAppName = typeof appName === 'string' ? appName.trim() : '';
+  if (trimmedAppName.length > 0) {
+    cleaned = cleaned.replace(
+      new RegExp(`\\s*${escapeRegExp(trimmedAppName)}\\/[^\\s]+`, 'gi'),
+      '',
+    );
+    const compactAppName = trimmedAppName.replace(/\s+/g, '');
+    if (compactAppName && compactAppName !== trimmedAppName) {
+      cleaned = cleaned.replace(
+        new RegExp(`\\s*${escapeRegExp(compactAppName)}\\/[^\\s]+`, 'gi'),
+        '',
+      );
+    }
+  }
+
+  cleaned = cleaned.replace(/\s{2,}/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned : DEFAULT_CLEAN_CHROME_UA;
+}
+
 export function isAllowedIsolatedRequestUrl(
   rawUrl: string,
   allowedSelfTestDataUrl: string | null = null,
@@ -196,6 +247,13 @@ export function isAllowedIsolatedRequestUrl(
     parsed = new URL(trimmed);
   } catch {
     return false;
+  }
+
+  if (parsed.protocol === 'blob:') {
+    if (allowedSelfTestDataUrl !== null && /^blob:null\/[0-9a-f-]+$/i.test(trimmed)) {
+      return true;
+    }
+    return isAllowedIsolatedHttpsUrl(parsed.pathname);
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'wss:') {
@@ -683,7 +741,10 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
       (() => {
         try {
           const canvas = document.createElement('canvas');
-          const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
+          const gl =
+            canvas.getContext('webgl') ||
+            canvas.getContext('webgl2') ||
+            canvas.getContext('experimental-webgl');
           if (!gl) {
             setRow(
               'webgl',
@@ -717,29 +778,64 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
 
       // 5. Canvas toDataURL / getImageData readback probe
       (() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 24;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#6366f1';
+          ctx.fillRect(0, 0, 64, 24);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('CD', 8, 16);
+        }
+
+        let toDataUrlAllowed = false;
+        let toDataUrlLength = 0;
+        let toDataUrlErrName = '';
         try {
-          const canvas = document.createElement('canvas');
-          canvas.width = 64;
-          canvas.height = 24;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = '#6366f1';
-            ctx.fillRect(0, 0, 64, 24);
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText('CD', 8, 16);
-          }
           const dataUrl = canvas.toDataURL('image/png');
-          const allowed = typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,');
-          setRow(
-            'canvas',
-            allowed ? 'toDataURL readback allowed (' + dataUrl.length + ' chars)' : 'Readback blocked',
-            CFG.canvasPolicy === 'block-readback' ? (allowed ? 'FAIL' : 'PASS') : 'PASS',
-          );
+          toDataUrlAllowed =
+            typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,');
+          toDataUrlLength = typeof dataUrl === 'string' ? dataUrl.length : 0;
         } catch (err) {
+          toDataUrlErrName = err && err.name ? err.name : 'SecurityError';
+        }
+
+        let getImageDataAllowed = false;
+        let getImageDataErrName = '';
+        if (ctx && typeof ctx.getImageData === 'function') {
+          try {
+            const imgData = ctx.getImageData(0, 0, 1, 1);
+            getImageDataAllowed = Boolean(imgData && imgData.data && imgData.data.length >= 4);
+          } catch (err) {
+            getImageDataErrName = err && err.name ? err.name : 'SecurityError';
+          }
+        }
+
+        if (CFG.canvasPolicy === 'block-readback') {
+          const allBlocked = !toDataUrlAllowed && !getImageDataAllowed;
           setRow(
             'canvas',
-            'Blocked (' + (err && err.name ? err.name : 'SecurityError') + ')',
-            CFG.canvasPolicy === 'block-readback' ? 'PASS' : 'FAIL',
+            allBlocked
+              ? 'Blocked (toDataURL:' +
+                (toDataUrlErrName || 'blocked') +
+                ', getImageData:' +
+                (getImageDataErrName || 'blocked') +
+                ')'
+              : 'Readback leaked (toDataURL=' +
+                toDataUrlAllowed +
+                ', getImageData=' +
+                getImageDataAllowed +
+                ')',
+            allBlocked ? 'PASS' : 'FAIL',
+          );
+        } else {
+          setRow(
+            'canvas',
+            toDataUrlAllowed
+              ? 'toDataURL readback allowed (' + toDataUrlLength + ' chars)'
+              : 'Blocked (' + (toDataUrlErrName || 'Error') + ')',
+            toDataUrlAllowed ? 'PASS' : 'FAIL',
           );
         }
       })();
@@ -897,6 +993,7 @@ export class IsolatedWindowManager {
   private readonly showWindows: boolean;
   private readonly windows = new Map<string, TrackedIsolatedWindow>();
   private readonly profileLocks = new Map<string, Promise<void>>();
+  private closeAllGeneration = 0;
 
   constructor(options: IsolatedWindowManagerOptions = {}) {
     this.preloadPath =
@@ -1061,13 +1158,38 @@ export class IsolatedWindowManager {
         : null;
     const loadTargetUrl = selfTestDataUrl ?? resolvedTarget;
 
+    const openGeneration = this.closeAllGeneration;
+    const assertGenerationActive = (winToCleanup?: IsolatedBrowserWindowLike): void => {
+      if (this.closeAllGeneration === openGeneration) {
+        return;
+      }
+      if (winToCleanup) {
+        const current = this.windows.get(profile.id);
+        if (current && current.window === winToCleanup) {
+          this.windows.delete(profile.id);
+        }
+        if (!winToCleanup.isDestroyed()) {
+          winToCleanup.destroy();
+        }
+        detachDebuggerSafely(winToCleanup);
+      }
+      throw new Error(
+        `Aborted opening isolated window for "${profile.name}": closeAll() was invoked while opening.`,
+      );
+    };
+
     return this.runExclusiveForProfile(profile.id, async () => {
+      assertGenerationActive();
+
       // Close any prior isolated window for this profile so new proxy/CDP/fingerprint settings always apply cleanly.
       if (this.windows.has(profile.id)) {
         await this.closeWindowUnlocked(profile.id);
       }
+      assertGenerationActive();
 
       const electron = await this.getElectron();
+      assertGenerationActive();
+
       const partition = `persist:claudedeck-p-${profile.id}`;
       const ses = electron.session.fromPartition(partition);
 
@@ -1077,14 +1199,17 @@ export class IsolatedWindowManager {
         proxyRules,
         proxyBypassRules: '<-loopback>',
       });
+      assertGenerationActive();
 
       // Block geolocation, camera, mic, notifications, and all permission leaks.
       ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
       if (typeof ses.setPermissionCheckHandler === 'function') {
         ses.setPermissionCheckHandler(() => false);
       }
-      if (typeof ses.getUserAgent === 'function' && typeof ses.setUserAgent === 'function') {
-        ses.setUserAgent(ses.getUserAgent(), alignedGeo.acceptLanguage);
+      const rawUa = typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '';
+      const cleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
+      if (typeof ses.setUserAgent === 'function') {
+        ses.setUserAgent(cleanUa, alignedGeo.acceptLanguage);
       }
 
       // Block loopback, private, and non-HTTPS/non-WSS subresources & iframes at the session level.
@@ -1167,6 +1292,7 @@ export class IsolatedWindowManager {
         if (typeof win.webContents.loadURL === 'function') {
           await win.webContents.loadURL('about:blank');
         }
+        assertGenerationActive(win);
         if (!win.webContents.debugger.isAttached()) {
           win.webContents.debugger.attach('1.3');
         }
@@ -1180,19 +1306,99 @@ export class IsolatedWindowManager {
             win.destroy();
           }
         });
+        // Propagate TZ, Locale, and clean UA overrides into every Web Worker / SharedWorker / ServiceWorker / OOPIF target.
+        win.webContents.debugger.on?.('message', (_event, method, params) => {
+          if (method !== 'Target.attachedToTarget') {
+            return;
+          }
+          const rec =
+            typeof params === 'object' && params !== null && !Array.isArray(params)
+              ? (params as Record<string, unknown>)
+              : null;
+          const childSessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
+          if (!childSessionId) {
+            return;
+          }
+          const targetInfo =
+            typeof rec?.targetInfo === 'object' &&
+            rec.targetInfo !== null &&
+            !Array.isArray(rec.targetInfo)
+              ? (rec.targetInfo as Record<string, unknown>)
+              : null;
+          const targetType = typeof targetInfo?.type === 'string' ? targetInfo.type : '';
+
+          void (async () => {
+            try {
+              if (
+                !win.isDestroyed() &&
+                win.webContents.debugger.isAttached() &&
+                ISOLATED_CHILD_TARGET_TYPES.has(targetType)
+              ) {
+                await win.webContents.debugger
+                  .sendCommand(
+                    'Emulation.setTimezoneOverride',
+                    { timezoneId: alignedGeo.tz },
+                    childSessionId,
+                  )
+                  .catch(() => undefined);
+                await win.webContents.debugger
+                  .sendCommand(
+                    'Emulation.setLocaleOverride',
+                    { locale: alignedGeo.browserLang },
+                    childSessionId,
+                  )
+                  .catch(() => undefined);
+                await win.webContents.debugger
+                  .sendCommand(
+                    'Emulation.setUserAgentOverride',
+                    {
+                      userAgent: cleanUa,
+                      acceptLanguage: alignedGeo.acceptLanguage,
+                    },
+                    childSessionId,
+                  )
+                  .catch(() => undefined);
+                if (targetType === 'iframe') {
+                  await win.webContents.debugger
+                    .sendCommand(
+                      'Target.setAutoAttach',
+                      {
+                        autoAttach: true,
+                        waitForDebuggerOnStart: true,
+                        flatten: true,
+                      },
+                      childSessionId,
+                    )
+                    .catch(() => undefined);
+                }
+              }
+            } finally {
+              if (!win.isDestroyed() && win.webContents.debugger.isAttached()) {
+                await win.webContents.debugger
+                  .sendCommand('Runtime.runIfWaitingForDebugger', {}, childSessionId)
+                  .catch(() => undefined);
+              }
+            }
+          })();
+        });
+
         await win.webContents.debugger.sendCommand('Emulation.setTimezoneOverride', {
           timezoneId: alignedGeo.tz,
         });
         await win.webContents.debugger.sendCommand('Emulation.setLocaleOverride', {
           locale: alignedGeo.browserLang,
         });
+        await win.webContents.debugger.sendCommand('Emulation.setUserAgentOverride', {
+          userAgent: cleanUa,
+          acceptLanguage: alignedGeo.acceptLanguage,
+        });
         await win.webContents.debugger.sendCommand('Network.enable');
         await win.webContents.debugger.sendCommand('Network.setExtraHTTPHeaders', {
           headers: { 'Accept-Language': alignedGeo.acceptLanguage },
         });
         await win.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
-          width: display.windowWidth,
-          height: display.windowHeight,
+          width: 0,
+          height: 0,
           deviceScaleFactor: display.pixelRatio,
           mobile: false,
           screenWidth: display.screenWidth,
@@ -1202,12 +1408,21 @@ export class IsolatedWindowManager {
         await win.webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
           source: pageWorldScript,
         });
+        await win.webContents.debugger.sendCommand('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+        });
+        assertGenerationActive(win);
         cdpOverridesApplied = true;
       } catch (err) {
         if (!win.isDestroyed()) {
           win.destroy();
         }
         detachDebuggerSafely(win);
+        if (this.closeAllGeneration !== openGeneration) {
+          throw err;
+        }
         const message = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Failed to apply CDP anti-leak overrides for profile "${profile.name}": ${message}`,
@@ -1257,6 +1472,7 @@ export class IsolatedWindowManager {
 
       try {
         await win.loadURL(loadTargetUrl);
+        assertGenerationActive(win);
       } catch (err) {
         const current = this.windows.get(profile.id);
         if (current && current.window === win) {
@@ -1294,11 +1510,23 @@ export class IsolatedWindowManager {
       if (typeof ses.clearAuthCache === 'function') {
         await ses.clearAuthCache();
       }
+      if (typeof ses.clearHostResolverCache === 'function') {
+        await ses.clearHostResolverCache();
+      }
+      if (typeof ses.closeAllConnections === 'function') {
+        await ses.closeAllConnections();
+      }
+      if (typeof ses.clearCodeCaches === 'function') {
+        await ses.clearCodeCaches({});
+      }
     });
   }
 
   public async closeAll(): Promise<void> {
-    const openIds = Array.from(this.windows.keys());
+    this.closeAllGeneration += 1;
+    const openIds = Array.from(
+      new Set([...this.windows.keys(), ...this.profileLocks.keys()]),
+    );
     for (const profileId of openIds) {
       await this.closeWindow(profileId);
     }
@@ -1334,14 +1562,13 @@ export class IsolatedWindowManager {
 
     const syncTiledDeviceMetrics = async (
       entry: TrackedIsolatedWindow,
-      bounds: Bounds,
     ): Promise<void> => {
       if (entry.window.isDestroyed() || !entry.window.webContents.debugger.isAttached()) {
         return;
       }
       await entry.window.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
-        width: bounds.width,
-        height: bounds.height,
+        width: 0,
+        height: 0,
         deviceScaleFactor: entry.pixelRatio,
         mobile: false,
         screenWidth: entry.info.screenWidth,
@@ -1350,15 +1577,17 @@ export class IsolatedWindowManager {
     };
 
     await Promise.all([
-      syncTiledDeviceMetrics(leftEntry, leftBounds),
-      syncTiledDeviceMetrics(rightEntry, rightBounds),
+      syncTiledDeviceMetrics(leftEntry),
+      syncTiledDeviceMetrics(rightEntry),
     ]);
 
-    if (!leftEntry.window.isDestroyed()) {
-      leftEntry.window.show();
-    }
-    if (!rightEntry.window.isDestroyed()) {
-      rightEntry.window.show();
+    if (this.showWindows) {
+      if (!leftEntry.window.isDestroyed()) {
+        leftEntry.window.show();
+      }
+      if (!rightEntry.window.isDestroyed()) {
+        rightEntry.window.show();
+      }
     }
 
     return [{ ...leftEntry.info }, { ...rightEntry.info }];
@@ -1436,7 +1665,15 @@ export class IsolatedWindowManager {
           window.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
         });
       }
-      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'ipc'];
+      const webrtcDeadline = Date.now() + 2500;
+      while (Date.now() < webrtcDeadline) {
+        const webrtcEl = document.getElementById('status-webrtc');
+        if (!webrtcEl || (webrtcEl.textContent && webrtcEl.textContent.trim() !== 'PENDING')) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
       const selfTestStatuses = {};
       for (const id of statusIds) {
         const el = document.getElementById('status-' + id);
@@ -1444,9 +1681,53 @@ export class IsolatedWindowManager {
           selfTestStatuses[id] = el.textContent.trim();
         }
       }
+
+      const workerProbe = await new Promise((resolve) => {
+        if (typeof Worker !== 'function' || typeof Blob !== 'function' || typeof URL === 'undefined') {
+          resolve({ tz: '', language: '', userAgent: '' });
+          return;
+        }
+        const workerCode =
+          "self.postMessage({" +
+          "tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || '')," +
+          "language: (self.navigator && self.navigator.language ? self.navigator.language : '')," +
+          "userAgent: (self.navigator && self.navigator.userAgent ? self.navigator.userAgent : '')" +
+          "});";
+        let workerUrl = null;
+        let worker = null;
+        let finished = false;
+        const done = (payload) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          try { if (worker) worker.terminate(); } catch {}
+          try { if (workerUrl) URL.revokeObjectURL(workerUrl); } catch {}
+          resolve(payload);
+        };
+        const timer = setTimeout(() => {
+          done({ tz: 'TIMEOUT', language: '', userAgent: '' });
+        }, 3000);
+        try {
+          workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
+          worker = new Worker(workerUrl);
+          worker.onmessage = (ev) => {
+            done(ev && ev.data && typeof ev.data === 'object' ? ev.data : { tz: '', language: '', userAgent: '' });
+          };
+          worker.onerror = (ev) => {
+            done({ tz: 'WORKER_ERROR:' + (ev && ev.message ? ev.message : 'unknown'), language: '', userAgent: '' });
+          };
+        } catch (err) {
+          done({ tz: 'WORKER_EXCEPTION:' + (err && err.message ? err.message : String(err)), language: '', userAgent: '' });
+        }
+      });
+
       return {
         observedTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
         observedLanguage: navigator.language || '',
+        observedUserAgent: navigator.userAgent || '',
+        observedWorkerTimeZone: typeof workerProbe.tz === 'string' ? workerProbe.tz : '',
+        observedWorkerLanguage: typeof workerProbe.language === 'string' ? workerProbe.language : '',
+        observedWorkerUserAgent: typeof workerProbe.userAgent === 'string' ? workerProbe.userAgent : '',
         hasClaudeDeckBridge: typeof window.claudedeck !== 'undefined',
         hasNodeRequire: typeof window.require !== 'undefined',
         observedScreenWidth: window.screen ? window.screen.width : 0,
@@ -1477,6 +1758,13 @@ export class IsolatedWindowManager {
     return {
       observedTimeZone: typeof record.observedTimeZone === 'string' ? record.observedTimeZone : '',
       observedLanguage: typeof record.observedLanguage === 'string' ? record.observedLanguage : '',
+      observedUserAgent: typeof record.observedUserAgent === 'string' ? record.observedUserAgent : '',
+      observedWorkerTimeZone:
+        typeof record.observedWorkerTimeZone === 'string' ? record.observedWorkerTimeZone : '',
+      observedWorkerLanguage:
+        typeof record.observedWorkerLanguage === 'string' ? record.observedWorkerLanguage : '',
+      observedWorkerUserAgent:
+        typeof record.observedWorkerUserAgent === 'string' ? record.observedWorkerUserAgent : '',
       hasClaudeDeckBridge: Boolean(record.hasClaudeDeckBridge),
       hasNodeRequire: Boolean(record.hasNodeRequire),
       observedScreenWidth:

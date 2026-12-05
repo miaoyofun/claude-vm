@@ -168,6 +168,38 @@ export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<str
   };
 }
 
+function isHostHomeOrSubpath(value: string, hostHomeDir: string): boolean {
+  const trimmedHome = hostHomeDir.trim();
+  if (!trimmedHome) return false;
+
+  const isWinStyle = /^[A-Za-z]:[\\/]/.test(trimmedHome) || trimmedHome.includes('\\');
+  const isCaseInsensitive =
+    isWinStyle ||
+    (typeof process !== 'undefined' &&
+      (process.platform === 'darwin' || process.platform === 'win32'));
+
+  const stripTrailing = (p: string): string =>
+    p === '/' || /^[A-Za-z]:[\\/]$/.test(p) ? p : p.replace(/[\\/]+$/, '');
+
+  const cleanHome = stripTrailing(trimmedHome);
+  if (!cleanHome) return false;
+
+  const cleanVal = stripTrailing(value);
+  const normHome = isWinStyle ? cleanHome.replace(/\\/g, '/') : cleanHome;
+  const normVal = isWinStyle ? cleanVal.replace(/\\/g, '/') : cleanVal;
+  const rawNormVal = isWinStyle ? value.replace(/\\/g, '/') : value;
+
+  const cmpHome = isCaseInsensitive ? normHome.toLowerCase() : normHome;
+  const cmpVal = isCaseInsensitive ? normVal.toLowerCase() : normVal;
+  const cmpRawVal = isCaseInsensitive ? rawNormVal.toLowerCase() : rawNormVal;
+
+  if (cmpVal === cmpHome) return true;
+  if (cmpHome === '/' || /^[a-z]:\/$/i.test(cmpHome)) {
+    return false;
+  }
+  return cmpVal.startsWith(`${cmpHome}/`) || cmpRawVal.startsWith(`${cmpHome}/`);
+}
+
 /**
  * Runtime audit assertion verifying that no host environment secrets or host identity values
  * leaked into a constructed environment map.
@@ -190,7 +222,7 @@ export function assertZeroHostEnvLeak(
     } else if (FORBIDDEN_ENV_KEY_PATTERNS.some((rx) => rx.test(key))) {
       throw new EnvIsolationError(`Leaked forbidden env key: ${key}`);
     }
-    if (hostInfo.hostHomeDir && val === hostInfo.hostHomeDir) {
+    if (hostInfo.hostHomeDir && isHostHomeOrSubpath(val, hostInfo.hostHomeDir)) {
       throw new EnvIsolationError(`Leaked host HOME directory in env var ${key}`);
     }
     if (

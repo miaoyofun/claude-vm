@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -56,9 +56,13 @@ export function ProxyPoolView({
   const [importModalError, setImportModalError] = useState<string | null>(null);
   const [manualModalError, setManualModalError] = useState<string | null>(null);
 
-  // Mihomo Install Guide state
+  // Mihomo Install Guide & Verified SHA-256 Installer state
   const [mihomoInfo, setMihomoInfo] = useState<MihomoInstallInfo | null>(null);
   const [copiedBrew, setCopiedBrew] = useState(false);
+  const [mihomoDownloadUrl, setMihomoDownloadUrl] = useState('');
+  const [mihomoExpectedSha256, setMihomoExpectedSha256] = useState('');
+  const [installingMihomo, setInstallingMihomo] = useState(false);
+  const [mihomoInstallError, setMihomoInstallError] = useState<string | null>(null);
 
   // Local Proxy Client Discovery state
   const [discoveredClients, setDiscoveredClients] = useState<LocalProxyClientDiscovery[]>([]);
@@ -83,10 +87,28 @@ export function ProxyPoolView({
   const [manualPrivateKeyPem, setManualPrivateKeyPem] = useState('');
   const [manualTls, setManualTls] = useState(false);
   const [manualSni, setManualSni] = useState('');
+  const [savingManual, setSavingManual] = useState(false);
 
   // Chain Studio state (2–5 hops: Relay -> ... -> Exit)
   const [chainName, setChainName] = useState('');
   const [hopIds, setHopIds] = useState<string[]>(['', '']);
+  const [savingChain, setSavingChain] = useState(false);
+  const [deletingChainIds, setDeletingChainIds] = useState<Set<string>>(() => new Set());
+  const [deletingSourceIds, setDeletingSourceIds] = useState<Set<string>>(() => new Set());
+
+  // Duplicate-submit in-flight guards
+  const probingRef = useRef(false);
+  const scanningLocalRef = useRef(false);
+  const importingClientIdsRef = useRef<Set<string>>(new Set());
+  const importingRef = useRef(false);
+  const savingManualRef = useRef(false);
+  const savingChainRef = useRef(false);
+  const installingMihomoRef = useRef(false);
+  const deletingChainIdsRef = useRef<Set<string>>(new Set());
+  const deletingSourceIdsRef = useRef<Set<string>>(new Set());
+
+  const mihomoUrlInputId = useId();
+  const mihomoShaInputId = useId();
 
   useEffect(() => {
     let active = true;
@@ -140,11 +162,76 @@ export function ProxyPoolView({
     }
   };
 
+  const handleInstallMihomo = async () => {
+    if (installingMihomoRef.current) return;
+    if (!api.installMihomoBinary) {
+      setMihomoInstallError('Current bridge does not expose installMihomoBinary.');
+      return;
+    }
+    const trimmedSha = mihomoExpectedSha256.trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+      setMihomoInstallError(
+        '安装 Mihomo 前必须填写有效的 64 位十六进制 SHA-256 校验摘要 (expectedSha256 must be exactly 64 hex characters).',
+      );
+      return;
+    }
+    const trimmedUrl = mihomoDownloadUrl.trim();
+    if (trimmedUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmedUrl);
+      } catch {
+        setMihomoInstallError('Mihomo 下载链接 URL 格式无效 (Invalid download URL).');
+        return;
+      }
+      if (parsed.protocol !== 'https:') {
+        setMihomoInstallError(
+          'Mihomo 下载链接必须使用 https:// 协议 (Only HTTPS GitHub release URLs are permitted).',
+        );
+        return;
+      }
+    }
+
+    installingMihomoRef.current = true;
+    setInstallingMihomo(true);
+    setMihomoInstallError(null);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const result = await api.installMihomoBinary({
+        ...(trimmedUrl ? { downloadUrl: trimmedUrl } : {}),
+        expectedSha256: trimmedSha.toLowerCase(),
+      });
+      if (api.getMihomoInstallInfo) {
+        const refreshedInfo = await api.getMihomoInstallInfo();
+        setMihomoInfo(refreshedInfo);
+      } else {
+        setMihomoInfo((prev) =>
+          prev ? { ...prev, installed: result.installed, binaryPath: result.binaryPath } : prev,
+        );
+      }
+      const nextProxies = await api.getProxiesState();
+      onProxiesUpdated(nextProxies);
+      setMihomoDownloadUrl('');
+      setMihomoExpectedSha256('');
+      setViewInfo(
+        `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${result.binaryPath} (${result.sha256.slice(0, 12)}…)。`,
+      );
+    } catch (err) {
+      setMihomoInstallError(err instanceof Error ? err.message : String(err));
+    } finally {
+      installingMihomoRef.current = false;
+      setInstallingMihomo(false);
+    }
+  };
+
   const handleScanLocalClients = async () => {
+    if (scanningLocalRef.current) return;
     if (!api.discoverLocalProxyClients) {
       setViewError('Current bridge does not expose discoverLocalProxyClients.');
       return;
     }
+    scanningLocalRef.current = true;
     setScanningLocal(true);
     setViewError(null);
     setViewInfo(null);
@@ -155,15 +242,18 @@ export function ProxyPoolView({
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
     } finally {
+      scanningLocalRef.current = false;
       setScanningLocal(false);
     }
   };
 
   const handleImportLocalClient = async (client: LocalProxyClientDiscovery) => {
+    if (importingClientIdsRef.current.has(client.id)) return;
     if (!api.importLocalProxyClient) {
       setViewError('Current bridge does not expose importLocalProxyClient.');
       return;
     }
+    importingClientIdsRef.current.add(client.id);
     setImportingClientId(client.id);
     setViewError(null);
     setViewInfo(null);
@@ -176,11 +266,14 @@ export function ProxyPoolView({
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
     } finally {
-      setImportingClientId(null);
+      importingClientIdsRef.current.delete(client.id);
+      setImportingClientId((prev) => (prev === client.id ? null : prev));
     }
   };
 
   const handleProbeAll = async () => {
+    if (probingRef.current) return;
+    probingRef.current = true;
     setProbing(true);
     setViewError(null);
     try {
@@ -189,17 +282,20 @@ export function ProxyPoolView({
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
     } finally {
+      probingRef.current = false;
       setProbing(false);
     }
   };
 
   const handleImportSubmit = async () => {
+    if (importingRef.current) return;
     if (!sourceName.trim() || !contentOrUrl.trim()) {
       setImportModalError(
         '请填写订阅/来源名称与节点内容 (Source name and content/URL required).',
       );
       return;
     }
+    importingRef.current = true;
     setImporting(true);
     setImportModalError(null);
     try {
@@ -215,16 +311,20 @@ export function ProxyPoolView({
     } catch (err) {
       setImportModalError(err instanceof Error ? err.message : String(err));
     } finally {
+      importingRef.current = false;
       setImporting(false);
     }
   };
 
   const handleAddManualSubmit = async () => {
+    if (savingManualRef.current) return;
     const portNum = Number.parseInt(manualPort, 10);
     if (!manualName.trim() || !manualServer.trim() || Number.isNaN(portNum)) {
       setManualModalError('请填写完整节点名称、服务器地址与有效端口。');
       return;
     }
+    savingManualRef.current = true;
+    setSavingManual(true);
     setManualModalError(null);
     try {
       const next = await api.addManualProxy({
@@ -252,6 +352,9 @@ export function ProxyPoolView({
       setManualSni('');
     } catch (err) {
       setManualModalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      savingManualRef.current = false;
+      setSavingManual(false);
     }
   };
 
@@ -264,6 +367,7 @@ export function ProxyPoolView({
   };
 
   const handleSaveChain = async () => {
+    if (savingChainRef.current) return;
     const validHops = hopIds.map((id) => id.trim()).filter(Boolean);
     if (
       !chainName.trim() ||
@@ -276,6 +380,8 @@ export function ProxyPoolView({
       );
       return;
     }
+    savingChainRef.current = true;
+    setSavingChain(true);
     setViewError(null);
     try {
       const next = await api.saveProxyChain({
@@ -287,6 +393,49 @@ export function ProxyPoolView({
       setHopIds(['', '']);
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      savingChainRef.current = false;
+      setSavingChain(false);
+    }
+  };
+
+  const handleDeleteChain = async (chainId: string) => {
+    if (deletingChainIdsRef.current.has(chainId)) return;
+    deletingChainIdsRef.current.add(chainId);
+    setDeletingChainIds((prev) => new Set(prev).add(chainId));
+    setViewError(null);
+    try {
+      const next = await api.deleteProxyChain(chainId);
+      onProxiesUpdated(next);
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      deletingChainIdsRef.current.delete(chainId);
+      setDeletingChainIds((prev) => {
+        const next = new Set(prev);
+        next.delete(chainId);
+        return next;
+      });
+    }
+  };
+
+  const handleDeleteSource = async (sourceId: string) => {
+    if (deletingSourceIdsRef.current.has(sourceId)) return;
+    deletingSourceIdsRef.current.add(sourceId);
+    setDeletingSourceIds((prev) => new Set(prev).add(sourceId));
+    setViewError(null);
+    try {
+      const next = await api.deleteProxySource(sourceId);
+      onProxiesUpdated(next);
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      deletingSourceIdsRef.current.delete(sourceId);
+      setDeletingSourceIds((prev) => {
+        const next = new Set(prev);
+        next.delete(sourceId);
+        return next;
+      });
     }
   };
 
@@ -453,6 +602,71 @@ export function ProxyPoolView({
               <span className="field__hint">
                 未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。
               </span>
+              {typeof api.installMihomoBinary === 'function' ? (
+                <div
+                  className="cell-stack"
+                  style={{ gap: '0.5rem', marginBlockStart: '0.25rem' }}
+                  aria-label="SHA-256 Verified Mihomo Installer"
+                >
+                  {mihomoInstallError ? (
+                    <div role="alert" className="alert alert--error">
+                      <AlertTriangle size={14} aria-hidden="true" />
+                      <span>{mihomoInstallError}</span>
+                    </div>
+                  ) : null}
+                  <div className="grid-2">
+                    <div className="field">
+                      <label htmlFor={mihomoShaInputId} className="field__label">
+                        SHA-256 校验摘要 (Required 64-Hex SHA-256 Digest)
+                      </label>
+                      <input
+                        id={mihomoShaInputId}
+                        className="input input--mono"
+                        placeholder="64-hex SHA-256 digest from official MetaCubeX/mihomo release"
+                        value={mihomoExpectedSha256}
+                        onChange={(e) => {
+                          setMihomoExpectedSha256(e.target.value);
+                          if (mihomoInstallError) setMihomoInstallError(null);
+                        }}
+                        disabled={installingMihomo}
+                        maxLength={64}
+                        spellCheck={false}
+                      />
+                      <span className="field__hint">
+                        安全策略强制要求 64 位十六进制 SHA-256 摘要，安装前执行常量时间完整性校验。
+                      </span>
+                    </div>
+                    <div className="field">
+                      <label htmlFor={mihomoUrlInputId} className="field__label">
+                        Mihomo Release 下载链接 (Optional HTTPS GitHub URL)
+                      </label>
+                      <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
+                        <input
+                          id={mihomoUrlInputId}
+                          className="input input--mono"
+                          placeholder={`https://github.com/MetaCubeX/mihomo/releases/download/.../${mihomoInfo.recommendedAssetName}`}
+                          value={mihomoDownloadUrl}
+                          onChange={(e) => {
+                            setMihomoDownloadUrl(e.target.value);
+                            if (mihomoInstallError) setMihomoInstallError(null);
+                          }}
+                          disabled={installingMihomo}
+                          spellCheck={false}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--primary"
+                          disabled={installingMihomo}
+                          onClick={() => void handleInstallMihomo()}
+                        >
+                          <Download size={12} aria-hidden="true" />
+                          {installingMihomo ? '校验安装中...' : '校验并安装 Mihomo'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           )
         ) : (
@@ -655,9 +869,10 @@ export function ProxyPoolView({
                     <button
                       type="button"
                       className="btn btn--primary"
+                      disabled={savingChain}
                       onClick={() => void handleSaveChain()}
                     >
-                      合成链路 (Save Chain)
+                      {savingChain ? '保存中...' : '合成链路 (Save Chain)'}
                     </button>
                   ) : null}
                 </div>
@@ -696,14 +911,8 @@ export function ProxyPoolView({
                 <button
                   type="button"
                   className="btn btn--sm btn--danger"
-                  onClick={() =>
-                    void api
-                      .deleteProxyChain(chain.id)
-                      .then(onProxiesUpdated)
-                      .catch((err) =>
-                        setViewError(err instanceof Error ? err.message : String(err)),
-                      )
-                  }
+                  disabled={deletingChainIds.has(chain.id)}
+                  onClick={() => void handleDeleteChain(chain.id)}
                 >
                   <Trash2 size={12} aria-hidden="true" />
                   删除链路
@@ -731,14 +940,8 @@ export function ProxyPoolView({
                   type="button"
                   className="btn btn--sm btn--danger"
                   aria-label={`Delete proxy source ${src.name}`}
-                  onClick={() =>
-                    void api
-                      .deleteProxySource(src.id)
-                      .then(onProxiesUpdated)
-                      .catch((err) =>
-                        setViewError(err instanceof Error ? err.message : String(err)),
-                      )
-                  }
+                  disabled={deletingSourceIds.has(src.id)}
+                  onClick={() => void handleDeleteSource(src.id)}
                 >
                   <Trash2 size={11} aria-hidden="true" />
                 </button>
@@ -755,7 +958,7 @@ export function ProxyPoolView({
         aria-label="Proxy Pool Nodes"
         className="table-wrapper"
       >
-        <table className="deck-table">
+        <table className="deck-table deck-table--proxies">
           <thead>
             <tr>
               <th scope="col">节点名称 (Node Name)</th>
@@ -776,15 +979,15 @@ export function ProxyPoolView({
               proxiesState.nodes.map((node) => (
                 <tr key={node.id}>
                   <th scope="row">{node.name}</th>
-                  <td>
+                  <td data-label="协议 Protocol">
                     <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
                   </td>
-                  <td>
+                  <td data-label="服务器与端口 Endpoint">
                     <span className="mono">
                       {node.server}:{node.port}
                     </span>
                   </td>
-                  <td>
+                  <td data-label="传输与 TLS Transport">
                     <div className="badge-row">
                       <span className="badge">{node.transport.toUpperCase()}</span>
                       {node.tls ? (
@@ -797,7 +1000,7 @@ export function ProxyPoolView({
                       )}
                     </div>
                   </td>
-                  <td>
+                  <td data-label="TCP 延迟 Latency">
                     {node.latencyMs !== null ? (
                       <span
                         className={
@@ -822,6 +1025,7 @@ export function ProxyPoolView({
       {/* Import YAML / Surge / URI / Subscription Modal */}
       <ModalDialog
         open={importModalOpen}
+        disableClose={importing}
         title="导入代理池配置 · Import Clash YAML / Surge (.conf) / Share URIs / Subscription"
         subtitle="凭据与订阅链接将在落盘时通过 SecretVault (safeStorage / AES-256-GCM) 自动加密"
         onClose={() => {
@@ -833,6 +1037,7 @@ export function ProxyPoolView({
             <button
               type="button"
               className="btn"
+              disabled={importing}
               onClick={() =>
                 setContentOrUrl(
                   importKind === 'surge-import' ? SAMPLE_SURGE_TEMPLATE : SAMPLE_URI_TEMPLATE,
@@ -844,6 +1049,7 @@ export function ProxyPoolView({
             <button
               type="button"
               className="btn"
+              disabled={importing}
               onClick={() => {
                 setImportModalError(null);
                 setImportModalOpen(false);
@@ -880,6 +1086,7 @@ export function ProxyPoolView({
               value={sourceName}
               onChange={(e) => setSourceName(e.target.value)}
               autoFocus
+              data-autofocus="true"
             />
           </div>
           <div className="field">
@@ -929,6 +1136,7 @@ export function ProxyPoolView({
       {/* Manual Proxy Node Modal */}
       <ModalDialog
         open={manualModalOpen}
+        disableClose={savingManual}
         title="添加手动代理节点 · Add Manual Proxy Node"
         subtitle="支持静态住宅 ISP HTTP / SOCKS5 / SSH / Trojan / VLESS 节点直连绑定"
         onClose={() => {
@@ -940,6 +1148,7 @@ export function ProxyPoolView({
             <button
               type="button"
               className="btn"
+              disabled={savingManual}
               onClick={() => {
                 setManualModalError(null);
                 setManualModalOpen(false);
@@ -950,9 +1159,10 @@ export function ProxyPoolView({
             <button
               type="button"
               className="btn btn--primary"
+              disabled={savingManual}
               onClick={() => void handleAddManualSubmit()}
             >
-              保存节点 (Add Node)
+              {savingManual ? '保存中...' : '保存节点 (Add Node)'}
             </button>
           </>
         }
@@ -976,6 +1186,7 @@ export function ProxyPoolView({
               value={manualName}
               onChange={(e) => setManualName(e.target.value)}
               autoFocus
+              data-autofocus="true"
             />
           </div>
           <div className="field">

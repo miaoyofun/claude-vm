@@ -92,6 +92,28 @@ function isSelfReferentialLoopback(server: string, port: number): boolean {
   return isSelfReferentialProxyLoopback(server, port);
 }
 
+const INLINE_PEM_CERTIFICATE_RE =
+  /^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----\s*$/;
+
+const INLINE_PEM_PRIVATE_KEY_RE =
+  /^-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]+-----END [A-Z0-9 ]+PRIVATE KEY-----\s*$/;
+
+function isValidInlinePemCertificate(val: unknown): val is string {
+  return (
+    typeof val === 'string' &&
+    !val.includes('\0') &&
+    INLINE_PEM_CERTIFICATE_RE.test(val.trim())
+  );
+}
+
+function isValidInlinePemPrivateKey(val: unknown): val is string {
+  return (
+    typeof val === 'string' &&
+    !val.includes('\0') &&
+    INLINE_PEM_PRIVATE_KEY_RE.test(val.trim())
+  );
+}
+
 const SAFE_MIHOMO_OUTBOUND_KEYS = new Set<string>([
   'uuid',
   'password',
@@ -99,10 +121,8 @@ const SAFE_MIHOMO_OUTBOUND_KEYS = new Set<string>([
   'cipher',
   'alterId',
   'udp',
-  'tls',
   'servername',
   'sni',
-  'skip-cert-verify',
   'fingerprint',
   'client-fingerprint',
   'alpn',
@@ -129,7 +149,6 @@ const SAFE_MIHOMO_OUTBOUND_KEYS = new Set<string>([
   'down',
   'obfs',
   'obfs-password',
-  'ca',
   'ca-str',
   'token',
   'ip',
@@ -208,7 +227,17 @@ interface SplitUriParts {
   fragment: string;
 }
 
-function splitHostAndPort(hostPortRaw: string): {
+function parseValidPortNumber(raw: string): number | null {
+  if (!/^\d{1,5}$/.test(raw)) return null;
+  const port = Number.parseInt(raw, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
+
+function splitHostAndPort(
+  hostPortRaw: string,
+  options?: { allowPortHopping?: boolean },
+): {
   host: string;
   port: number;
   extraPortSpec?: string;
@@ -235,14 +264,37 @@ function splitHostAndPort(hostPortRaw: string): {
 
   if (!host || !portPart) return null;
 
-  // Support hysteria2 port hopping syntax like 443,8443 or 20000-30000
-  const firstPortMatch = /^(\d{1,5})(?:[,-].+)?$/.exec(portPart);
-  if (!firstPortMatch?.[1]) return null;
-  const port = Number.parseInt(firstPortMatch[1], 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const singlePort = parseValidPortNumber(portPart);
+  if (singlePort !== null) {
+    return { host, port: singlePort };
+  }
 
-  const extraPortSpec = portPart !== String(port) ? portPart : undefined;
-  return { host, port, extraPortSpec };
+  if (!options?.allowPortHopping) {
+    return null;
+  }
+
+  // Strictly validate hysteria2 port hopping syntax like 443,8443 or 20000-30000
+  const segments = portPart.split(',');
+  let firstPort: number | null = null;
+  for (const seg of segments) {
+    if (!seg) return null;
+    const rangeMatch = /^(\d{1,5})-(\d{1,5})$/.exec(seg);
+    if (rangeMatch?.[1] && rangeMatch[2]) {
+      const startPort = parseValidPortNumber(rangeMatch[1]);
+      const endPort = parseValidPortNumber(rangeMatch[2]);
+      if (startPort === null || endPort === null || startPort > endPort) {
+        return null;
+      }
+      if (firstPort === null) firstPort = startPort;
+      continue;
+    }
+    const segPort = parseValidPortNumber(seg);
+    if (segPort === null) return null;
+    if (firstPort === null) firstPort = segPort;
+  }
+
+  if (firstPort === null) return null;
+  return { host, port: firstPort, extraPortSpec: portPart };
 }
 
 function splitProxyUri(rawUri: string): SplitUriParts | null {
@@ -267,15 +319,38 @@ function splitProxyUri(rawUri: string): SplitUriParts | null {
     remainder = remainder.slice(0, qIdx);
   }
 
-  // Strip path suffix after authority if any
-  const slashIdx = remainder.indexOf('/');
-  const authority = slashIdx !== -1 ? remainder.slice(0, slashIdx) : remainder;
+  const allowPortHopping = scheme === 'hysteria2' || scheme === 'hy2';
 
-  const atIdx = authority.lastIndexOf('@');
-  const userInfo = atIdx !== -1 ? authority.slice(0, atIdx) : null;
-  const hostPortPart = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
+  // Split around '@' from right to left first so Base64 credentials containing '/'
+  // before '@' are not truncated, while '@' inside a trailing path is ignored.
+  let userInfo: string | null = null;
+  let hp: { host: string; port: number; extraPortSpec?: string } | null = null;
+  let searchEnd = remainder.length;
+  while (searchEnd > 0) {
+    const atIdx = remainder.lastIndexOf('@', searchEnd - 1);
+    if (atIdx === -1) break;
+    const afterAt = remainder.slice(atIdx + 1);
+    const pathSlashIdx = afterAt.indexOf('/');
+    const candidateHostPort =
+      pathSlashIdx !== -1 ? afterAt.slice(0, pathSlashIdx) : afterAt;
+    const parsedHp = splitHostAndPort(candidateHostPort, { allowPortHopping });
+    if (parsedHp !== null) {
+      userInfo = remainder.slice(0, atIdx);
+      hp = parsedHp;
+      break;
+    }
+    searchEnd = atIdx;
+  }
 
-  const hp = splitHostAndPort(hostPortPart);
+  if (!hp) {
+    const slashIdx = remainder.indexOf('/');
+    const authority = slashIdx !== -1 ? remainder.slice(0, slashIdx) : remainder;
+    const atIdx = authority.lastIndexOf('@');
+    userInfo = atIdx !== -1 ? authority.slice(0, atIdx) : null;
+    const hostPortPart = atIdx !== -1 ? authority.slice(atIdx + 1) : authority;
+    hp = splitHostAndPort(hostPortPart, { allowPortHopping });
+  }
+
   if (!hp) return null;
 
   return {
@@ -585,9 +660,75 @@ function parseShadowsocksUri(
 
   if (queryStr) {
     const params = new URLSearchParams(queryStr);
-    const plugin = params.get('plugin');
-    if (plugin) {
-      outboundConfig['plugin-raw'] = plugin;
+    const pluginRaw = params.get('plugin');
+    if (pluginRaw) {
+      const tokens: string[] = [];
+      let current = '';
+      for (let i = 0; i < pluginRaw.length; i++) {
+        const ch = pluginRaw[i]!;
+        if (ch === '\\' && i + 1 < pluginRaw.length) {
+          current += pluginRaw[i + 1]!;
+          i++;
+          continue;
+        }
+        if (ch === ';') {
+          tokens.push(current.trim());
+          current = '';
+          continue;
+        }
+        current += ch;
+      }
+      tokens.push(current.trim());
+      const nonEmptyTokens = tokens.filter(Boolean);
+      const rawPluginName = nonEmptyTokens[0];
+      if (rawPluginName) {
+        const lowerPlugin = rawPluginName.toLowerCase();
+        const normalizedPlugin =
+          lowerPlugin === 'obfs-local' ||
+          lowerPlugin === 'simple-obfs' ||
+          lowerPlugin === 'obfs'
+            ? 'obfs'
+            : rawPluginName;
+
+        const pluginOpts: Record<string, unknown> = {};
+        for (const optToken of nonEmptyTokens.slice(1)) {
+          const eqIdx = optToken.indexOf('=');
+          if (eqIdx === -1) {
+            pluginOpts[optToken] = true;
+            continue;
+          }
+          const rawKey = optToken.slice(0, eqIdx).trim();
+          const rawVal = optToken.slice(eqIdx + 1).trim();
+          if (!rawKey) continue;
+
+          if (normalizedPlugin === 'obfs') {
+            if (rawKey === 'obfs') {
+              pluginOpts.mode = rawVal;
+            } else if (rawKey === 'obfs-host') {
+              pluginOpts.host = rawVal;
+            } else if (rawKey === 'obfs-uri') {
+              pluginOpts.path = rawVal;
+            } else {
+              pluginOpts[rawKey] = rawVal;
+            }
+          } else if (
+            normalizedPlugin === 'v2ray-plugin' &&
+            (rawKey === 'tls' ||
+              rawKey === 'mux' ||
+              rawKey === 'skip-cert-verify' ||
+              rawKey === 'v2ray-http-upgrade')
+          ) {
+            pluginOpts[rawKey] = parseTruthyFlag(rawVal);
+          } else {
+            pluginOpts[rawKey] = rawVal;
+          }
+        }
+
+        outboundConfig.plugin = normalizedPlugin;
+        if (Object.keys(pluginOpts).length > 0) {
+          outboundConfig['plugin-opts'] = pluginOpts;
+        }
+      }
     }
   }
 
@@ -990,9 +1131,35 @@ function parseYamlProxyEntries(
       parseTruthyFlag(entry['skip-cert-verify'] ?? entry.skipCertVerify),
     );
 
+    if (entry.ca !== undefined) {
+      warnings.push(
+        `Skipped unsafe file-path key "ca" on node "${rawName}"; only inline PEM "ca-str" is allowed.`,
+      );
+    }
+
     const outboundConfig: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(entry)) {
       if (!SAFE_MIHOMO_OUTBOUND_KEYS.has(key)) {
+        continue;
+      }
+      if (key === 'ca-str') {
+        if (!isValidInlinePemCertificate(val)) {
+          warnings.push(
+            `Skipped invalid non-PEM "ca-str" on node "${rawName}"; only inline PEM certificates are allowed.`,
+          );
+          continue;
+        }
+        outboundConfig[key] = val.trim();
+        continue;
+      }
+      if (key === 'private-key') {
+        if (!isValidInlinePemPrivateKey(val)) {
+          warnings.push(
+            `Skipped unsafe non-PEM "private-key" on node "${rawName}"; only inline PEM private keys are allowed.`,
+          );
+          continue;
+        }
+        outboundConfig[key] = val.trim();
         continue;
       }
       outboundConfig[key] = val;
@@ -1183,7 +1350,14 @@ export function createManualProxyNode(
     case 'ssh':
       if (input.username) outboundConfig.username = input.username;
       if (input.password) outboundConfig.password = input.password;
-      if (input.privateKeyPem) outboundConfig['private-key'] = input.privateKeyPem;
+      if (input.privateKeyPem) {
+        if (!isValidInlinePemPrivateKey(input.privateKeyPem)) {
+          throw new Error(
+            'Manual ssh proxy privateKeyPem must be an inline PEM private key, not a file path.',
+          );
+        }
+        outboundConfig['private-key'] = input.privateKeyPem.trim();
+      }
       break;
     case 'vless': {
       const uuid = (input.username || input.password || '').trim();

@@ -257,6 +257,31 @@ function synthesizeMockFingerprint(
   };
 }
 
+const COUNTRY_TO_ENGLISH_LOCALE: Readonly<Record<string, { posix: string; browser: string }>> = {
+  US: { posix: 'en_US.UTF-8', browser: 'en-US' },
+  GB: { posix: 'en_GB.UTF-8', browser: 'en-GB' },
+  CA: { posix: 'en_CA.UTF-8', browser: 'en-CA' },
+  AU: { posix: 'en_AU.UTF-8', browser: 'en-AU' },
+  NZ: { posix: 'en_NZ.UTF-8', browser: 'en-NZ' },
+  IE: { posix: 'en_IE.UTF-8', browser: 'en-IE' },
+  SG: { posix: 'en_SG.UTF-8', browser: 'en-SG' },
+};
+
+function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
+  return {
+    timezoneMode: 'auto-from-proxy',
+    localeMode: geo.localeMode,
+    resolvedExitIp: null,
+    resolvedCountryCode: null,
+    resolvedCity: null,
+    resolvedAsn: null,
+    resolvedTimezone: null,
+    resolvedLocale: 'en_US.UTF-8',
+    resolvedBrowserLang: 'en-US',
+    lastVerifiedAt: null,
+  };
+}
+
 function inferMockGeoFromServer(server: string): {
   ip: string;
   cc: string;
@@ -294,6 +319,46 @@ function inferMockGeoFromServer(server: string): {
       city: 'London',
       tz: 'Europe/London',
       asn: 'AS5089 Virgin Media Limited',
+    };
+  }
+  if (lower.includes('ca-') || lower.includes('.ca') || lower.includes('toronto') || lower.includes('vancouver')) {
+    return {
+      ip: '99.224.18.77',
+      cc: 'CA',
+      country: 'Canada',
+      city: 'Toronto',
+      tz: 'America/Toronto',
+      asn: 'AS812 Rogers Communications Canada',
+    };
+  }
+  if (lower.includes('au-') || lower.includes('.au') || lower.includes('sydney') || lower.includes('melbourne')) {
+    return {
+      ip: '101.165.42.11',
+      cc: 'AU',
+      country: 'Australia',
+      city: 'Sydney',
+      tz: 'Australia/Sydney',
+      asn: 'AS1221 Telstra Corporation Ltd',
+    };
+  }
+  if (lower.includes('nz-') || lower.includes('.nz') || lower.includes('auckland')) {
+    return {
+      ip: '122.58.144.30',
+      cc: 'NZ',
+      country: 'New Zealand',
+      city: 'Auckland',
+      tz: 'Pacific/Auckland',
+      asn: 'AS4771 Spark New Zealand',
+    };
+  }
+  if (lower.includes('ie-') || lower.includes('.ie') || lower.includes('dublin')) {
+    return {
+      ip: '89.101.64.22',
+      cc: 'IE',
+      country: 'Ireland',
+      city: 'Dublin',
+      tz: 'Europe/Dublin',
+      asn: 'AS6830 Virgin Media Ireland',
     };
   }
   return {
@@ -358,9 +423,10 @@ function computeMockAuthTag(
   salt: Uint8Array,
   iv: Uint8Array,
   ciphertext: Uint8Array,
+  version: 1 | 2 | 3 = 1,
 ): Uint8Array {
   const enc = new TextEncoder();
-  const keyBytes = enc.encode(passphrase);
+  const keyBytes = enc.encode(version === 1 ? passphrase : `${passphrase}|v${version}`);
   const material = new Uint8Array(keyBytes.length + salt.length + iv.length + ciphertext.length);
   material.set(keyBytes, 0);
   material.set(salt, keyBytes.length);
@@ -651,19 +717,57 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
       const isRunning =
         existing.status === 'running' || runtimes.get(existing.id)?.status === 'running';
-      if (
-        isRunning &&
-        (nextProxyMode !== existing.proxy.mode ||
-          nextProxyTargetId !== existing.proxy.targetId ||
-          nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
-          nextLocaleMode !== existing.geo.localeMode ||
-          nextRuntimeMode !== existing.runtimeMode ||
-          remoteVpsChanging)
-      ) {
+      const hasOpenIsolatedWindow = isolatedWindows.has(existing.id);
+      const securityFieldChanging =
+        nextProxyMode !== existing.proxy.mode ||
+        nextProxyTargetId !== existing.proxy.targetId ||
+        nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
+        nextLocaleMode !== existing.geo.localeMode ||
+        nextRuntimeMode !== existing.runtimeMode ||
+        remoteVpsChanging;
+
+      if ((isRunning || hasOpenIsolatedWindow) && securityFieldChanging) {
         throw new Error(
-          'Cannot modify proxy, locale, or runtime target while profile is running. Stop the profile first.',
+          'Cannot modify proxy, locale, or runtime target while profile is running or has an open isolated window. Stop the profile and close its isolated window first.',
         );
       }
+
+      if (nextProxyTargetId !== null) {
+        const exists =
+          nextProxyMode === 'node'
+            ? nodes.some((n) => n.id === nextProxyTargetId)
+            : chains.some((c) => c.id === nextProxyTargetId);
+        if (!exists) {
+          throw new Error(
+            `Proxy ${nextProxyMode} "${nextProxyTargetId}" does not exist.`,
+          );
+        }
+      }
+
+      const proxyChanged =
+        nextProxyMode !== existing.proxy.mode || nextProxyTargetId !== existing.proxy.targetId;
+      const localeModeChanged = nextLocaleMode !== existing.geo.localeMode;
+      if (
+        proxyChanged ||
+        nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
+        localeModeChanged
+      ) {
+        lastEgressMap.delete(existing.id);
+      }
+
+      const nextGeo: Profile['geo'] = proxyChanged
+        ? clearStaleGeoVerification({ ...existing.geo, localeMode: nextLocaleMode })
+        : localeModeChanged
+          ? {
+              ...existing.geo,
+              localeMode: nextLocaleMode,
+              resolvedLocale: 'en_US.UTF-8',
+              resolvedBrowserLang: 'en-US',
+            }
+          : {
+              ...existing.geo,
+              localeMode: nextLocaleMode,
+            };
 
       const updated: Profile = {
         ...existing,
@@ -673,10 +777,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         notes: input.notes ?? existing.notes,
         accentColor: input.accentColor ?? existing.accentColor,
         runtimeMode: nextRuntimeMode,
-        geo: {
-          ...existing.geo,
-          localeMode: nextLocaleMode,
-        },
+        geo: nextGeo,
         proxy: {
           ...existing.proxy,
           mode: nextProxyMode,
@@ -703,12 +804,21 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     async deleteProfile(profileId: string) {
       runtimes.delete(profileId);
       isolatedWindows.delete(profileId);
+      lastEgressMap.delete(profileId);
       profiles = profiles.filter((p) => p.id !== profileId);
     },
 
     async cloneProfile(profileId: string, newName?: string) {
       const src = profiles.find((p) => p.id === profileId);
       if (!src) throw new Error('Profile not found.');
+      const isRunning =
+        src.status === 'running' || runtimes.get(profileId)?.status === 'running';
+      if (isRunning || isolatedWindows.has(profileId)) {
+        throw new Error(
+          'Cannot clone profile while it is running or has an open isolated window. Stop the profile and close its isolated window first.',
+        );
+      }
+
       const usedMixed = new Set(profiles.map((p) => p.proxy.dedicatedMixedPort));
       let mixedPort = 24100;
       while (usedMixed.has(mixedPort)) mixedPort++;
@@ -725,6 +835,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           screenWidth: src.fingerprint.display.screenWidth,
           screenHeight: src.fingerprint.display.screenHeight,
         }),
+        geo: clearStaleGeoVerification(src.geo),
         proxy: {
           ...src.proxy,
           dedicatedMixedPort: mixedPort,
@@ -755,7 +866,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const idx = profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) throw new Error('Profile not found.');
       const existing = profiles[idx]!;
-      runtimes.delete(profileId);
+      const isRunning =
+        existing.status === 'running' || runtimes.get(profileId)?.status === 'running';
+      if (isRunning || isolatedWindows.has(profileId)) {
+        throw new Error(
+          'Cannot reset profile identity while it is running or has an open isolated window. Stop the profile and close its isolated window first.',
+        );
+      }
+
       const nextFp = synthesizeMockFingerprint(
         {
           webgl: existing.fingerprint.browserPolicy.webgl,
@@ -767,7 +885,23 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const updated: Profile = {
         ...existing,
         fingerprint: { ...nextFp, createdAt: existing.fingerprint.createdAt },
+        claudeAccount:
+          mode === 'full'
+            ? {
+                email: null,
+                plan: null,
+                desktopAuthorized: false,
+                codeAuthorized: false,
+                autoDispatch: false,
+                priority: 100,
+                fiveHourUsagePercent: 0,
+                sevenDayUsagePercent: 0,
+                quotaResetAt: null,
+                activeSessionCount: 0,
+              }
+            : existing.claudeAccount,
         status: 'stopped',
+        lastError: null,
         updatedAt: new Date().toISOString(),
       };
       profiles[idx] = updated;
@@ -778,6 +912,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const idx = profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) throw new Error('Profile not found.');
       const existing = profiles[idx]!;
+      if (
+        existing.status === 'running' ||
+        runtimes.get(profileId)?.status === 'running' ||
+        isolatedWindows.has(profileId)
+      ) {
+        throw new Error(
+          'Cannot modify authorized project mounts while profile runtime is running or has an open isolated window.',
+        );
+      }
       const err = validateMountPathClientPreview(
         mount.hostPath,
         mount.guestAlias,
@@ -806,6 +949,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const idx = profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) throw new Error('Profile not found.');
       const existing = profiles[idx]!;
+      if (
+        existing.status === 'running' ||
+        runtimes.get(profileId)?.status === 'running' ||
+        isolatedWindows.has(profileId)
+      ) {
+        throw new Error(
+          'Cannot modify authorized project mounts while profile runtime is running or has an open isolated window.',
+        );
+      }
       const updated: Profile = {
         ...existing,
         authorizedMounts: existing.authorizedMounts.filter((m) => m.id !== mountId),
@@ -994,9 +1146,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           (p.proxy.mode === 'chain' && p.proxy.targetId && removedChainIds.has(p.proxy.targetId));
         if (!affected) return p;
         runtimes.delete(p.id);
+        isolatedWindows.delete(p.id);
+        lastEgressMap.delete(p.id);
         return {
           ...p,
           status: p.status === 'running' ? 'stopped' : p.status,
+          geo: clearStaleGeoVerification(p.geo),
           proxy: { ...p.proxy, targetId: null },
           updatedAt: new Date().toISOString(),
         };
@@ -1027,9 +1182,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       profiles = profiles.map((p) => {
         if (p.proxy.mode === 'chain' && p.proxy.targetId === chainId) {
           runtimes.delete(p.id);
+          isolatedWindows.delete(p.id);
+          lastEgressMap.delete(p.id);
           return {
             ...p,
             status: p.status === 'running' ? 'stopped' : p.status,
+            geo: clearStaleGeoVerification(p.geo),
             proxy: { ...p.proxy, targetId: null },
             updatedAt: new Date().toISOString(),
           };
@@ -1071,7 +1229,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           error: 'Fail-Closed Gate: No proxy node or chain bound to profile.',
         };
         lastEgressMap.set(profileId, failed);
-        profiles[idx] = { ...profile, lastError: failed.error };
+        profiles[idx] = {
+          ...profile,
+          geo: clearStaleGeoVerification(profile.geo),
+          lastError: failed.error,
+          updatedAt: checkedAt,
+        };
         return failed;
       }
 
@@ -1106,15 +1269,22 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           error: `Country mismatch: expected ${profile.proxy.expectedCountryCode}, got ${geoInfo.cc}.`,
         };
         lastEgressMap.set(profileId, mismatch);
-        profiles[idx] = { ...profile, lastError: mismatch.error };
+        profiles[idx] = {
+          ...profile,
+          geo: clearStaleGeoVerification(profile.geo),
+          lastError: mismatch.error,
+          updatedAt: checkedAt,
+        };
         return mismatch;
       }
 
-      const alignedLocale =
-        profile.geo.localeMode === 'auto-english-by-country' && geoInfo.cc === 'GB'
-          ? 'en_GB.UTF-8'
-          : 'en_US.UTF-8';
-      const alignedBrowserLang = alignedLocale === 'en_GB.UTF-8' ? 'en-GB' : 'en-US';
+      const mappedLocale =
+        profile.geo.localeMode === 'auto-english-by-country' &&
+        Object.hasOwn(COUNTRY_TO_ENGLISH_LOCALE, geoInfo.cc)
+          ? COUNTRY_TO_ENGLISH_LOCALE[geoInfo.cc]!
+          : COUNTRY_TO_ENGLISH_LOCALE.US!;
+      const alignedLocale = mappedLocale.posix;
+      const alignedBrowserLang = mappedLocale.browser;
 
       const okRes: EgressCheckResult = {
         ok: true,
@@ -1203,6 +1373,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const idx = profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) throw new Error('Profile not found.');
       const profile = profiles[idx]!;
+      isolatedWindows.delete(profileId);
       runtimes.delete(profileId);
       profiles[idx] = { ...profile, status: 'stopped' };
       return {
@@ -1424,6 +1595,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     },
 
     async installMihomoBinary(input?: InstallMihomoInput): Promise<MihomoInstallResult> {
+      const trimmedSha = input?.expectedSha256?.trim() ?? '';
+      if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        throw new Error(
+          'Invalid expectedSha256: a 64-character hexadecimal SHA-256 digest is strictly required.',
+        );
+      }
       if (input?.downloadUrl !== undefined) {
         let parsed: URL;
         try {
@@ -1435,15 +1612,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           throw new Error('Blocked insecure Mihomo download protocol. Only HTTPS URLs are allowed.');
         }
       }
-      if (input?.expectedSha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(input.expectedSha256)) {
-        throw new Error('Invalid expectedSha256: must be 64 hexadecimal characters.');
-      }
 
       mockMihomoBinaryPath = '/usr/local/bin/mihomo';
       return {
         installed: true,
         binaryPath: mockMihomoBinaryPath,
-        sha256: input?.expectedSha256 ? input.expectedSha256.toLowerCase() : randomHex(64),
+        sha256: trimmedSha.toLowerCase(),
         bytesWritten: 28_450_816,
         installedAt: new Date().toISOString(),
       };
@@ -1474,7 +1648,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       if (!profile.proxy.targetId) {
         throw new Error('Fail-Closed Gate: Bind a proxy node or chain before opening an isolated window.');
       }
-      if (!profile.geo.resolvedTimezone) {
+      const countryGuardOk =
+        !profile.proxy.expectedCountryCode ||
+        profile.geo.resolvedCountryCode === profile.proxy.expectedCountryCode;
+      if (!profile.geo.resolvedTimezone || !profile.geo.lastVerifiedAt || !countryGuardOk) {
         const check = await this.verifyProfileEgress(profile.id);
         if (!check.ok || !check.timezone) {
           throw new Error(check.error ?? 'Fail-Closed Gate: Proxy egress verification failed.');
@@ -1483,24 +1660,45 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       }
 
       const target = input.target ?? 'claude-web';
-      const currentUrl =
-        target === 'claude-web'
-          ? 'https://claude.ai'
-          : target === 'ip-check'
-            ? 'https://ip.sb'
-            : target === 'self-test'
-              ? 'data:text/html;charset=utf-8,#claudedeck-self-test'
-              : input.customUrl ?? 'https://claude.ai';
+      let currentUrl: string;
+      if (target === 'claude-web') {
+        currentUrl = 'https://claude.ai';
+      } else if (target === 'ip-check') {
+        currentUrl = 'https://ip.sb';
+      } else if (target === 'self-test') {
+        currentUrl = 'self-test';
+      } else {
+        if (!input.customUrl?.trim()) {
+          throw new Error('Target "custom-url" requires a valid https:// customUrl.');
+        }
+        let parsedCustom: URL;
+        try {
+          parsedCustom = new URL(input.customUrl.trim());
+        } catch {
+          throw new Error(`Invalid custom URL "${input.customUrl}".`);
+        }
+        if (parsedCustom.protocol !== 'https:') {
+          throw new Error(
+            `Isolated windows strictly require https:// URLs (rejected protocol "${parsedCustom.protocol}").`,
+          );
+        }
+        currentUrl = parsedCustom.href;
+      }
+
+      const acceptLanguage =
+        profile.geo.resolvedBrowserLang === 'en-US'
+          ? 'en-US,en;q=0.9'
+          : `${profile.geo.resolvedBrowserLang},en-US;q=0.9,en;q=0.8`;
 
       const existing = isolatedWindows.get(profile.id);
       const info: IsolatedWindowInfo = {
         profileId: profile.id,
         windowId: existing?.windowId ?? nextWindowId++,
-        partition: `persist:claudedeck-${profile.id}`,
+        partition: `persist:claudedeck-p-${profile.id}`,
         currentUrl,
         appliedTz: profile.geo.resolvedTimezone ?? 'America/Los_Angeles',
         appliedLocale: profile.geo.resolvedBrowserLang,
-        appliedAcceptLanguage: `${profile.geo.resolvedBrowserLang},en;q=0.9`,
+        appliedAcceptLanguage: acceptLanguage,
         proxyPort: profile.proxy.dedicatedMixedPort,
         screenWidth: profile.fingerprint.display.screenWidth,
         screenHeight: profile.fingerprint.display.screenHeight,
@@ -1808,14 +2006,16 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
       const sanitized = selected.map((p) => ({
         ...structuredClone(p),
+        geo: clearStaleGeoVerification(p.geo),
         authorizedMounts: [],
         remoteVps: null,
         status: 'stopped' as const,
         lastError: null,
       }));
 
+      const envelopeVersion = 3 as const;
       const plaintext = JSON.stringify({
-        version: 1,
+        version: envelopeVersion,
         exportedAt: new Date().toISOString(),
         profiles: sanitized,
       });
@@ -1829,13 +2029,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       for (let i = 0; i < plainBytes.length; i += 1) {
         cipherBytes[i] = plainBytes[i]! ^ mask[i]!;
       }
-      const tag = computeMockAuthTag(input.passphrase, salt, iv, cipherBytes);
+      const tag = computeMockAuthTag(input.passphrase, salt, iv, cipherBytes, envelopeVersion);
 
       const envelope = {
         format: 'claudedeck-backup',
-        version: 1,
+        version: envelopeVersion,
         kdf: 'scrypt',
-        kdfParams: { N: 16384, r: 8, p: 1 },
+        kdfParams: { N: 131072, r: 8, p: 1 },
         cipher: 'aes-256-gcm',
         salt: bytesToBase64(salt),
         iv: bytesToBase64(iv),
@@ -1864,11 +2064,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         throw new Error('Invalid backup payload: failed to parse JSON envelope.');
       }
 
+      const rawVersion = env?.version;
+      const isSupportedVersion = rawVersion === 1 || rawVersion === 2 || rawVersion === 3;
       if (
         !env ||
         typeof env !== 'object' ||
         env.format !== 'claudedeck-backup' ||
-        env.version !== 1 ||
+        !isSupportedVersion ||
         env.cipher !== 'aes-256-gcm'
       ) {
         throw new Error('Unsupported or corrupted .cdeck backup envelope.');
@@ -1887,7 +2089,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         throw new Error('Invalid or tampered backup envelope: malformed base64 fields.');
       }
 
-      const expectedTag = computeMockAuthTag(input.passphrase, salt, iv, cipherBytes);
+      const expectedTag = computeMockAuthTag(
+        input.passphrase,
+        salt,
+        iv,
+        cipherBytes,
+        rawVersion,
+      );
       if (!bytesEqual(tag, expectedTag)) {
         throw new Error(
           'Failed to decrypt backup: incorrect passphrase or tampered/corrupted backup payload.',
@@ -1910,13 +2118,29 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         throw new Error('Decrypted backup payload contained invalid JSON.');
       }
 
-      if (!Array.isArray(parsed.profiles) || parsed.profiles.length === 0) {
-        throw new Error('Backup payload contains zero profiles.');
+      if (
+        parsed.version !== rawVersion ||
+        !Array.isArray(parsed.profiles) ||
+        parsed.profiles.length === 0
+      ) {
+        throw new Error('Decrypted backup payload has an invalid structure or zero profiles.');
       }
 
       const usedIds = new Set(profiles.map((p) => p.id));
       const usedMixed = new Set(profiles.map((p) => p.proxy.dedicatedMixedPort));
       const usedHostnames = new Set(profiles.map((p) => p.fingerprint.hostname.toLowerCase()));
+      const usedMacs = new Set(
+        profiles.flatMap((p) => [
+          p.fingerprint.macAddress.toLowerCase(),
+          p.fingerprint.gatewayMacAddress.toLowerCase(),
+        ]),
+      );
+      const usedMachineIds = new Set(profiles.map((p) => p.fingerprint.machineId.toLowerCase()));
+      const usedHardwareUuids = new Set(
+        profiles.map((p) => p.fingerprint.hardwareUuid.toLowerCase()),
+      );
+      const validNodeIds = new Set(nodes.map((n) => n.id));
+      const validChainIds = new Set(chains.map((c) => c.id));
       const nowIso = new Date().toISOString();
       const imported: Profile[] = [];
 
@@ -1928,7 +2152,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         while (usedMixed.has(mixedPort)) mixedPort++;
         usedMixed.add(mixedPort);
 
-        const collides = usedHostnames.has(raw.fingerprint.hostname.toLowerCase());
+        const collides =
+          usedHostnames.has(raw.fingerprint.hostname.toLowerCase()) ||
+          usedMacs.has(raw.fingerprint.macAddress.toLowerCase()) ||
+          usedMacs.has(raw.fingerprint.gatewayMacAddress.toLowerCase()) ||
+          usedMachineIds.has(raw.fingerprint.machineId.toLowerCase()) ||
+          usedHardwareUuids.has(raw.fingerprint.hardwareUuid.toLowerCase());
         const nextFp =
           input.regenerateFingerprints || collides
             ? synthesizeMockFingerprint({
@@ -1940,13 +2169,25 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               })
             : structuredClone(raw.fingerprint);
         usedHostnames.add(nextFp.hostname.toLowerCase());
+        usedMacs.add(nextFp.macAddress.toLowerCase());
+        usedMacs.add(nextFp.gatewayMacAddress.toLowerCase());
+        usedMachineIds.add(nextFp.machineId.toLowerCase());
+        usedHardwareUuids.add(nextFp.hardwareUuid.toLowerCase());
+
+        const targetExists =
+          raw.proxy.targetId !== null &&
+          (raw.proxy.mode === 'node'
+            ? validNodeIds.has(raw.proxy.targetId)
+            : validChainIds.has(raw.proxy.targetId));
 
         const nextProfile: Profile = {
           ...structuredClone(raw),
           id: nextId,
           fingerprint: nextFp,
+          geo: clearStaleGeoVerification(raw.geo),
           proxy: {
             ...raw.proxy,
+            targetId: targetExists ? raw.proxy.targetId : null,
             dedicatedMixedPort: mixedPort,
             dedicatedDnsPort: 34100 + (mixedPort - 24100),
           },
@@ -2126,7 +2367,6 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         if (requireVerifiedEgress) {
           if (
             !resolvedExitIp ||
-            !p.geo.lastVerifiedAt ||
             !resolvedTimezone ||
             !isValidMockIanaTimezone(resolvedTimezone)
           ) {

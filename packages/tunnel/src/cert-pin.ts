@@ -115,7 +115,9 @@ export async function generateSelfSignedTlsCert(
     throw new Error(`Invalid certificate validity days: ${days}`);
   }
 
-  const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-tls-'));
+  const scratchBase = path.join(os.tmpdir(), 'claudedeck-scratch');
+  await fs.promises.mkdir(scratchBase, { recursive: true, mode: 0o700 });
+  const tempRoot = await fs.promises.mkdtemp(path.join(scratchBase, 'tls-'));
   const scratchTmp = path.join(tempRoot, 'tmp');
   await fs.promises.mkdir(scratchTmp, { recursive: true, mode: 0o700 });
 

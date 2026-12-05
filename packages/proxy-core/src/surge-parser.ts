@@ -28,6 +28,23 @@ const MAX_INCLUDE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_INCLUDE_BYTES = 8 * 1024 * 1024;
 const MAX_INCLUDE_DEPTH = 5;
 
+const INLINE_PEM_PRIVATE_KEY_RE =
+  /^-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]+-----END [A-Z0-9 ]+PRIVATE KEY-----\s*$/;
+
+function isValidInlinePemPrivateKey(value: string): boolean {
+  return !value.includes('\0') && INLINE_PEM_PRIVATE_KEY_RE.test(value.trim());
+}
+
+function isRelativePathEscaping(rel: string): boolean {
+  return (
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith('../') ||
+    rel.startsWith('..\\') ||
+    path.isAbsolute(rel)
+  );
+}
+
 const SUPPORTED_SURGE_PROTOCOLS: Readonly<
   Record<string, { protocol: ProxyProtocol; inherentTls: boolean }>
 > = {
@@ -452,7 +469,7 @@ function resolveAndReadInclude(
   }
 
   const rel = path.relative(ctx.realBaseDir, realTarget);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!rel || isRelativePathEscaping(rel)) {
     ctx.warnings.push(
       `Blocked #!include "${target}": resolved path escapes baseDir.`,
     );
@@ -556,16 +573,18 @@ function parseProxyOptionTokens(
   for (const token of rawTokens) {
     const eqIdx = token.indexOf('=');
     if (eqIdx > 0) {
-      const candidateKey = token.slice(0, eqIdx).trim().toLowerCase();
+      const rawCandidateKey = token.slice(0, eqIdx).trim();
+      const candidateKey = rawCandidateKey.toLowerCase();
       const candidateVal = unquote(token.slice(eqIdx + 1).trim());
       const looksLikeOptionKey =
         KNOWN_SURGE_OPTION_KEYS.has(candidateKey) ||
-        (/^[a-z][a-z0-9_-]*$/.test(candidateKey) &&
-          (candidateKey.includes('-') || candidateKey.includes('_')) &&
+        (/^[a-z][a-z0-9_-]*$/.test(rawCandidateKey) &&
+          (rawCandidateKey.includes('-') || rawCandidateKey.includes('_')) &&
+          candidateVal.length > 0 &&
           !candidateVal.startsWith('='));
 
       if (looksLikeOptionKey || seenKv || positional.length >= maxPositionalArgs) {
-        if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(candidateKey)) {
+        if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(rawCandidateKey)) {
           kv.set(candidateKey, candidateVal);
           seenKv = true;
           continue;
@@ -847,7 +866,15 @@ function parseSurgeProxyLine(
       if (username) outboundConfig.username = username;
       if (password) outboundConfig.password = password;
       const privateKey = kv.get('private-key');
-      if (privateKey) outboundConfig['private-key'] = privateKey;
+      if (privateKey) {
+        if (isValidInlinePemPrivateKey(privateKey)) {
+          outboundConfig['private-key'] = privateKey.trim();
+        } else {
+          ctx.warnings.push(
+            `Skipped unsafe non-PEM "private-key" on Surge node "${name}"; only inline PEM private keys are allowed.`,
+          );
+        }
+      }
       const passphrase = kv.get('private-key-passphrase');
       if (passphrase) outboundConfig['private-key-passphrase'] = passphrase;
       const serverFp = kv.get('server-fingerprint') ?? kv.get('host-key');
@@ -1008,7 +1035,7 @@ export function parseSurgeConfig(input: ParseSurgeConfigInput): ParseSurgeConfig
     if (realBaseDir !== null) {
       const entryDir = path.dirname(resolvedEntry);
       const rel = path.relative(realBaseDir, entryDir);
-      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      if (rel === '' || !isRelativePathEscaping(rel)) {
         initialCurrentDir = entryDir;
       }
     }

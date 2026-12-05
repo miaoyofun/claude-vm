@@ -1,3 +1,4 @@
+import * as dns from 'node:dns';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
@@ -7,11 +8,18 @@ import { SocksProxyAgent } from 'socks-proxy-agent';
 import {
   EgressCheckResultSchema,
   GeoAlignmentError,
+  isForbiddenPrivateIp,
+  isPrivateOrLocalHostname,
   resolveAlignedGeoLocale,
   type EgressCheckResult,
   type LocaleMode,
   type ProxyNode,
 } from '@claudedeck/shared';
+
+export interface ProbeNodeTcpLatencyOptions {
+  /** Test-only override allowing loopback/private TCP targets in unit tests; MUST default to false. */
+  allowPrivateTestTarget?: boolean;
+}
 
 export interface VerifyExitOptions {
   proxyHost?: string; // defaults to '127.0.0.1'
@@ -141,10 +149,20 @@ function extractGeoPayload(rawJson: string): ParsedGeoPayload {
   };
 }
 
+function formatProxyHostForUrl(proxyHost: string): string {
+  const trimmed = proxyHost.trim();
+  return trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+}
+
+function stripHostBrackets(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '');
+}
+
 function executeRequestWithAgent(
   targetUrl: URL,
   agent: http.Agent,
-  timeoutMs: number,
+  remainingTimeoutMs: number,
+  totalTimeoutMs: number,
 ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     const client = targetUrl.protocol === 'https:' ? https : http;
@@ -176,6 +194,7 @@ function executeRequestWithAgent(
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         res.on('data', (chunk: Buffer) => {
+          if (settled) return;
           totalBytes += chunk.length;
           if (totalBytes > MAX_GEO_RESPONSE_BYTES) {
             const err = new Error(
@@ -188,19 +207,34 @@ function executeRequestWithAgent(
           chunks.push(chunk);
         });
         res.on('end', () => {
+          if (!res.complete) {
+            finish(new Error('GeoIP response stream ended prematurely before completion.'));
+            return;
+          }
           finish(null, {
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
+        res.on('aborted', () => {
+          finish(new Error('GeoIP response stream was aborted by the remote server.'));
+        });
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finish(new Error('GeoIP response stream closed prematurely before completion.'));
+          }
+        });
         res.on('error', (err) => finish(err));
       },
     );
 
+    const effectiveTimeoutMs = Math.max(1, remainingTimeoutMs);
     const timer = setTimeout(() => {
-      req.destroy(new Error(`Proxy egress verification timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      const err = new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`);
+      req.destroy(err);
+      finish(err);
+    }, effectiveTimeoutMs);
 
     req.on('error', (err) => finish(err));
     req.end();
@@ -211,7 +245,8 @@ function executeHttpForwardProxyRequest(
   targetUrl: URL,
   proxyHost: string,
   mixedPort: number,
-  timeoutMs: number,
+  remainingTimeoutMs: number,
+  totalTimeoutMs: number,
 ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -229,7 +264,7 @@ function executeHttpForwardProxyRequest(
     // Strictly connect ONLY to proxyHost:mixedPort using full absolute request-URI
     const req = http.request(
       {
-        host: proxyHost,
+        host: stripHostBrackets(proxyHost),
         port: mixedPort,
         method: 'GET',
         path: targetUrl.href,
@@ -244,6 +279,7 @@ function executeHttpForwardProxyRequest(
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         res.on('data', (chunk: Buffer) => {
+          if (settled) return;
           totalBytes += chunk.length;
           if (totalBytes > MAX_GEO_RESPONSE_BYTES) {
             const err = new Error(
@@ -256,19 +292,34 @@ function executeHttpForwardProxyRequest(
           chunks.push(chunk);
         });
         res.on('end', () => {
+          if (!res.complete) {
+            finish(new Error('GeoIP response stream ended prematurely before completion.'));
+            return;
+          }
           finish(null, {
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
+        res.on('aborted', () => {
+          finish(new Error('GeoIP response stream was aborted by the remote server.'));
+        });
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finish(new Error('GeoIP response stream closed prematurely before completion.'));
+          }
+        });
         res.on('error', (err) => finish(err));
       },
     );
 
+    const effectiveTimeoutMs = Math.max(1, remainingTimeoutMs);
     const timer = setTimeout(() => {
-      req.destroy(new Error(`Proxy egress verification timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      const err = new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`);
+      req.destroy(err);
+      finish(err);
+    }, effectiveTimeoutMs);
 
     req.on('error', (err) => finish(err));
     req.end();
@@ -280,19 +331,22 @@ async function fetchJsonViaProxyOnly(
   proxyHost: string,
   mixedPort: number,
   proxyProtocol: 'http' | 'socks5',
-  timeoutMs: number,
+  deadlineMs: number,
+  totalTimeoutMs: number,
 ): Promise<{ body: string; latencyMs: number }> {
   const start = performance.now();
   let currentUrl = new URL(rawEndpointUrl);
+  const urlProxyHost = formatProxyHostForUrl(proxyHost);
 
-  const createAgent = (): http.Agent => {
+  const createAgent = (remainingMs: number): http.Agent => {
+    const effectiveTimeout = Math.max(1, remainingMs);
     if (proxyProtocol === 'socks5') {
-      return new SocksProxyAgent(`socks5h://${proxyHost}:${mixedPort}`, {
-        timeout: timeoutMs,
+      return new SocksProxyAgent(`socks5h://${urlProxyHost}:${mixedPort}`, {
+        timeout: effectiveTimeout,
       });
     }
-    return new HttpsProxyAgent(`http://${proxyHost}:${mixedPort}`, {
-      timeout: timeoutMs,
+    return new HttpsProxyAgent(`http://${urlProxyHost}:${mixedPort}`, {
+      timeout: effectiveTimeout,
     });
   };
 
@@ -301,11 +355,21 @@ async function fetchJsonViaProxyOnly(
       throw new Error(`Unsupported egress check URL protocol "${currentUrl.protocol}"`);
     }
 
-    const agent = createAgent();
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`);
+    }
+
+    const agent = createAgent(remainingMs);
     let response: { statusCode: number; headers: http.IncomingHttpHeaders; body: string };
     try {
       try {
-        response = await executeRequestWithAgent(currentUrl, agent, timeoutMs);
+        response = await executeRequestWithAgent(
+          currentUrl,
+          agent,
+          remainingMs,
+          totalTimeoutMs,
+        );
         // If a plain http:// endpoint was sent via CONNECT to a forward-only HTTP proxy that rejected CONNECT:
         if (
           currentUrl.protocol === 'http:' &&
@@ -314,11 +378,16 @@ async function fetchJsonViaProxyOnly(
             response.statusCode === 405 ||
             response.statusCode === 501)
         ) {
+          const fallbackRemainingMs = deadlineMs - Date.now();
+          if (fallbackRemainingMs <= 0) {
+            throw new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`);
+          }
           response = await executeHttpForwardProxyRequest(
             currentUrl,
             proxyHost,
             mixedPort,
-            timeoutMs,
+            fallbackRemainingMs,
+            totalTimeoutMs,
           );
         }
       } catch (err) {
@@ -332,11 +401,16 @@ async function fetchJsonViaProxyOnly(
           proxyProtocol === 'http' &&
           !isProxyRefusedOrTimedOut
         ) {
+          const fallbackRemainingMs = deadlineMs - Date.now();
+          if (fallbackRemainingMs <= 0) {
+            throw new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`);
+          }
           response = await executeHttpForwardProxyRequest(
             currentUrl,
             proxyHost,
             mixedPort,
-            timeoutMs,
+            fallbackRemainingMs,
+            totalTimeoutMs,
           );
         } else {
           throw err;
@@ -376,7 +450,8 @@ function formatProxyConnectionError(
 ): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('ECONNREFUSED')) {
-    return `Connection refused by dedicated proxy listener ${proxyHost}:${mixedPort} (fail-closed). Ensure the proxy is running; for encrypted protocols (VLESS/VMess/Trojan/Hysteria2/TUIC/SS), install the mihomo binary at <workDir>/bin/mihomo or /opt/homebrew/bin/mihomo.`;
+    const formattedHost = formatProxyHostForUrl(proxyHost);
+    return `Connection refused by dedicated proxy listener ${formattedHost}:${mixedPort} (fail-closed). Ensure the proxy is running; for encrypted protocols (VLESS/VMess/Trojan/Hysteria2/TUIC/SS), install the mihomo binary at <workDir>/bin/mihomo or /opt/homebrew/bin/mihomo.`;
   }
   return msg;
 }
@@ -413,14 +488,20 @@ export async function verifyExitThroughProxy(
 
   let savedAlignmentFailure: EgressCheckResult | null = null;
   let lastErrorMsg = 'No egress check endpoints configured.';
+  const deadlineMs = Date.now() + timeoutMs;
 
   for (const endpointUrl of endpoints) {
+    if (deadlineMs - Date.now() <= 0) {
+      lastErrorMsg = `Proxy egress verification timed out after ${timeoutMs}ms`;
+      break;
+    }
     try {
       const { body, latencyMs } = await fetchJsonViaProxyOnly(
         endpointUrl,
         proxyHost,
         mixedPort,
         proxyProtocol,
+        deadlineMs,
         timeoutMs,
       );
       const geo = extractGeoPayload(body);
@@ -518,26 +599,100 @@ export async function verifyExitThroughProxy(
   });
 }
 
-export function probeNodeTcpLatency(
+async function lookupAllBounded(
+  hostname: string,
+  timeoutMs: number,
+): Promise<dns.LookupAddress[] | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lookupPromise = dns.promises
+      .lookup(hostname, { all: true, verbatim: true })
+      .catch(() => null);
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs));
+    });
+    const result = await Promise.race([lookupPromise, timeoutPromise]);
+    return result;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export async function probeNodeTcpLatency(
   node: Pick<ProxyNode, 'server' | 'port'>,
   timeoutMs = 4000,
+  options?: ProbeNodeTcpLatencyOptions,
 ): Promise<number | null> {
   if (
     !node.server ||
     !Number.isInteger(node.port) ||
     node.port < 1 ||
-    node.port > 65535
+    node.port > 65535 ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
   ) {
-    return Promise.resolve(null);
+    return null;
+  }
+
+  const host = stripHostBrackets(node.server);
+  if (!host) {
+    return null;
+  }
+
+  const allowPrivateTestTarget = options?.allowPrivateTestTarget === true;
+  const start = performance.now();
+  const deadlineMs = Date.now() + timeoutMs;
+
+  let connectHost = host;
+  let connectFamily: 4 | 6 | undefined;
+
+  if (!allowPrivateTestTarget) {
+    if (isPrivateOrLocalHostname(host)) {
+      return null;
+    }
+
+    const ipVersion = net.isIP(host);
+    if (ipVersion !== 0) {
+      if (isForbiddenPrivateIp(host)) {
+        return null;
+      }
+      connectHost = host;
+      connectFamily = ipVersion === 6 ? 6 : 4;
+    } else {
+      const remainingDnsMs = deadlineMs - Date.now();
+      if (remainingDnsMs <= 0) {
+        return null;
+      }
+      const resolved = await lookupAllBounded(host, remainingDnsMs);
+      if (!resolved || resolved.length === 0) {
+        return null;
+      }
+      // Fail closed if ANY resolved A/AAAA record points to a private, loopback, or metadata IP
+      if (resolved.some((entry) => isForbiddenPrivateIp(entry.address))) {
+        return null;
+      }
+      const pinned = resolved[0]!;
+      connectHost = pinned.address;
+      connectFamily = pinned.family === 6 ? 6 : 4;
+    }
+  }
+
+  const remainingConnectMs = deadlineMs - Date.now();
+  if (remainingConnectMs <= 0) {
+    return null;
   }
 
   return new Promise((resolve) => {
-    const start = performance.now();
     let settled = false;
 
     const socket = net.createConnection({
-      host: node.server,
+      host: connectHost,
       port: node.port,
+      ...(connectFamily !== undefined ? { family: connectFamily } : {}),
     });
 
     const finish = (result: number | null) => {
@@ -550,7 +705,7 @@ export function probeNodeTcpLatency(
 
     const timer = setTimeout(() => {
       finish(null);
-    }, timeoutMs);
+    }, Math.max(1, remainingConnectMs));
 
     socket.once('connect', () => {
       const elapsed = Math.max(1, Math.round(performance.now() - start));

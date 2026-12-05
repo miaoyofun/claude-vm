@@ -40,6 +40,9 @@ const SAFE_VM_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
 const SAFE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
 const SAFE_MAC_REGEX = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 const SAFE_HOSTNAME_REGEX = /^[A-Za-z][A-Za-z0-9-]{1,13}[A-Za-z0-9]$/;
+const SAFE_ENGLISH_UTF8_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
+const SAFE_GUEST_USER_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
+const SAFE_GUEST_HOME_REGEX = /^\/home\/[a-zA-Z][a-zA-Z0-9._-]{0,62}$/;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 
 export interface DetectHostRuntimeCapabilitiesOptions {
@@ -277,8 +280,36 @@ export function buildEnsureBaseVmCommand(
 }
 
 /**
+ * Pure command-spec builder to stage ONLY the materialized profile bundle files from the host
+ * into the guest Lima VM at `/var/lib/claudedeck/<profileId>` without mounting host `$HOME`.
+ */
+export function buildStageBundleToLimaCommand(
+  vmName: string,
+  hostBundleDir: string,
+  profileId: string,
+  limactlBinary = 'limactl',
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(vmName);
+  const safeHostBundleDir = assertSafePathArg(hostBundleDir, 'hostBundleDir');
+  const safeProfileId = assertSafeProfileId(profileId);
+  const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+  const guestTargetDir = `/var/lib/claudedeck/${safeProfileId}`;
+
+  return {
+    binary: safeBin,
+    args: ['copy', '-r', safeHostBundleDir, `${safeVm}:${guestTargetDir}`],
+    description: `Stage isolated profile bundle ${safeHostBundleDir} into Lima VM "${safeVm}" at ${guestTargetDir}`,
+    requiresShell: false,
+  };
+}
+
+/**
  * Pure command-spec builder to bootstrap an isolated profile namespace inside a running Lima VM
- * using `/opt/claudedeck/guest/profile-netns-init.sh --env-file <bundleDir>/bootstrap.env`.
+ * using `/opt/claudedeck/guest/profile-netns-init.sh --env-file <guestBundleDir>/bootstrap.env`.
+ *
+ * NOTE: Because `lima-base.yaml` mounts zero host `$HOME` paths, `bundleDir` MUST refer to the
+ * guest-staged directory inside the Lima VM (typically `/var/lib/claudedeck/<profileId>` copied
+ * via `buildStageBundleToLimaCommand()`), NOT an unmounted host path.
  */
 export function buildStartProfileNamespaceCommand(
   vmName: string,
@@ -319,11 +350,17 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   'if [[ -f "${PID_FILE}" ]]; then',
   '  NS_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
   '  if [[ "${NS_PID}" =~ ^[0-9]+$ ]]; then',
-  '    kill -TERM "${NS_PID}" 2>/dev/null || true',
+  '    pkill -KILL -P "${NS_PID}" 2>/dev/null || true',
+  '    kill -KILL "${NS_PID}" 2>/dev/null || true',
   '  fi',
   '  rm -f "${PID_FILE}"',
   'fi',
   'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
+  '  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do',
+  '    if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then',
+  '      kill -KILL "${ns_pid}" 2>/dev/null || true',
+  '    fi',
+  '  done',
   '  ip netns del "${NETNS_NAME}"',
   'fi',
   'if ip link show "${VETH_HOST}" >/dev/null 2>&1; then',
@@ -392,6 +429,7 @@ export function generateLinuxNativeNetnsPlan(
     throw new Error(`Invalid profile hostname "${hostname}" for Linux netns plan.`);
   }
 
+  const safeBundleDir = assertSafePathArg(bundle.bundleDir, 'bundle.bundleDir');
   const safeNftPath = assertSafePathArg(bundle.nftablesPath, 'bundle.nftablesPath');
   const safeBootstrapEnvPath = assertSafePathArg(
     bundle.bootstrapEnvPath,
@@ -412,7 +450,22 @@ export function generateLinuxNativeNetnsPlan(
       `Fail-closed: profile "${safeProfileId}" is missing a valid IANA resolvedTimezone ("${profile.geo.resolvedTimezone ?? ''}"). Verify proxy egress before generating a Linux native netns plan.`,
     );
   }
-  const alignedLocale = profile.geo.resolvedLocale || 'en_US.UTF-8';
+  const alignedLocale = profile.geo.resolvedLocale?.trim();
+  if (!alignedLocale || !SAFE_ENGLISH_UTF8_LOCALE_REGEX.test(alignedLocale)) {
+    throw new Error(
+      `Fail-closed: profile "${safeProfileId}" has invalid or missing resolvedLocale ("${profile.geo.resolvedLocale ?? ''}"); must match en_XX.UTF-8.`,
+    );
+  }
+
+  const workspaceUser = profile.fingerprint.guestUsers.workspaceUser;
+  const workspaceHome = profile.fingerprint.guestUsers.workspaceHome;
+  if (!SAFE_GUEST_USER_REGEX.test(workspaceUser) || workspaceUser === 'root') {
+    throw new Error(`Invalid guest workspaceUser "${workspaceUser}" for Linux netns plan.`);
+  }
+  if (!SAFE_GUEST_HOME_REGEX.test(workspaceHome)) {
+    throw new Error(`Invalid guest workspaceHome "${workspaceHome}" for Linux netns plan.`);
+  }
+
   const proxyHttpUrl = `http://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
   const proxySocksUrl = `socks5h://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
 
@@ -512,12 +565,18 @@ export function generateLinuxNativeNetnsPlan(
         '--mount',
         '--pid',
         '--fork',
+        '--mount-proc',
+        '--kill-child=SIGKILL',
+        '--',
+        'runuser',
+        '-u',
+        workspaceUser,
         '--',
         '/usr/bin/env',
         '-i',
-        `HOME=${profile.fingerprint.guestUsers.workspaceHome}`,
-        `USER=${profile.fingerprint.guestUsers.workspaceUser}`,
-        `LOGNAME=${profile.fingerprint.guestUsers.workspaceUser}`,
+        `HOME=${workspaceHome}`,
+        `USER=${workspaceUser}`,
+        `LOGNAME=${workspaceUser}`,
         'PATH=/usr/local/bin:/usr/bin:/bin',
         `TZ=${alignedTz}`,
         `LANG=${alignedLocale}`,
@@ -530,15 +589,22 @@ export function generateLinuxNativeNetnsPlan(
         '--norc',
         '--noprofile',
       ],
-      description: `Enter isolated UTS/mount/PID namespaces via unshare for hostname ${hostname}`,
+      description: `Enter unprivileged UTS/mount/PID namespaces via unshare for ${workspaceUser} (${hostname}); use bootstrapCommand (profile-netns-init.sh) for full /etc overlay, hostname, X11, audio, and app isolation`,
       requiresShell: false,
     },
   ];
 
+  const normalizedBundleDir = safeBundleDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normalizedStateDir = (bundle.profileStateDir ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const bootstrapArgs =
+    normalizedStateDir === normalizedBundleDir
+      ? ['--env-file', safeBootstrapEnvPath]
+      : ['--env-file', safeBootstrapEnvPath, '--state-dir', normalizedBundleDir];
+
   const bootstrapCommand: HostCommandSpec = {
     binary: '/opt/claudedeck/guest/profile-netns-init.sh',
-    args: ['--env-file', safeBootstrapEnvPath],
-    description: `Execute full guest namespace bootstrap for profile ${safeProfileId}`,
+    args: bootstrapArgs,
+    description: `Execute full guest namespace bootstrap for profile ${safeProfileId} (using materialized bundle dir ${normalizedBundleDir})`,
     requiresShell: false,
   };
 
@@ -648,7 +714,10 @@ export function generateWindowsWsl2BootstrapScript(
     '"@',
     '$WslConfBytes = [System.Text.Encoding]::UTF8.GetBytes(($HardenedWslConf -replace "`r`n", "`n") + "`n")',
     '$WslConfB64 = [System.Convert]::ToBase64String($WslConfBytes)',
-    '$WslConfB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c \'umask 022 && base64 -d > /etc/wsl.conf\'',
+    '$DecodeWslConfCmd = @\'',
+    'umask 022 && tr -d \'\\r\\n\' | base64 -d > /etc/wsl.conf',
+    '\'@',
+    '$WslConfB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeWslConfCmd',
     'if ($LASTEXITCODE -ne 0) {',
     '  throw "Failed to write hardened /etc/wsl.conf in $DistroName (exit code $LASTEXITCODE)"',
     '}',
@@ -670,6 +739,9 @@ export function generateWindowsWsl2BootstrapScript(
     '  \'guest-env.json\',',
     '  \'launch-manifest.json\'',
     ')',
+    '$DecodeArtifactCmd = @\'',
+    'umask 077 && tr -d \'\\r\\n\' | base64 -d > "$1"',
+    '\'@',
     'foreach ($ArtifactName in $BundleArtifacts) {',
     '  $LocalArtifactPath = Join-Path $BundleDir $ArtifactName',
     '  if (-not (Test-Path -LiteralPath $LocalArtifactPath)) {',
@@ -677,7 +749,7 @@ export function generateWindowsWsl2BootstrapScript(
     '  }',
     '  $TargetGuestPath = "$GuestStateDir/$ArtifactName"',
     '  $ArtifactB64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($LocalArtifactPath))',
-    '  $ArtifactB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c \'umask 077 && base64 -d > "$1"\' -- $TargetGuestPath',
+    '  $ArtifactB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeArtifactCmd -- $TargetGuestPath',
     '  if ($LASTEXITCODE -ne 0) {',
     '    throw "Failed to stage profile bundle artifact $ArtifactName (exit code $LASTEXITCODE)"',
     '  }',
@@ -715,7 +787,7 @@ export class LimaVmOrchestrator {
   constructor(options: LimaVmOrchestratorOptions = {}) {
     this.limactlPath = options.limactlPath ?? 'limactl';
     this.scratchRootDir = path.resolve(
-      options.scratchRootDir ?? path.join(os.tmpdir(), 'claudedeck-lima-scratch'),
+      options.scratchRootDir ?? path.join(os.tmpdir(), 'claudedeck-scratch', 'lima'),
     );
     this.tz = options.tz ?? 'UTC';
     this.posixLocale = options.posixLocale ?? 'en_US.UTF-8';
@@ -741,6 +813,15 @@ export class LimaVmOrchestrator {
     return buildEnsureBaseVmCommand(vmName, limaYamlPath, limactlBinary);
   }
 
+  public static buildStageBundleToLimaCommand(
+    vmName: string,
+    hostBundleDir: string,
+    profileId: string,
+    limactlBinary = 'limactl',
+  ): HostCommandSpec {
+    return buildStageBundleToLimaCommand(vmName, hostBundleDir, profileId, limactlBinary);
+  }
+
   public static buildStartProfileNamespaceCommand(
     vmName: string,
     bundleDir: string,
@@ -759,6 +840,14 @@ export class LimaVmOrchestrator {
 
   public buildEnsureBaseVmCommand(vmName: string, limaYamlPath: string): HostCommandSpec {
     return buildEnsureBaseVmCommand(vmName, limaYamlPath, this.limactlPath);
+  }
+
+  public buildStageBundleToLimaCommand(
+    vmName: string,
+    hostBundleDir: string,
+    profileId: string,
+  ): HostCommandSpec {
+    return buildStageBundleToLimaCommand(vmName, hostBundleDir, profileId, this.limactlPath);
   }
 
   public buildStartProfileNamespaceCommand(vmName: string, bundleDir: string): HostCommandSpec {

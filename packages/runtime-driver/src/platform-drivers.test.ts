@@ -14,12 +14,14 @@ import {
   LimaVmOrchestrator,
   WsVncBridge,
   buildEnsureBaseVmCommand,
+  buildStageBundleToLimaCommand,
   buildStartProfileNamespaceCommand,
   buildStopProfileNamespaceCommand,
   detectHostRuntimeCapabilities,
   generateLinuxNativeNetnsPlan,
   generateWindowsWsl2BootstrapScript,
   materializeProfileBundle,
+  resolveProfileBundleDir,
 } from './index.js';
 
 const execFileAsync = promisify(execFile);
@@ -254,11 +256,27 @@ describe('platform-drivers & guest provisioning', () => {
       `/var/lib/claudedeck/${profileId}/bootstrap.env`,
     ]);
 
+    const stageSpec = buildStageBundleToLimaCommand(
+      'claudedeck-base',
+      `/tmp/host-bundles/${profileId}`,
+      profileId,
+    );
+    expect(stageSpec.requiresShell).toBe(false);
+    expect(stageSpec.args).toEqual([
+      'copy',
+      '-r',
+      `/tmp/host-bundles/${profileId}`,
+      `claudedeck-base:/var/lib/claudedeck/${profileId}`,
+    ]);
+
     const stopSpec = buildStopProfileNamespaceCommand('claudedeck-base', profileId);
     expect(stopSpec.requiresShell).toBe(false);
     expect(stopSpec.args).toContain('/usr/bin/env');
     expect(stopSpec.args).toContain('-i');
     expect(stopSpec.args.slice(-3)).toEqual([profileId, 'cd_prof_12345678', 'vh_12345678']);
+    const stopScriptArg = stopSpec.args[stopSpec.args.indexOf('-c') + 1] ?? '';
+    expect(stopScriptArg).toContain('pkill -KILL -P "${NS_PID}"');
+    expect(stopScriptArg).toContain('kill -KILL "${NS_PID}"');
 
     // Guardrails reject flag injection, shell metacharacters, and path traversal
     expect(() => buildEnsureBaseVmCommand('--bad-vm', '/tmp/a.yaml')).toThrow();
@@ -322,6 +340,7 @@ describe('platform-drivers & guest provisioning', () => {
       'en_US',
     );
     const workRootDir = path.join(tempRoot, 'work');
+    const expectedBundleDir = resolveProfileBundleDir(workRootDir, profile.id);
     const bundle = await materializeProfileBundle(
       workRootDir,
       profile,
@@ -333,8 +352,18 @@ describe('platform-drivers & guest provisioning', () => {
         LANG: 'en_US.UTF-8',
         LC_ALL: 'en_US.UTF-8',
       },
-      { hostHomeDir: path.join(tempRoot, 'fake-home') },
+      {
+        hostHomeDir: path.join(tempRoot, 'fake-home'),
+        stateDirOverride: expectedBundleDir,
+      },
     );
+
+    const bootstrapRaw = await fs.promises.readFile(bundle.bootstrapEnvPath, 'utf8');
+    expect(bootstrapRaw).toContain(`PROFILE_STATE_DIR=${expectedBundleDir}\n`);
+    expect(bootstrapRaw).toContain(`NFT_CONF_PATH=${expectedBundleDir}/nftables.conf\n`);
+    expect(bootstrapRaw).toContain(`CHROMIUM_FLAGS_PATH=${expectedBundleDir}/chromium-flags.json\n`);
+    expect(fs.existsSync(`${expectedBundleDir}/nftables.conf`)).toBe(true);
+    expect(fs.existsSync(`${expectedBundleDir}/chromium-flags.json`)).toBe(true);
 
     const linuxPlan = generateLinuxNativeNetnsPlan(profile, bundle);
     expect(linuxPlan.profileId).toBe(profile.id);
@@ -345,15 +374,44 @@ describe('platform-drivers & guest provisioning', () => {
     expect(linuxPlan.setupCommands.every((c) => c.requiresShell === false)).toBe(true);
     expect(linuxPlan.teardownCommands.every((c) => c.requiresShell === false)).toBe(true);
 
-    // Verify fail-closed ordering: nft -f loads BEFORE unshare enters userland
+    // Verify fail-closed ordering: nft -f loads BEFORE unshare enters userland,
+    // and unshare uses --mount-proc, --kill-child=SIGKILL, and drops privileges via runuser
     const nftIdx = linuxPlan.setupCommands.findIndex(
       (c) => c.args.includes('nft') && c.args.includes(bundle.nftablesPath),
     );
     const unshareIdx = linuxPlan.setupCommands.findIndex((c) => c.args.includes('unshare'));
     expect(nftIdx).toBeGreaterThan(-1);
     expect(unshareIdx).toBeGreaterThan(nftIdx);
+    const unshareCmd = linuxPlan.setupCommands[unshareIdx]!;
+    expect(unshareCmd.args).toContain('--mount-proc');
+    expect(unshareCmd.args).toContain('--kill-child=SIGKILL');
+    expect(unshareCmd.args).toContain('runuser');
+    expect(unshareCmd.args).toContain(profile.fingerprint.guestUsers.workspaceUser);
+    expect(unshareCmd.description).toContain('bootstrapCommand');
     expect(linuxPlan.bootstrapCommand.binary).toBe('/opt/claudedeck/guest/profile-netns-init.sh');
     expect(linuxPlan.bootstrapCommand.args).toEqual(['--env-file', bundle.bootstrapEnvPath]);
+
+    // When bundle was materialized without stateDirOverride, generateLinuxNativeNetnsPlan passes --state-dir <bundleDir>
+    const defaultBundle = await materializeProfileBundle(
+      path.join(tempRoot, 'work-default'),
+      profile,
+      alignedGeo,
+      {
+        HOME: profile.fingerprint.guestUsers.workspaceHome,
+        USER: profile.fingerprint.guestUsers.workspaceUser,
+        TZ: 'Asia/Tokyo',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+      },
+      { hostHomeDir: path.join(tempRoot, 'fake-home') },
+    );
+    const fallbackPlan = generateLinuxNativeNetnsPlan(profile, defaultBundle);
+    expect(fallbackPlan.bootstrapCommand.args).toEqual([
+      '--env-file',
+      defaultBundle.bootstrapEnvPath,
+      '--state-dir',
+      defaultBundle.bundleDir,
+    ]);
 
     // Verify Windows WSL2 Debian 13 PowerShell bootstrap script
     const wslScript = generateWindowsWsl2BootstrapScript(profile, bundle);
@@ -375,17 +433,18 @@ describe('platform-drivers & guest provisioning', () => {
     expect(terminateIdx).toBeGreaterThan(writeWslConfIdx);
     expect(stagingLoopIdx).toBeGreaterThan(terminateIdx);
 
-    // Verify bit-for-bit UTF-8/LF artifact staging via Base64 encode/decode (never ReadAllText pipe)
+    // Verify bit-for-bit UTF-8/LF artifact staging via Base64 with CRLF stripping (tr -d '\r\n' | base64 -d)
     expect(wslScript).toContain('[System.IO.File]::ReadAllBytes($LocalArtifactPath)');
     expect(wslScript).toContain('[System.Convert]::ToBase64String(');
-    expect(wslScript).toContain('base64 -d > "$1"');
+    expect(wslScript).toContain("tr -d '\\r\\n' | base64 -d > /etc/wsl.conf");
+    expect(wslScript).toContain("tr -d '\\r\\n' | base64 -d > \"$1\"");
     expect(wslScript).not.toContain('ReadAllText');
 
-    // Verify generateLinuxNativeNetnsPlan fails closed if resolvedTimezone is missing or invalid
+    // Verify generateLinuxNativeNetnsPlan fails closed if resolvedTimezone or resolvedLocale is missing/invalid
     const missingTzProfile = createTestProfile({
       geo: {
         ...profile.geo,
-        resolvedTimezone: undefined,
+        resolvedTimezone: null,
       },
     });
     expect(() => generateLinuxNativeNetnsPlan(missingTzProfile, bundle)).toThrow(
@@ -400,6 +459,16 @@ describe('platform-drivers & guest provisioning', () => {
     });
     expect(() => generateLinuxNativeNetnsPlan(invalidTzProfile, bundle)).toThrow(
       /resolvedTimezone/i,
+    );
+
+    const invalidLocaleProfile = createTestProfile({
+      geo: {
+        ...profile.geo,
+        resolvedLocale: 'zh_CN.UTF-8',
+      },
+    });
+    expect(() => generateLinuxNativeNetnsPlan(invalidLocaleProfile, bundle)).toThrow(
+      /resolvedLocale/i,
     );
   });
 

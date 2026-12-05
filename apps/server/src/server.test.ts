@@ -300,12 +300,13 @@ describe('@claudedeck/server', () => {
     expect(health.status).toBe(200);
     expect(JSON.parse(health.body)).toEqual({ status: 'ok' });
 
-    // Verify .env propagates CLAUDEDECK_PORT=8787
+    // Verify .env propagates CLAUDEDECK_PORT=8787 and CLAUDEDECK_PUBLIC_PORT=8787
     const envFileContent = await fs.promises.readFile(path.join(tmpDir, '.env'), 'utf8');
     expect(envFileContent).toContain('CLAUDEDECK_PORT=8787');
+    expect(envFileContent).toContain('CLAUDEDECK_PUBLIC_PORT=8787');
     expect(envFileContent).toContain(`CLAUDEDECK_DATA_DIR=${dataDir}`);
 
-    // Verify install-vps.sh rejects traversal/invalid --data-dir and symlinks
+    // Verify install-vps.sh rejects traversal/invalid --data-dir, top-level PARENT_DIR=='/', invalid --public-host, and symlinks
     await expect(
       execFileAsync('bash', [
         installScript,
@@ -316,6 +317,51 @@ describe('@claudedeck/server', () => {
         '--no-start',
       ]),
     ).rejects.toMatchObject({ code: 2 });
+
+    await expect(
+      execFileAsync('bash', [
+        installScript,
+        '--public-host',
+        '203.0.113.10',
+        '--data-dir',
+        '/claudedeck-top-level',
+        '--no-start',
+      ]),
+    ).rejects.toMatchObject({ code: 2 });
+
+    await expect(
+      execFileAsync('bash', [
+        installScript,
+        '--public-host',
+        'foo:bar',
+        '--data-dir',
+        dataDir,
+        '--no-start',
+      ]),
+    ).rejects.toMatchObject({ code: 2 });
+
+    await expect(
+      execFileAsync('bash', [
+        installScript,
+        '--public-host',
+        'vps.example.com:8787',
+        '--data-dir',
+        dataDir,
+        '--no-start',
+      ]),
+    ).rejects.toMatchObject({ code: 2 });
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      await expect(
+        execFileAsync('bash', [
+          installScript,
+          '--public-host',
+          '203.0.113.10',
+          '--data-dir',
+          dataDir,
+        ]),
+      ).rejects.toMatchObject({ code: 1 });
+    }
 
     const symlinkDataDir = path.join(tmpDir, 'symlink-data');
     await fs.promises.symlink(dataDir, symlinkDataDir);
@@ -329,5 +375,48 @@ describe('@claudedeck/server', () => {
         '--no-start',
       ]),
     ).rejects.toMatchObject({ code: 1 });
+  });
+
+  it('brackets IPv6 advertised hosts, respects CLAUDEDECK_PUBLIC_PORT, enforces strict port regex and fail-closed partial cert/key checks, and validates deploy manifests', async () => {
+    // 1. Strict --port and CLAUDEDECK_PORT validation
+    expect(() => parseServerCliArgs(['--port', '8443abc'], {})).toThrow(/Invalid --port/i);
+    expect(() => parseServerCliArgs(['--port', '70000'], {})).toThrow(/Invalid --port/i);
+    expect(() => parseServerCliArgs([], { CLAUDEDECK_PORT: '8443xyz' })).toThrow(
+      /Invalid CLAUDEDECK_PORT/i,
+    );
+    expect(() => parseServerCliArgs(['--public-port', '0'], {})).toThrow(/Invalid --public-port/i);
+
+    // 2. Fail-closed partial cert/key configuration in both parseServerCliArgs and startRemoteServer
+    expect(() => parseServerCliArgs(['--cert', '/tmp/only-cert.pem'], {})).toThrow(
+      /Fail-closed.*both --cert/i,
+    );
+    expect(() => parseServerCliArgs(['--key', '/tmp/only-key.pem'], {})).toThrow(
+      /Fail-closed.*both --cert/i,
+    );
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, certPath: '/tmp/only-cert.pem' }),
+    ).rejects.toThrow(/partial TLS keypair/i);
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, certPem: '-----BEGIN CERTIFICATE-----' }),
+    ).rejects.toThrow(/partial TLS keypair/i);
+
+    // 3. Bare IPv6 publicHost is bracketed and publicPort / CLAUDEDECK_PUBLIC_PORT is advertised
+    const parsedIpv6 = parseServerCliArgs(
+      ['--host', '127.0.0.1', '--port', '0', '--public-host', '2001:db8::1'],
+      { CLAUDEDECK_PUBLIC_PORT: '9443' },
+    );
+    expect(parsedIpv6.publicPort).toBe(9443);
+
+    const ipv6Instance = await startRemoteServer(parsedIpv6);
+    running.push(ipv6Instance);
+    expect(ipv6Instance.endpointUrl).toBe('wss://[2001:db8::1]:9443/tunnel');
+
+    // 4. Verify deploy/Dockerfile includes packages/cli/package.json and docker-compose.yml passes CLAUDEDECK_PUBLIC_PORT
+    const [dockerfile, composeFile] = await Promise.all([
+      fs.promises.readFile(path.resolve(__dirname, '../../../deploy/Dockerfile'), 'utf8'),
+      fs.promises.readFile(path.resolve(__dirname, '../../../deploy/docker-compose.yml'), 'utf8'),
+    ]);
+    expect(dockerfile).toContain('COPY packages/cli/package.json ./packages/cli/package.json');
+    expect(composeFile).toContain('CLAUDEDECK_PUBLIC_PORT');
   });
 });

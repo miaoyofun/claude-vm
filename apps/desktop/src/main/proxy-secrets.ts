@@ -22,6 +22,7 @@ export const SENSITIVE_OUTBOUND_KEYS = [
   'api-key',
   'apikey',
   'x-api-key',
+  'short-id',
 ] as const;
 
 const SENSITIVE_OUTBOUND_KEY_LOWER_SET = new Set<string>(
@@ -53,6 +54,7 @@ function isSensitiveOutboundKey(key: string): boolean {
     lower.includes('api_key') ||
     lower.includes('apikey') ||
     lower === 'x-api-key' ||
+    lower === 'short_id' ||
     lower === 'auth' ||
     lower.endsWith('-auth') ||
     lower.endsWith('_auth') ||

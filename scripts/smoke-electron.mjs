@@ -343,10 +343,17 @@ async function main() {
     }
 
     const proof = parsed?.isolatedWindowProof;
-    const selfTestStatusValues =
+    const selfTestStatuses =
       proof?.window?.selfTestStatuses && typeof proof.window.selfTestStatuses === 'object'
-        ? Object.values(proof.window.selfTestStatuses)
-        : [];
+        ? proof.window.selfTestStatuses
+        : {};
+    const requiredSelfTestKeys = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc'];
+    const observedUa =
+      typeof proof?.window?.observedUserAgent === 'string' ? proof.window.observedUserAgent : '';
+    const observedWorkerUa =
+      typeof proof?.window?.observedWorkerUserAgent === 'string'
+        ? proof.window.observedWorkerUserAgent
+        : '';
     if (
       !parsed ||
       parsed.ok !== true ||
@@ -362,14 +369,21 @@ async function main() {
       proof.egress?.alignedLocale !== 'en_US.UTF-8' ||
       proof.dispatch?.matchedProfile !== true ||
       proof.window?.cdpOverridesApplied !== true ||
+      proof.window?.webglPolicy !== 'disabled' ||
+      proof.window?.canvasPolicy !== 'block-readback' ||
       proof.window?.observedTimeZone !== 'America/Los_Angeles' ||
       proof.window?.observedLanguage !== 'en-US' ||
+      observedUa.length === 0 ||
+      /Electron\//i.test(observedUa) ||
+      /claudedeck-desktop\//i.test(observedUa) ||
+      proof.window?.observedWorkerTimeZone !== 'America/Los_Angeles' ||
+      /Electron\//i.test(observedWorkerUa) ||
+      /claudedeck-desktop\//i.test(observedWorkerUa) ||
       proof.window?.hasClaudeDeckBridge !== false ||
       proof.window?.hasNodeRequire !== false ||
       proof.window?.observedScreenWidth !== proof.window?.expectedScreenWidth ||
       proof.window?.observedScreenHeight !== proof.window?.expectedScreenHeight ||
-      selfTestStatusValues.length === 0 ||
-      !selfTestStatusValues.every((status) => status === 'PASS') ||
+      !requiredSelfTestKeys.every((key) => selfTestStatuses[key] === 'PASS') ||
       proof.fullResetPartitionCleared !== true
     ) {
       throw new Error(`Smoke-test assertions did not all pass: ${JSON.stringify(parsed)}`);

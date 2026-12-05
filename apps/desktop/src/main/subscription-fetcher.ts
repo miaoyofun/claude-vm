@@ -142,6 +142,7 @@ export async function defaultFetchHttpsText(
           res.resume();
           if (redirectsLeft <= 0) {
             rejectOnce(new Error('Subscription URL exceeded maximum redirect depth.'));
+            req.destroy();
             return;
           }
           const rawLocation = Array.isArray(res.headers.location)
@@ -152,10 +153,12 @@ export async function defaultFetchHttpsText(
             nextUrl = new URL(rawLocation, parsed).toString();
           } catch {
             rejectOnce(new Error(`Invalid redirect Location header "${rawLocation}".`));
+            req.destroy();
             return;
           }
           redirected = true;
           clearDeadline();
+          req.destroy();
           defaultFetchHttpsText(nextUrl, redirectsLeft - 1, deadlineMs).then(
             resolveOnce,
             rejectOnce,

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
@@ -19,6 +20,7 @@ import {
   isAllowedIsolatedNavigationUrl,
   isAllowedIsolatedRequestUrl,
   resolveIsolatedTargetUrl,
+  sanitizeIsolatedUserAgent,
   type Bounds,
   type ElectronRuntimeLike,
   type IsolatedBrowserWindowLike,
@@ -27,6 +29,8 @@ import {
   exportEncryptedProfilesBackup,
   importEncryptedProfilesBackup,
 } from './profile-backup.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const tempDirs: string[] = [];
 
@@ -141,6 +145,9 @@ function createMockElectronRuntime(
     clearStorageDataCalls: number;
     clearCacheCalls: number;
     clearAuthCacheCalls: number;
+    clearHostResolverCacheCalls: number;
+    closeAllConnectionsCalls: number;
+    clearCodeCachesCalls: number;
   }> = [];
 
   const sessionsByPartition = new Map<string, (typeof sessionCalls)[number]>();
@@ -152,9 +159,14 @@ function createMockElectronRuntime(
     cdpAttachedVersion: string | null;
     cdpAttached: boolean;
     cdpDetachCalls: number;
-    cdpCommands: Array<{ method: string; params: Record<string, unknown> | undefined }>;
+    cdpCommands: Array<{
+      method: string;
+      params: Record<string, unknown> | undefined;
+      sessionId: string | undefined;
+    }>;
     loadedUrls: string[];
     boundsHistory: Bounds[];
+    showCalls: number;
     closed: boolean;
     destroyed: boolean;
     webContentsListeners: Map<string, Array<(...args: unknown[]) => void>>;
@@ -164,6 +176,10 @@ function createMockElectronRuntime(
   }> = [];
 
   const runtime: ElectronRuntimeLike = {
+    app: {
+      isPackaged: false,
+      getName: () => 'claudedeck-desktop',
+    },
     session: {
       fromPartition(partition: string) {
         let record = sessionsByPartition.get(partition);
@@ -177,6 +193,9 @@ function createMockElectronRuntime(
             clearStorageDataCalls: 0,
             clearCacheCalls: 0,
             clearAuthCacheCalls: 0,
+            clearHostResolverCacheCalls: 0,
+            closeAllConnectionsCalls: 0,
+            clearCodeCachesCalls: 0,
           };
           sessionsByPartition.set(partition, record);
           sessionCalls.push(record);
@@ -192,7 +211,7 @@ function createMockElectronRuntime(
             // no-op
           },
           getUserAgent() {
-            return 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36';
+            return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) claudedeck-desktop/0.1.0 Chrome/134.0.0.0 Electron/35.0.2 Safari/537.36';
           },
           setUserAgent(userAgent: string, acceptLanguages?: string) {
             record.userAgentCalls.push({ userAgent, acceptLanguages });
@@ -210,6 +229,15 @@ function createMockElectronRuntime(
           },
           async clearAuthCache() {
             record.clearAuthCacheCalls += 1;
+          },
+          async clearHostResolverCache() {
+            record.clearHostResolverCacheCalls += 1;
+          },
+          async closeAllConnections() {
+            record.closeAllConnectionsCalls += 1;
+          },
+          async clearCodeCaches() {
+            record.clearCodeCachesCalls += 1;
           },
         };
       },
@@ -236,6 +264,7 @@ function createMockElectronRuntime(
           cdpCommands: [],
           loadedUrls: [],
           boundsHistory: [],
+          showCalls: 0,
           closed: false,
           destroyed: false,
           webContentsListeners: new Map(),
@@ -257,8 +286,12 @@ function createMockElectronRuntime(
               rec.cdpAttached = false;
               rec.cdpDetachCalls += 1;
             },
-            sendCommand: async (method: string, params?: Record<string, unknown>) => {
-              rec.cdpCommands.push({ method, params });
+            sendCommand: async (
+              method: string,
+              params?: Record<string, unknown>,
+              sessionId?: string,
+            ) => {
+              rec.cdpCommands.push({ method, params, sessionId });
               return {};
             },
             on: (event, listener) => {
@@ -297,7 +330,7 @@ function createMockElectronRuntime(
       }
 
       show(): void {
-        // no-op
+        this.rec.showCalls += 1;
       }
 
       close(): void {
@@ -512,17 +545,21 @@ describe('Isolated Window Helpers & Manager', () => {
       proxyRules: 'http=http://127.0.0.1:24100;https=http://127.0.0.1:24100;socks=socks5://127.0.0.1:24100',
       proxyBypassRules: '<-loopback>',
     });
+    const expectedCleanUa =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
     expect(sessionCalls[0]!.userAgentCalls).toEqual([
       {
-        userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+        userAgent: expectedCleanUa,
         acceptLanguages: 'en-US,en;q=0.9',
       },
     ]);
+    expect(sessionCalls[0]!.userAgentCalls[0]!.userAgent).not.toContain('Electron/');
+    expect(sessionCalls[0]!.userAgentCalls[0]!.userAgent).not.toContain('claudedeck-desktop/');
     const permCb = vi.fn();
     sessionCalls[0]!.permissionHandler?.({}, 'geolocation', permCb);
     expect(permCb).toHaveBeenCalledWith(false);
 
-    // Verify BrowserWindow hardening (including devTools: false), preload arg, WebRTC policy, and all 7 CDP commands
+    // Verify BrowserWindow hardening (including devTools: false), preload arg, WebRTC policy, and all 9 CDP commands
     const winA = createdWindows[0]!;
     const webPrefs = winA.options.webPreferences as Record<string, unknown>;
     expect(webPrefs.contextIsolation).toBe(true);
@@ -553,21 +590,66 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(winA.cdpCommands.map((c) => c.method)).toEqual([
       'Emulation.setTimezoneOverride',
       'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
       'Network.enable',
       'Network.setExtraHTTPHeaders',
       'Emulation.setDeviceMetricsOverride',
       'Page.enable',
       'Page.addScriptToEvaluateOnNewDocument',
+      'Target.setAutoAttach',
     ]);
     expect(winA.cdpCommands[0]!.params).toEqual({ timezoneId: 'America/New_York' });
     expect(winA.cdpCommands[1]!.params).toEqual({ locale: 'en-US' });
-    expect(winA.cdpCommands[3]!.params).toEqual({
+    expect(winA.cdpCommands[2]!.params).toEqual({
+      userAgent: expectedCleanUa,
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    expect(winA.cdpCommands[4]!.params).toEqual({
       headers: { 'Accept-Language': 'en-US,en;q=0.9' },
     });
-    const injectedSource = String(winA.cdpCommands[6]!.params?.source ?? '');
+    expect(winA.cdpCommands[5]!.params).toEqual({
+      width: 0,
+      height: 0,
+      deviceScaleFactor: profileA.fingerprint.display.pixelRatio,
+      mobile: false,
+      screenWidth: profileA.fingerprint.display.screenWidth,
+      screenHeight: profileA.fingerprint.display.screenHeight,
+    });
+    const injectedSource = String(winA.cdpCommands[7]!.params?.source ?? '');
     expect(injectedSource).toContain('Navigator.prototype');
     expect(injectedSource).toContain('"disableWebgl":true');
     expect(injectedSource).toContain('"blockCanvasReadback":true');
+    expect(winA.cdpCommands[8]!.params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+
+    // Verify Target.attachedToTarget propagates TZ, Locale, UA overrides to worker & runs Runtime.runIfWaitingForDebugger
+    const cdpCountBeforeWorker = winA.cdpCommands.length;
+    for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'worker-sess-1',
+        targetInfo: { targetId: 'w-1', type: 'worker', url: 'blob:https://claude.ai/1' },
+        waitingForDebugger: true,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    const workerCmds = winA.cdpCommands
+      .slice(cdpCountBeforeWorker)
+      .filter((c) => c.sessionId === 'worker-sess-1');
+    expect(workerCmds.map((c) => c.method)).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+    expect(workerCmds[0]!.params).toEqual({ timezoneId: 'America/New_York' });
+    expect(workerCmds[1]!.params).toEqual({ locale: 'en-US' });
+    expect(workerCmds[2]!.params).toEqual({
+      userAgent: expectedCleanUa,
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
 
     // Verify self-test data URL loaded, webRequest allows exact self-test + public https/wss and blocks loopback/untrusted data
     const exactSelfTestUrl = winA.loadedUrls[0]!;
@@ -591,14 +673,22 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(checkReq('https://metadata.google.internal./v1')).toBe(false);
     expect(checkReq('ws://claude.ai/plaintext')).toBe(false);
 
-    // Verify will-navigate, will-redirect, and will-frame-navigate block untrusted data:, file:, and trailing-dot local hosts
+    // Verify will-navigate, will-redirect, and will-frame-navigate block untrusted data:, file:, http:, and local hosts
     const preventFileNav = vi.fn();
     const preventDataNav = vi.fn();
+    const preventHttpRedirect = vi.fn();
+    const preventLoopbackRedirect = vi.fn();
+    const allowHttpsRedirect = vi.fn();
     const preventFrameLocal = vi.fn();
     const preventUnload = vi.fn();
     for (const listener of winA.webContentsListeners.get('will-navigate') ?? []) {
       listener({ preventDefault: preventFileNav }, 'file:///etc/passwd');
       listener({ preventDefault: preventDataNav }, 'data:text/html;charset=utf-8,%3Cscript%3E1%3C%2Fscript%3E');
+    }
+    for (const listener of winA.webContentsListeners.get('will-redirect') ?? []) {
+      listener({ preventDefault: preventHttpRedirect }, 'http://claude.ai/downgrade');
+      listener({ preventDefault: preventLoopbackRedirect }, 'https://127.0.0.1:8080/internal');
+      listener({ preventDefault: allowHttpsRedirect }, 'https://claude.ai/chats');
     }
     for (const listener of winA.webContentsListeners.get('will-frame-navigate') ?? []) {
       listener({ url: 'https://foo.local./iframe', preventDefault: preventFrameLocal });
@@ -608,10 +698,13 @@ describe('Isolated Window Helpers & Manager', () => {
     }
     expect(preventFileNav).toHaveBeenCalledTimes(1);
     expect(preventDataNav).toHaveBeenCalledTimes(1);
+    expect(preventHttpRedirect).toHaveBeenCalledTimes(1);
+    expect(preventLoopbackRedirect).toHaveBeenCalledTimes(1);
+    expect(allowHttpsRedirect).not.toHaveBeenCalled();
     expect(preventFrameLocal).toHaveBeenCalledTimes(1);
     expect(preventUnload).toHaveBeenCalledTimes(1);
 
-    // Open second profile window & tile side-by-side (verifying CDP device metrics update after setBounds!)
+    // Open second profile window & tile side-by-side (verifying CDP device metrics keep width:0/height:0!)
     const profileB = makeProfile({ name: 'Profile-B', mixedPort: 24101, dnsPort: 34101 });
     await manager.openWindow(profileB, geoUs, {
       profileId: profileB.id,
@@ -634,8 +727,18 @@ describe('Isolated Window Helpers & Manager', () => {
     const lastMetricsB = createdWindows[1]!.cdpCommands
       .filter((c) => c.method === 'Emulation.setDeviceMetricsOverride')
       .at(-1);
-    expect(lastMetricsA?.params).toMatchObject({ width: 956, height: 1056 });
-    expect(lastMetricsB?.params).toMatchObject({ width: 956, height: 1056 });
+    expect(lastMetricsA?.params).toMatchObject({
+      width: 0,
+      height: 0,
+      screenWidth: profileA.fingerprint.display.screenWidth,
+      screenHeight: profileA.fingerprint.display.screenHeight,
+    });
+    expect(lastMetricsB?.params).toMatchObject({
+      width: 0,
+      height: 0,
+      screenWidth: profileB.fingerprint.display.screenWidth,
+      screenHeight: profileB.fingerprint.display.screenHeight,
+    });
 
     await manager.closeWindow(profileA.id);
     expect(manager.listOpen()).toHaveLength(1);
@@ -701,7 +804,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(mgr3.listOpen()).toHaveLength(1);
     expect(mgr3.listOpen()[0]!.windowId).toBe(secondInfo.windowId);
 
-    // 4. clearProfilePartition closes any open window and clears storage, cache, and auth cache
+    // 4. clearProfilePartition closes any open window and clears storage, cache, auth, host resolver, connections, and code caches
     await mgr3.clearProfilePartition(profileA.id);
     expect(mock3.createdWindows[1]!.destroyed).toBe(true);
     expect(mgr3.listOpen()).toHaveLength(0);
@@ -709,6 +812,9 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(partRecord?.clearStorageDataCalls).toBe(1);
     expect(partRecord?.clearCacheCalls).toBe(1);
     expect(partRecord?.clearAuthCacheCalls).toBe(1);
+    expect(partRecord?.clearHostResolverCacheCalls).toBe(1);
+    expect(partRecord?.closeAllConnectionsCalls).toBe(1);
+    expect(partRecord?.clearCodeCachesCalls).toBe(1);
 
     // 5. Sanitized page-world script rejects untrusted language injection
     const script = buildIsolatedPageWorldScript({
@@ -775,7 +881,9 @@ describe('Isolated Window Helpers & Manager', () => {
     const showCalledByWinId = new Map<number, number>();
     let nextId = 800;
     let firstWindowId: number | null = null;
-    let openHandlerRef: ((details: { url: string }) => { action: 'allow' | 'deny' }) | null = null;
+    const openHandlerHolder: {
+      current: ((details: { url: string }) => { action: 'allow' | 'deny' }) | null;
+    } = { current: null };
     let rejectNextLoad = false;
 
     const raceRuntime: ElectronRuntimeLike = {
@@ -812,7 +920,7 @@ describe('Isolated Window Helpers & Manager', () => {
           },
           setWebRTCIPHandlingPolicy() {},
           setWindowOpenHandler(handler: (details: { url: string }) => { action: 'allow' | 'deny' }) {
-            openHandlerRef = handler;
+            openHandlerHolder.current = handler;
           },
           on() {},
         };
@@ -860,7 +968,9 @@ describe('Isolated Window Helpers & Manager', () => {
 
     // Trigger setWindowOpenHandler with a failing loadURL -> must not cause unhandled rejection
     rejectNextLoad = true;
-    expect(openHandlerRef?.({ url: 'https://claude.ai/chats' })).toEqual({ action: 'deny' });
+    expect(openHandlerHolder.current?.({ url: 'https://claude.ai/chats' })).toEqual({
+      action: 'deny',
+    });
     await new Promise((r) => setTimeout(r, 10));
 
     // Arm mid-tiling destruction of win 1 -> show() MUST NOT be called on destroyed win 1
@@ -871,10 +981,67 @@ describe('Isolated Window Helpers & Manager', () => {
     await mgrRace.closeAll();
   });
 
+  it('sanitizes Electron and app UA tokens, guards tileSideBySide show() when show: false, and aborts in-flight openWindow on closeAll()', async () => {
+    // 1. UA sanitization strips Electron/*, claudedeck-desktop/*, and custom app names cleanly
+    const stripped = sanitizeIsolatedUserAgent(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) claudedeck-desktop/0.1.0 Chrome/134.0.6998.44 Electron/35.0.2 Safari/537.36',
+    );
+    expect(stripped).toBe(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.44 Safari/537.36',
+    );
+    expect(stripped).not.toContain('Electron/');
+    expect(stripped).not.toContain('claudedeck-desktop/');
+
+    const customAppStripped = sanitizeIsolatedUserAgent(
+      'Mozilla/5.0 MyCustomShell/2.0 Chrome/134.0.0.0 Electron/35.0.2 Safari/537.36',
+      'MyCustomShell',
+    );
+    expect(customAppStripped).toBe('Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36');
+
+    expect(sanitizeIsolatedUserAgent('')).toMatch(/Chrome\//);
+
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/New_York',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    // 2. tileSideBySide respects show: false and never calls win.show()
+    const hiddenMock = createMockElectronRuntime();
+    const hiddenMgr = new IsolatedWindowManager({
+      electronModule: hiddenMock.runtime,
+      show: false,
+    });
+    const pHidden1 = makeProfile({ name: 'Hidden-1', mixedPort: 24130, dnsPort: 34130 });
+    const pHidden2 = makeProfile({ name: 'Hidden-2', mixedPort: 24131, dnsPort: 34131 });
+    await hiddenMgr.openWindow(pHidden1, geoUs, { profileId: pHidden1.id, target: 'claude-web' });
+    await hiddenMgr.openWindow(pHidden2, geoUs, { profileId: pHidden2.id, target: 'claude-web' });
+    await hiddenMgr.tileSideBySide([pHidden1.id, pHidden2.id]);
+    expect(hiddenMock.createdWindows[0]!.showCalls).toBe(0);
+    expect(hiddenMock.createdWindows[1]!.showCalls).toBe(0);
+    await hiddenMgr.closeAll();
+
+    // 3. closeAll() aborts an in-flight openWindow() via closeAllGeneration and drains profileLocks
+    const slowMock = createMockElectronRuntime(undefined, { loadDelayMs: 40 });
+    const slowMgr = new IsolatedWindowManager({ electronModule: slowMock.runtime });
+    const pSlow = makeProfile({ name: 'Slow-Open', mixedPort: 24132, dnsPort: 34132 });
+    const openPromise = slowMgr.openWindow(pSlow, geoUs, {
+      profileId: pSlow.id,
+      target: 'claude-web',
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const closeAllPromise = slowMgr.closeAll();
+    await expect(openPromise).rejects.toThrow(/closeAll/i);
+    await closeAllPromise;
+    expect(slowMgr.listOpen()).toHaveLength(0);
+    expect(slowMock.createdWindows.every((w) => w.destroyed)).toBe(true);
+  });
+
   it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {
     const preloadSourcePath = path.resolve(
-      process.cwd(),
-      'src',
+      __dirname,
+      '..',
       'preload',
       'isolated-window-preload.ts',
     );
@@ -1015,6 +1182,10 @@ describe('Fleet Isolation Audit', () => {
       (f) => f.category === 'mount-isolation' && f.profileIds.includes(runningBadGeoAndMount.id),
     );
     expect(mountFinding?.severity).toBe('critical');
+    // Raw hostPath must be redacted to neutral /workspace/projects/<guestAlias> in audit findings
+    expect(mountFinding?.summary).toContain('/workspace/projects/sshkeys');
+    expect(mountFinding?.summary).not.toContain(sshDir);
+    expect(mountFinding?.summary).not.toContain(fakeHome);
   });
 
   it('detects isolated smbios.chassisSerial, audioDevice.sinkName, browserPolicy.extensionId collisions and expectedCountryCode mismatch', () => {
@@ -1089,9 +1260,10 @@ describe('Encrypted .cdeck Profile Backup', () => {
 
     const envelope = JSON.parse(exported.payload) as Record<string, unknown>;
     expect(envelope.format).toBe('claudedeck-backup');
-    expect(envelope.version).toBe(2);
+    expect(envelope.version).toBe(3);
     expect(envelope.cipher).toBe('aes-256-gcm');
     expect(envelope.kdf).toBe('scrypt');
+    expect(envelope.kdfParams).toEqual({ N: 131072, r: 8, p: 1 });
     expect(Buffer.from(String(envelope.iv), 'base64').length).toBe(12);
 
     const imported = importEncryptedProfilesBackup({
@@ -1169,20 +1341,31 @@ describe('Encrypted .cdeck Profile Backup', () => {
       }),
     ).toThrow(/decrypt|passphrase|tampered/i);
 
-    // Downgrading v2 envelope version -> 1 fails GCM AAD verification
-    const downgradedVersion = JSON.parse(exported.payload) as Record<string, unknown>;
-    downgradedVersion.version = 1;
+    // Downgrading v3 envelope version -> 2 or 1 fails KDF / GCM AAD verification
+    const downgradedVersion2 = JSON.parse(exported.payload) as Record<string, unknown>;
+    downgradedVersion2.version = 2;
     expect(() =>
       importEncryptedProfilesBackup({
-        payload: JSON.stringify(downgradedVersion),
+        payload: JSON.stringify(downgradedVersion2),
+        passphrase: 'strong-passphrase-123',
+        existingProfiles: [],
+      }),
+    ).toThrow(/KDF|decrypt|passphrase|tampered/i);
+
+    const downgradedVersion1 = JSON.parse(exported.payload) as Record<string, unknown>;
+    downgradedVersion1.version = 1;
+    downgradedVersion1.kdfParams = { N: 16384, r: 8, p: 1 };
+    expect(() =>
+      importEncryptedProfilesBackup({
+        payload: JSON.stringify(downgradedVersion1),
         passphrase: 'strong-passphrase-123',
         existingProfiles: [],
       }),
     ).toThrow(/decrypt|passphrase|tampered/i);
 
-    // Unsupported version (3)
+    // Unsupported version (4)
     const wrongVersion = JSON.parse(exported.payload) as Record<string, unknown>;
-    wrongVersion.version = 3;
+    wrongVersion.version = 4;
     expect(() =>
       importEncryptedProfilesBackup({
         payload: JSON.stringify(wrongVersion),
@@ -1230,6 +1413,61 @@ describe('Encrypted .cdeck Profile Backup', () => {
     expect(restoredLegacy[0]!.geo.resolvedExitIp).toBeNull();
     expect(restoredLegacy[0]!.geo.resolvedTimezone).toBeNull();
     expect(restoredLegacy[0]!.geo.lastVerifiedAt).toBeNull();
+
+    // Legacy v2 envelope backward-compatibility decrypt (N=16384 with canonical v2 AAD)
+    const legacyV2Salt = crypto.randomBytes(32);
+    const legacyV2Iv = crypto.randomBytes(12);
+    const legacyV2SaltB64 = legacyV2Salt.toString('base64');
+    const legacyV2IvB64 = legacyV2Iv.toString('base64');
+    const legacyV2Key = crypto.scryptSync('legacy-passphrase-v2', legacyV2Salt, 32, {
+      N: 16384,
+      r: 8,
+      p: 1,
+    });
+    const legacyV2Aad = Buffer.from(
+      JSON.stringify({
+        format: 'claudedeck-backup',
+        version: 2,
+        kdf: 'scrypt',
+        kdfParams: { N: 16384, r: 8, p: 1 },
+        cipher: 'aes-256-gcm',
+        salt: legacyV2SaltB64,
+        iv: legacyV2IvB64,
+      }),
+      'utf8',
+    );
+    const legacyV2Cipher = crypto.createCipheriv('aes-256-gcm', legacyV2Key, legacyV2Iv);
+    legacyV2Cipher.setAAD(legacyV2Aad);
+    const legacyV2Plaintext = JSON.stringify({
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      profiles: [p1],
+    });
+    const legacyV2Ct = Buffer.concat([
+      legacyV2Cipher.update(legacyV2Plaintext, 'utf8'),
+      legacyV2Cipher.final(),
+    ]);
+    const legacyV2Tag = legacyV2Cipher.getAuthTag();
+    const legacyV2Envelope = JSON.stringify({
+      format: 'claudedeck-backup',
+      version: 2,
+      kdf: 'scrypt',
+      kdfParams: { N: 16384, r: 8, p: 1 },
+      cipher: 'aes-256-gcm',
+      salt: legacyV2SaltB64,
+      iv: legacyV2IvB64,
+      tag: legacyV2Tag.toString('base64'),
+      ciphertext: legacyV2Ct.toString('base64'),
+    });
+
+    const restoredLegacyV2 = importEncryptedProfilesBackup({
+      payload: legacyV2Envelope,
+      passphrase: 'legacy-passphrase-v2',
+      existingProfiles: [],
+    });
+    expect(restoredLegacyV2).toHaveLength(1);
+    expect(restoredLegacyV2[0]!.name).toBe('Tamper-Check');
+    expect(restoredLegacyV2[0]!.geo.resolvedTimezone).toBeNull();
   });
 
   it('regenerates UUID, dedicated ports, and hardware fingerprint automatically on collision or when regenerateFingerprints is enabled', () => {

@@ -430,6 +430,12 @@ function fetchSingleUrlWithCap(
           finish(new Error('Mihomo download was aborted by the remote server.'));
         });
 
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finish(new Error('Mihomo download stream closed prematurely before completion.'));
+          }
+        });
+
         res.on('error', (err) => {
           finish(err instanceof Error ? err : new Error(String(err)));
         });
@@ -583,9 +589,9 @@ export async function installMihomoBinary(
   assertAllowedMihomoDownloadUrl(initialUrl, allowInsecureTestUrl, false, rawUrl);
   assertNotZipUrl(initialUrl);
 
-  if (hasCustomDownloadUrl && !allowInsecureTestUrl && expectedDigestBuf === null) {
+  if (!allowInsecureTestUrl && expectedDigestBuf === null) {
     throw new Error(
-      'Custom Mihomo downloadUrl requires a non-empty 64-character hexadecimal expectedSha256 digest.',
+      'Mihomo binary installation requires a non-empty 64-character hexadecimal expectedSha256 digest.',
     );
   }
 
@@ -642,7 +648,7 @@ export async function installMihomoBinary(
     throw new Error('Decompressed Mihomo binary is empty.');
   }
 
-  if (!allowInsecureTestUrl && !isValidNativeExecutableMagic(binaryBytes, platform)) {
+  if (!isValidNativeExecutableMagic(binaryBytes, platform)) {
     throw new Error(
       `Downloaded Mihomo payload failed native executable magic-byte verification for platform "${platform}".`,
     );
