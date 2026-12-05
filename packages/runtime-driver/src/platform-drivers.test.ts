@@ -582,6 +582,8 @@ describe('platform-drivers & guest provisioning', () => {
     expect(netnsInitContent).toContain('mount -t tmpfs -o mode=1777,size=512m tmpfs /tmp');
     expect(netnsInitContent).toContain('bindfs --force-user="${WORKSPACE_USER}"');
     expect(netnsInitContent).toContain('workspace.vncsecret');
+    expect(netnsInitContent).toContain('-AlwaysShared');
+    expect(netnsInitContent).toContain('--force-device-scale-factor="${SCREEN_SCALE}"');
     expect(netnsInitContent).not.toContain('claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --proxy-server=');
     const { stderr: netnsStderr } = await execFileAsync('bash', ['-n', netnsInitPath]);
     expect(netnsStderr).toBe('');

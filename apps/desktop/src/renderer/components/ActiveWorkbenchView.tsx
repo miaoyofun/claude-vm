@@ -1254,6 +1254,11 @@ export function ActiveWorkbenchView({
                 screenWidth={activeProfile.fingerprint.display.screenWidth}
                 screenHeight={activeProfile.fingerprint.display.screenHeight}
                 isRunning={activeProfile.status === 'running'}
+                onOpenPopout={
+                  activeRuntimeInfo?.vncWsEndpoint
+                    ? () => void api.openVncPopoutWindow(activeProfile.id)
+                    : undefined
+                }
               />
 
               <pre className="code-pre">

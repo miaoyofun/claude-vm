@@ -41,6 +41,7 @@ Required plain KEY=VALUE lines in bootstrap.env:
   AUDIO_SINK_DESC      USB audio device description
   SCREEN_WIDTH         Virtual display width (e.g. 1920)
   SCREEN_HEIGHT        Virtual display height (e.g. 1080)
+  SCREEN_SCALE         Optional HiDPI scale factor 1..3 (defaults to 2 when SCREEN_WIDTH >= 2000)
   VNC_DISPLAY          Workspace X11 display (e.g. :2)
   VNC_PORT             Workspace VNC port bound to GUEST_IP (e.g. 5902)
   BROWSER_VNC_DISPLAY  Isolated browser X11 display (e.g. :3)
@@ -113,6 +114,7 @@ AUDIO_SINK_NAME=""
 AUDIO_SINK_DESC=""
 SCREEN_WIDTH=""
 SCREEN_HEIGHT=""
+SCREEN_SCALE=""
 VNC_DISPLAY=""
 VNC_PORT=""
 BROWSER_VNC_DISPLAY=""
@@ -153,6 +155,7 @@ while IFS='=' read -r key val || [[ -n "${key}" ]]; do
     AUDIO_SINK_DESC) AUDIO_SINK_DESC="${val}" ;;
     SCREEN_WIDTH) SCREEN_WIDTH="${val}" ;;
     SCREEN_HEIGHT) SCREEN_HEIGHT="${val}" ;;
+    SCREEN_SCALE) SCREEN_SCALE="${val}" ;;
     VNC_DISPLAY) VNC_DISPLAY="${val}" ;;
     VNC_PORT) VNC_PORT="${val}" ;;
     BROWSER_VNC_DISPLAY) BROWSER_VNC_DISPLAY="${val}" ;;
@@ -221,6 +224,13 @@ fi
 if [[ -z "${BROWSER_VNC_DISPLAY}" && "${BROWSER_VNC_PORT}" =~ ^[0-9]+$ ]]; then
   BROWSER_VNC_DISPLAY=":$((BROWSER_VNC_PORT - 5900))"
 fi
+if [[ -z "${SCREEN_SCALE}" ]]; then
+  if [[ "${SCREEN_WIDTH}" =~ ^[0-9]+$ ]] && (( SCREEN_WIDTH >= 2000 )); then
+    SCREEN_SCALE="2"
+  else
+    SCREEN_SCALE="1"
+  fi
+fi
 if [[ -z "${CHROMIUM_FLAGS_PATH}" ]]; then
   CHROMIUM_FLAGS_PATH="${PROFILE_STATE_DIR}/chromium-flags.json"
 fi
@@ -274,6 +284,7 @@ assert_regex "AUDIO_SINK_NAME" "${AUDIO_SINK_NAME}" '^[a-z0-9_-]{4,64}$'
 assert_regex "AUDIO_SINK_DESC" "${AUDIO_SINK_DESC}" '^[A-Za-z0-9 ._()/-]+$'
 assert_regex "SCREEN_WIDTH" "${SCREEN_WIDTH}" '^[0-9]{3,4}$'
 assert_regex "SCREEN_HEIGHT" "${SCREEN_HEIGHT}" '^[0-9]{3,4}$'
+assert_regex "SCREEN_SCALE" "${SCREEN_SCALE}" '^[1-3]$'
 assert_regex "VNC_DISPLAY" "${VNC_DISPLAY}" '^:[0-9]{1,4}$'
 assert_regex "VNC_PORT" "${VNC_PORT}" '^[0-9]{4,5}$'
 assert_regex "BROWSER_VNC_DISPLAY" "${BROWSER_VNC_DISPLAY}" '^:[0-9]{1,4}$'
@@ -572,6 +583,7 @@ exec /usr/bin/chromium \
   --no-sandbox \
   --disable-gpu \
   --disable-dev-shm-usage \
+  --force-device-scale-factor="${SCREEN_SCALE}" \
   --proxy-server="${PROXY_HTTP_URL}" \
   --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
   --lang="${BROWSER_LANG}" \
@@ -660,6 +672,7 @@ if command -v Xvnc >/dev/null 2>&1; then
   chown "${BROWSER_USER}:${BROWSER_USER}" "${BR_VNC_PASS}"
   chmod 0600 "${BR_VNC_PASS}"
 
+  XVNC_DPI="$((96 * SCREEN_SCALE))"
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
@@ -673,6 +686,8 @@ if command -v Xvnc >/dev/null 2>&1; then
       -auth "${WS_XAUTH}" \
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
+      -dpi "${XVNC_DPI}" \
+      -AlwaysShared \
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
@@ -691,6 +706,8 @@ if command -v Xvnc >/dev/null 2>&1; then
       -auth "${BR_XAUTH}" \
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
+      -dpi "${XVNC_DPI}" \
+      -AlwaysShared \
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${BR_VNC_PASS}" \
@@ -834,6 +851,8 @@ if command -v claude-desktop >/dev/null 2>&1; then
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
+      GDK_SCALE="${SCREEN_SCALE}" \
+      SCREEN_SCALE="${SCREEN_SCALE}" \
       XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
       PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
       TZ="${TZ_IANA}" \
@@ -847,7 +866,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       all_proxy="${PROXY_SOCKS_URL}" \
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
-      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage"' \
+      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=\"${SCREEN_SCALE}\""' \
       > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
   else
     runuser -u "${WORKSPACE_USER}" -- env -i \
@@ -857,6 +876,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
+      GDK_SCALE="${SCREEN_SCALE}" \
       PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \
@@ -869,7 +889,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       all_proxy="${PROXY_SOCKS_URL}" \
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
-      claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" \
       > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
   fi
 fi
@@ -905,6 +925,7 @@ nohup ip netns exec "${NETNS_NAME}" \
     AUDIO_SINK_DESC="${AUDIO_SINK_DESC}" \
     SCREEN_WIDTH="${SCREEN_WIDTH}" \
     SCREEN_HEIGHT="${SCREEN_HEIGHT}" \
+    SCREEN_SCALE="${SCREEN_SCALE}" \
     VNC_DISPLAY="${VNC_DISPLAY}" \
     VNC_PORT="${VNC_PORT}" \
     BROWSER_VNC_DISPLAY="${BROWSER_VNC_DISPLAY}" \

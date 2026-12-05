@@ -806,4 +806,54 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       mockWs.restore();
     }
   });
+
+  it('supports dedicated pop-out button in inline mode and auto-connects cleanly in full-bleed popoutMode', () => {
+    const mockWs = installMockWebSocket();
+    try {
+      const onOpenPopout = vi.fn();
+      const { unmount } = render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5902"
+          wsEndpoint="ws://127.0.0.1:50555/vnc"
+          wsToken="loopback-session-token"
+          autoVncPassword="vN9xQ2mK"
+          hostname="X670ESL-JUVH1G"
+          profileName="Q"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          isRunning={true}
+          onOpenPopout={onOpenPopout}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /独立窗口放大/i }));
+      expect(onOpenPopout).toHaveBeenCalledTimes(1);
+      unmount();
+
+      render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5902"
+          wsEndpoint="ws://127.0.0.1:50555/vnc"
+          wsToken="loopback-session-token"
+          autoVncPassword="vN9xQ2mK"
+          hostname="X670ESL-JUVH1G"
+          profileName="Q"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          isRunning={true}
+          autoConnect={true}
+          popoutMode={true}
+        />,
+      );
+
+      // Pop-out mode hides manual endpoint/password inputs and auto-connects immediately
+      expect(screen.queryByLabelText(/VNC 密码/i)).toBeNull();
+      expect(mockWs.instances).toHaveLength(1);
+      expect(mockWs.instances[0]!.url).toBe('ws://127.0.0.1:50555/vnc?token=loopback-session-token');
+    } finally {
+      mockWs.restore();
+    }
+  });
 });

@@ -619,6 +619,23 @@ export async function materializeProfileBundle(
     ['AUDIO_SINK_DESC', profile.fingerprint.audioDevice.description],
     ['SCREEN_WIDTH', String(profile.fingerprint.display.screenWidth)],
     ['SCREEN_HEIGHT', String(profile.fingerprint.display.screenHeight)],
+    [
+      'SCREEN_SCALE',
+      String(
+        Math.max(
+          1,
+          Math.min(
+            3,
+            Math.round(
+              profile.fingerprint.display.pixelRatio >= 1.5 ||
+                profile.fingerprint.display.screenWidth >= 2000
+                ? 2
+                : 1,
+            ),
+          ),
+        ),
+      ),
+    ],
     ['VNC_DISPLAY', `:${workspaceVncDisplayNum}`],
     ['VNC_PORT', String(workspaceVncPort)],
     ['BROWSER_VNC_DISPLAY', `:${browserVncDisplayNum}`],

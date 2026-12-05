@@ -380,7 +380,7 @@ async function main() {
       renderedCsp.length === 0 ||
       /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
-      parsed.bridgeMethodCount !== 41 ||
+      parsed.bridgeMethodCount !== 42 ||
       !proof ||
       proof.egress?.ok !== true ||
       proof.egress?.exitIp !== '198.51.100.77' ||

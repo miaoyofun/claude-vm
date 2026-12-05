@@ -22,6 +22,7 @@ import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
+import { VncPopoutView } from './components/VncPopoutView.js';
 import { LocaleProvider, useUiLanguage } from './i18n/LocaleContext.js';
 
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
@@ -90,9 +91,18 @@ const EMPTY_PROXIES_STATE: ProxiesStateSnapshot = {
 };
 
 export function App() {
+  const popoutProfileId = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'vnc-popout') {
+      return params.get('profileId')?.trim() || null;
+    }
+    return null;
+  }, []);
+
   return (
     <LocaleProvider>
-      <AppContent />
+      {popoutProfileId ? <VncPopoutView profileId={popoutProfileId} /> : <AppContent />}
     </LocaleProvider>
   );
 }

@@ -12,6 +12,8 @@ import {
   Check,
   Clipboard,
   Copy,
+  Expand,
+  ExternalLink,
   KeyRound,
   Keyboard,
   Lock,
@@ -20,6 +22,7 @@ import {
   Monitor,
   Plug,
   Send,
+  Shrink,
   Unplug,
 } from 'lucide-react';
 import type { RuntimeMode } from '@claudedeck/shared';
@@ -45,6 +48,12 @@ export interface VncCanvasViewerProps {
   screenWidth: number;
   screenHeight: number;
   isRunning: boolean;
+  /** Automatically connect on mount when wsEndpoint is ready (used by dedicated pop-out window). */
+  autoConnect?: boolean;
+  /** Full-bleed pop-out window chrome with compact top bar and 100% height canvas. */
+  popoutMode?: boolean;
+  /** Opens a dedicated large native Electron window for this profile's VNC desktop. */
+  onOpenPopout?: () => void;
 }
 
 export interface CanvasClientRectLike {
@@ -196,11 +205,14 @@ export function VncCanvasViewer({
   wsToken = null,
   autoVncPassword = null,
   hostname,
-  profileName: _profileName,
+  profileName,
   runtimeMode,
   screenWidth,
   screenHeight,
   isRunning,
+  autoConnect = false,
+  popoutMode = false,
+  onOpenPopout,
 }: VncCanvasViewerProps) {
   const { isEn, t } = useUiLanguage();
   const effectiveEndpoint = wsEndpoint ?? endpoint ?? 'ws://127.0.0.1:6080/websockify';
@@ -231,8 +243,11 @@ export function VncCanvasViewer({
   const [outgoingClipboard, setOutgoingClipboard] = useState('');
   const [clipboardFeedback, setClipboardFeedback] = useState('');
   const [copiedGuestClipboard, setCopiedGuestClipboard] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const autoConnectTriggeredRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const rfbRef = useRef<RfbClient | null>(null);
   const autoWsTokenRef = useRef<string | null>(wsToken);
@@ -450,6 +465,27 @@ export function VncCanvasViewer({
       closeActiveSocket();
     };
   }, [closeActiveSocket]);
+
+  // Track native Fullscreen API transitions cleanly
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === viewerRootRef.current));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const handleToggleFullscreen = () => {
+    if (typeof document === 'undefined') return;
+    const rootEl = viewerRootRef.current;
+    if (!rootEl) return;
+    if (document.fullscreenElement === rootEl) {
+      void document.exitFullscreen?.().catch(() => undefined);
+    } else if (typeof rootEl.requestFullscreen === 'function') {
+      void rootEl.requestFullscreen().catch(() => undefined);
+    }
+  };
 
   const activeWidth = fbSize?.width ?? screenWidth;
   const activeHeight = fbSize?.height ?? screenHeight;
@@ -998,6 +1034,22 @@ export function VncCanvasViewer({
     sendBinaryFrame(encodeKeyEvent(false, keysym));
   };
 
+  const handleConnectRef = useRef(handleConnect);
+  handleConnectRef.current = handleConnect;
+
+  // Auto-connect once per live wsEndpoint when opened inside dedicated pop-out window
+  useEffect(() => {
+    if (!autoConnect || !isRunning || !wsEndpoint) {
+      return;
+    }
+    const connectKey = `${wsEndpoint}|${wsToken ?? ''}`;
+    if (autoConnectTriggeredRef.current === connectKey) {
+      return;
+    }
+    autoConnectTriggeredRef.current = connectKey;
+    handleConnectRef.current();
+  }, [autoConnect, isRunning, wsEndpoint, wsToken]);
+
   const isActiveSocket = status === 'Connected' || status === 'Connecting';
   const displayTargetUrl = sanitizeVncDisplayUrl(targetUrl);
   const isRemoteWssWithOverrideToken = (() => {
@@ -1019,18 +1071,26 @@ export function VncCanvasViewer({
           : 'badge';
 
   return (
-    <div className="vnc-viewer" aria-label="RFB VNC Remote Desktop Viewport">
-      <div className="vnc-viewer__toolbar">
+    <div
+      ref={viewerRootRef}
+      className={popoutMode ? 'vnc-viewer vnc-viewer--popout' : 'vnc-viewer'}
+      aria-label="RFB VNC Remote Desktop Viewport"
+    >
+      <div className={popoutMode ? 'vnc-viewer__toolbar vnc-viewer__toolbar--popout' : 'vnc-viewer__toolbar'}>
         <div className="badge-row">
           <Monitor size={14} aria-hidden="true" />
-          <strong className="vnc-viewer__heading">Linux Guest RFB / VNC Viewport</strong>
+          <strong className="vnc-viewer__heading">
+            {popoutMode && profileName
+              ? `${profileName} · Claude Desktop`
+              : 'Linux Guest RFB / VNC Viewport'}
+          </strong>
           <span className={statusBadgeClass} data-testid="vnc-status-badge">
             ● {status}
           </span>
           <span className="badge mono">
             {activeWidth}×{activeHeight}
           </span>
-          <span className="badge">{runtimeMode}</span>
+          {!popoutMode ? <span className="badge">{runtimeMode}</span> : null}
           {rfbReady ? (
             <span
               className="badge badge--ok mono"
@@ -1064,6 +1124,38 @@ export function VncCanvasViewer({
             </button>
           </div>
 
+          {!popoutMode && onOpenPopout && isRunning && Boolean(wsEndpoint) ? (
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              onClick={onOpenPopout}
+              title={t('打开独立大窗口并自动连接 Claude Desktop', 'Open dedicated large window and auto-connect Claude Desktop')}
+            >
+              <ExternalLink size={12} aria-hidden="true" />
+              {isEn ? (
+                'Pop-out Window'
+              ) : (
+                <>
+                  独立窗口放大<span className="sr-only"> (Pop-out Window)</span>
+                </>
+              )}
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={handleToggleFullscreen}
+            title={t('切换全屏显示', 'Toggle fullscreen')}
+          >
+            {isFullscreen ? (
+              <Shrink size={12} aria-hidden="true" />
+            ) : (
+              <Expand size={12} aria-hidden="true" />
+            )}
+            {isFullscreen ? t('退出全屏', 'Exit Fullscreen') : t('全屏', 'Fullscreen')}
+          </button>
+
           {isActiveSocket ? (
             <button
               type="button"
@@ -1082,7 +1174,7 @@ export function VncCanvasViewer({
           ) : (
             <button
               type="button"
-              className="btn btn--sm btn--primary"
+              className={popoutMode || !onOpenPopout ? 'btn btn--sm btn--primary' : 'btn btn--sm'}
               onClick={handleConnect}
             >
               <Plug size={12} aria-hidden="true" />
@@ -1098,7 +1190,8 @@ export function VncCanvasViewer({
         </div>
       </div>
 
-      <div className="vnc-viewer__controls">
+      {!popoutMode ? (
+        <div className="vnc-viewer__controls">
         <div className="field" style={{ flex: 2, minInlineSize: '220px' }}>
           <label htmlFor={endpointInputId} className="field__label">
             {t('RFB / WebSocket 端点', 'RFB / WebSocket Endpoint')}
@@ -1171,7 +1264,8 @@ export function VncCanvasViewer({
             disabled={isActiveSocket}
           />
         </div>
-      </div>
+        </div>
+      ) : null}
 
       {rfbReady ? (
         <div

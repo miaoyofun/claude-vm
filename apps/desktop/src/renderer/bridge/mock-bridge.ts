@@ -1937,6 +1937,16 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       };
     },
 
+    async openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }> {
+      const rt = runtimes.get(profileId);
+      if (!rt || rt.status !== 'running') {
+        throw new Error(
+          `Cannot open Claude Desktop window: profile "${profileId}" runtime is not running.`,
+        );
+      }
+      return { opened: true };
+    },
+
     async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
       return {
         platform: 'darwin',

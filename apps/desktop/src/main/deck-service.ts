@@ -219,6 +219,7 @@ export interface DeckServiceOptions {
   homeDir?: string;
   safeStorage?: SafeStorageAdapter | null;
   directoryPicker?: () => Promise<string | null>;
+  vncPopoutOpener?: (profileId: string) => Promise<{ opened: boolean }>;
   httpsFetch?: (url: string) => Promise<string>;
   fetchSubscriptionFn?: (url: string) => Promise<string>;
   mihomoManager?: MihomoManagerLike;
@@ -242,6 +243,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   private readonly homeDir?: string;
   private readonly directoryPicker?: () => Promise<string | null>;
+  private readonly vncPopoutOpener?: (profileId: string) => Promise<{ opened: boolean }>;
   private readonly httpsFetch: (url: string) => Promise<string>;
   private readonly mihomo: MihomoManagerLike;
   private readonly runtimeManager: RuntimeDriverLike;
@@ -263,6 +265,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
     this.store = new DeckStateStore({ dataDir: this.dataDir });
     this.directoryPicker = options.directoryPicker;
+    this.vncPopoutOpener = options.vncPopoutOpener;
     this.httpsFetch =
       options.fetchSubscriptionFn ?? options.httpsFetch ?? ((url) => defaultFetchHttpsText(url));
     this.isolatedWindowManager = options.isolatedWindowManager;
@@ -2190,6 +2193,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
   ): Promise<RuntimeInstanceInfo> {
     const surface = WorkbenchSurfaceSchema.parse(rawSurface);
     return this.runtimeManager.openSurface(profileId, surface);
+  }
+
+  public async openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }> {
+    const status = this.runtimeManager.getStatus(profileId);
+    if (!status || status.status !== 'running') {
+      throw new Error(
+        `Cannot open Claude Desktop window: profile "${profileId}" runtime is not running.`,
+      );
+    }
+    if (!this.vncPopoutOpener) {
+      return { opened: false };
+    }
+    return this.vncPopoutOpener(profileId);
   }
 
   public async getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {

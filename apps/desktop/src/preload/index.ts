@@ -138,6 +138,9 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   ): Promise<RuntimeInstanceInfo> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_OPEN_SURFACE, profileId, surface);
   },
+  openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_OPEN_VNC_WINDOW, profileId);
+  },
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_STATUS, profileId);
   },

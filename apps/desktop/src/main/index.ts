@@ -99,8 +99,38 @@ if (isSmokeTest) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+const vncPopoutWindows = new Map<string, BrowserWindow>();
 let deckService: DeckService | null = null;
 let shuttingDown = false;
+
+function getPopoutProfileIdForFrame(
+  frame: IpcMainInvokeEvent['senderFrame'],
+): string | null {
+  if (!frame) return null;
+  for (const [profileId, win] of vncPopoutWindows.entries()) {
+    if (!win.isDestroyed() && win.webContents.mainFrame === frame) {
+      return profileId;
+    }
+  }
+  return null;
+}
+
+function closeVncPopoutWindowForProfile(profileId: string): void {
+  const existing = vncPopoutWindows.get(profileId);
+  if (existing && !existing.isDestroyed()) {
+    existing.close();
+  }
+  vncPopoutWindows.delete(profileId);
+}
+
+function closeAllVncPopoutWindows(): void {
+  for (const [, win] of vncPopoutWindows.entries()) {
+    if (!win.isDestroyed()) {
+      win.close();
+    }
+  }
+  vncPopoutWindows.clear();
+}
 
 let hasSingleInstanceLock = true;
 if (!isSmokeTest) {
@@ -158,23 +188,40 @@ function handleTrustedIpc<TArgs extends unknown[], TResult>(
 }
 
 function registerIpcHandlers(service: DeckService): void {
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_LIST, () => service.listProfiles());
+  ipcMain.handle(IPC_CHANNELS.PROFILES_LIST, async (event: IpcMainInvokeEvent) => {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      event.senderFrame === mainWindow.webContents.mainFrame
+    ) {
+      return service.listProfiles();
+    }
+    const popoutProfileId = getPopoutProfileIdForFrame(event.senderFrame);
+    if (popoutProfileId) {
+      const all = await service.listProfiles();
+      return all.filter((p) => p.id === popoutProfileId);
+    }
+    throw new Error(`Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.PROFILES_LIST}".`);
+  });
   handleTrustedIpc(IPC_CHANNELS.PROFILES_CREATE, (_e, input: CreateProfileInput) =>
     service.createProfile(input),
   );
   handleTrustedIpc(IPC_CHANNELS.PROFILES_UPDATE, (_e, input: UpdateProfileInput) =>
     service.updateProfile(input),
   );
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_DELETE, (_e, profileId: string) =>
-    service.deleteProfile(profileId),
-  );
+  handleTrustedIpc(IPC_CHANNELS.PROFILES_DELETE, async (_e, profileId: string) => {
+    closeVncPopoutWindowForProfile(profileId);
+    return service.deleteProfile(profileId);
+  });
   handleTrustedIpc(IPC_CHANNELS.PROFILES_CLONE, (_e, profileId: string, newName?: string) =>
     service.cloneProfile(profileId, newName),
   );
   handleTrustedIpc(
     IPC_CHANNELS.PROFILES_RESET_IDENTITY,
-    (_e, profileId: string, mode: ResetIdentityMode) =>
-      service.resetProfileIdentity(profileId, mode),
+    async (_e, profileId: string, mode: ResetIdentityMode) => {
+      closeVncPopoutWindowForProfile(profileId);
+      return service.resetProfileIdentity(profileId, mode);
+    },
   );
   handleTrustedIpc(IPC_CHANNELS.PROFILES_PREVIEW_FINGERPRINT, () => service.previewFingerprint());
   handleTrustedIpc(
@@ -244,17 +291,32 @@ function registerIpcHandlers(service: DeckService): void {
   handleTrustedIpc(IPC_CHANNELS.RUNTIME_START, (_e, profileId: string) =>
     service.startProfileRuntime(profileId),
   );
-  handleTrustedIpc(IPC_CHANNELS.RUNTIME_STOP, (_e, profileId: string) =>
-    service.stopProfileRuntime(profileId),
-  );
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_STOP, async (_e, profileId: string) => {
+    closeVncPopoutWindowForProfile(profileId);
+    return service.stopProfileRuntime(profileId);
+  });
   handleTrustedIpc(
     IPC_CHANNELS.RUNTIME_OPEN_SURFACE,
     (_e, profileId: string, surface: WorkbenchSurface) =>
       service.openWorkbenchSurface(profileId, surface),
   );
-  handleTrustedIpc(IPC_CHANNELS.RUNTIME_STATUS, (_e, profileId: string) =>
-    service.getRuntimeStatus(profileId),
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_OPEN_VNC_WINDOW, (_e, profileId: string) =>
+    service.openVncPopoutWindow(profileId),
   );
+  ipcMain.handle(IPC_CHANNELS.RUNTIME_STATUS, (event: IpcMainInvokeEvent, profileId: string) => {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      event.senderFrame === mainWindow.webContents.mainFrame
+    ) {
+      return service.getRuntimeStatus(profileId);
+    }
+    const popoutProfileId = getPopoutProfileIdForFrame(event.senderFrame);
+    if (popoutProfileId && popoutProfileId === profileId) {
+      return service.getRuntimeStatus(profileId);
+    }
+    throw new Error(`Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_STATUS}".`);
+  });
   handleTrustedIpc(IPC_CHANNELS.RUNTIME_DIAGNOSTICS, (_e, profileId: string) =>
     service.getProfileDiagnostics(profileId),
   );
@@ -708,6 +770,7 @@ function attachSmokeTestHarness(
         typeof bridge.updateClaudeAccountMeta === 'function' &&
         typeof bridge.dispatchNextClaudeAccount === 'function' &&
         typeof bridge.getHostRuntimeCapabilities === 'function' &&
+        typeof bridge.openVncPopoutWindow === 'function' &&
         typeof bridge.closeIsolatedWindow === 'function' &&
         typeof bridge.tileIsolatedWindows === 'function' &&
         typeof bridge.listIsolatedWindows === 'function' &&
@@ -730,8 +793,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 41) {
-        throw new Error('Smoke assertion failed: expected 41 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 42) {
+        throw new Error('Smoke assertion failed: expected 42 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -970,11 +1033,109 @@ function createMainWindow(options?: {
   win.on('closed', () => {
     nativeTheme.removeListener('updated', handleNativeThemeUpdated);
     if (mainWindow === win) {
+      closeAllVncPopoutWindows();
       mainWindow = null;
     }
   });
 
   return win;
+}
+
+async function openVncPopoutWindowForProfile(
+  service: DeckService,
+  profileId: string,
+): Promise<{ opened: boolean }> {
+  const existing = vncPopoutWindows.get(profileId);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) {
+      existing.restore();
+    }
+    existing.focus();
+    return { opened: true };
+  }
+
+  const profiles = await service.listProfiles();
+  const profile = profiles.find((p) => p.id === profileId);
+  if (!profile) {
+    throw new Error(`Profile "${profileId}" not found.`);
+  }
+
+  const preloadPath = path.resolve(__dirname, '..', 'preload', 'index.cjs');
+  const indexHtmlPath = path.resolve(__dirname, '..', '..', 'dist-renderer', 'index.html');
+  const allowedIndexFileUrl = pathToFileURL(indexHtmlPath);
+  const trustedDev = resolveTrustedDevRendererUrl();
+  const allowedDevOrigin = trustedDev?.origin ?? null;
+
+  const isMac = process.platform === 'darwin';
+  const appIcon = nativeImage.createFromPath(APP_ICON_PATH);
+
+  const popoutWin = new BrowserWindow({
+    width: 1360,
+    height: 880,
+    minWidth: 820,
+    minHeight: 540,
+    show: true,
+    backgroundColor: '#111113',
+    title: `${APP_DISPLAY_NAME} · ${profile.name} — Claude Desktop`,
+    ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 14, y: 14 },
+        }
+      : {}),
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
+    },
+  });
+
+  popoutWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  popoutWin.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (allowedDevOrigin) {
+        if (parsed.origin === allowedDevOrigin) {
+          return;
+        }
+      } else if (
+        parsed.protocol === 'file:' &&
+        parsed.pathname === allowedIndexFileUrl.pathname
+      ) {
+        return;
+      }
+    } catch {
+      // Block malformed navigation target
+    }
+    event.preventDefault();
+  });
+
+  vncPopoutWindows.set(profileId, popoutWin);
+  popoutWin.on('closed', () => {
+    if (vncPopoutWindows.get(profileId) === popoutWin) {
+      vncPopoutWindows.delete(profileId);
+    }
+  });
+
+  if (trustedDev) {
+    const devUrl = new URL(trustedDev.href);
+    devUrl.searchParams.set('view', 'vnc-popout');
+    devUrl.searchParams.set('profileId', profileId);
+    await popoutWin.loadURL(devUrl.toString());
+  } else {
+    await popoutWin.loadFile(indexHtmlPath, {
+      query: {
+        view: 'vnc-popout',
+        profileId,
+      },
+    });
+  }
+
+  return { opened: true };
 }
 
 if (hasSingleInstanceLock) {
@@ -1052,6 +1213,12 @@ if (hasSingleInstanceLock) {
         isolatedWindowManager,
         autoExecLima: !isSmokeTest,
         guestScriptsDir,
+        vncPopoutOpener: async (profileId: string) => {
+          if (!deckService) {
+            return { opened: false };
+          }
+          return openVncPopoutWindowForProfile(deckService, profileId);
+        },
         ...(isSmokeTest && smokeLocalProxy
           ? { egressEndpointUrls: [smokeLocalProxy.geoIpUrl] }
           : {}),
@@ -1113,6 +1280,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', (event) => {
+  closeAllVncPopoutWindows();
   if (shuttingDown || !deckService) {
     return;
   }

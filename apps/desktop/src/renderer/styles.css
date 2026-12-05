@@ -1752,7 +1752,7 @@ dialog::backdrop {
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   background: #111113;
-  min-block-size: 240px;
+  min-block-size: 460px;
 }
 
 .vnc-viewer__stage--fit {
@@ -1764,7 +1764,7 @@ dialog::backdrop {
 
 .vnc-viewer__stage--native {
   overflow: auto;
-  max-block-size: 420px;
+  max-block-size: 72vh;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   scrollbar-width: auto;
 }
@@ -1778,8 +1778,76 @@ dialog::backdrop {
   inline-size: auto;
   block-size: auto;
   max-inline-size: 100%;
-  max-block-size: 320px;
+  max-block-size: clamp(460px, 64vh, 780px);
   object-fit: contain;
+}
+
+/* Dedicated Pop-out Desktop Window & Fullscreen mode (100% edge-to-edge) */
+.vnc-popout-shell {
+  inline-size: 100vw;
+  block-size: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #111113;
+  overflow: hidden;
+}
+
+.vnc-popout-shell--center {
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+}
+
+.vnc-viewer--popout,
+.vnc-viewer:fullscreen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  inline-size: 100%;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  gap: 0;
+  background: #111113;
+}
+
+.vnc-viewer__toolbar--popout {
+  padding: 8px 14px 8px 82px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  -webkit-app-region: drag;
+}
+
+.vnc-viewer__toolbar--popout button,
+.vnc-viewer__toolbar--popout input {
+  -webkit-app-region: no-drag;
+}
+
+.vnc-viewer--popout .vnc-clipboard,
+.vnc-viewer:fullscreen .vnc-clipboard {
+  margin: 0;
+  border-radius: 0;
+  border-inline: 0;
+  border-top: 0;
+  padding: 6px 14px;
+}
+
+.vnc-viewer--popout .vnc-viewer__stage,
+.vnc-viewer:fullscreen .vnc-viewer__stage {
+  flex: 1;
+  min-block-size: 0;
+  max-block-size: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.vnc-viewer--popout .vnc-viewer__canvas--fit,
+.vnc-viewer:fullscreen .vnc-viewer__canvas--fit {
+  inline-size: 100%;
+  block-size: 100%;
+  max-inline-size: 100%;
+  max-block-size: 100%;
 }
 
 .vnc-viewer__canvas--native {

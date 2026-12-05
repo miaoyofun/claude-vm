@@ -59,6 +59,7 @@ export const IPC_CHANNELS = {
   RUNTIME_START: 'claudedeck:runtime:start',
   RUNTIME_STOP: 'claudedeck:runtime:stop',
   RUNTIME_OPEN_SURFACE: 'claudedeck:runtime:open-surface',
+  RUNTIME_OPEN_VNC_WINDOW: 'claudedeck:runtime:open-vnc-window',
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
   RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
@@ -481,6 +482,7 @@ export interface ClaudeDeckBridgeApi {
     profileId: string,
     surface: WorkbenchSurface,
   ): Promise<RuntimeInstanceInfo>;
+  openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }>;
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
