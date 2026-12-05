@@ -29,6 +29,7 @@ import {
   extractAndStripNodeSecrets as extractSecretsDirect,
   rehydrateProxyNode,
 } from './proxy-secrets.js';
+import type { SafeStorageAdapter } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
 import {
   defaultFetchHttpsText,
@@ -4230,6 +4231,68 @@ describe('DeckStateStore & DeckService', () => {
       } else {
         process.env.ANTHROPIC_API_KEY = prevHostSecret;
       }
+    }
+  });
+
+  it('does not crash deduplicated proxy imports when an unrelated existing pool node has an undecryptable vault secret', async () => {
+    const dataDir = makeWorkspaceTemp('keychain-dedup-');
+    let shouldFailDecryptForLegacyKey = false;
+    const legacyTag = 'LEGACY:';
+    const currentTag = 'CURRENT:';
+    const keychainSafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text: string) =>
+        Buffer.from(`${shouldFailDecryptForLegacyKey ? currentTag : legacyTag}${text}`, 'utf8'),
+      decryptString: (buf: Buffer) => {
+        const decoded = buf.toString('utf8');
+        if (decoded.startsWith(legacyTag)) {
+          if (shouldFailDecryptForLegacyKey) {
+            throw new Error(
+              'Error while decrypting the ciphertext provided to safeStorage.decryptString.',
+            );
+          }
+          return decoded.slice(legacyTag.length);
+        }
+        if (decoded.startsWith(currentTag)) {
+          return decoded.slice(currentTag.length);
+        }
+        throw new Error('Unknown ciphertext prefix');
+      },
+    };
+
+    const service1 = new DeckService({
+      dataDir,
+      safeStorage: keychainSafeStorage,
+      mihomo: createStubMihomo(),
+    });
+    await service1.importProxyContent({
+      sourceName: 'Old Unbound Node',
+      kind: 'uri-list',
+      contentOrUrl: '198.51.100.88:7001:olduser:oldpass',
+      defaultProtocol: 'socks5',
+      deduplicate: true,
+    });
+    await service1.shutdown();
+
+    // Simulate an unrelated stale node whose keychain entry can no longer be decrypted
+    shouldFailDecryptForLegacyKey = true;
+    const service2 = new DeckService({
+      dataDir,
+      safeStorage: keychainSafeStorage,
+      mihomo: createStubMihomo(),
+    });
+    try {
+      const imported = await service2.importProxyContent({
+        sourceName: 'Fresh Webshare Proxy',
+        kind: 'uri-list',
+        contentOrUrl: '198.51.100.89:7002:newuser:newpass',
+        defaultProtocol: 'socks5',
+        deduplicate: true,
+      });
+      expect(imported.nodes).toHaveLength(2);
+      expect(imported.nodes.some((n) => n.server === '198.51.100.89')).toBe(true);
+    } finally {
+      await service2.shutdown();
     }
   });
 });

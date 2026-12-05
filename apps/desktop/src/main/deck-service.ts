@@ -2698,9 +2698,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   private buildNodeDedupKey(node: ProxyNode): string {
-    const rehydrated = node.secretRefId
-      ? rehydrateProxyNode(node, (secretId) => this.vault.getSecret(secretId))
-      : node;
+    let rehydrated = node;
+    if (node.secretRefId) {
+      try {
+        rehydrated = rehydrateProxyNode(node, (secretId) => this.vault.getSecret(secretId));
+      } catch {
+        // An unrelated pool entry with an unreadable vault secret must not block new imports;
+        // actual proxy execution via syncMihomoSidecar remains strictly fail-closed.
+        rehydrated = node;
+      }
+    }
     const username =
       typeof rehydrated.outboundConfig.username === 'string' &&
       rehydrated.outboundConfig.username.length > 0

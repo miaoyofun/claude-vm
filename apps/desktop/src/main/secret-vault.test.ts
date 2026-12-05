@@ -231,5 +231,21 @@ describe('SecretVault', () => {
       safeStorage: unavailableSafeStorage,
     });
     expect(() => lockedVault.getSecret(kcId)).toThrow(/safeStorage keychain/i);
+
+    // 3. Record encrypted under a different OS keychain key fails closed with actionable guidance
+    const wrongKeySafeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text: string) => Buffer.from(text, 'utf8'),
+      decryptString: () => {
+        throw new Error('Error while decrypting the ciphertext provided to safeStorage.decryptString.');
+      },
+    };
+    const mismatchedVault = new SecretVault({
+      dataDir: keychainDir,
+      safeStorage: wrongKeySafeStorage,
+    });
+    expect(() => mismatchedVault.getSecret(kcId)).toThrow(
+      /Failed to decrypt secret.*safeStorage keychain.*re-import/i,
+    );
   });
 });

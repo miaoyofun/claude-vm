@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BrowserWindow,
+  Menu,
   app,
   dialog,
   ipcMain,
@@ -10,6 +11,7 @@ import {
   safeStorage,
   session,
   type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions,
 } from 'electron';
 import {
   IPC_CHANNELS,
@@ -36,8 +38,12 @@ import { DeckService } from './deck-service.js';
 import { IsolatedWindowManager } from './isolated-window-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_DISPLAY_NAME = 'Claude-VM';
 const APP_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
-app.setName('Claude-VM');
+// Keep Electron's internal app name pinned to `claudedeck-desktop` alongside `canonicalUserData`
+// so macOS Keychain `safeStorage` continues resolving "claudedeck-desktop Safe Storage" across
+// the Claude-VM rebrand without invalidating previously encrypted proxy credentials.
+app.setName('claudedeck-desktop');
 const isSmokeTest = !app.isPackaged && process.env.CLAUDEDECK_SMOKE_TEST === '1';
 
 interface SmokeLocalProxyConfig {
@@ -833,6 +839,53 @@ function attachSmokeTestHarness(
   });
 }
 
+function installApplicationMenu(): void {
+  const isMac = process.platform === 'darwin';
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: APP_DISPLAY_NAME,
+            submenu: [
+              { role: 'about' as const, label: `About ${APP_DISPLAY_NAME}` },
+              { type: 'separator' as const },
+              { role: 'services' as const },
+              { type: 'separator' as const },
+              { role: 'hide' as const, label: `Hide ${APP_DISPLAY_NAME}` },
+              { role: 'hideOthers' as const },
+              { role: 'unhide' as const },
+              { type: 'separator' as const },
+              { role: 'quit' as const, label: `Quit ${APP_DISPLAY_NAME}` },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        ...(isMac
+          ? [{ type: 'separator' as const }, { role: 'front' as const }]
+          : [{ role: 'close' as const }]),
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createMainWindow(options?: {
   show?: boolean;
   smokeService?: DeckService;
@@ -937,6 +990,9 @@ if (hasSingleInstanceLock) {
             app.dock.setIcon(dockIcon);
           }
         }
+      }
+      if (!isSmokeTest) {
+        installApplicationMenu();
       }
 
       const trustedDev = resolveTrustedDevRendererUrl();

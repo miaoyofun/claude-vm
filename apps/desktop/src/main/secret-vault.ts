@@ -127,7 +127,14 @@ export class SecretVault {
         );
       }
       const buf = Buffer.from(record.payload, 'base64');
-      return this.safeStorage.decryptString(buf);
+      try {
+        return this.safeStorage.decryptString(buf);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Failed to decrypt secret "${secretId}" via OS safeStorage keychain (${detail}). If the OS keychain entry changed, re-import or re-save the affected proxy credentials.`,
+        );
+      }
     }
 
     const key = this.getOrCreateFallbackKey();
