@@ -1,4 +1,4 @@
-# ClaudeDeck Autonomous Task Progress Ledger
+# Claude-VM Autonomous Task Progress Ledger
 
 > Updated continuously per the Autonomous Loop Protocol. Read `CLAUDE.md` + this file immediately to recover context after compaction.
 
@@ -75,4 +75,10 @@
 ### Milestone M10: App UI Language Switcher (`中文 / EN`) & Explicit Opt-In Guest Profile Language (`en_US` / `zh_CN`)
 - [x] Add explicit opt-in `zh_CN` support in `@claudedeck/shared` (`LocaleModeSchema`, `GeoAlignmentStateSchema` superRefine, `getDefaultLocaleForMode`, `isAllowedPosixLocaleForMode`, `isAllowedBrowserLangForMode`, `buildIsolatedGuestEnv`, `assertZeroHostEnvLeak`, `fleet-audit.ts`, `backup-crypto.ts`) while keeping default `en_US.UTF-8` strictly fail-closed against implicit host locale leaks
 - [x] Wire opt-in `zh_CN` end-to-end through `packages/runtime-driver`, `packages/tunnel`, `guest/profile-netns-init.sh`, `guest/install-claude-guest.sh`, `DeckService`, and `CLAUDE.md`
-- [x] Add zero-dependency `LocaleContext.tsx` (`中文 / EN`) switcher in sidebar footer + translate all 6 console views & modals (`App`, `ProfileFormModal`, `ProfilesView`, `ProxyPoolView`, `AccountPoolView`, `ActiveWorkbenchView`, `SecurityGuardrailsView`, `VncCanvasViewer`), add 3-option Guest Language selector (`en_US` / `auto-english-by-country` / `zh_CN`) with amber opt-in hint in `ProfileFormModal`, and verify 24/24 test files (289/289 tests), 0 ESLint warnings, and live Electron 45 smoke PASS
+- [x] Add zero-dependency `LocaleContext.tsx` (`中文 / EN`) switcher in sidebar footer + translate all 6 console views & modals (`App`, `ProfileFormModal`, `ProfilesView`, `ProxyPoolView`, `AccountPoolView`, `ActiveWorkbenchView`, `SecurityGuardrailsView`, `VncCanvasViewer`), add 3-option Guest Language selector (`en_US` / `auto-english-by-country` / `zh_CN`) with amber opt-in hint in `ProfileFormModal`, and verify 24/24 test files (289/289 tests), 0 ESLint warnings, and live Electron 45 smoke PASS (`916ce85`)
+
+### Milestone M11: Project Rebrand to `Claude-VM` & Full Apple macOS Logo Suite
+- [x] Generate & package Apple Sequoia squircle brand icon suite (`apps/desktop/assets/icon.png` 1024×1024 RGBA, `apps/desktop/assets/icon.icns` multi-res macOS bundle, `apps/desktop/public/logo.png` 512×512, matching crisp vector `apps/desktop/public/logo.svg`, and React `<BrandLogo />` component)
+- [x] Wire `Claude-VM` branding & icons into Electron `app.setName('Claude-VM')`, macOS Dock (`app.dock.setIcon`), `BrowserWindow({ title: 'Claude-VM', icon })`, HTML title/favicons, sidebar `.brand-mark--logo`, isolated self-test page, CLI help/doctor, remote server banner, `README.md`, `CLAUDE.md`, and `package.json` while preserving `canonicalUserData` (`claudedeck-desktop`) for zero user data loss
+- [x] Harden `sanitizeIsolatedUserAgent` & `scripts/smoke-electron.mjs` to strip and assert absence of `Claude-VM/*` tokens across Page & Web Worker User-Agents
+- [x] Pass full Verify-First Gate (`build`, `typecheck`, `lint`, `test`, `smoke`, `bash -n`), commit Milestone M11, and relaunch live `Claude-VM` desktop app

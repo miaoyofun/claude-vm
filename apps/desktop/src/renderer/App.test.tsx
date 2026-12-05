@@ -105,10 +105,11 @@ afterEach(() => {
   }
 });
 
-describe('ClaudeDeck Desktop Console UI', () => {
+describe('Claude-VM Desktop Console UI', () => {
   it('renders navigation rail, validates forbidden mount paths instantly in native <dialog>, and launches isolated workbench tabs', async () => {
     render(<App />);
 
+    expect(screen.getByText('Claude-VM')).toBeTruthy();
     expect(screen.getByRole('navigation', { name: /Primary Console Navigation/i })).toBeTruthy();
     expect(screen.getByText('环境管理')).toBeTruthy();
     expect(screen.getByText('代理与链路')).toBeTruthy();

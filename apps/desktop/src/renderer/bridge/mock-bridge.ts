@@ -2886,7 +2886,7 @@ export function getBridgeApi(envOverride?: { DEV?: boolean; MODE?: string }): Cl
   }
   if (!isMockFallbackAllowed(envOverride)) {
     throw new Error(
-      'ClaudeDeck Preload initialization error: window.claudedeck is unavailable in production mode.',
+      'Claude-VM Preload initialization error: window.claudedeck is unavailable in production mode.',
     );
   }
   if (!singletonMockBridge) {

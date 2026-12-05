@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="cvm-bg" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E96FF" />
+      <stop offset="55%" stop-color="#0A7AFF" />
+      <stop offset="100%" stop-color="#0051C8" />
+    </linearGradient>
+    <linearGradient id="cvm-rim" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52" />
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#002A66" stop-opacity="0.22" />
+    </linearGradient>
+    <linearGradient id="cvm-back-card" x1="28" y1="30" x2="86" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.68" />
+      <stop offset="100%" stop-color="#D7E9FF" stop-opacity="0.46" />
+    </linearGradient>
+    <linearGradient id="cvm-front-card" x1="40" y1="42" x2="100" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="#E5F0FF" stop-opacity="0.9" />
+    </linearGradient>
+    <filter id="cvm-card-shadow" x="30" y="36" width="80" height="72" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#003580" flood-opacity="0.22" />
+    </filter>
+  </defs>
+  <!-- Apple macOS Squircle -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#cvm-bg)" />
+  <rect x="7" y="7" width="114" height="114" rx="27" stroke="url(#cvm-rim)" stroke-width="2" />
+  <!-- Back Isolated VM Layer -->
+  <rect x="26" y="30" width="58" height="48" rx="10" fill="url(#cvm-back-card)" />
+  <!-- Front Frosted Glass Container Layer -->
+  <g filter="url(#cvm-card-shadow)">
+    <rect x="42" y="42" width="58" height="50" rx="10" fill="url(#cvm-front-card)" />
+  </g>
+  <!-- Split Geometric Security Shield Core -->
+  <path
+    d="M71 54.5L57.5 60.2V67.8C57.5 76.2 63.3 83.2 71 86C78.7 83.2 84.5 76.2 84.5 67.8V60.2L71 54.5Z"
+    fill="#0071E3"
+  />
+  <path
+    d="M71 57.6V82.7C76.7 80.4 81.3 74.8 81.3 67.8V62.3L71 57.6Z"
+    fill="#FFFFFF"
+    fill-opacity="0.88"
+  />
+</svg>

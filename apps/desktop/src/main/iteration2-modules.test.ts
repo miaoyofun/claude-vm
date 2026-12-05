@@ -1074,6 +1074,16 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(stripped).not.toContain('Electron/');
     expect(stripped).not.toContain('claudedeck-desktop/');
 
+    const claudeVmStripped = sanitizeIsolatedUserAgent(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Claude-VM/0.1.0 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36',
+      'Claude-VM',
+    );
+    expect(claudeVmStripped).toBe(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36',
+    );
+    expect(claudeVmStripped).not.toContain('Claude-VM/');
+    expect(claudeVmStripped).not.toContain('Electron/');
+
     const customAppStripped = sanitizeIsolatedUserAgent(
       'Mozilla/5.0 MyCustomShell/2.0 Chrome/134.0.0.0 Electron/35.0.2 Safari/537.36',
       'MyCustomShell',

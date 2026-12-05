@@ -401,9 +401,10 @@ async function main() {
       !/Chrome\//i.test(observedUa) ||
       /Electron\//i.test(observedUa) ||
       /claudedeck-desktop\//i.test(observedUa) ||
+      /claude-vm\//i.test(observedUa) ||
       !observedBrands.includes('Chromium') ||
       !observedBrands.includes('Google Chrome') ||
-      observedBrands.some((brand) => /Electron|claudedeck/i.test(String(brand))) ||
+      observedBrands.some((brand) => /Electron|claudedeck|claude-vm/i.test(String(brand))) ||
       proof.window?.observedWebdriver !== false ||
       typeof proof.window?.expectedHardwareConcurrency !== 'number' ||
       proof.window?.observedHardwareConcurrency !== proof.window?.expectedHardwareConcurrency ||
@@ -415,6 +416,7 @@ async function main() {
       !/Chrome\//i.test(observedWorkerUa) ||
       /Electron\//i.test(observedWorkerUa) ||
       /claudedeck-desktop\//i.test(observedWorkerUa) ||
+      /claude-vm\//i.test(observedWorkerUa) ||
       proof.window?.hasClaudeDeckBridge !== false ||
       proof.window?.hasNodeRequire !== false ||
       proof.window?.observedScreenWidth !== proof.window?.expectedScreenWidth ||

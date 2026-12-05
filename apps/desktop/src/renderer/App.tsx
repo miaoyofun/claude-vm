@@ -17,6 +17,7 @@ import type {
 import { getBridgeApi, isMockBridgeActive } from './bridge/mock-bridge.js';
 import { AccountPoolView } from './components/AccountPoolView.js';
 import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
+import { BrandLogo } from './components/BrandLogo.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
@@ -684,11 +685,11 @@ function AppContent() {
         <div>
           <div className="brand-box">
             <div className="brand-box__row">
-              <span className="brand-mark" aria-hidden="true">
-                <ShieldCheck size={17} />
+              <span className="brand-mark brand-mark--logo" aria-hidden="true">
+                <BrandLogo size={32} />
               </span>
               <div>
-                <p className="brand-title">ClaudeDeck</p>
+                <p className="brand-title">Claude-VM</p>
                 <p className="brand-caption">{t('隔离控制台', 'Isolated Console')}</p>
               </div>
             </div>

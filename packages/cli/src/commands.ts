@@ -410,7 +410,7 @@ export interface BackupVerifyReport {
 
 export function formatCliHelp(version = CLI_VERSION): string {
   return [
-    `ClaudeDeck CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
+    `Claude-VM CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
     '',
     'Usage:',
     '  claudedeck <command> [options]',
@@ -435,7 +435,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --version                                  Print CLI version',
     '',
     'Global Options:',
-    '  --data-dir <path>                          Override ClaudeDeck data directory (default: $CLAUDEDECK_DATA_DIR or platform app data dir)',
+    '  --data-dir <path>                          Override Claude-VM data directory (default: $CLAUDEDECK_DATA_DIR or platform app data dir)',
     '  --json                                     Emit machine-readable JSON to stdout',
     '  -h, --help                                 Show help',
     '  -v, --version                              Show version',
@@ -1438,7 +1438,7 @@ async function handleDoctorCommand(
   }
 
   const lines: string[] = [
-    `ClaudeDeck Doctor (${report.platform}/${report.arch}, Node v${report.nodeVersion})`,
+    `Claude-VM Doctor (${report.platform}/${report.arch}, Node v${report.nodeVersion})`,
     `Data Dir: ${report.dataDir}`,
     `Summary:  ${report.summary.pass} passed, ${report.summary.warn} warning, ${report.summary.fail} failed (${report.summary.total} checks)`,
     '',

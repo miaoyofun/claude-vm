@@ -1,5 +1,5 @@
 /* =========================================================================
-   ClaudeDeck — Apple / macOS Sequoia Minimalist Design System
+   Claude-VM — Apple / macOS Sequoia Minimalist Design System
    Light & Dark Adaptive via Modern Web Guidance (color-scheme + light-dark)
    ========================================================================= */
 
@@ -514,6 +514,15 @@ dialog::backdrop {
   color: var(--accent-on-primary);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
   flex-shrink: 0;
+}
+
+.brand-mark--logo {
+  inline-size: 2rem;
+  block-size: 2rem;
+  background: transparent;
+  box-shadow: 0 2px 8px light-dark(rgba(0, 81, 200, 0.2), rgba(0, 0, 0, 0.42));
+  border-radius: 9px;
+  overflow: hidden;
 }
 
 .brand-title {

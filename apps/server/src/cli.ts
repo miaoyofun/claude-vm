@@ -75,7 +75,7 @@ async function main(): Promise<void> {
     }
     shuttingDown = true;
     if (!cfg.json) {
-      process.stderr.write(`\nReceived ${signal}, shutting down ClaudeDeck Remote Server...\n`);
+      process.stderr.write(`\nReceived ${signal}, shutting down Claude-VM Remote Server...\n`);
     }
     await instance.stop();
     process.exit(0);

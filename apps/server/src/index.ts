@@ -84,13 +84,13 @@ export function formatConnectionBanner(info: {
 }): string {
   return [
     '========================================================================',
-    ' ClaudeDeck Remote VPS Tunnel Daemon Ready',
+    ' Claude-VM Remote VPS Tunnel Daemon Ready',
     '========================================================================',
     ` Endpoint URL      : ${info.endpointUrl}`,
     ` Pinned SHA-256    : ${info.fingerprintSha256}`,
     ` Auth Bearer Token : ${info.token}`,
     '========================================================================',
-    ' Paste the Endpoint URL, Pinned SHA-256, and Token into your ClaudeDeck',
+    ' Paste the Endpoint URL, Pinned SHA-256, and Token into your Claude-VM',
     ' profile under Runtime Mode -> Remote VPS (WSS + TLS Cert Pin).',
     '========================================================================',
   ].join('\n');

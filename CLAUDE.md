@@ -1,7 +1,7 @@
-# CLAUDE.md — ClaudeDeck Engineering Constitution
+# CLAUDE.md — Claude-VM Engineering Constitution
 
 ## Project Purpose
-**ClaudeDeck** is an anti-detect / fingerprint-browser-style desktop application & CLI workbench isolating multiple **Claude Desktop**, **Claude Code**, and **Chromium Browser** environments across local containers/VMs, native Electron anti-detect windows, and remote Linux VPS encrypted tunnels.
+**Claude-VM** is an anti-detect / fingerprint-browser-style desktop application & CLI workbench isolating multiple **Claude Desktop**, **Claude Code**, and **Chromium Browser** environments across local containers/VMs, native Electron anti-detect windows, and remote Linux VPS encrypted tunnels.
 
 ## Hard Security & Anti-Correlation Invariants (NEVER VIOLATE)
 1. **Mandatory Proxy Exit `TZ` & `Locale` (`en_US.UTF-8` default; `zh_CN.UTF-8` explicit opt-in) Auto-Alignment**

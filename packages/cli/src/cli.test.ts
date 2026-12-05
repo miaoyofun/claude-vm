@@ -302,7 +302,7 @@ describe('@claudedeck/cli', () => {
     it('supports help, --help, --version, and rejects unknown commands with exitCode 2', async () => {
       const helpRes = await runCliCommand(['--help']);
       expect(helpRes.exitCode).toBe(0);
-      expect(helpRes.stdout).toContain('ClaudeDeck CLI');
+      expect(helpRes.stdout).toContain('Claude-VM CLI');
       expect(helpRes.stdout).toContain('list');
       expect(helpRes.stdout).toContain('audit');
       expect(helpRes.stdout).toContain('doctor');
@@ -1292,7 +1292,7 @@ describe('@claudedeck/cli', () => {
       });
       expect(textRes.exitCode).toBe(0);
       expect(fs.existsSync(nonexistentDataDir)).toBe(false);
-      expect(textRes.stdout).toContain('ClaudeDeck Doctor');
+      expect(textRes.stdout).toContain('Claude-VM Doctor');
       expect(textRes.stdout).toContain('(node-runtime)');
       expect(textRes.stdout).toContain('(host-tools)');
       expect(textRes.stdout).toContain('<redacted-home>/never-created-data-dir');

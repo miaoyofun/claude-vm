@@ -517,6 +517,7 @@ export function sanitizeIsolatedUserAgent(rawUa: string, appName?: string): stri
   let cleaned = typeof rawUa === 'string' ? rawUa : '';
   cleaned = cleaned
     .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*claude-vm(?:-[a-z0-9._-]+)?\/[^\s]+/gi, '')
     .replace(/\s*claudedeck(?:-[a-z0-9._-]+)?\/[^\s]+/gi, '');
 
   const trimmedAppName = typeof appName === 'string' ? appName.trim() : '';
@@ -1014,7 +1015,7 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ClaudeDeck Isolation Self-Test — ${safeProfileName}</title>
+  <title>Claude-VM Isolation Self-Test — ${safeProfileName}</title>
   <style>
     :root {
       color-scheme: dark;
@@ -1108,7 +1109,7 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
 </head>
 <body>
   <div class="container">
-    <h1>ClaudeDeck Isolated Window Self-Test</h1>
+    <h1>Claude-VM Isolated Window Self-Test</h1>
     <p class="subtitle">Zero-external-dependency runtime fingerprint &amp; anti-leak verification for <strong>${safeProfileName}</strong></p>
 
     <div class="meta-grid">

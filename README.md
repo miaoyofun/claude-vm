@@ -1,6 +1,10 @@
-# ClaudeDeck
+<p align="center">
+  <img src="./apps/desktop/public/logo.svg" width="96" height="96" alt="Claude-VM Logo" />
+</p>
 
-**ClaudeDeck** 是一款面向 **Claude Desktop / Claude Code / 独立反检测浏览器** 的指纹浏览器式多环境隔离工作台，融合了 [Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) 的系统级设备指纹与防泄露代理设计，以及 [cc-desk-tunnel](https://github.com/sun168567/cc-desk-tunnel) 的单端口加密隧道与本机项目解耦执行架构。
+# Claude-VM
+
+**Claude-VM** 是一款面向 **Claude Desktop / Claude Code / 独立反检测浏览器** 的指纹浏览器式多环境隔离工作台，融合了 [Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) 的系统级设备指纹与防泄露代理设计，以及 [cc-desk-tunnel](https://github.com/sun168567/cc-desk-tunnel) 的单端口加密隧道与本机项目解耦执行架构。
 
 ## 核心安全与防关联红线（Hard Invariants）
 

@@ -5,6 +5,7 @@ import {
   app,
   dialog,
   ipcMain,
+  nativeImage,
   nativeTheme,
   safeStorage,
   session,
@@ -35,7 +36,8 @@ import { DeckService } from './deck-service.js';
 import { IsolatedWindowManager } from './isolated-window-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-app.setName('claudedeck-desktop');
+const APP_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
+app.setName('Claude-VM');
 const isSmokeTest = !app.isPackaged && process.env.CLAUDEDECK_SMOKE_TEST === '1';
 
 interface SmokeLocalProxyConfig {
@@ -676,12 +678,12 @@ function attachSmokeTestHarness(
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
           const text = document.getElementById('root')?.textContent ?? '';
-          if (text.includes('ClaudeDeck')) {
+          if (text.includes('Claude-VM')) {
             return true;
           }
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
-        return (document.getElementById('root')?.textContent ?? '').includes('ClaudeDeck');
+        return (document.getElementById('root')?.textContent ?? '').includes('Claude-VM');
       };
 
       const rootRendered = await waitForRootReady(5000);
@@ -735,7 +737,7 @@ function attachSmokeTestHarness(
         throw new Error('Smoke assertion failed: Content-Security-Policy contains standalone wildcard wss: token.');
       }
       if (!rootRendered) {
-        throw new Error('Smoke assertion failed: #root did not render "ClaudeDeck" within 5000ms.');
+        throw new Error('Smoke assertion failed: #root did not render "Claude-VM" within 5000ms.');
       }
 
       const [profiles, audit, capabilities, mihomoInfo, emptyDispatch] = await Promise.all([
@@ -844,6 +846,7 @@ function createMainWindow(options?: {
   const allowedDevOrigin = trustedDev?.origin ?? null;
 
   const isMac = process.platform === 'darwin';
+  const appIcon = nativeImage.createFromPath(APP_ICON_PATH);
   const getAdaptiveWindowBg = (): string =>
     nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#f5f5f7';
 
@@ -854,7 +857,8 @@ function createMainWindow(options?: {
     minHeight: 640,
     show: options?.show ?? true,
     backgroundColor: getAdaptiveWindowBg(),
-    title: 'ClaudeDeck',
+    title: 'Claude-VM',
+    ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
     ...(isMac
       ? {
           titleBarStyle: 'hiddenInset' as const,
@@ -924,8 +928,15 @@ if (hasSingleInstanceLock) {
   void app
     .whenReady()
     .then(() => {
-      if (isSmokeTest && process.platform === 'darwin') {
-        app.dock?.hide();
+      if (process.platform === 'darwin' && app.dock) {
+        if (isSmokeTest) {
+          app.dock.hide();
+        } else {
+          const dockIcon = nativeImage.createFromPath(APP_ICON_PATH);
+          if (!dockIcon.isEmpty()) {
+            app.dock.setIcon(dockIcon);
+          }
+        }
       }
 
       const trustedDev = resolveTrustedDevRendererUrl();
@@ -1020,7 +1031,7 @@ if (hasSingleInstanceLock) {
       if (isSmokeTest) {
         process.stderr.write(`CLAUDEDECK_SMOKE_FAIL Startup error: ${message}\n`);
       } else {
-        process.stderr.write(`ClaudeDeck main startup error: ${message}\n`);
+        process.stderr.write(`Claude-VM main startup error: ${message}\n`);
       }
       if (deckService) {
         void deckService
