@@ -16,7 +16,12 @@ import {
   type RuntimeInstanceInfo,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
-import { JailedProjectBridge, TunnelClient, WsVncBridge } from '@claudedeck/tunnel';
+import {
+  JailedProjectBridge,
+  TunnelClient,
+  WsVncBridge,
+  type TunnelConnectionMetrics,
+} from '@claudedeck/tunnel';
 import {
   materializeProfileBundle,
   type BuildChromiumArgsFn,
@@ -35,6 +40,18 @@ export type VncTargetPortOverrideFn = (
   bundle: MaterializedProfileBundle,
 ) => number | null;
 
+export interface RemoteTunnelResilienceOptions {
+  autoReconnect?: boolean;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  maxReconnectAttempts?: number;
+  onReconnecting?: (profileId: string, attempt: number, delayMs: number, reason: string) => void;
+  onReconnected?: (profileId: string, attempt: number) => void;
+  onReconnectFailed?: (profileId: string, reason: string) => void;
+}
+
 export interface ProfileRuntimeManagerOptions {
   workRootDir: string;
   verifyEgress: (profile: Profile) => Promise<EgressCheckResult>;
@@ -47,7 +64,17 @@ export interface ProfileRuntimeManagerOptions {
   proxyGatewayIp?: string;
   hostHomeDir?: string;
   hostUsername?: string;
+  tunnelResilience?: RemoteTunnelResilienceOptions;
 }
+
+export const DEFAULT_REMOTE_TUNNEL_RESILIENCE = {
+  autoReconnect: true,
+  heartbeatIntervalMs: 15_000,
+  heartbeatTimeoutMs: 30_000,
+  reconnectBaseDelayMs: 1_000,
+  reconnectMaxDelayMs: 15_000,
+  maxReconnectAttempts: 8,
+} as const;
 
 interface ActiveManagedRuntime {
   info: RuntimeInstanceInfo;
@@ -108,6 +135,7 @@ export class ProfileRuntimeManager {
   private readonly proxyGatewayIp?: string;
   private readonly hostHomeDir: string;
   private readonly hostUsername?: string;
+  private readonly tunnelResilience?: RemoteTunnelResilienceOptions;
 
   private readonly runtimes = new Map<string, ActiveManagedRuntime>();
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
@@ -127,6 +155,7 @@ export class ProfileRuntimeManager {
     this.proxyGatewayIp = options.proxyGatewayIp;
     this.hostHomeDir = options.hostHomeDir ?? os.homedir();
     this.hostUsername = options.hostUsername ?? getSafeHostUsername();
+    this.tunnelResilience = options.tunnelResilience;
   }
 
   private async runExclusiveForProfile<T>(
@@ -253,12 +282,46 @@ export class ProfileRuntimeManager {
     try {
       if (profile.runtimeMode === 'remote-vps') {
         const remoteCfg = profile.remoteVps!;
+        const resilience = this.tunnelResilience;
+        const heartbeatIntervalMs =
+          resilience?.heartbeatIntervalMs ?? DEFAULT_REMOTE_TUNNEL_RESILIENCE.heartbeatIntervalMs;
+        const heartbeatTimeoutMs =
+          resilience?.heartbeatTimeoutMs ??
+          (resilience?.heartbeatIntervalMs !== undefined
+            ? Math.max(resilience.heartbeatIntervalMs * 2, 1_000)
+            : DEFAULT_REMOTE_TUNNEL_RESILIENCE.heartbeatTimeoutMs);
+        const autoReconnect =
+          resilience?.autoReconnect ?? DEFAULT_REMOTE_TUNNEL_RESILIENCE.autoReconnect;
+        const reconnectBaseDelayMs =
+          resilience?.reconnectBaseDelayMs ?? DEFAULT_REMOTE_TUNNEL_RESILIENCE.reconnectBaseDelayMs;
+        const reconnectMaxDelayMs =
+          resilience?.reconnectMaxDelayMs ?? DEFAULT_REMOTE_TUNNEL_RESILIENCE.reconnectMaxDelayMs;
+        const maxReconnectAttempts =
+          resilience?.maxReconnectAttempts ?? DEFAULT_REMOTE_TUNNEL_RESILIENCE.maxReconnectAttempts;
+
         const client = new TunnelClient({
           endpointUrl: remoteCfg.endpointUrl,
           pinnedCertSha256: remoteCfg.pinnedCertSha256,
           token: resolvedRemoteToken!,
           sessionId: profile.id,
+          profileId: profile.id,
           bridge,
+          autoReconnect,
+          heartbeatIntervalMs,
+          heartbeatTimeoutMs,
+          reconnectBaseDelayMs,
+          reconnectMaxDelayMs,
+          maxReconnectAttempts,
+          onReconnecting: resilience?.onReconnecting
+            ? (attempt, delayMs, reason) =>
+                resilience.onReconnecting?.(profile.id, attempt, delayMs, reason)
+            : undefined,
+          onReconnected: resilience?.onReconnected
+            ? (attempt) => resilience.onReconnected?.(profile.id, attempt)
+            : undefined,
+          onReconnectFailed: resilience?.onReconnectFailed
+            ? (reason) => resilience.onReconnectFailed?.(profile.id, reason)
+            : undefined,
         });
 
         tunnelClient = client;
@@ -512,6 +575,14 @@ export class ProfileRuntimeManager {
     return active.bridge;
   }
 
+  public getTunnelMetrics(profileId: string): TunnelConnectionMetrics | null {
+    const active = this.runtimes.get(profileId);
+    if (!active || active.info.status !== 'running' || !active.tunnelClient) {
+      return null;
+    }
+    return active.tunnelClient.getConnectionMetrics();
+  }
+
   public getLastEgress(profileId: string): EgressCheckResult | null {
     return this.lastEgressByProfile.get(profileId) ?? null;
   }
@@ -651,13 +722,34 @@ export class ProfileRuntimeManager {
     let runtimeReadyPassed = true;
     let runtimeReadyDetail: string;
     if (profile.runtimeMode === 'remote-vps') {
-      runtimeReadyPassed =
-        Boolean(profile.remoteVps) && (isRuntimeRunning ? runtimeInfo.tunnelConnected : true);
+      const tunnelMetrics =
+        isRuntimeRunning && managed?.tunnelClient
+          ? managed.tunnelClient.getConnectionMetrics()
+          : null;
+      const liveConnected = tunnelMetrics
+        ? tunnelMetrics.connected
+        : Boolean(runtimeInfo?.tunnelConnected);
+      runtimeReadyPassed = Boolean(profile.remoteVps) && (isRuntimeRunning ? liveConnected : true);
+
+      const metricParts: string[] = [];
+      if (tunnelMetrics) {
+        metricParts.push(
+          tunnelMetrics.lastPingMs !== null
+            ? `ping ${tunnelMetrics.lastPingMs}ms`
+            : 'ping pending',
+        );
+        metricParts.push(`reconnects=${tunnelMetrics.reconnectCount}`);
+        if (tunnelMetrics.reconnecting) {
+          metricParts.push('reconnecting');
+        }
+      }
+      const metricsSuffix = metricParts.length > 0 ? ` [${metricParts.join(', ')}]` : '';
+
       runtimeReadyDetail =
-        isRuntimeRunning && runtimeInfo.tunnelConnected
-          ? `Connected to remote VPS ${profile.remoteVps?.endpointUrl ?? ''} with SHA-256 certificate pin verified.`
+        isRuntimeRunning && liveConnected
+          ? `Connected to remote VPS ${profile.remoteVps?.endpointUrl ?? ''} with SHA-256 certificate pin verified${metricsSuffix}.`
           : isRuntimeRunning
-            ? `Remote VPS tunnel to ${profile.remoteVps?.endpointUrl ?? 'unknown'} disconnected (fail-closed).`
+            ? `Remote VPS tunnel to ${profile.remoteVps?.endpointUrl ?? 'unknown'} disconnected (fail-closed)${metricsSuffix}.`
             : profile.remoteVps
               ? `Configured for remote VPS ${profile.remoteVps.endpointUrl} (tunnel currently stopped).`
               : 'Remote VPS mode selected without endpoint/pin configuration.';

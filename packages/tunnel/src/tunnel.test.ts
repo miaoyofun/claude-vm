@@ -1003,4 +1003,528 @@ describe('@claudedeck/tunnel', () => {
       await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
     }
   });
+
+  it('tracks live WS ping/pong RTT in lastPingMs, updates zero-secret session metrics, and terminates half-open silent peers on heartbeatTimeoutMs', async () => {
+    const token = 'heartbeat-live-secret-token-123456';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+    const info = await server.start();
+
+    const client = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'heartbeat-live-session',
+      profileId: 'profile-heartbeat-1',
+      heartbeatIntervalMs: 30,
+      heartbeatTimeoutMs: 250,
+    });
+    activeClients.push(client);
+    await client.connect();
+
+    // Wait for first WS ping/pong cycle to populate lastPingMs
+    const rttDeadline = Date.now() + 2_000;
+    while (Date.now() < rttDeadline && client.getConnectionMetrics().lastPingMs === null) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const metrics = client.getConnectionMetrics();
+    expect(metrics.connected).toBe(true);
+    expect(metrics.reconnectCount).toBe(0);
+    expect(metrics.reconnecting).toBe(false);
+    expect(metrics.lastPingMs).not.toBeNull();
+    expect(metrics.lastPingMs!).toBeGreaterThanOrEqual(0);
+
+    // Server session metrics track live heartbeat activity without leaking tokens/certs/paths
+    const initialSessions = server.getSessionMetrics();
+    expect(initialSessions).toHaveLength(1);
+    expect(initialSessions[0]?.sessionId).toBe('heartbeat-live-session');
+    expect(initialSessions[0]?.profileId).toBe('profile-heartbeat-1');
+    const serializedMetrics = JSON.stringify(initialSessions);
+    expect(serializedMetrics).not.toContain(token);
+    expect(serializedMetrics).not.toContain(info.fingerprintSha256);
+    expect(serializedMetrics).not.toContain(sandboxRoot);
+    expect(serializedMetrics).not.toContain(os.homedir());
+
+    const firstActivityMs = Date.parse(initialSessions[0]!.lastActivityAt);
+    await new Promise((r) => setTimeout(r, 75));
+    const updatedSessions = server.getSessionMetrics();
+    expect(Date.parse(updatedSessions[0]!.lastActivityAt)).toBeGreaterThan(firstActivityMs);
+
+    // Health snapshot remains strictly zero-secret with the exact 4 operational keys
+    const health = server.getHealthSnapshot();
+    expect(Object.keys(health).sort()).toEqual(['activeSessions', 'ok', 'status', 'uptimeSec']);
+    expect(health.activeSessions).toBe(1);
+
+    await client.close();
+    await server.stop();
+
+    // Dead-peer detection: silent server completes hello_ack but never replies pong to client ping frames
+    const silentCert = await generateSelfSignedTlsCert({ commonName: 'silent-peer.local' });
+    const silentHttps = https.createServer({
+      cert: silentCert.certPem,
+      key: silentCert.keyPem,
+    });
+    const silentWss = new WebSocketServer({
+      server: silentHttps,
+      path: '/tunnel',
+      autoPong: false,
+    });
+    const silentSockets = new Set<WebSocket>();
+    let pingFramesReceived = 0;
+
+    silentWss.on('connection', (ws) => {
+      silentSockets.add(ws);
+      ws.on('error', () => {
+        // expected on client terminate
+      });
+      ws.once('close', () => silentSockets.delete(ws));
+      ws.on('ping', () => {
+        pingFramesReceived += 1;
+        // Intentionally silent: never send pong
+      });
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(decodeWsFrameUtf8(raw)) as { type?: string; sessionId?: string };
+        if (parsed.type === 'hello' && parsed.sessionId) {
+          ws.send(
+            JSON.stringify({
+              type: 'hello_ack',
+              sessionId: parsed.sessionId,
+              serverTime: new Date().toISOString(),
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      silentHttps.once('error', reject);
+      silentHttps.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const addr = silentHttps.address();
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Failed to bind silent peer test server');
+      }
+
+      const deadPeerClient = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${addr.port}/tunnel`,
+        pinnedCertSha256: silentCert.fingerprintSha256,
+        token: 'silent-peer-token-123456',
+        sessionId: 'silent-peer-session',
+        heartbeatIntervalMs: 25,
+        heartbeatTimeoutMs: 80,
+        autoReconnect: false,
+      });
+      activeClients.push(deadPeerClient);
+      await deadPeerClient.connect();
+      expect(deadPeerClient.isConnected()).toBe(true);
+
+      // Client must detect missing pong and forcibly terminate socket promptly
+      const terminateDeadline = Date.now() + 2_000;
+      while (Date.now() < terminateDeadline && deadPeerClient.isConnected()) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(pingFramesReceived).toBeGreaterThanOrEqual(1);
+      expect(deadPeerClient.isConnected()).toBe(false);
+      expect(deadPeerClient.getConnectionMetrics()).toEqual({
+        connected: false,
+        reconnectCount: 0,
+        lastPingMs: null,
+        reconnecting: false,
+      });
+
+      const serverCloseDeadline = Date.now() + 1_000;
+      while (Date.now() < serverCloseDeadline && silentSockets.size > 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(silentSockets.size).toBe(0);
+    } finally {
+      for (const s of silentSockets) s.terminate();
+      await new Promise<void>((resolve) => silentWss.close(() => resolve()));
+      silentHttps.closeAllConnections();
+      await new Promise<void>((resolve) => silentHttps.close(() => resolve()));
+    }
+  });
+
+  it('auto-reconnects with exponential backoff when TunnelServer restarts with the SAME pinned cert and resumes RPCs', async () => {
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'alpha-repo',
+      readOnly: false,
+    });
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+    });
+
+    const cert = await generateSelfSignedTlsCert({ commonName: 'same-cert-reconnect.local' });
+    const token = 'same-cert-reconnect-token-123456';
+
+    const server1 = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(server1);
+    const info1 = await server1.start();
+    const boundPort = info1.port;
+
+    const reconnectingEvents: Array<{ attempt: number; delayMs: number; reason: string }> = [];
+    const reconnectedAttempts: number[] = [];
+    const failedReasons: string[] = [];
+
+    let resolveReconnected!: () => void;
+    const reconnectedPromise = new Promise<void>((resolve) => {
+      resolveReconnected = resolve;
+    });
+
+    const client = new TunnelClient({
+      endpointUrl: info1.endpointUrl,
+      pinnedCertSha256: cert.fingerprintSha256,
+      token,
+      sessionId: 'resilient-reconnect-session',
+      bridge,
+      heartbeatIntervalMs: 40,
+      heartbeatTimeoutMs: 250,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 30,
+      reconnectMaxDelayMs: 120,
+      maxReconnectAttempts: 10,
+      onReconnecting: (attempt, delayMs, reason) => {
+        reconnectingEvents.push({ attempt, delayMs, reason });
+      },
+      onReconnected: (attempt) => {
+        reconnectedAttempts.push(attempt);
+        resolveReconnected();
+      },
+      onReconnectFailed: (reason) => {
+        failedReasons.push(reason);
+      },
+    });
+    activeClients.push(client);
+
+    await client.connect();
+    expect(client.getConnectionMetrics().reconnectCount).toBe(0);
+
+    const beforeRead = await server1.readProjectFile(
+      'alpha-repo',
+      'src/hello.ts',
+      'resilient-reconnect-session',
+    );
+    expect(Buffer.from(beforeRead.contentBase64, 'base64').toString('utf8')).toContain(
+      'hello claudedeck',
+    );
+
+    // Stop server1 and let at least one backoff cycle start before restarting on the same port with the SAME cert/key
+    await server1.stop();
+    const waitFirstRetry = Date.now() + 1_500;
+    while (Date.now() < waitFirstRetry && reconnectingEvents.length < 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(reconnectingEvents.length).toBeGreaterThanOrEqual(1);
+    expect(reconnectingEvents[0]?.attempt).toBe(1);
+    expect(reconnectingEvents[0]?.delayMs).toBe(30);
+
+    // Let attempt 1 fail while server is down so attempt 2 proves exponential backoff (60ms)
+    const waitSecondRetry = Date.now() + 1_500;
+    while (Date.now() < waitSecondRetry && reconnectingEvents.length < 2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(reconnectingEvents.length).toBeGreaterThanOrEqual(2);
+    expect(reconnectingEvents[1]?.attempt).toBe(2);
+    expect(reconnectingEvents[1]?.delayMs).toBe(60);
+
+    const server2 = new TunnelServer({
+      host: '127.0.0.1',
+      port: boundPort,
+      token,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(server2);
+    await server2.start();
+
+    await Promise.race([
+      reconnectedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for TunnelClient auto-reconnect')), 3_000),
+      ),
+    ]);
+
+    expect(failedReasons).toEqual([]);
+    expect(reconnectedAttempts).toHaveLength(1);
+    expect(client.isConnected()).toBe(true);
+    const metrics = client.getConnectionMetrics();
+    expect(metrics.connected).toBe(true);
+    expect(metrics.reconnectCount).toBe(1);
+    expect(metrics.reconnecting).toBe(false);
+
+    // Bidirectional RPCs succeed cleanly after automatic reconnect
+    expect((await client.ping()).pong).toBe(true);
+    await server2.waitForClient(2_000, 'resilient-reconnect-session');
+    const afterRead = await server2.readProjectFile(
+      'alpha-repo',
+      'src/hello.ts',
+      'resilient-reconnect-session',
+    );
+    expect(Buffer.from(afterRead.contentBase64, 'base64').toString('utf8')).toContain(
+      'hello claudedeck',
+    );
+  });
+
+  it('fails closed permanently on TLS pin mismatch or 401 auth rejection during reconnect (Hard Invariant #4)', async () => {
+    const certA = await generateSelfSignedTlsCert({ commonName: 'legit-server.local' });
+    const certB = await generateSelfSignedTlsCert({ commonName: 'rogue-mitm-server.local' });
+    expect(certA.fingerprintSha256).not.toBe(certB.fingerprintSha256);
+
+    const token = 'pin-fail-closed-token-123456';
+    const legitServer = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token,
+      certPem: certA.certPem,
+      keyPem: certA.keyPem,
+    });
+    activeServers.push(legitServer);
+    const info = await legitServer.start();
+    const boundPort = info.port;
+
+    let reconnectingCount = 0;
+    let reconnectedCount = 0;
+    const failedReasons: string[] = [];
+    let resolveFailed!: (reason: string) => void;
+    const failedPromise = new Promise<string>((resolve) => {
+      resolveFailed = resolve;
+    });
+
+    const client = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: certA.fingerprintSha256,
+      token,
+      sessionId: 'pin-guard-reconnect-session',
+      autoReconnect: true,
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      maxReconnectAttempts: 8,
+      onReconnecting: () => {
+        reconnectingCount += 1;
+      },
+      onReconnected: () => {
+        reconnectedCount += 1;
+      },
+      onReconnectFailed: (reason) => {
+        failedReasons.push(reason);
+        resolveFailed(reason);
+      },
+    });
+    activeClients.push(client);
+    await client.connect();
+    expect(client.isConnected()).toBe(true);
+
+    // Stop legit server and start a rogue server with a DIFFERENT TLS cert on the exact same port
+    await legitServer.stop();
+    let rogueUpgradeReached = 0;
+    const rogueServer = new TunnelServer({
+      host: '127.0.0.1',
+      port: boundPort,
+      token,
+      certPem: certB.certPem,
+      keyPem: certB.keyPem,
+      onUpgradeAttempt: () => {
+        rogueUpgradeReached += 1;
+      },
+    });
+    activeServers.push(rogueServer);
+    await rogueServer.start();
+
+    const failReason = await Promise.race([
+      failedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for TLS pin mismatch abort')), 3_000),
+      ),
+    ]);
+
+    expect(failReason).toMatch(/pin mismatch/i);
+    // Crucial Hard Invariant #4: Bearer token / HTTP Upgrade MUST NEVER reach the rogue server!
+    expect(rogueUpgradeReached).toBe(0);
+    expect(reconnectedCount).toBe(0);
+    expect(client.isConnected()).toBe(false);
+    expect(client.getConnectionMetrics()).toEqual({
+      connected: false,
+      reconnectCount: 0,
+      lastPingMs: null,
+      reconnecting: false,
+    });
+
+    // Confirm no further retry loop runs after fail-closed abort
+    const attemptsAtAbort = reconnectingCount;
+    await new Promise((r) => setTimeout(r, 180));
+    expect(reconnectingCount).toBe(attemptsAtAbort);
+    expect(failedReasons).toHaveLength(1);
+    expect(rogueUpgradeReached).toBe(0);
+    expect(client.isConnected()).toBe(false);
+
+    await rogueServer.stop();
+    await client.close();
+
+    // Also prove 401 auth rejection on reconnect aborts fail-closed without retrying
+    const authServer1 = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'initial-valid-token-123456',
+      certPem: certA.certPem,
+      keyPem: certA.keyPem,
+    });
+    activeServers.push(authServer1);
+    const authInfo = await authServer1.start();
+
+    let authFailedReason = '';
+    let resolveAuthFailed!: () => void;
+    const authFailedPromise = new Promise<void>((resolve) => {
+      resolveAuthFailed = resolve;
+    });
+    let authReconnectingCount = 0;
+
+    const authClient = new TunnelClient({
+      endpointUrl: authInfo.endpointUrl,
+      pinnedCertSha256: certA.fingerprintSha256,
+      token: 'initial-valid-token-123456',
+      sessionId: 'auth-guard-reconnect-session',
+      autoReconnect: true,
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      maxReconnectAttempts: 8,
+      onReconnecting: () => {
+        authReconnectingCount += 1;
+      },
+      onReconnectFailed: (reason) => {
+        authFailedReason = reason;
+        resolveAuthFailed();
+      },
+    });
+    activeClients.push(authClient);
+    await authClient.connect();
+
+    await authServer1.stop();
+    let rotatedUpgradeAttempts = 0;
+    const authServer2 = new TunnelServer({
+      host: '127.0.0.1',
+      port: authInfo.port,
+      token: 'rotated-different-token-999999',
+      certPem: certA.certPem,
+      keyPem: certA.keyPem,
+      onUpgradeAttempt: () => {
+        rotatedUpgradeAttempts += 1;
+      },
+    });
+    activeServers.push(authServer2);
+    await authServer2.start();
+
+    await Promise.race([
+      authFailedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for 401 reconnect abort')), 3_000),
+      ),
+    ]);
+
+    expect(authFailedReason).toMatch(/401|authentication rejected/i);
+    expect(authClient.isConnected()).toBe(false);
+    expect(authClient.getConnectionMetrics().reconnecting).toBe(false);
+
+    const authAttemptsAtAbort = authReconnectingCount;
+    await new Promise((r) => setTimeout(r, 180));
+    expect(authReconnectingCount).toBe(authAttemptsAtAbort);
+    expect(rotatedUpgradeAttempts).toBe(1);
+  });
+
+  it('cancels pending reconnect backoff cleanly on close() and stays disconnected after server restarts', async () => {
+    const cert = await generateSelfSignedTlsCert({ commonName: 'close-during-backoff.local' });
+    const token = 'close-during-backoff-token-123456';
+
+    const server1 = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(server1);
+    const info1 = await server1.start();
+    const boundPort = info1.port;
+
+    let resolveReconnecting!: () => void;
+    const reconnectingPromise = new Promise<void>((resolve) => {
+      resolveReconnecting = resolve;
+    });
+    let reconnectedCount = 0;
+    let failedCount = 0;
+
+    const client = new TunnelClient({
+      endpointUrl: info1.endpointUrl,
+      pinnedCertSha256: cert.fingerprintSha256,
+      token,
+      sessionId: 'cancel-backoff-session',
+      heartbeatIntervalMs: 50,
+      heartbeatTimeoutMs: 250,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 120,
+      reconnectMaxDelayMs: 500,
+      maxReconnectAttempts: 10,
+      onReconnecting: () => {
+        resolveReconnecting();
+      },
+      onReconnected: () => {
+        reconnectedCount += 1;
+      },
+      onReconnectFailed: () => {
+        failedCount += 1;
+      },
+    });
+    activeClients.push(client);
+
+    await client.connect();
+    await server1.stop();
+
+    await Promise.race([
+      reconnectingPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for onReconnecting')), 2_000),
+      ),
+    ]);
+
+    expect(client.getConnectionMetrics().reconnecting).toBe(true);
+
+    // Close client during backoff window
+    await client.close();
+    expect(client.isConnected()).toBe(false);
+    expect(client.getConnectionMetrics().reconnecting).toBe(false);
+
+    // Restart server on the exact same port & cert; client MUST remain closed and never reconnect
+    const server2 = new TunnelServer({
+      host: '127.0.0.1',
+      port: boundPort,
+      token,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(server2);
+    await server2.start();
+
+    await new Promise((r) => setTimeout(r, 260));
+    expect(client.isConnected()).toBe(false);
+    expect(client.getConnectionMetrics()).toEqual({
+      connected: false,
+      reconnectCount: 0,
+      lastPingMs: null,
+      reconnecting: false,
+    });
+    expect(reconnectedCount).toBe(0);
+    expect(failedCount).toBe(0);
+    expect(server2.isClientConnected()).toBe(false);
+  });
 });

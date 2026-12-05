@@ -11,13 +11,19 @@ import {
   GeoAlignmentError,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
+  MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
   ProfileSchema,
+  SCRYPT_N_LEGACY,
+  SCRYPT_N_V3,
   SmbiosIdentitySchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
   computeProfileSubnetSlot,
+  decryptProfileBackupEnvelope,
+  encryptProfileBackupEnvelope,
+  inspectProfileBackupEnvelope,
   isForbiddenPrivateIp,
   isPrivateOrLocalHostname,
   isSelfReferentialProxyLoopback,
@@ -988,6 +994,345 @@ describe('@claudedeck/shared security invariants', () => {
         profiles: [{ id: 'not-a-uuid', name: '' }],
       });
       expect(badProfile.success).toBe(false);
+    });
+  });
+
+  describe('Canonical .cdeck backup crypto (backup-crypto.ts)', () => {
+    function makeBackupProfile(
+      seed: number,
+      overrides: Partial<{
+        name: string;
+        localeMode: Profile['geo']['localeMode'];
+        status: Profile['status'];
+        lastError: string | null;
+        authorizedMounts: Profile['authorizedMounts'];
+        remoteVps: Profile['remoteVps'];
+      }> = {},
+    ): Profile {
+      const nowIso = new Date().toISOString();
+      const hex2 = (n: number) => (n & 0xff).toString(16).padStart(2, '0');
+      const alphaChar = String.fromCharCode('a'.charCodeAt(0) + (seed % 16));
+      return ProfileSchema.parse({
+        id: crypto.randomUUID(),
+        name: overrides.name ?? `Backup-Profile-${seed}`,
+        group: 'Backups',
+        tags: ['cdeck'],
+        notes: 'Backup round-trip fixture',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-container',
+        fingerprint: {
+          hostname: `bk-node-${seed}a`,
+          machineId: hex2(seed + 10).repeat(16),
+          hardwareUuid: crypto.randomUUID(),
+          macAddress: `02:5b:9c:20:${hex2(seed)}:01`,
+          gatewayMacAddress: `02:5b:9c:20:${hex2(seed)}:02`,
+          smbios: {
+            vendor: 'Lenovo',
+            productModel: 'ThinkPad T14 Gen 4',
+            systemSerial: `BKS${String(seed).padStart(7, '0')}AA`,
+            boardSerial: `BKB${String(seed).padStart(7, '0')}BB`,
+            chassisSerial: `BKC${String(seed).padStart(7, '0')}CC`,
+          },
+          guestUsers: {
+            workspaceUser: `bkuser${seed}`,
+            workspaceHome: `/home/bkuser${seed}`,
+            browserUser: `bkweb${seed}`,
+            browserHome: `/home/bkweb${seed}`,
+          },
+          audioDevice: {
+            vendor: 'Focusrite',
+            model: 'Scarlett 2i2',
+            sinkName: `usb_bk_sink_${seed}`,
+            description: 'Focusrite Scarlett 2i2 USB Audio',
+          },
+          display: {
+            screenWidth: 1920,
+            screenHeight: 1080,
+            windowWidth: 1440,
+            windowHeight: 900,
+            pixelRatio: 1,
+          },
+          browserPolicy: {
+            webgl: 'native',
+            canvas: 'native',
+            graphicsBackend: 'auto',
+            extensionName: `BkPolicy${seed}`,
+            extensionId: alphaChar.repeat(32),
+          },
+          createdAt: nowIso,
+          rotatedAt: nowIso,
+        },
+        geo: {
+          timezoneMode: 'auto-from-proxy',
+          localeMode: overrides.localeMode ?? 'auto-english-by-country',
+          resolvedExitIp: '198.51.100.88',
+          resolvedCountryCode: 'GB',
+          resolvedCity: 'London',
+          resolvedAsn: 'AS13335',
+          resolvedTimezone: 'Europe/London',
+          resolvedLocale: 'en_GB.UTF-8',
+          resolvedBrowserLang: 'en-GB',
+          lastVerifiedAt: nowIso,
+        },
+        proxy: {
+          mode: 'node',
+          targetId: `node-uk-${seed}`,
+          expectedCountryCode: 'GB',
+          dedicatedMixedPort: 24200 + seed,
+          dedicatedDnsPort: 34200 + seed,
+        },
+        authorizedMounts: overrides.authorizedMounts ?? [
+          {
+            id: 'mount-secret-1',
+            hostPath: '/Users/alice/private-work/secret-repo',
+            guestAlias: 'secret-repo',
+            readOnly: false,
+          },
+        ],
+        remoteVps:
+          overrides.remoteVps !== undefined
+            ? overrides.remoteVps
+            : {
+                endpointUrl: 'wss://vps.example.com:8443',
+                pinnedCertSha256: 'AA:'.repeat(31) + 'BB',
+                credentialSecretId: 'vault-secret-remote-vps-token-999',
+              },
+        claudeAccount: {
+          email: 'backup@example.com',
+          plan: 'Max',
+          desktopAuthorized: true,
+          codeAuthorized: true,
+          autoDispatch: true,
+          priority: 10,
+          fiveHourUsagePercent: 12,
+          sevenDayUsagePercent: 20,
+          quotaResetAt: null,
+          activeSessionCount: 1,
+        },
+        status: overrides.status ?? 'running',
+        lastError: overrides.lastError !== undefined ? overrides.lastError : 'stale runtime error',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    it('round-trips v3 (N=131072) encrypted backup, inspects header without decrypting, and strips stale geo/mounts/secrets', () => {
+      const p1 = makeBackupProfile(1, { name: 'Vault-Clean-1' });
+      const p2 = makeBackupProfile(2, {
+        name: 'Vault-Clean-2',
+        localeMode: 'en_US',
+        authorizedMounts: [],
+        remoteVps: null,
+      });
+      const passphrase = 'correct-horse-battery-staple-v3';
+
+      const encrypted = encryptProfileBackupEnvelope([p1, p2], passphrase);
+      expect(encrypted.version).toBe(3);
+      expect(encrypted.count).toBe(2);
+      expect(encrypted.payload).not.toContain('/Users/alice/private-work/secret-repo');
+      expect(encrypted.payload).not.toContain('vault-secret-remote-vps-token-999');
+      expect(encrypted.payload).not.toContain(passphrase);
+
+      const inspected = inspectProfileBackupEnvelope(encrypted.payload);
+      expect(inspected).toEqual({
+        format: 'claudedeck-backup',
+        version: 3,
+        kdf: 'scrypt',
+        scryptN: SCRYPT_N_V3,
+        cipher: 'aes-256-gcm',
+        byteLength: Buffer.byteLength(encrypted.payload, 'utf8'),
+      });
+
+      const decrypted = decryptProfileBackupEnvelope(encrypted.payload, passphrase);
+      expect(decrypted.version).toBe(3);
+      expect(Number.isFinite(Date.parse(decrypted.exportedAt))).toBe(true);
+      expect(decrypted.profiles).toHaveLength(2);
+
+      const restored1 = decrypted.profiles[0]!;
+      expect(restored1.id).toBe(p1.id);
+      expect(restored1.name).toBe('Vault-Clean-1');
+      // Stale geo cleared while preserving localeMode
+      expect(restored1.geo).toEqual({
+        timezoneMode: 'auto-from-proxy',
+        localeMode: 'auto-english-by-country',
+        resolvedExitIp: null,
+        resolvedCountryCode: null,
+        resolvedCity: null,
+        resolvedAsn: null,
+        resolvedTimezone: null,
+        resolvedLocale: 'en_US.UTF-8',
+        resolvedBrowserLang: 'en-US',
+        lastVerifiedAt: null,
+      });
+      // Host mounts, remote VPS secret refs, and transient status/error stripped
+      expect(restored1.authorizedMounts).toEqual([]);
+      expect(restored1.remoteVps).toBeNull();
+      expect(restored1.status).toBe('stopped');
+      expect(restored1.lastError).toBeNull();
+    });
+
+    it('rejects wrong passphrase, tampered ciphertext/tag/AAD, malformed base64, invalid passphrase lengths, and >16MiB payloads', () => {
+      const p1 = makeBackupProfile(3, { name: 'Tamper-Guard' });
+      const passphrase = 'super-secure-passphrase-2026';
+      const encrypted = encryptProfileBackupEnvelope([p1], passphrase);
+
+      // Passphrase bounds
+      expect(() => encryptProfileBackupEnvelope([p1], 'short')).toThrow(/8 and 256/i);
+      expect(() => encryptProfileBackupEnvelope([p1], 'a'.repeat(257))).toThrow(/8 and 256/i);
+      expect(() => encryptProfileBackupEnvelope([], passphrase)).toThrow(/At least one profile/i);
+
+      // Wrong passphrase
+      const badPass = 'wrong-passphrase-do-not-echo';
+      try {
+        decryptProfileBackupEnvelope(encrypted.payload, badPass);
+        throw new Error('Expected decryptProfileBackupEnvelope to throw');
+      } catch (err) {
+        expect((err as Error).message).toMatch(/decrypt|passphrase|tampered/i);
+        expect((err as Error).message).not.toContain(badPass);
+      }
+
+      // Tampered ciphertext
+      const tamperedCt = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      const ctBuf = Buffer.from(String(tamperedCt.ciphertext), 'base64');
+      ctBuf[0] = ctBuf[0]! ^ 0xff;
+      tamperedCt.ciphertext = ctBuf.toString('base64');
+      expect(() =>
+        decryptProfileBackupEnvelope(JSON.stringify(tamperedCt), passphrase),
+      ).toThrow(/decrypt|passphrase|tampered/i);
+
+      // Tampered auth tag
+      const tamperedTag = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      const tagBuf = Buffer.from(String(tamperedTag.tag), 'base64');
+      tagBuf[0] = tagBuf[0]! ^ 0x01;
+      tamperedTag.tag = tagBuf.toString('base64');
+      expect(() =>
+        decryptProfileBackupEnvelope(JSON.stringify(tamperedTag), passphrase),
+      ).toThrow(/decrypt|passphrase|tampered/i);
+
+      // Tampered AAD via version downgrade v3 -> v2 (KDF mismatch) and v3 -> v1 (AAD mismatch)
+      const downgradeV2 = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      downgradeV2.version = 2;
+      expect(() => inspectProfileBackupEnvelope(JSON.stringify(downgradeV2))).toThrow(/KDF/i);
+
+      const downgradeV1 = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      downgradeV1.version = 1;
+      downgradeV1.kdfParams = { N: SCRYPT_N_LEGACY, r: 8, p: 1 };
+      expect(() =>
+        decryptProfileBackupEnvelope(JSON.stringify(downgradeV1), passphrase),
+      ).toThrow(/decrypt|passphrase|tampered/i);
+
+      // Tampered header salt / iv fails canonical AAD verification
+      const tamperedSalt = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      const saltBuf = Buffer.from(String(tamperedSalt.salt), 'base64');
+      saltBuf[0] = saltBuf[0]! ^ 0x80;
+      tamperedSalt.salt = saltBuf.toString('base64');
+      expect(() =>
+        decryptProfileBackupEnvelope(JSON.stringify(tamperedSalt), passphrase),
+      ).toThrow(/decrypt|passphrase|tampered/i);
+
+      const tamperedIv = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      const ivBuf = Buffer.from(String(tamperedIv.iv), 'base64');
+      ivBuf[0] = ivBuf[0]! ^ 0x40;
+      tamperedIv.iv = ivBuf.toString('base64');
+      expect(() =>
+        decryptProfileBackupEnvelope(JSON.stringify(tamperedIv), passphrase),
+      ).toThrow(/decrypt|passphrase|tampered/i);
+
+      // Malformed non-canonical base64
+      const badB64 = JSON.parse(encrypted.payload) as Record<string, unknown>;
+      badB64.iv = 'not!valid!base64';
+      expect(() => inspectProfileBackupEnvelope(JSON.stringify(badB64))).toThrow(/malformed "iv"/i);
+
+      // Oversized >16MiB payload
+      const oversized = 'x'.repeat(MAX_BACKUP_PAYLOAD_BYTES + 1);
+      expect(() => inspectProfileBackupEnvelope(oversized)).toThrow(/maximum allowed size/i);
+      expect(() => decryptProfileBackupEnvelope(oversized, passphrase)).toThrow(
+        /maximum allowed size/i,
+      );
+    });
+
+    it('decrypts legacy v1 (static AAD) and v2 (canonical AAD) envelopes with N=16384 and prevents prototype pollution', () => {
+      const p1 = makeBackupProfile(4, { name: 'Legacy-Profile', authorizedMounts: [], remoteVps: null });
+      const exportedAt = '2026-01-15T12:00:00.000Z';
+
+      // Build v1 legacy envelope byte-for-byte
+      const v1Salt = crypto.randomBytes(32);
+      const v1Iv = crypto.randomBytes(12);
+      const v1Key = crypto.scryptSync('legacy-v1-secret', v1Salt, 32, {
+        N: SCRYPT_N_LEGACY,
+        r: 8,
+        p: 1,
+      });
+      const v1Cipher = crypto.createCipheriv('aes-256-gcm', v1Key, v1Iv);
+      v1Cipher.setAAD(Buffer.from('claudedeck-backup-v1', 'utf8'));
+      const v1Plaintext = JSON.stringify({
+        version: 1,
+        exportedAt,
+        profiles: [p1],
+      });
+      const v1Ct = Buffer.concat([v1Cipher.update(v1Plaintext, 'utf8'), v1Cipher.final()]);
+      const v1Tag = v1Cipher.getAuthTag();
+      const v1Envelope = JSON.stringify({
+        format: 'claudedeck-backup',
+        version: 1,
+        kdf: 'scrypt',
+        kdfParams: { N: SCRYPT_N_LEGACY, r: 8, p: 1 },
+        cipher: 'aes-256-gcm',
+        salt: v1Salt.toString('base64'),
+        iv: v1Iv.toString('base64'),
+        tag: v1Tag.toString('base64'),
+        ciphertext: v1Ct.toString('base64'),
+      });
+
+      const inspectedV1 = inspectProfileBackupEnvelope(v1Envelope);
+      expect(inspectedV1.version).toBe(1);
+      expect(inspectedV1.scryptN).toBe(SCRYPT_N_LEGACY);
+
+      const decryptedV1 = decryptProfileBackupEnvelope(v1Envelope, 'legacy-v1-secret');
+      expect(decryptedV1.version).toBe(1);
+      expect(decryptedV1.exportedAt).toBe(exportedAt);
+      expect(decryptedV1.profiles).toHaveLength(1);
+      expect(decryptedV1.profiles[0]!.name).toBe('Legacy-Profile');
+
+      // Build v2 legacy envelope byte-for-byte with canonical header AAD + embedded __proto__ attempt
+      const v2Salt = crypto.randomBytes(32);
+      const v2Iv = crypto.randomBytes(12);
+      const v2SaltB64 = v2Salt.toString('base64');
+      const v2IvB64 = v2Iv.toString('base64');
+      const v2Key = crypto.scryptSync('legacy-v2-secret', v2Salt, 32, {
+        N: SCRYPT_N_LEGACY,
+        r: 8,
+        p: 1,
+      });
+      const v2Aad = Buffer.from(
+        JSON.stringify({
+          format: 'claudedeck-backup',
+          version: 2,
+          kdf: 'scrypt',
+          kdfParams: { N: SCRYPT_N_LEGACY, r: 8, p: 1 },
+          cipher: 'aes-256-gcm',
+          salt: v2SaltB64,
+          iv: v2IvB64,
+        }),
+        'utf8',
+      );
+      const v2Cipher = crypto.createCipheriv('aes-256-gcm', v2Key, v2Iv);
+      v2Cipher.setAAD(v2Aad);
+      const v2Plaintext = `{"__proto__":{"polluted":true},"version":2,"exportedAt":${JSON.stringify(exportedAt)},"profiles":[${JSON.stringify(p1)}]}`;
+      const v2Ct = Buffer.concat([v2Cipher.update(v2Plaintext, 'utf8'), v2Cipher.final()]);
+      const v2Tag = v2Cipher.getAuthTag();
+      const v2Envelope = `{"__proto__":{"envelopePolluted":true},"format":"claudedeck-backup","version":2,"kdf":"scrypt","kdfParams":{"N":16384,"r":8,"p":1},"cipher":"aes-256-gcm","salt":${JSON.stringify(v2SaltB64)},"iv":${JSON.stringify(v2IvB64)},"tag":${JSON.stringify(v2Tag.toString('base64'))},"ciphertext":${JSON.stringify(v2Ct.toString('base64'))}}`;
+
+      const inspectedV2 = inspectProfileBackupEnvelope(v2Envelope);
+      expect(inspectedV2.version).toBe(2);
+      expect(inspectedV2.scryptN).toBe(SCRYPT_N_LEGACY);
+
+      const decryptedV2 = decryptProfileBackupEnvelope(v2Envelope, 'legacy-v2-secret');
+      expect(decryptedV2.version).toBe(2);
+      expect(decryptedV2.exportedAt).toBe(exportedAt);
+      expect(decryptedV2.profiles).toHaveLength(1);
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect(({} as Record<string, unknown>).envelopePolluted).toBeUndefined();
     });
   });
 });

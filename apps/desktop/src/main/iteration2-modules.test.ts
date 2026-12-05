@@ -19,6 +19,7 @@ import {
   buildSelfTestHtml,
   computeSideBySideBounds,
   deriveProfileHardwareProfile,
+  deriveProfileWebglIdentity,
   isAllowedIsolatedNavigationUrl,
   isAllowedIsolatedRequestUrl,
   resolveIsolatedTargetUrl,
@@ -575,6 +576,10 @@ describe('Isolated Window Helpers & Manager', () => {
     const fpArg = extraArgs.find((a) => a.startsWith('--claudedeck-fp-b64='));
     expect(fpArg).toBeDefined();
     const expectedHw = deriveProfileHardwareProfile(profileA.fingerprint.machineId);
+    const expectedWebgl = deriveProfileWebglIdentity(
+      profileA.fingerprint.machineId,
+      profileA.fingerprint.browserPolicy.graphicsBackend,
+    );
     const expectedUaMetadata = buildChromeUserAgentMetadata(expectedCleanUa);
     const decodedFpJson = Buffer.from(
       fpArg!.slice('--claudedeck-fp-b64='.length),
@@ -593,6 +598,8 @@ describe('Isolated Window Helpers & Manager', () => {
       hardwareConcurrency: expectedHw.hardwareConcurrency,
       deviceMemory: expectedHw.deviceMemory,
       noiseSeed: expectedHw.noiseSeed,
+      webglVendor: expectedWebgl.vendor,
+      webglRenderer: expectedWebgl.renderer,
     });
 
     expect(winA.webrtcPolicy).toBe('disable_non_proxied_udp');
@@ -1183,6 +1190,56 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(observedCores.size).toBeGreaterThan(2);
     expect(observedMemory.size).toBe(2);
     expect(observedSeeds.size).toBe(100);
+
+    // Deterministic per-profile WebGL vendor/renderer derivation aligned with platform & graphicsBackend
+    const safeWebglRegex = /^[A-Za-z0-9 ._,():/-]{2,128}$/;
+    expect(deriveProfileWebglIdentity(sampleId, 'auto', 'darwin')).toEqual(
+      deriveProfileWebglIdentity(sampleId, 'auto', 'darwin'),
+    );
+
+    const darwinMetal = deriveProfileWebglIdentity(sampleId, 'auto', 'darwin');
+    expect(darwinMetal.vendor).toBe('Google Inc. (Apple)');
+    expect(darwinMetal.renderer).toMatch(/ANGLE Metal Renderer: Apple M/);
+    expect(safeWebglRegex.test(darwinMetal.vendor)).toBe(true);
+    expect(safeWebglRegex.test(darwinMetal.renderer)).toBe(true);
+
+    const darwinGl = deriveProfileWebglIdentity(sampleId, 'angle-opengl', 'darwin');
+    expect(darwinGl.vendor).toBe('Google Inc. (Apple)');
+    expect(darwinGl.renderer).toMatch(/OpenGL/);
+
+    const winD3d = deriveProfileWebglIdentity(sampleId, 'auto', 'win32');
+    expect(winD3d.vendor).toMatch(/^Google Inc\. \((?:NVIDIA|AMD|Intel)\)$/);
+    expect(winD3d.renderer).toMatch(/Direct3D11/);
+
+    const winVk = deriveProfileWebglIdentity(sampleId, 'angle-vulkan', 'win32');
+    expect(winVk.renderer).toMatch(/Vulkan/);
+
+    const winGl = deriveProfileWebglIdentity(sampleId, 'angle-opengl', 'win32');
+    expect(winGl.renderer).toMatch(/OpenGL/);
+
+    const linuxVk = deriveProfileWebglIdentity(sampleId, 'auto', 'linux');
+    expect(linuxVk.vendor).toMatch(/^Google Inc\. \((?:NVIDIA|AMD|Intel)\)$/);
+    expect(linuxVk.renderer).toMatch(/Vulkan/);
+
+    const linuxGl = deriveProfileWebglIdentity(sampleId, 'angle-opengl', 'linux');
+    expect(linuxGl.renderer).toMatch(/OpenGL/);
+
+    const swift = deriveProfileWebglIdentity(sampleId, 'swiftshader', 'darwin');
+    expect(swift.vendor).toBe('Google Inc. (Google)');
+    expect(swift.renderer).toMatch(/SwiftShader/);
+
+    // Distinct machineIds cover multiple GPU renderers without leaking raw machineId
+    const seenRenderers = new Set<string>();
+    for (let i = 0; i < 40; i += 1) {
+      const id = crypto.createHash('md5').update(`gpu-profile-${i}`).digest('hex');
+      const gpu = deriveProfileWebglIdentity(id, 'auto', 'darwin');
+      expect(gpu.vendor).not.toContain(id);
+      expect(gpu.renderer).not.toContain(id);
+      expect(safeWebglRegex.test(gpu.vendor)).toBe(true);
+      expect(safeWebglRegex.test(gpu.renderer)).toBe(true);
+      seenRenderers.add(gpu.renderer);
+    }
+    expect(seenRenderers.size).toBeGreaterThanOrEqual(4);
   });
 
   it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {

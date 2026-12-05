@@ -14,10 +14,16 @@ import {
   type EgressCheckResult,
   type Profile,
 } from '@claudedeck/shared';
-import { TunnelClient, TunnelServer, TunnelTlsPinError } from '@claudedeck/tunnel';
+import {
+  TunnelClient,
+  TunnelServer,
+  TunnelTlsPinError,
+  generateSelfSignedTlsCert,
+} from '@claudedeck/tunnel';
 import { parse as parseYaml } from 'yaml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_REMOTE_TUNNEL_RESILIENCE,
   PreflightGateError,
   ProfileRuntimeManager,
   deriveProfileNetworkAllocation,
@@ -1174,5 +1180,225 @@ describe('@claudedeck/runtime-driver', () => {
     const readiness = afterDropDiag.securityChecks.find((c) => c.id === 'runtime-bundle-readiness');
     expect(readiness?.passed).toBe(false);
     expect(readiness?.detail).toMatch(/disconnected/i);
+  });
+
+  it('wires resilient heartbeat & auto-reconnect for remote-vps, recovers on server restart, and surfaces live latency/reconnect metrics in inspectDiagnostics()', async () => {
+    // 1. Verify default remote-vps resilience policy matches expected hardened production defaults
+    expect(DEFAULT_REMOTE_TUNNEL_RESILIENCE).toEqual({
+      autoReconnect: true,
+      heartbeatIntervalMs: 15_000,
+      heartbeatTimeoutMs: 30_000,
+      reconnectBaseDelayMs: 1_000,
+      reconnectMaxDelayMs: 15_000,
+      maxReconnectAttempts: 8,
+    });
+
+    const cert = await generateSelfSignedTlsCert({ commonName: 'runtime-vps-resilient.local' });
+    const serverToken = 'runtime-resilient-secret-token-777777';
+
+    // Prove default ProfileRuntimeManager (without tunnelResilience override) enables autoReconnect by default
+    const defaultServer = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: serverToken,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(defaultServer);
+    const defaultEndpoint = await defaultServer.start();
+
+    const defaultRemoteProfile = createValidTestProfile({
+      runtimeMode: 'remote-vps',
+      remoteVps: {
+        endpointUrl: defaultEndpoint.endpointUrl,
+        pinnedCertSha256: cert.fingerprintSha256,
+        credentialSecretId: 'sec-default-resilience',
+      },
+    });
+    const defaultManager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      secretLookup: () => serverToken,
+    });
+    activeManagers.push(defaultManager);
+
+    await defaultManager.start(defaultRemoteProfile);
+    await defaultServer.stop();
+    const defaultDropDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < defaultDropDeadline &&
+      (defaultManager.getStatus(defaultRemoteProfile.id)?.tunnelConnected ||
+        !defaultManager.getTunnelMetrics(defaultRemoteProfile.id)?.reconnecting)
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(defaultManager.getStatus(defaultRemoteProfile.id)?.tunnelConnected).toBe(false);
+    expect(defaultManager.getTunnelMetrics(defaultRemoteProfile.id)?.reconnecting).toBe(true);
+    await defaultManager.stop(defaultRemoteProfile.id);
+
+    // 2. Full live integration with fast tunnelResilience override: heartbeat RTT -> server restart -> auto-reconnect -> diagnostics + RPC
+    const tunnelServer1 = new TunnelServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: serverToken,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(tunnelServer1);
+    const endpoint = await tunnelServer1.start();
+    const boundPort = endpoint.port;
+
+    const authorizedProj = validateAuthorizedMount(
+      {
+        hostPath: projectDir,
+        guestAlias: 'core-sdk',
+        readOnly: false,
+      },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+
+    const remoteProfile = createValidTestProfile({
+      runtimeMode: 'remote-vps',
+      authorizedMounts: [authorizedProj],
+      remoteVps: {
+        endpointUrl: endpoint.endpointUrl,
+        pinnedCertSha256: cert.fingerprintSha256,
+        credentialSecretId: 'sec-vps-resilient',
+      },
+    });
+
+    const reconnectingCalls: Array<{ profileId: string; attempt: number; delayMs: number }> = [];
+    let resolveReconnected!: () => void;
+    const reconnectedPromise = new Promise<void>((resolve) => {
+      resolveReconnected = resolve;
+    });
+
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      secretLookup: (secretId) => (secretId === 'sec-vps-resilient' ? serverToken : null),
+      tunnelResilience: {
+        autoReconnect: true,
+        heartbeatIntervalMs: 30,
+        heartbeatTimeoutMs: 250,
+        reconnectBaseDelayMs: 30,
+        reconnectMaxDelayMs: 120,
+        maxReconnectAttempts: 8,
+        onReconnecting: (profileId, attempt, delayMs) => {
+          reconnectingCalls.push({ profileId, attempt, delayMs });
+        },
+        onReconnected: (profileId) => {
+          if (profileId === remoteProfile.id) {
+            resolveReconnected();
+          }
+        },
+      },
+    });
+    activeManagers.push(manager);
+
+    const started = await manager.start(remoteProfile);
+    expect(started.tunnelConnected).toBe(true);
+
+    // Wait for first live WS heartbeat pong to populate lastPingMs
+    const pingDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < pingDeadline &&
+      manager.getTunnelMetrics(remoteProfile.id)?.lastPingMs === null
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const beforeMetrics = manager.getTunnelMetrics(remoteProfile.id);
+    expect(beforeMetrics?.connected).toBe(true);
+    expect(beforeMetrics?.reconnectCount).toBe(0);
+    expect(beforeMetrics?.lastPingMs).not.toBeNull();
+    expect(beforeMetrics!.lastPingMs!).toBeGreaterThanOrEqual(0);
+
+    const diagBefore = manager.inspectDiagnostics(remoteProfile);
+    const readinessBefore = diagBefore.securityChecks.find(
+      (c) => c.id === 'runtime-bundle-readiness',
+    );
+    expect(readinessBefore?.passed).toBe(true);
+    expect(readinessBefore?.detail).toMatch(/ping \d+ms/);
+    expect(readinessBefore?.detail).toContain('reconnects=0');
+    expect(readinessBefore?.detail).not.toContain(serverToken);
+    expect(readinessBefore?.detail).not.toContain(cert.fingerprintSha256);
+
+    // Stop TunnelServer and confirm live disconnected/reconnecting status
+    await tunnelServer1.stop();
+    const dropDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < dropDeadline &&
+      (manager.getStatus(remoteProfile.id)?.tunnelConnected ||
+        !manager.getTunnelMetrics(remoteProfile.id)?.reconnecting)
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(manager.getStatus(remoteProfile.id)?.tunnelConnected).toBe(false);
+    expect(manager.getTunnelMetrics(remoteProfile.id)?.reconnecting).toBe(true);
+
+    const diagDuringDrop = manager.inspectDiagnostics(remoteProfile);
+    const readinessDuringDrop = diagDuringDrop.securityChecks.find(
+      (c) => c.id === 'runtime-bundle-readiness',
+    );
+    expect(readinessDuringDrop?.passed).toBe(false);
+    expect(readinessDuringDrop?.detail).toMatch(/disconnected/i);
+    expect(readinessDuringDrop?.detail).toContain('reconnecting');
+
+    // Restart TunnelServer on the same port with the SAME pinned TLS cert/key
+    const tunnelServer2 = new TunnelServer({
+      host: '127.0.0.1',
+      port: boundPort,
+      token: serverToken,
+      certPem: cert.certPem,
+      keyPem: cert.keyPem,
+    });
+    activeServers.push(tunnelServer2);
+    await tunnelServer2.start();
+
+    await Promise.race([
+      reconnectedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for ProfileRuntimeManager tunnel reconnect')), 3_000),
+      ),
+    ]);
+
+    expect(reconnectingCalls.length).toBeGreaterThanOrEqual(1);
+    expect(reconnectingCalls[0]?.profileId).toBe(remoteProfile.id);
+    expect(manager.getStatus(remoteProfile.id)?.tunnelConnected).toBe(true);
+
+    const afterMetrics = manager.getTunnelMetrics(remoteProfile.id);
+    expect(afterMetrics?.connected).toBe(true);
+    expect(afterMetrics?.reconnectCount).toBe(1);
+    expect(afterMetrics?.reconnecting).toBe(false);
+    expect(afterMetrics?.lastPingMs).not.toBeNull();
+
+    const diagAfter = manager.inspectDiagnostics(remoteProfile);
+    expect(diagAfter.securityChecks.every((c) => c.passed)).toBe(true);
+    const readinessAfter = diagAfter.securityChecks.find(
+      (c) => c.id === 'runtime-bundle-readiness',
+    );
+    expect(readinessAfter?.detail).toMatch(/ping \d+ms/);
+    expect(readinessAfter?.detail).toContain('reconnects=1');
+    expect(readinessAfter?.detail).not.toContain(serverToken);
+    expect(readinessAfter?.detail).not.toContain(cert.fingerprintSha256);
+    expect(readinessAfter?.detail).not.toContain(fakeHomeDir);
+
+    // Live project bridge RPC works immediately across the reconnected tunnel
+    await tunnelServer2.waitForClient(2_000, remoteProfile.id);
+    const remoteFile = await tunnelServer2.readProjectFile(
+      'core-sdk',
+      'src/index.ts',
+      remoteProfile.id,
+    );
+    expect(Buffer.from(remoteFile.contentBase64, 'base64').toString('utf8')).toBe(
+      'export const ready = true;\n',
+    );
+
+    await manager.stop(remoteProfile.id);
+    expect(manager.getTunnelMetrics(remoteProfile.id)).toBeNull();
   });
 });

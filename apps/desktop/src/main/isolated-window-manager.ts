@@ -113,6 +113,7 @@ export interface IsolatedWindowSmokeInspection {
   expectedHardwareConcurrency: number;
   expectedDeviceMemory: 4 | 8 | 16;
   observedTimeZone: string;
+  observedTimezoneOffset: number;
   observedLanguage: string;
   observedUserAgent: string;
   observedUserAgentBrands: string[];
@@ -123,6 +124,9 @@ export interface IsolatedWindowSmokeInspection {
   observedWorkerLanguage: string;
   observedWorkerUserAgent: string;
   observedWorkerHardwareConcurrency: number;
+  observedAudioDeterministic: boolean;
+  observedBatteryLevel: number | null;
+  observedBatteryCharging: boolean | null;
   hasClaudeDeckBridge: boolean;
   hasNodeRequire: boolean;
   observedScreenWidth: number;
@@ -233,6 +237,172 @@ export interface ProfileHardwareProfile {
   noiseSeed: number;
 }
 
+export interface ProfileWebglIdentity {
+  vendor: string;
+  renderer: string;
+}
+
+const WEBGL_TEXT_REGEX = /^[A-Za-z0-9 ._,():/-]{2,128}$/;
+
+const SWIFTSHADER_WEBGL_IDENTITY: ProfileWebglIdentity = {
+  vendor: 'Google Inc. (Google)',
+  renderer:
+    'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+};
+
+const DARWIN_METAL_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max, Unspecified Version)',
+  },
+];
+
+const DARWIN_OPENGL_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, Apple M3 Pro, OpenGL 4.1)',
+  },
+  {
+    vendor: 'Google Inc. (Apple)',
+    renderer: 'ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)',
+  },
+];
+
+const WIN32_D3D11_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer:
+      'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  },
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer:
+      'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 (0x00002484) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  },
+  {
+    vendor: 'Google Inc. (AMD)',
+    renderer: 'ANGLE (AMD, AMD Radeon RX 7700 XT (0x0000747E) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer:
+      'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer:
+      'ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+  },
+];
+
+const WIN32_VULKAN_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, Vulkan 1.3.277 (NVIDIA GeForce RTX 4060 (0x00002882)), NVIDIA)',
+  },
+  {
+    vendor: 'Google Inc. (AMD)',
+    renderer:
+      'ANGLE (AMD, Vulkan 1.3.279 (AMD Radeon RX 7700 XT (0x0000747E)), AMD proprietary driver)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer:
+      'ANGLE (Intel, Vulkan 1.3.280 (Intel(R) Iris(R) Xe Graphics (0x000046A6)), Intel Corporation)',
+  },
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, Vulkan 1.3.277 (NVIDIA GeForce RTX 3070 (0x00002484)), NVIDIA)',
+  },
+];
+
+const WIN32_OPENGL_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060/PCIe/SSE2, OpenGL 4.5.0)',
+  },
+  {
+    vendor: 'Google Inc. (AMD)',
+    renderer: 'ANGLE (AMD, AMD Radeon RX 7700 XT, OpenGL 4.6.0)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics, OpenGL 4.6.0)',
+  },
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.5.0)',
+  },
+];
+
+const LINUX_VULKAN_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer:
+      'ANGLE (Intel, Vulkan 1.3.274 (Intel(R) UHD Graphics 770 (ADL-S GT1)), Intel open-source Mesa driver)',
+  },
+  {
+    vendor: 'Google Inc. (AMD)',
+    renderer: 'ANGLE (AMD, Vulkan 1.3.274 (AMD Radeon RX 6700 XT (RADV NAVI22)), radv)',
+  },
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, Vulkan 1.3.277 (NVIDIA GeForce RTX 4060), NVIDIA)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer:
+      'ANGLE (Intel, Vulkan 1.3.274 (Intel(R) Iris(R) Xe Graphics (ADL GT2)), Intel open-source Mesa driver)',
+  },
+];
+
+const LINUX_OPENGL_WEBGL_POOL: readonly ProfileWebglIdentity[] = [
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 770 (ADL-S GT1), OpenGL 4.6)',
+  },
+  {
+    vendor: 'Google Inc. (AMD)',
+    renderer: 'ANGLE (AMD, AMD Radeon RX 6700 XT (radeonsi, navi22, LLVM 17.0.6), OpenGL 4.6)',
+  },
+  {
+    vendor: 'Google Inc. (NVIDIA)',
+    renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.6.0)',
+  },
+  {
+    vendor: 'Google Inc. (Intel)',
+    renderer: 'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (ADL GT2), OpenGL 4.6)',
+  },
+];
+
 export function buildChromeUserAgentMetadata(
   cleanUa: string,
   platform: NodeJS.Platform = process.platform,
@@ -294,6 +464,41 @@ export function deriveProfileHardwareProfile(machineId: string): ProfileHardware
     hardwareConcurrency,
     deviceMemory,
     noiseSeed,
+  };
+}
+
+export function deriveProfileWebglIdentity(
+  machineId: string,
+  graphicsBackend: string,
+  platform: NodeJS.Platform = process.platform,
+): ProfileWebglIdentity {
+  const normalizedBackend = graphicsBackend.trim().toLowerCase();
+  if (normalizedBackend === 'swiftshader') {
+    return { ...SWIFTSHADER_WEBGL_IDENTITY };
+  }
+
+  let pool: readonly ProfileWebglIdentity[];
+  if (platform === 'darwin') {
+    pool =
+      normalizedBackend === 'angle-opengl' ? DARWIN_OPENGL_WEBGL_POOL : DARWIN_METAL_WEBGL_POOL;
+  } else if (platform === 'win32') {
+    if (normalizedBackend === 'angle-vulkan') {
+      pool = WIN32_VULKAN_WEBGL_POOL;
+    } else if (normalizedBackend === 'angle-opengl') {
+      pool = WIN32_OPENGL_WEBGL_POOL;
+    } else {
+      pool = WIN32_D3D11_WEBGL_POOL;
+    }
+  } else {
+    pool =
+      normalizedBackend === 'angle-opengl' ? LINUX_OPENGL_WEBGL_POOL : LINUX_VULKAN_WEBGL_POOL;
+  }
+
+  const digest = crypto.createHash('sha256').update(machineId, 'utf8').digest();
+  const selected = pool[digest.readUInt32BE(12) % pool.length]!;
+  return {
+    vendor: selected.vendor,
+    renderer: selected.renderer,
   };
 }
 
@@ -426,6 +631,8 @@ export function buildIsolatedPageWorldScript(params: {
   hardwareConcurrency?: number;
   deviceMemory?: 4 | 8 | 16 | 32;
   noiseSeed?: number;
+  webglVendor?: string;
+  webglRenderer?: string;
 }): string {
   const screenWidth = Number.isInteger(params.screenWidth)
     ? Math.min(3840, Math.max(800, params.screenWidth))
@@ -458,6 +665,14 @@ export function buildIsolatedPageWorldScript(params: {
     params.noiseSeed <= 0xffffffff
       ? params.noiseSeed
       : 0;
+  const webglVendor =
+    typeof params.webglVendor === 'string' && WEBGL_TEXT_REGEX.test(params.webglVendor)
+      ? params.webglVendor
+      : null;
+  const webglRenderer =
+    typeof params.webglRenderer === 'string' && WEBGL_TEXT_REGEX.test(params.webglRenderer)
+      ? params.webglRenderer
+      : null;
 
   const safeConfigLiteral = JSON.stringify({
     screenWidth,
@@ -469,6 +684,8 @@ export function buildIsolatedPageWorldScript(params: {
     hardwareConcurrency,
     deviceMemory,
     noiseSeed,
+    webglVendor,
+    webglRenderer,
   });
 
   return `(() => {
@@ -501,6 +718,29 @@ export function buildIsolatedPageWorldScript(params: {
       safeDefine(Navigator.prototype, 'webdriver', () => false);
       safeDefine(Navigator.prototype, 'hardwareConcurrency', () => cfg.hardwareConcurrency);
       safeDefine(Navigator.prototype, 'deviceMemory', () => cfg.deviceMemory);
+      if (
+        typeof Navigator.prototype.getBattery === 'function' &&
+        Navigator.prototype.getBattery.name !== 'patchedGetBattery'
+      ) {
+        const syntheticBattery = Object.freeze({
+          charging: true,
+          chargingTime: 0,
+          dischargingTime: Infinity,
+          level: 1,
+          onchargingchange: null,
+          onchargingtimechange: null,
+          ondischargingtimechange: null,
+          onlevelchange: null,
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() {
+            return false;
+          },
+        });
+        Navigator.prototype.getBattery = function patchedGetBattery() {
+          return Promise.resolve(syntheticBattery);
+        };
+      }
     }
 
     if (cfg.disableWebgl) {
@@ -538,6 +778,28 @@ export function buildIsolatedPageWorldScript(params: {
           };
         }
       }
+    } else if (cfg.webglVendor && cfg.webglRenderer) {
+      const wrapWebglGetParameter = (ctor) => {
+        if (!ctor || !ctor.prototype) return;
+        const origGetParameter = ctor.prototype.getParameter;
+        if (
+          typeof origGetParameter !== 'function' ||
+          origGetParameter.name === 'patchedGetParameter'
+        ) {
+          return;
+        }
+        ctor.prototype.getParameter = function patchedGetParameter(pname) {
+          if (pname === 0x9245) return cfg.webglVendor;
+          if (pname === 0x9246) return cfg.webglRenderer;
+          return origGetParameter.call(this, pname);
+        };
+      };
+      wrapWebglGetParameter(
+        typeof WebGLRenderingContext !== 'undefined' ? WebGLRenderingContext : null,
+      );
+      wrapWebglGetParameter(
+        typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext : null,
+      );
     }
 
     if (cfg.blockCanvasReadback) {
@@ -619,6 +881,66 @@ export function buildIsolatedPageWorldScript(params: {
             return imageData;
           };
         }
+      }
+    }
+
+    if (cfg.noiseSeed > 0) {
+      if (
+        typeof AudioBuffer !== 'undefined' &&
+        AudioBuffer.prototype &&
+        typeof AudioBuffer.prototype.getChannelData === 'function' &&
+        AudioBuffer.prototype.getChannelData.name !== 'patchedGetChannelData'
+      ) {
+        const origGetChannelData = AudioBuffer.prototype.getChannelData;
+        const perturbedAudioBuffers = new WeakSet();
+        AudioBuffer.prototype.getChannelData = function patchedGetChannelData(channel) {
+          const channelData = origGetChannelData.call(this, channel);
+          if (
+            channelData &&
+            typeof channelData.length === 'number' &&
+            channelData.length > 0 &&
+            !perturbedAudioBuffers.has(channelData)
+          ) {
+            perturbedAudioBuffers.add(channelData);
+            const len = channelData.length;
+            let s =
+              ((cfg.noiseSeed | 0) ^
+                Math.imul((channel | 0) + 1, 2654435761) ^
+                Math.imul(len | 0, 2246822519)) >>>
+              0;
+            if (s === 0) {
+              s = 0x9e3779b9;
+            }
+            const nextRand = () => {
+              s = (s ^ (s << 13)) >>> 0;
+              s = (s ^ (s >>> 17)) >>> 0;
+              s = (s ^ (s << 5)) >>> 0;
+              return s;
+            };
+            const maxSamples = Math.min(len, 64);
+            const stride = Math.max(1, Math.floor(len / maxSamples));
+            let idx = 0;
+            let count = 0;
+            while (idx < len && count < maxSamples) {
+              const sample = channelData[idx];
+              if (Number.isFinite(sample)) {
+                const r = nextRand();
+                const sign = (r & 1) === 0 ? 1 : -1;
+                const mag = (2 + ((r >>> 1) % 8)) * 1e-7;
+                const nextSample = sample + sign * mag;
+                channelData[idx] =
+                  nextSample > 1
+                    ? sample - mag
+                    : nextSample < -1
+                      ? sample + mag
+                      : nextSample;
+              }
+              count += 1;
+              idx += stride;
+            }
+          }
+          return channelData;
+        };
       }
     }
   })();`;
@@ -836,7 +1158,7 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
           <td>Timezone Offset</td>
           <td>Matches <code>${safeExpectedTz}</code></td>
           <td><code id="obs-tz-offset">Running...</code></td>
-          <td id="status-tz-offset"><span class="badge badge-info">INFO</span></td>
+          <td id="status-tz-offset"><span class="badge badge-info">PENDING</span></td>
         </tr>
         <tr>
           <td>Navigator Language(s)</td>
@@ -880,6 +1202,18 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
           <td><code id="obs-webdriver">Running...</code></td>
           <td id="status-webdriver"><span class="badge badge-info">PENDING</span></td>
         </tr>
+        <tr>
+          <td>AudioContext Determinism</td>
+          <td>Repeatable per-profile <code>AudioBuffer.getChannelData(0)</code></td>
+          <td><code id="obs-audio">Running...</code></td>
+          <td id="status-audio"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>Desktop Battery Normalization</td>
+          <td><code>charging=true, level=1</code> (zero laptop battery leak)</td>
+          <td><code id="obs-battery">Running...</code></td>
+          <td id="status-battery"><span class="badge badge-info">PENDING</span></td>
+        </tr>
       </tbody>
     </table>
   </div>
@@ -905,8 +1239,46 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
       const observedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown';
       setRow('tz', observedTz, observedTz === CFG.expectedTz ? 'PASS' : 'FAIL');
 
-      const tzOffset = new Date().getTimezoneOffset();
-      setRow('tz-offset', 'getTimezoneOffset() = ' + tzOffset + ' min', 'INFO');
+      const rawTzOffset = new Date().getTimezoneOffset();
+      const tzOffset = Object.is(rawTzOffset, -0) ? 0 : rawTzOffset;
+      let tzOffsetPass = false;
+      let tzOffsetDetail = 'getTimezoneOffset() = ' + tzOffset + ' min';
+      try {
+        const now = new Date();
+        const fmt = Intl.DateTimeFormat('en-US', {
+          timeZone: CFG.expectedTz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23',
+        });
+        if (typeof fmt.formatToParts === 'function') {
+          const parts = {};
+          for (const part of fmt.formatToParts(now)) {
+            if (part.type !== 'literal') {
+              parts[part.type] = Number.parseInt(part.value, 10);
+            }
+          }
+          const h = parts.hour === 24 ? 0 : parts.hour;
+          const asUtcMs = Date.UTC(
+            parts.year,
+            parts.month - 1,
+            parts.day,
+            h,
+            parts.minute,
+            parts.second,
+          );
+          const nowSecMs = Math.floor(now.getTime() / 1000) * 1000;
+          const expectedOffset = Math.round((nowSecMs - asUtcMs) / 60000);
+          tzOffsetPass =
+            Number.isFinite(expectedOffset) && Math.abs(tzOffset - expectedOffset) <= 1;
+          tzOffsetDetail += ' (expected ' + expectedOffset + ' min for ' + CFG.expectedTz + ')';
+        }
+      } catch {}
+      setRow('tz-offset', tzOffsetDetail, tzOffsetPass ? 'PASS' : 'FAIL');
 
       // 2. Navigator language & languages
       const expectedNormalized = String(CFG.expectedLocale || '')
@@ -1127,6 +1499,72 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
           'webdriver=' + String(wd) + (brands.length > 0 ? ' | brands=[' + brands.join(', ') + ']' : ''),
           clean ? 'PASS' : 'FAIL',
         );
+      })();
+
+      // 9. AudioContext deterministic buffer readback probe
+      (() => {
+        try {
+          let buf = null;
+          if (typeof AudioBuffer === 'function') {
+            try {
+              buf = new AudioBuffer({ length: 128, numberOfChannels: 1, sampleRate: 44100 });
+            } catch {}
+          }
+          if (!buf && typeof OfflineAudioContext === 'function') {
+            buf = new OfflineAudioContext(1, 128, 44100).createBuffer(1, 128, 44100);
+          }
+          if (!buf || typeof buf.getChannelData !== 'function') {
+            setRow('audio', 'Web Audio API unavailable', 'PASS');
+            return;
+          }
+          const readChecksum = () => {
+            const ch = buf.getChannelData(0);
+            let sum = 0;
+            for (let i = 0; i < ch.length; i += 1) {
+              sum += ch[i] * (i + 1);
+            }
+            return { len: ch.length, sum };
+          };
+          const first = readChecksum();
+          const second = readChecksum();
+          const deterministic =
+            first.len === 128 &&
+            Number.isFinite(first.sum) &&
+            first.sum === second.sum;
+          setRow(
+            'audio',
+            deterministic
+              ? 'Deterministic checksum=' + first.sum.toExponential(4)
+              : 'Non-deterministic checksum (' + first.sum + ' !== ' + second.sum + ')',
+            deterministic ? 'PASS' : 'FAIL',
+          );
+        } catch (err) {
+          setRow(
+            'audio',
+            'Error (' + (err && err.message ? err.message : 'unknown') + ')',
+            'FAIL',
+          );
+        }
+      })();
+
+      // 10. Desktop Battery normalization probe
+      (() => {
+        if (typeof navigator.getBattery !== 'function') {
+          setRow('battery', 'Battery API unavailable (0 battery leak)', 'PASS');
+          return;
+        }
+        Promise.resolve(navigator.getBattery())
+          .then((bat) => {
+            const ok = Boolean(bat && bat.charging === true && bat.level === 1);
+            setRow(
+              'battery',
+              'charging=' + String(bat && bat.charging) + ' | level=' + String(bat && bat.level),
+              ok ? 'PASS' : 'FAIL',
+            );
+          })
+          .catch(() => {
+            setRow('battery', 'Battery API restricted (0 battery leak)', 'PASS');
+          });
       })();
     })();
   </script>
@@ -1359,6 +1797,10 @@ export class IsolatedWindowManager {
     const resolvedTarget = resolveIsolatedTargetUrl(parsedInput.target, parsedInput.customUrl);
     const { display, browserPolicy } = profile.fingerprint;
     const hw = deriveProfileHardwareProfile(profile.fingerprint.machineId);
+    const webglIdentity = deriveProfileWebglIdentity(
+      profile.fingerprint.machineId,
+      browserPolicy.graphicsBackend,
+    );
 
     const selfTestDataUrl =
       resolvedTarget === 'self-test'
@@ -1454,6 +1896,8 @@ export class IsolatedWindowManager {
         hardwareConcurrency: hw.hardwareConcurrency,
         deviceMemory: hw.deviceMemory,
         noiseSeed: hw.noiseSeed,
+        webglVendor: webglIdentity.vendor,
+        webglRenderer: webglIdentity.renderer,
       };
       const fpB64 = Buffer.from(JSON.stringify(fpPayload), 'utf8').toString('base64');
 
@@ -1513,6 +1957,8 @@ export class IsolatedWindowManager {
         hardwareConcurrency: hw.hardwareConcurrency,
         deviceMemory: hw.deviceMemory,
         noiseSeed: hw.noiseSeed,
+        webglVendor: webglIdentity.vendor,
+        webglRenderer: webglIdentity.renderer,
       });
 
       let cdpOverridesApplied = false;
@@ -1943,21 +2389,80 @@ export class IsolatedWindowManager {
           window.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
         });
       }
-      const webrtcDeadline = Date.now() + 2500;
-      while (Date.now() < webrtcDeadline) {
+      const asyncProbeDeadline = Date.now() + 2500;
+      while (Date.now() < asyncProbeDeadline) {
         const webrtcEl = document.getElementById('status-webrtc');
-        if (!webrtcEl || (webrtcEl.textContent && webrtcEl.textContent.trim() !== 'PENDING')) {
+        const batteryEl = document.getElementById('status-battery');
+        const webrtcReady =
+          !webrtcEl || (webrtcEl.textContent && webrtcEl.textContent.trim() !== 'PENDING');
+        const batteryReady =
+          !batteryEl || (batteryEl.textContent && batteryEl.textContent.trim() !== 'PENDING');
+        if (webrtcReady && batteryReady) {
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 40));
       }
-      const statusIds = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver'];
+      const statusPairs = [
+        ['tz', 'status-tz'],
+        ['tzOffset', 'status-tz-offset'],
+        ['locale', 'status-locale'],
+        ['screen', 'status-screen'],
+        ['webgl', 'status-webgl'],
+        ['canvas', 'status-canvas'],
+        ['webrtc', 'status-webrtc'],
+        ['ipc', 'status-ipc'],
+        ['webdriver', 'status-webdriver'],
+        ['audio', 'status-audio'],
+        ['battery', 'status-battery'],
+      ];
       const selfTestStatuses = {};
-      for (const id of statusIds) {
-        const el = document.getElementById('status-' + id);
+      for (const [key, domId] of statusPairs) {
+        const el = document.getElementById(domId);
         if (el && typeof el.textContent === 'string') {
-          selfTestStatuses[id] = el.textContent.trim();
+          selfTestStatuses[key] = el.textContent.trim();
         }
+      }
+
+      const rawTzOffset = new Date().getTimezoneOffset();
+      const observedTimezoneOffset = Object.is(rawTzOffset, -0) ? 0 : rawTzOffset;
+
+      let observedAudioDeterministic = false;
+      try {
+        let buf = null;
+        if (typeof AudioBuffer === 'function') {
+          try {
+            buf = new AudioBuffer({ length: 128, numberOfChannels: 1, sampleRate: 44100 });
+          } catch {}
+        }
+        if (!buf && typeof OfflineAudioContext === 'function') {
+          buf = new OfflineAudioContext(1, 128, 44100).createBuffer(1, 128, 44100);
+        }
+        if (buf && typeof buf.getChannelData === 'function') {
+          const calcSum = () => {
+            const ch = buf.getChannelData(0);
+            let sum = 0;
+            for (let i = 0; i < ch.length; i += 1) {
+              sum += ch[i] * (i + 1);
+            }
+            return { len: ch.length, sum };
+          };
+          const r1 = calcSum();
+          const r2 = calcSum();
+          observedAudioDeterministic =
+            r1.len === 128 && Number.isFinite(r1.sum) && r1.sum === r2.sum;
+        }
+      } catch {}
+
+      let observedBatteryLevel = null;
+      let observedBatteryCharging = null;
+      if (typeof navigator.getBattery === 'function') {
+        try {
+          const bat = await navigator.getBattery();
+          if (bat && typeof bat === 'object') {
+            observedBatteryLevel = typeof bat.level === 'number' ? bat.level : null;
+            observedBatteryCharging = typeof bat.charging === 'boolean' ? bat.charging : null;
+          }
+        } catch {}
       }
 
       const workerProbe = await new Promise((resolve) => {
@@ -2009,6 +2514,7 @@ export class IsolatedWindowManager {
 
       return {
         observedTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        observedTimezoneOffset,
         observedLanguage: navigator.language || '',
         observedUserAgent: navigator.userAgent || '',
         observedUserAgentBrands,
@@ -2022,6 +2528,9 @@ export class IsolatedWindowManager {
         observedWorkerUserAgent: typeof workerProbe.userAgent === 'string' ? workerProbe.userAgent : '',
         observedWorkerHardwareConcurrency:
           typeof workerProbe.hardwareConcurrency === 'number' ? workerProbe.hardwareConcurrency : 0,
+        observedAudioDeterministic,
+        observedBatteryLevel,
+        observedBatteryCharging,
         hasClaudeDeckBridge: typeof window.claudedeck !== 'undefined',
         hasNodeRequire: typeof window.require !== 'undefined',
         observedScreenWidth: window.screen ? window.screen.width : 0,
@@ -2051,13 +2560,18 @@ export class IsolatedWindowManager {
     let observedUserAgentBrands = Array.isArray(record.observedUserAgentBrands)
       ? record.observedUserAgentBrands.filter((item): item is string => typeof item === 'string')
       : [];
+    let observedBatteryLevel =
+      typeof record.observedBatteryLevel === 'number' ? record.observedBatteryLevel : null;
+    let observedBatteryCharging =
+      typeof record.observedBatteryCharging === 'boolean' ? record.observedBatteryCharging : null;
 
-    // `navigator.userAgentData` is [SecureContext] in Chromium WebIDL, so `data:text/html`
-    // (opaque origin) hides it even when CDP `Emulation.setUserAgentOverride({ userAgentMetadata })`
-    // is active. When running the non-packaged smoke probe, verify live Blink `navigator.userAgentData`
-    // on a zero-network CDP-fulfilled https:// origin so zero packets leave the process.
+    // `navigator.userAgentData` and `navigator.getBattery` are [SecureContext] in Chromium WebIDL,
+    // so `data:text/html` (opaque origin) hides them even when CDP/preload hooks are active.
+    // When running the non-packaged smoke probe, verify them on a zero-network CDP-fulfilled https:// origin.
     if (
-      observedUserAgentBrands.length === 0 &&
+      (observedUserAgentBrands.length === 0 ||
+        observedBatteryLevel === null ||
+        observedBatteryCharging === null) &&
       wc.debugger.isAttached() &&
       typeof wc.debugger.on === 'function'
     ) {
@@ -2097,21 +2611,46 @@ export class IsolatedWindowManager {
           patterns: [{ urlPattern: `${probeUrl}*` }],
         });
         await entry.window.loadURL(probeUrl);
-        const rawBrands = await wc.executeJavaScript(
-          `(() => {
-            if (!window.isSecureContext || !navigator.userAgentData || !Array.isArray(navigator.userAgentData.brands)) {
-              return [];
+        const secureContextProbe = await wc.executeJavaScript(
+          `(async () => {
+            const brands =
+              window.isSecureContext && navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
+                ? navigator.userAgentData.brands
+                    .map((item) => (item && typeof item.brand === 'string' ? item.brand : ''))
+                    .filter(Boolean)
+                : [];
+            let batteryLevel = null;
+            let batteryCharging = null;
+            if (typeof navigator.getBattery === 'function') {
+              try {
+                const bat = await navigator.getBattery();
+                if (bat && typeof bat === 'object') {
+                  batteryLevel = typeof bat.level === 'number' ? bat.level : null;
+                  batteryCharging = typeof bat.charging === 'boolean' ? bat.charging : null;
+                }
+              } catch {}
             }
-            return navigator.userAgentData.brands
-              .map((item) => (item && typeof item.brand === 'string' ? item.brand : ''))
-              .filter(Boolean);
+            return { brands, batteryLevel, batteryCharging };
           })()`,
           false,
         );
-        if (Array.isArray(rawBrands)) {
-          observedUserAgentBrands = rawBrands.filter(
-            (item): item is string => typeof item === 'string',
-          );
+        if (
+          typeof secureContextProbe === 'object' &&
+          secureContextProbe !== null &&
+          !Array.isArray(secureContextProbe)
+        ) {
+          const probeRec = secureContextProbe as Record<string, unknown>;
+          if (observedUserAgentBrands.length === 0 && Array.isArray(probeRec.brands)) {
+            observedUserAgentBrands = probeRec.brands.filter(
+              (item): item is string => typeof item === 'string',
+            );
+          }
+          if (observedBatteryLevel === null && typeof probeRec.batteryLevel === 'number') {
+            observedBatteryLevel = probeRec.batteryLevel;
+          }
+          if (observedBatteryCharging === null && typeof probeRec.batteryCharging === 'boolean') {
+            observedBatteryCharging = probeRec.batteryCharging;
+          }
         }
       } finally {
         fetchActive = false;
@@ -2125,6 +2664,10 @@ export class IsolatedWindowManager {
       expectedHardwareConcurrency: entry.expectedHardwareConcurrency,
       expectedDeviceMemory: entry.expectedDeviceMemory,
       observedTimeZone: typeof record.observedTimeZone === 'string' ? record.observedTimeZone : '',
+      observedTimezoneOffset:
+        typeof record.observedTimezoneOffset === 'number'
+          ? record.observedTimezoneOffset
+          : Number.NaN,
       observedLanguage: typeof record.observedLanguage === 'string' ? record.observedLanguage : '',
       observedUserAgent: typeof record.observedUserAgent === 'string' ? record.observedUserAgent : '',
       observedUserAgentBrands,
@@ -2146,6 +2689,9 @@ export class IsolatedWindowManager {
         typeof record.observedWorkerHardwareConcurrency === 'number'
           ? record.observedWorkerHardwareConcurrency
           : 0,
+      observedAudioDeterministic: Boolean(record.observedAudioDeterministic),
+      observedBatteryLevel,
+      observedBatteryCharging,
       hasClaudeDeckBridge: Boolean(record.hasClaudeDeckBridge),
       hasNodeRequire: Boolean(record.hasNodeRequire),
       observedScreenWidth:

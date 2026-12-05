@@ -80,6 +80,20 @@ export interface TunnelHealthzPayload {
   uptimeSec: number;
 }
 
+export interface TunnelSessionMetric {
+  sessionId: string;
+  profileId: string;
+  connectedAt: string;
+  lastActivityAt: string;
+}
+
+export interface TunnelConnectionMetrics {
+  connected: boolean;
+  reconnectCount: number;
+  lastPingMs: number | null;
+  reconnecting: boolean;
+}
+
 export interface TunnelServerOptions {
   host?: string;
   port?: number;
@@ -105,8 +119,10 @@ export interface TunnelEndpointInfo {
 
 interface RegisteredClientSession {
   sessionId: string;
+  profileId: string;
   ws: WebSocket;
   connectedAt: string;
+  lastActivityAt: string;
 }
 
 function extractBearerToken(req: IncomingMessage): string | null {
@@ -477,10 +493,34 @@ export class TunnelServer {
       typeof headerSession === 'string' && headerSession.trim().length > 0
         ? headerSession.trim()
         : null;
+    const headerProfile = req.headers['x-claudedeck-profile-id'];
+    const resolvedProfileId: string | undefined =
+      typeof headerProfile === 'string' &&
+      headerProfile.trim().length > 0 &&
+      headerProfile.trim().length <= 128
+        ? headerProfile.trim()
+        : undefined;
+
+    const touchSessionActivity = (): void => {
+      if (!registeredSessionId) return;
+      const current = this.sessions.get(registeredSessionId);
+      if (current && current.ws === ws) {
+        current.lastActivityAt = new Date().toISOString();
+      }
+    };
 
     if (registeredSessionId) {
-      this.registerSession(registeredSessionId, ws);
+      this.registerSession(registeredSessionId, ws, resolvedProfileId);
     }
+
+    // ws auto-replies pong to client ping frames; record live heartbeat activity cleanly
+    ws.on('ping', () => {
+      touchSessionActivity();
+    });
+
+    ws.on('pong', () => {
+      touchSessionActivity();
+    });
 
     ws.on('message', (rawData) => {
       let parsedJson: unknown;
@@ -536,7 +576,7 @@ export class TunnelServer {
           }
         }
         registeredSessionId = frame.sessionId;
-        this.registerSession(frame.sessionId, ws);
+        this.registerSession(frame.sessionId, ws, resolvedProfileId);
         try {
           sendJsonFrame(ws, {
             type: 'hello_ack',
@@ -548,6 +588,8 @@ export class TunnelServer {
         }
         return;
       }
+
+      touchSessionActivity();
 
       if (frame.type === 'rpc_response') {
         const pending = this.pendingRpcs.get(frame.id);
@@ -589,24 +631,34 @@ export class TunnelServer {
     });
   }
 
-  private registerSession(sessionId: string, ws: WebSocket): void {
+  private registerSession(sessionId: string, ws: WebSocket, profileId?: string): void {
     const existing = this.sessions.get(sessionId);
-    if (existing && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
-      try {
-        existing.ws.close(4000, 'Replaced by newer tunnel session');
-      } catch {
+    const nowIso = new Date().toISOString();
+    if (existing && existing.ws === ws) {
+      existing.lastActivityAt = nowIso;
+      if (profileId) {
+        existing.profileId = profileId;
+      }
+    } else {
+      if (existing && existing.ws.readyState === WebSocket.OPEN) {
         try {
-          existing.ws.terminate();
+          existing.ws.close(4000, 'Replaced by newer tunnel session');
         } catch {
-          // ignore
+          try {
+            existing.ws.terminate();
+          } catch {
+            // ignore
+          }
         }
       }
+      this.sessions.set(sessionId, {
+        sessionId,
+        profileId: profileId ?? sessionId,
+        ws,
+        connectedAt: nowIso,
+        lastActivityAt: nowIso,
+      });
     }
-    this.sessions.set(sessionId, {
-      sessionId,
-      ws,
-      connectedAt: new Date().toISOString(),
-    });
 
     for (const waiter of Array.from(this.sessionWaiters)) {
       if (!waiter.targetSessionId || waiter.targetSessionId === sessionId) {
@@ -676,6 +728,21 @@ export class TunnelServer {
       activeSessions,
       uptimeSec: Math.floor(process.uptime()),
     };
+  }
+
+  public getSessionMetrics(): TunnelSessionMetric[] {
+    const metrics: TunnelSessionMetric[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.ws.readyState === WebSocket.OPEN) {
+        metrics.push({
+          sessionId: session.sessionId,
+          profileId: session.profileId,
+          connectedAt: session.connectedAt,
+          lastActivityAt: session.lastActivityAt,
+        });
+      }
+    }
+    return metrics;
   }
 
   public getConnectedSessionIds(): string[] {
@@ -959,8 +1026,18 @@ export interface TunnelClientOptions {
   pinnedCertSha256: string;
   token: string;
   sessionId?: string;
+  profileId?: string;
   bridge?: JailedProjectBridge;
   handshakeTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  autoReconnect?: boolean;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  maxReconnectAttempts?: number;
+  onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
+  onReconnected?: (attempt: number) => void;
+  onReconnectFailed?: (reason: string) => void;
 }
 
 /**
@@ -973,8 +1050,18 @@ export class TunnelClient {
   private readonly normalizedPin: string;
   private readonly token: string;
   private readonly sessionId: string;
+  private readonly profileId?: string;
   private readonly bridge?: JailedProjectBridge;
   private readonly handshakeTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly autoReconnect: boolean;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly maxReconnectAttempts: number;
+  private readonly onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
+  private readonly onReconnected?: (attempt: number) => void;
+  private readonly onReconnectFailed?: (reason: string) => void;
 
   private ws: WebSocket | null = null;
   private inFlightConnectPromise: Promise<void> | null = null;
@@ -982,6 +1069,16 @@ export class TunnelClient {
   private inFlightTlsSocket: tls.TLSSocket | null = null;
   private inFlightWs: WebSocket | null = null;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private pongTimeoutTimer: NodeJS.Timeout | null = null;
+  private heartbeatPingSentAt: number | null = null;
+  private lastPingMs: number | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnecting = false;
+  private reconnectAttempt = 0;
+  private reconnectCount = 0;
+  private pendingDisconnectReason: string | null = null;
 
   constructor(options: TunnelClientOptions) {
     let parsed: URL;
@@ -1003,8 +1100,48 @@ export class TunnelClient {
     this.normalizedPin = normalizeCertFingerprintSha256(options.pinnedCertSha256);
     this.token = options.token;
     this.sessionId = options.sessionId ?? crypto.randomUUID();
+    this.profileId = options.profileId?.trim() || undefined;
     this.bridge = options.bridge;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000;
+
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs !== undefined &&
+      Number.isFinite(options.heartbeatIntervalMs) &&
+      options.heartbeatIntervalMs > 0
+        ? Math.floor(options.heartbeatIntervalMs)
+        : 0;
+    this.heartbeatTimeoutMs =
+      this.heartbeatIntervalMs > 0
+        ? options.heartbeatTimeoutMs !== undefined &&
+          Number.isFinite(options.heartbeatTimeoutMs) &&
+          options.heartbeatTimeoutMs > 0
+          ? Math.floor(options.heartbeatTimeoutMs)
+          : Math.max(this.heartbeatIntervalMs * 2, 1_000)
+        : 0;
+
+    this.autoReconnect = options.autoReconnect ?? false;
+    this.reconnectBaseDelayMs =
+      options.reconnectBaseDelayMs !== undefined &&
+      Number.isFinite(options.reconnectBaseDelayMs) &&
+      options.reconnectBaseDelayMs >= 0
+        ? Math.floor(options.reconnectBaseDelayMs)
+        : 500;
+    this.reconnectMaxDelayMs =
+      options.reconnectMaxDelayMs !== undefined &&
+      Number.isFinite(options.reconnectMaxDelayMs) &&
+      options.reconnectMaxDelayMs >= 0
+        ? Math.max(this.reconnectBaseDelayMs, Math.floor(options.reconnectMaxDelayMs))
+        : Math.max(this.reconnectBaseDelayMs, 15_000);
+    this.maxReconnectAttempts =
+      options.maxReconnectAttempts !== undefined &&
+      Number.isFinite(options.maxReconnectAttempts) &&
+      options.maxReconnectAttempts >= 0
+        ? Math.floor(options.maxReconnectAttempts)
+        : 10;
+
+    this.onReconnecting = options.onReconnecting;
+    this.onReconnected = options.onReconnected;
+    this.onReconnectFailed = options.onReconnectFailed;
   }
 
   public getSessionId(): string {
@@ -1015,12 +1152,239 @@ export class TunnelClient {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  public getConnectionMetrics(): TunnelConnectionMetrics {
+    return {
+      connected: this.isConnected(),
+      reconnectCount: this.reconnectCount,
+      lastPingMs: this.lastPingMs,
+      reconnecting: this.reconnecting,
+    };
+  }
+
+  private safeCallback(fn: () => void): void {
+    try {
+      fn();
+    } catch {
+      // Never allow observer callbacks to disrupt transport lifecycle cleanup
+    }
+  }
+
+  private clearHeartbeatTimers(): void {
+    if (this.heartbeatTimer !== null) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeoutTimer !== null) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+    this.heartbeatPingSentAt = null;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private startHeartbeat(ws: WebSocket, gen: number): void {
+    this.clearHeartbeatTimers();
+    if (this.heartbeatIntervalMs <= 0) {
+      return;
+    }
+
+    const scheduleNextPing = (): void => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || this.closeGeneration !== gen) {
+        return;
+      }
+      if (this.heartbeatTimer !== null) {
+        clearTimeout(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+
+      const timer = setTimeout(() => {
+        if (this.heartbeatTimer === timer) {
+          this.heartbeatTimer = null;
+        }
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || this.closeGeneration !== gen) {
+          return;
+        }
+
+        this.heartbeatPingSentAt = Date.now();
+        const pongTimer = setTimeout(() => {
+          if (this.pongTimeoutTimer === pongTimer) {
+            this.pongTimeoutTimer = null;
+          }
+          if (this.ws !== ws || this.closeGeneration !== gen) {
+            return;
+          }
+          this.pendingDisconnectReason = `Heartbeat pong timed out after ${this.heartbeatTimeoutMs}ms`;
+          this.clearHeartbeatTimers();
+          try {
+            ws.terminate();
+          } catch {
+            // ignore terminate errors
+          }
+        }, this.heartbeatTimeoutMs);
+        pongTimer.unref?.();
+        this.pongTimeoutTimer = pongTimer;
+
+        try {
+          ws.ping(undefined, undefined, (err) => {
+            if (err && this.ws === ws && this.closeGeneration === gen) {
+              this.pendingDisconnectReason = `Heartbeat ping failed: ${err.message}`;
+              this.clearHeartbeatTimers();
+              try {
+                ws.terminate();
+              } catch {
+                // ignore terminate errors
+              }
+            }
+          });
+        } catch (err) {
+          this.pendingDisconnectReason = `Heartbeat ping failed: ${err instanceof Error ? err.message : String(err)}`;
+          this.clearHeartbeatTimers();
+          try {
+            ws.terminate();
+          } catch {
+            // ignore terminate errors
+          }
+        }
+      }, this.heartbeatIntervalMs);
+      timer.unref?.();
+      this.heartbeatTimer = timer;
+    };
+
+    ws.on('pong', () => {
+      if (this.ws !== ws || this.closeGeneration !== gen) {
+        return;
+      }
+      if (this.heartbeatPingSentAt === null) {
+        return;
+      }
+      this.lastPingMs = Math.max(0, Date.now() - this.heartbeatPingSentAt);
+      this.heartbeatPingSentAt = null;
+      if (this.pongTimeoutTimer !== null) {
+        clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = null;
+      }
+      scheduleNextPing();
+    });
+
+    scheduleNextPing();
+  }
+
+  private scheduleReconnect(gen: number, reason: string): void {
+    if (!this.autoReconnect || this.closeGeneration !== gen) {
+      return;
+    }
+
+    const attempt = this.reconnectAttempt + 1;
+    if (this.maxReconnectAttempts > 0 && attempt > this.maxReconnectAttempts) {
+      this.reconnecting = false;
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
+      this.safeCallback(() => {
+        this.onReconnectFailed?.(
+          `Reconnect aborted after ${this.maxReconnectAttempts} attempts: ${reason}`,
+        );
+      });
+      return;
+    }
+
+    this.reconnectAttempt = attempt;
+    this.reconnecting = true;
+    const exponent = Math.min(attempt - 1, 30);
+    const delayMs = Math.min(
+      this.reconnectMaxDelayMs,
+      Math.max(0, Math.round(this.reconnectBaseDelayMs * Math.pow(2, exponent))),
+    );
+
+    this.clearReconnectTimer();
+    this.safeCallback(() => {
+      this.onReconnecting?.(attempt, delayMs, reason);
+    });
+
+    // If onReconnecting synchronously called close(), abort immediately without arming a timer
+    if (this.closeGeneration !== gen) {
+      this.reconnecting = false;
+      this.reconnectAttempt = 0;
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (this.reconnectTimer === timer) {
+        this.reconnectTimer = null;
+      }
+      void this.attemptReconnect(gen, attempt);
+    }, delayMs);
+    timer.unref?.();
+    this.reconnectTimer = timer;
+  }
+
+  private async attemptReconnect(gen: number, attempt: number): Promise<void> {
+    if (this.closeGeneration !== gen || this.isConnected()) {
+      return;
+    }
+
+    try {
+      // Executes FULL Phase-1 raw DER X.509 SHA-256 pin verification before Upgrade or Bearer auth
+      await this.runDedupedConnect();
+      if (this.closeGeneration !== gen) {
+        return;
+      }
+      this.reconnectCount += 1;
+      if (this.isConnected()) {
+        this.reconnecting = false;
+        this.reconnectAttempt = 0;
+      }
+      this.safeCallback(() => {
+        this.onReconnected?.(attempt);
+      });
+    } catch (err) {
+      if (this.closeGeneration !== gen) {
+        this.reconnecting = false;
+        this.reconnectAttempt = 0;
+        return;
+      }
+
+      // Hard Invariant #4: Fail closed immediately on TLS pin mismatch or auth rejection (401/403/429/4001)
+      if (err instanceof TunnelTlsPinError || err instanceof TunnelAuthError) {
+        this.reconnecting = false;
+        this.reconnectAttempt = 0;
+        this.clearReconnectTimer();
+        this.safeCallback(() => {
+          this.onReconnectFailed?.(err.message);
+        });
+        return;
+      }
+
+      const reason = err instanceof Error ? err.message : String(err);
+      this.scheduleReconnect(gen, reason);
+    }
+  }
+
   /**
    * Establishes a TLS connection, verifies the server's raw DER X.509 certificate
    * against `pinnedCertSha256` in constant time, and only then performs the
    * authenticated WebSocket upgrade and hello handshake.
    */
   public async connect(): Promise<void> {
+    if (this.isConnected()) {
+      return;
+    }
+    if (this.inFlightConnectPromise) {
+      return await this.inFlightConnectPromise;
+    }
+
+    this.clearReconnectTimer();
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
+    return await this.runDedupedConnect();
+  }
+
+  private async runDedupedConnect(): Promise<void> {
     if (this.isConnected()) {
       return;
     }
@@ -1152,13 +1516,17 @@ export class TunnelClient {
 
         let ws: WebSocket;
         try {
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${this.token}`,
+            'x-claudedeck-session-id': this.sessionId,
+          };
+          if (this.profileId) {
+            headers['x-claudedeck-profile-id'] = this.profileId;
+          }
           ws = new WebSocket(this.endpointUrl, {
             handshakeTimeout: this.handshakeTimeoutMs,
             maxPayload: 16 * 1024 * 1024,
-            headers: {
-              Authorization: `Bearer ${this.token}`,
-              'x-claudedeck-session-id': this.sessionId,
-            },
+            headers,
             createConnection: () => {
               verifiedTlsSocket.resume();
               return verifiedTlsSocket;
@@ -1274,6 +1642,8 @@ export class TunnelClient {
                 return;
               }
               this.ws = ws;
+              this.pendingDisconnectReason = null;
+              this.startHeartbeat(ws, gen);
               resolve();
             }
             return;
@@ -1308,14 +1678,31 @@ export class TunnelClient {
             }
             return;
           }
-          if (this.ws === ws) {
+
+          const wasActiveSocket = this.ws === ws;
+          if (wasActiveSocket) {
             this.ws = null;
+            this.clearHeartbeatTimers();
           }
+
           for (const [id, pending] of this.pendingRpcs.entries()) {
             if (pending.ws === ws) {
               clearTimeout(pending.timer);
               pending.reject(new TunnelRpcError('CONNECTION_CLOSED', 'Tunnel connection closed.'));
               this.pendingRpcs.delete(id);
+            }
+          }
+
+          if (wasActiveSocket && this.closeGeneration === gen) {
+            const reasonText = reason.toString('utf8').trim();
+            const disconnectReason =
+              this.pendingDisconnectReason ??
+              (reasonText
+                ? `Tunnel closed (code ${code}: ${reasonText})`
+                : `Tunnel closed (code ${code})`);
+            this.pendingDisconnectReason = null;
+            if (this.autoReconnect) {
+              this.scheduleReconnect(gen, disconnectReason);
             }
           }
         });
@@ -1494,6 +1881,11 @@ export class TunnelClient {
 
   public async close(): Promise<void> {
     this.closeGeneration += 1;
+    this.clearHeartbeatTimers();
+    this.clearReconnectTimer();
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
+    this.pendingDisconnectReason = null;
 
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
@@ -1522,6 +1914,10 @@ export class TunnelClient {
     }
 
     await this.inFlightConnectPromise?.catch(() => undefined);
+    this.clearHeartbeatTimers();
+    this.clearReconnectTimer();
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
 
     if (!this.ws) return;
     const ws = this.ws;
@@ -1538,6 +1934,7 @@ export class TunnelClient {
         }
         resolve();
       }, 1_500);
+      timer.unref?.();
       ws.once('close', () => {
         clearTimeout(timer);
         resolve();

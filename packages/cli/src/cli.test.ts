@@ -19,6 +19,9 @@ import {
   readDeckState,
   resolveDataDir,
   runCliCommand,
+  type BackupExportReport,
+  type BackupVerifyReport,
+  type BatchVerifyReport,
   type DoctorReport,
   type ProfileInspectionReport,
 } from './index.js';
@@ -112,6 +115,7 @@ function makeProfile(overrides: {
   exitIp?: string | null;
   countryCode?: string | null;
   timezone?: string | null;
+  localeMode?: Profile['geo']['localeMode'];
   locale?: string;
   lastVerifiedAt?: string | null;
   email?: string | null;
@@ -139,7 +143,7 @@ function makeProfile(overrides: {
     fingerprint: fp,
     geo: {
       timezoneMode: 'auto-from-proxy',
-      localeMode: 'en_US',
+      localeMode: overrides.localeMode ?? 'en_US',
       resolvedExitIp: overrides.exitIp !== undefined ? overrides.exitIp : '198.51.100.10',
       resolvedCountryCode: overrides.countryCode !== undefined ? overrides.countryCode : 'US',
       resolvedCity: 'San Jose',
@@ -303,6 +307,9 @@ describe('@claudedeck/cli', () => {
       expect(helpRes.stdout).toContain('audit');
       expect(helpRes.stdout).toContain('doctor');
       expect(helpRes.stdout).toContain('verify');
+      expect(helpRes.stdout).toContain('verify --all');
+      expect(helpRes.stdout).toContain('backup export');
+      expect(helpRes.stdout).toContain('backup verify');
       expect(helpRes.stdout).toContain('inspect');
       expect(helpRes.stdout).toContain('dispatch');
 
@@ -1625,6 +1632,658 @@ describe('@claudedeck/cli', () => {
       expect(insecureToolsCheck?.detail).not.toContain('<redacted-home>/claudedeck-data/bin/mihomo');
       expect(insecureToolsCheck?.detail).not.toContain('INSECURE_MIHOMO_EXECUTED');
       expect(insecureToolsCheck?.detail).not.toContain('INSECURE_LEGACY_EXECUTED');
+    });
+  });
+
+  describe('verify --all batch command', () => {
+    it('runs bounded parallel egress verification, skips unbound profiles, aligns TZ/locale, redacts $HOME, and exits 0 when all bound profiles pass', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-verify-all-ok-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+
+      const p1 = makeProfile({
+        id: '10101010-1111-4111-8111-111111111111',
+        name: 'Batch-US-1',
+        mixedPort: 24301,
+        dnsPort: 34301,
+        expectedCountryCode: 'US',
+        localeMode: 'en_US',
+      });
+      const p2 = makeProfile({
+        id: '20202020-2222-4222-8222-222222222222',
+        name: 'Batch-GB-2',
+        mixedPort: 24302,
+        dnsPort: 34302,
+        expectedCountryCode: 'GB',
+        localeMode: 'auto-english-by-country',
+        existingProfiles: [p1],
+      });
+      const p3 = makeProfile({
+        id: '30303030-3333-4333-8333-333333333333',
+        name: 'Batch-Unbound-3',
+        mixedPort: 24303,
+        dnsPort: 34303,
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        existingProfiles: [p1, p2],
+      });
+      const p4 = makeProfile({
+        id: '40404040-4444-4444-8444-444444444444',
+        name: 'Batch-US-4',
+        mixedPort: 24304,
+        dnsPort: 34304,
+        expectedCountryCode: 'US',
+        localeMode: 'en_US',
+        existingProfiles: [p1, p2, p3],
+      });
+      const p5 = makeProfile({
+        id: '50505050-5555-4555-8555-555555555555',
+        name: 'Batch-AU-5',
+        mixedPort: 24305,
+        dnsPort: 34305,
+        expectedCountryCode: 'AU',
+        localeMode: 'auto-english-by-country',
+        existingProfiles: [p1, p2, p3, p4],
+      });
+
+      await writeStateFixture(dataDir, { profiles: [p1, p2, p3, p4, p5] });
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const verifiedPorts: number[] = [];
+
+      const mockVerify: NonNullable<Parameters<typeof runCliCommand>[1]>['verifyExitFn'] = async (
+        opts,
+      ) => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        verifiedPorts.push(opts.mixedPort);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        inFlight -= 1;
+
+        if (opts.mixedPort === 24302) {
+          return {
+            ok: true,
+            exitIp: '198.51.100.22',
+            countryCode: 'GB',
+            countryName: 'United Kingdom',
+            city: 'London',
+            asn: 'AS13335',
+            timezone: 'europe/london',
+            alignedLocale: 'en_GB.UTF-8',
+            alignedBrowserLang: 'en-GB',
+            latencyMs: 31,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        }
+        if (opts.mixedPort === 24305) {
+          return {
+            ok: true,
+            exitIp: '198.51.100.55',
+            countryCode: 'AU',
+            countryName: 'Australia',
+            city: 'Sydney',
+            asn: 'AS13335',
+            timezone: 'Australia/Sydney',
+            alignedLocale: 'en_AU.UTF-8',
+            alignedBrowserLang: 'en-AU',
+            latencyMs: 54,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ok: true,
+          exitIp: `198.51.100.${opts.mixedPort - 24300}`,
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'Los Angeles',
+          asn: 'AS13335',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 18,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        };
+      };
+
+      const jsonRes = await runCliCommand(
+        ['verify', '--all', '--concurrency', '2', '--json'],
+        { dataDir, homeDir: fakeHome, verifyExitFn: mockVerify },
+      );
+      expect(jsonRes.exitCode).toBe(0);
+      expect(jsonRes.stderr).toBe('');
+      expect(maxInFlight).toBe(2);
+      // Unbound profile port (24303) MUST NOT be probed
+      expect(verifiedPorts).not.toContain(24303);
+      expect(verifiedPorts).toHaveLength(4);
+
+      // Strict $HOME redaction
+      expect(jsonRes.stdout).not.toContain(fakeHome);
+      expect(jsonRes.stdout).not.toContain(realFakeHome);
+      expect(jsonRes.stdout).toContain('<redacted-home>/claudedeck-data');
+
+      const report = JSON.parse(jsonRes.stdout) as BatchVerifyReport;
+      expect(report.ok).toBe(true);
+      expect(report.concurrency).toBe(2);
+      expect(report.total).toBe(5);
+      expect(report.verifiedCount).toBe(4);
+      expect(report.skippedCount).toBe(1);
+      expect(report.failedCount).toBe(0);
+      // Deterministic input ordering preserved
+      expect(report.results.map((r) => r.profileName)).toEqual([
+        'Batch-US-1',
+        'Batch-GB-2',
+        'Batch-Unbound-3',
+        'Batch-US-4',
+        'Batch-AU-5',
+      ]);
+      expect(report.results[1]?.timezone).toBe('Europe/London');
+      expect(report.results[1]?.alignedLocale).toBe('en_GB.UTF-8');
+      expect(report.results[2]?.status).toBe('skipped');
+      expect(report.results[4]?.alignedLocale).toBe('en_AU.UTF-8');
+
+      // Text summary table output
+      const textRes = await runCliCommand(['verify', '--all', '--concurrency=2'], {
+        dataDir,
+        homeDir: fakeHome,
+        verifyExitFn: mockVerify,
+      });
+      expect(textRes.exitCode).toBe(0);
+      expect(textRes.stdout).toContain('Batch Egress Verification (concurrency=2');
+      expect(textRes.stdout).toContain('4 verified, 1 skipped, 0 failed (5 total)');
+      expect(textRes.stdout).toContain('Batch-GB-2');
+      expect(textRes.stdout).toContain('Europe/London');
+      expect(textRes.stdout).toContain('en_GB.UTF-8');
+      expect(textRes.stdout).toContain('SKIPPED');
+      expect(textRes.stdout).not.toContain(fakeHome);
+      expect(textRes.stdout).not.toContain(realFakeHome);
+    });
+
+    it('exits 1 on mixed verified/skipped/failed/country-mismatch/missing-target results and rejects invalid concurrency or mixed selector flags', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-verify-all-mixed-');
+
+      const pOk = makeProfile({
+        name: 'Mix-OK',
+        mixedPort: 24310,
+        dnsPort: 34310,
+        expectedCountryCode: 'US',
+      });
+      const pSkip = makeProfile({
+        name: 'Mix-Unbound',
+        mixedPort: 24311,
+        dnsPort: 34311,
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        existingProfiles: [pOk],
+      });
+      const pMissingTarget = makeProfile({
+        name: 'Mix-MissingTarget',
+        mixedPort: 24312,
+        dnsPort: 34312,
+        proxyTargetId: 'nonexistent-node-404',
+        expectedCountryCode: 'US',
+        existingProfiles: [pOk, pSkip],
+      });
+      const pMismatch = makeProfile({
+        name: 'Mix-CountryMismatch',
+        mixedPort: 24313,
+        dnsPort: 34313,
+        expectedCountryCode: 'US',
+        existingProfiles: [pOk, pSkip, pMissingTarget],
+      });
+      const pError = makeProfile({
+        name: 'Mix-Offline',
+        mixedPort: 24314,
+        dnsPort: 34314,
+        expectedCountryCode: 'US',
+        existingProfiles: [pOk, pSkip, pMissingTarget, pMismatch],
+      });
+
+      await writeStateFixture(dataDir, {
+        profiles: [pOk, pSkip, pMissingTarget, pMismatch, pError],
+      });
+
+      const probedPorts: number[] = [];
+      const mockVerify: NonNullable<Parameters<typeof runCliCommand>[1]>['verifyExitFn'] = async (
+        opts,
+      ) => {
+        probedPorts.push(opts.mixedPort);
+        if (opts.mixedPort === 24310) {
+          return {
+            ok: true,
+            exitIp: '198.51.100.10',
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'San Jose',
+            asn: 'AS13335',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 22,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        }
+        if (opts.mixedPort === 24313) {
+          // Simulate mismatched exit country (DE when expected US)
+          return {
+            ok: true,
+            exitIp: '203.0.113.44',
+            countryCode: 'DE',
+            countryName: 'Germany',
+            city: 'Frankfurt',
+            asn: 'AS24940',
+            timezone: 'Europe/Berlin',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 40,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ok: false,
+          exitIp: null,
+          countryCode: null,
+          countryName: null,
+          city: null,
+          asn: null,
+          timezone: null,
+          alignedLocale: null,
+          alignedBrowserLang: null,
+          latencyMs: null,
+          checkedAt: new Date().toISOString(),
+          error: 'Connection refused on 127.0.0.1:24314',
+        };
+      };
+
+      const res = await runCliCommand(['verify', '--all', '--json'], {
+        dataDir,
+        verifyExitFn: mockVerify,
+      });
+      expect(res.exitCode).toBe(1);
+      // Missing target (24312) and unbound (24311) must NOT invoke verifyExitFn
+      expect(probedPorts).not.toContain(24311);
+      expect(probedPorts).not.toContain(24312);
+
+      const report = JSON.parse(res.stdout) as BatchVerifyReport;
+      expect(report.ok).toBe(false);
+      expect(report.concurrency).toBe(3); // default concurrency
+      expect(report.verifiedCount).toBe(1);
+      expect(report.skippedCount).toBe(1);
+      expect(report.failedCount).toBe(3);
+
+      expect(report.results.find((r) => r.profileName === 'Mix-OK')?.status).toBe('verified');
+      expect(report.results.find((r) => r.profileName === 'Mix-Unbound')?.status).toBe('skipped');
+      expect(report.results.find((r) => r.profileName === 'Mix-MissingTarget')).toMatchObject({
+        status: 'failed',
+      });
+      expect(report.results.find((r) => r.profileName === 'Mix-MissingTarget')?.reason).toMatch(
+        /missing/i,
+      );
+      expect(report.results.find((r) => r.profileName === 'Mix-CountryMismatch')).toMatchObject({
+        status: 'failed',
+      });
+      expect(report.results.find((r) => r.profileName === 'Mix-CountryMismatch')?.reason).toMatch(
+        /country mismatch/i,
+      );
+      expect(report.results.find((r) => r.profileName === 'Mix-Offline')?.status).toBe('failed');
+
+      // Argument validation bounds
+      const tooLow = await runCliCommand(['verify', '--all', '--concurrency', '0'], { dataDir });
+      expect(tooLow.exitCode).toBe(2);
+      expect(tooLow.stderr).toMatch(/between 1 and 6/i);
+
+      const tooHigh = await runCliCommand(['verify', '--all', '--concurrency', '7'], { dataDir });
+      expect(tooHigh.exitCode).toBe(2);
+      expect(tooHigh.stderr).toMatch(/between 1 and 6/i);
+
+      const conflict = await runCliCommand(['verify', 'Mix-OK', '--all'], { dataDir });
+      expect(conflict.exitCode).toBe(2);
+      expect(conflict.stderr).toMatch(/Cannot combine --all/i);
+    });
+  });
+
+  describe('backup export & backup verify commands', () => {
+    it('exports v3 .cdeck with 0600 permissions via --passphrase-file and --passphrase-env, verifies cleanly, and leaks zero secrets or raw hostPaths', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-backup-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const projectDir = path.join(fakeHome, 'secret-projects', 'alpha-repo');
+      await fsp.mkdir(projectDir, { recursive: true });
+
+      const p1 = makeProfile({
+        id: '1111aaaa-1111-4111-8111-111111111111',
+        name: 'Backup-Alpha',
+        runtimeMode: 'local-vm',
+        localeMode: 'auto-english-by-country',
+        mixedPort: 24401,
+        dnsPort: 34401,
+        authorizedMounts: [
+          {
+            id: 'm-secret',
+            hostPath: projectDir,
+            guestAlias: 'alpha-repo',
+            readOnly: false,
+          },
+        ],
+        remoteVps: {
+          endpointUrl: 'wss://vps.example.com:8443',
+          pinnedCertSha256: 'AA:'.repeat(31) + 'BB',
+          credentialSecretId: 'vault-secret-vps-DO-NOT-LEAK',
+        },
+      });
+      const p2 = makeProfile({
+        id: '2222bbbb-2222-4222-8222-222222222222',
+        name: 'Backup-Beta',
+        runtimeMode: 'local-container',
+        localeMode: 'en_US',
+        mixedPort: 24402,
+        dnsPort: 34402,
+        existingProfiles: [p1],
+      });
+
+      await writeStateFixture(dataDir, { profiles: [p1, p2] });
+
+      // 1. Export all profiles using --passphrase-file (with trailing CRLF trimmed)
+      const secretPass = 'ultra-secret-backup-passphrase-2026!';
+      const passFilePath = path.join(fakeHome, 'backup.pass');
+      await fsp.writeFile(passFilePath, `${secretPass}\r\n`, { mode: 0o600 });
+      const outFileAll = path.join(fakeHome, 'exports', 'fleet.cdeck');
+
+      const exportRes = await runCliCommand(
+        ['backup', 'export', '--out', outFileAll, '--passphrase-file', passFilePath, '--json'],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(exportRes.exitCode).toBe(0);
+      expect(exportRes.stderr).toBe('');
+      expect(exportRes.stdout).not.toContain(secretPass);
+      expect(exportRes.stdout).not.toContain(fakeHome);
+      expect(exportRes.stdout).not.toContain(realFakeHome);
+      expect(exportRes.stdout).not.toContain(projectDir);
+      expect(exportRes.stdout).not.toContain('vault-secret-vps-DO-NOT-LEAK');
+
+      const exportReport = JSON.parse(exportRes.stdout) as BackupExportReport;
+      expect(exportReport.ok).toBe(true);
+      expect(exportReport.version).toBe(3);
+      expect(exportReport.count).toBe(2);
+      expect(exportReport.byteLength).toBeGreaterThan(100);
+      expect(exportReport.outputPath).toBe('<redacted-home>/exports/fleet.cdeck');
+
+      // Check strict 0600 POSIX permissions on exported file
+      const outStat = await fsp.lstat(outFileAll);
+      expect(outStat.isFile()).toBe(true);
+      expect(outStat.isSymbolicLink()).toBe(false);
+      if (process.platform !== 'win32') {
+        expect(outStat.mode & 0o777).toBe(0o600);
+      }
+
+      // 2. Verify read-only via --passphrase-env (even against a non-existent dataDir!)
+      const verifyJsonRes = await runCliCommand(
+        ['backup', 'verify', '--in', outFileAll, '--passphrase-env', 'CDECK_TEST_PASS', '--json'],
+        {
+          dataDir: path.join(fakeHome, 'nonexistent-dir'),
+          homeDir: fakeHome,
+          env: { CDECK_TEST_PASS: secretPass },
+        },
+      );
+      expect(verifyJsonRes.exitCode).toBe(0);
+      expect(verifyJsonRes.stderr).toBe('');
+      expect(verifyJsonRes.stdout).not.toContain(secretPass);
+      expect(verifyJsonRes.stdout).not.toContain(fakeHome);
+      expect(verifyJsonRes.stdout).not.toContain(realFakeHome);
+      expect(verifyJsonRes.stdout).not.toContain(projectDir);
+      expect(verifyJsonRes.stdout).not.toContain('vault-secret-vps-DO-NOT-LEAK');
+
+      const verifyReport = JSON.parse(verifyJsonRes.stdout) as BackupVerifyReport;
+      expect(verifyReport.ok).toBe(true);
+      expect(verifyReport.format).toBe('claudedeck-backup');
+      expect(verifyReport.version).toBe(3);
+      expect(verifyReport.kdf).toBe('scrypt');
+      expect(verifyReport.scryptN).toBe(131072);
+      expect(verifyReport.cipher).toBe('aes-256-gcm');
+      expect(verifyReport.count).toBe(2);
+      expect(verifyReport.inputPath).toBe('<redacted-home>/exports/fleet.cdeck');
+      expect(verifyReport.profiles).toEqual([
+        {
+          id: p1.id,
+          idPrefix: '1111aaaa',
+          name: 'Backup-Alpha',
+          runtimeMode: 'local-vm',
+          localeMode: 'auto-english-by-country',
+          mountCount: 0,
+        },
+        {
+          id: p2.id,
+          idPrefix: '2222bbbb',
+          name: 'Backup-Beta',
+          runtimeMode: 'local-container',
+          localeMode: 'en_US',
+          mountCount: 0,
+        },
+      ]);
+
+      // 3. Export filtered subset (--profile) using --passphrase-env and verify text output
+      const outFileSingle = path.join(fakeHome, 'exports', 'single.cdeck');
+      const exportSingleRes = await runCliCommand(
+        [
+          'backup',
+          'export',
+          '--out',
+          outFileSingle,
+          '--profile',
+          'Backup-Beta',
+          '--passphrase-env',
+          'CDECK_TEST_PASS',
+        ],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          env: { CDECK_TEST_PASS: secretPass },
+        },
+      );
+      expect(exportSingleRes.exitCode).toBe(0);
+      expect(exportSingleRes.stdout).toContain('Profiles:    1');
+      expect(exportSingleRes.stdout).toContain('<redacted-home>/exports/single.cdeck');
+      expect(exportSingleRes.stdout).not.toContain(secretPass);
+
+      const verifyTextRes = await runCliCommand(
+        ['backup', 'verify', '--in', outFileSingle, '--passphrase-file', passFilePath],
+        { homeDir: fakeHome },
+      );
+      expect(verifyTextRes.exitCode).toBe(0);
+      expect(verifyTextRes.stdout).toContain('Backup Verification: VERIFIED');
+      expect(verifyTextRes.stdout).toContain('Backup-Beta');
+      expect(verifyTextRes.stdout).not.toContain('Backup-Alpha');
+      expect(verifyTextRes.stdout).not.toContain(secretPass);
+      expect(verifyTextRes.stdout).not.toContain(fakeHome);
+    });
+
+    it('rejects raw --passphrase flag, symlinks, wrong passphrase, and leaks zero hostPath/passphrase even on legacy v1 backups with mounts', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-backup-sec-');
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const p1 = makeProfile({ name: 'Sec-Profile', mixedPort: 24410, dnsPort: 34410 });
+      await writeStateFixture(dataDir, { profiles: [p1] });
+
+      // 1. NEVER accept raw --passphrase <secret> or --passphrase=<secret> and NEVER echo the secret
+      const leakedCandidate = 'RAW_CLI_SECRET_MUST_NEVER_ECHO_999';
+      const rawFlagRes1 = await runCliCommand(
+        ['backup', 'export', '--out', path.join(fakeHome, 'a.cdeck'), '--passphrase', leakedCandidate],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(rawFlagRes1.exitCode).toBe(2);
+      expect(rawFlagRes1.stderr).toMatch(/--passphrase is forbidden/i);
+      expect(rawFlagRes1.stderr).not.toContain(leakedCandidate);
+      expect(rawFlagRes1.stdout).not.toContain(leakedCandidate);
+
+      const rawFlagRes2 = await runCliCommand(
+        ['backup', 'verify', '--in', path.join(fakeHome, 'a.cdeck'), `--passphrase=${leakedCandidate}`],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(rawFlagRes2.exitCode).toBe(2);
+      expect(rawFlagRes2.stderr).toMatch(/--passphrase is forbidden/i);
+      expect(rawFlagRes2.stderr).not.toContain(leakedCandidate);
+
+      // 2. Reject symlinks for --passphrase-file, --out, and --in
+      const realPassFile = path.join(fakeHome, 'real.pass');
+      await fsp.writeFile(realPassFile, 'valid-passphrase-12345\n', { mode: 0o600 });
+      const symlinkPassFile = path.join(fakeHome, 'link.pass');
+      await fsp.symlink(realPassFile, symlinkPassFile);
+
+      const symPassRes = await runCliCommand(
+        [
+          'backup',
+          'export',
+          '--out',
+          path.join(fakeHome, 'ok.cdeck'),
+          '--passphrase-file',
+          symlinkPassFile,
+        ],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(symPassRes.exitCode).toBe(1);
+      expect(symPassRes.stderr).toMatch(/symbolic link/i);
+      expect(symPassRes.stderr).not.toContain(fakeHome);
+
+      const realTarget = path.join(fakeHome, 'real-target.cdeck');
+      await fsp.writeFile(realTarget, 'DO-NOT-OVERWRITE', 'utf8');
+      const symlinkOut = path.join(fakeHome, 'out-link.cdeck');
+      await fsp.symlink(realTarget, symlinkOut);
+
+      const symOutRes = await runCliCommand(
+        ['backup', 'export', '--out', symlinkOut, '--passphrase-file', realPassFile],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(symOutRes.exitCode).toBe(1);
+      expect(symOutRes.stderr).toMatch(/symbolic link/i);
+      expect(await fsp.readFile(realTarget, 'utf8')).toBe('DO-NOT-OVERWRITE');
+
+      // Dangling symlink on --out MUST also be rejected
+      const danglingOut = path.join(fakeHome, 'dangling-out.cdeck');
+      await fsp.symlink(path.join(fakeHome, 'does-not-exist-yet.cdeck'), danglingOut);
+      const danglingOutRes = await runCliCommand(
+        ['backup', 'export', '--out', danglingOut, '--passphrase-file', realPassFile],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(danglingOutRes.exitCode).toBe(1);
+      expect(danglingOutRes.stderr).toMatch(/symbolic link/i);
+      expect(fs.existsSync(path.join(fakeHome, 'does-not-exist-yet.cdeck'))).toBe(false);
+
+      // Mutually exclusive --passphrase-file and --passphrase-env -> exitCode 2
+      const bothSourcesRes = await runCliCommand(
+        [
+          'backup',
+          'export',
+          '--out',
+          path.join(fakeHome, 'both.cdeck'),
+          '--passphrase-file',
+          realPassFile,
+          '--passphrase-env',
+          'MY_PASS',
+        ],
+        { dataDir, homeDir: fakeHome, env: { MY_PASS: 'valid-passphrase-12345' } },
+      );
+      expect(bothSourcesRes.exitCode).toBe(2);
+      expect(bothSourcesRes.stderr).toMatch(/not both/i);
+
+      // Export a real backup then test symlink --in and wrong passphrase
+      const realBackupPath = path.join(fakeHome, 'real-valid.cdeck');
+      const validExport = await runCliCommand(
+        ['backup', 'export', '--out', realBackupPath, '--passphrase-file', realPassFile],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(validExport.exitCode).toBe(0);
+
+      const symlinkIn = path.join(fakeHome, 'in-link.cdeck');
+      await fsp.symlink(realBackupPath, symlinkIn);
+      const symInRes = await runCliCommand(
+        ['backup', 'verify', '--in', symlinkIn, '--passphrase-file', realPassFile],
+        { homeDir: fakeHome },
+      );
+      expect(symInRes.exitCode).toBe(1);
+      expect(symInRes.stderr).toMatch(/symbolic link/i);
+
+      // 3. Wrong passphrase -> exitCode 1, zero passphrase echo
+      const wrongPass = 'WRONG_SECRET_PASSPHRASE_888';
+      const wrongPassJson = await runCliCommand(
+        ['backup', 'verify', '--in', realBackupPath, '--passphrase-env', 'WRONG_P', '--json'],
+        { homeDir: fakeHome, env: { WRONG_P: wrongPass } },
+      );
+      expect(wrongPassJson.exitCode).toBe(1);
+      expect(wrongPassJson.stdout).not.toContain(wrongPass);
+      expect(wrongPassJson.stderr).not.toContain(wrongPass);
+      const wrongParsed = JSON.parse(wrongPassJson.stdout) as { ok: boolean; error: string };
+      expect(wrongParsed.ok).toBe(false);
+      expect(wrongParsed.error).toMatch(/decrypt|passphrase|tampered/i);
+
+      // 4. Legacy v1 archive containing an authorizedMount raw hostPath MUST NEVER leak hostPath during verify
+      const sensitiveHostPath = '/Users/victim/super-private-client-code';
+      const legacyProfile: Profile = {
+        ...p1,
+        authorizedMounts: [
+          {
+            id: 'legacy-m1',
+            hostPath: sensitiveHostPath,
+            guestAlias: 'client-code',
+            readOnly: true,
+          },
+        ],
+      };
+      const v1Pass = 'legacy-v1-verify-passphrase';
+      const v1Salt = crypto.randomBytes(32);
+      const v1Iv = crypto.randomBytes(12);
+      const v1Key = crypto.scryptSync(v1Pass, v1Salt, 32, { N: 16384, r: 8, p: 1 });
+      const v1Cipher = crypto.createCipheriv('aes-256-gcm', v1Key, v1Iv);
+      v1Cipher.setAAD(Buffer.from('claudedeck-backup-v1', 'utf8'));
+      const v1Plain = JSON.stringify({
+        version: 1,
+        exportedAt: '2026-02-01T00:00:00.000Z',
+        profiles: [legacyProfile],
+      });
+      const v1Ct = Buffer.concat([v1Cipher.update(v1Plain, 'utf8'), v1Cipher.final()]);
+      const v1Tag = v1Cipher.getAuthTag();
+      const legacyFile = path.join(fakeHome, 'legacy-v1.cdeck');
+      await fsp.writeFile(
+        legacyFile,
+        JSON.stringify({
+          format: 'claudedeck-backup',
+          version: 1,
+          kdf: 'scrypt',
+          kdfParams: { N: 16384, r: 8, p: 1 },
+          cipher: 'aes-256-gcm',
+          salt: v1Salt.toString('base64'),
+          iv: v1Iv.toString('base64'),
+          tag: v1Tag.toString('base64'),
+          ciphertext: v1Ct.toString('base64'),
+        }),
+        { mode: 0o600 },
+      );
+
+      const legacyVerifyRes = await runCliCommand(
+        ['backup', 'verify', '--in', legacyFile, '--passphrase-env', 'LEGACY_PASS', '--json'],
+        { homeDir: fakeHome, env: { LEGACY_PASS: v1Pass } },
+      );
+      expect(legacyVerifyRes.exitCode).toBe(0);
+      expect(legacyVerifyRes.stdout).not.toContain(sensitiveHostPath);
+      expect(legacyVerifyRes.stdout).not.toContain(v1Pass);
+      const legacyReport = JSON.parse(legacyVerifyRes.stdout) as BackupVerifyReport;
+      expect(legacyReport.version).toBe(1);
+      expect(legacyReport.scryptN).toBe(16384);
+      expect(legacyReport.profiles[0]?.mountCount).toBe(1);
+
+      // 5. Hyphen-prefixed --passphrase value MUST NEVER be echoed as "Unknown flag" in stderr
+      const hyphenSecret = '-SuperSecretHyphenPass999';
+      const hyphenPassRes = await runCliCommand(
+        ['backup', 'export', '--out', path.join(fakeHome, 'never.cdeck'), '--passphrase', hyphenSecret],
+        { dataDir, homeDir: fakeHome },
+      );
+      expect(hyphenPassRes.exitCode).toBe(2);
+      expect(hyphenPassRes.stderr).toMatch(/--passphrase is forbidden/i);
+      expect(hyphenPassRes.stderr).not.toContain(hyphenSecret);
+      expect(hyphenPassRes.stdout).not.toContain(hyphenSecret);
     });
   });
 });

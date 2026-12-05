@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -14,9 +15,14 @@ import {
 import {
   AccountDispatchStrategySchema,
   DeckStateSchema,
+  MAX_BACKUP_PAYLOAD_BYTES,
+  SCRYPT_N_V3,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
+  decryptProfileBackupEnvelope,
+  encryptProfileBackupEnvelope,
+  inspectProfileBackupEnvelope,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   runFleetIsolationAudit,
@@ -29,6 +35,7 @@ import {
   type FleetAuditOptions,
   type FleetAuditReport,
   type Profile,
+  type SupportedBackupVersion,
 } from '@claudedeck/shared';
 import {
   describeBoundProxy,
@@ -42,10 +49,15 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const CLI_VERSION = '0.1.0';
+export const DEFAULT_VERIFY_CONCURRENCY = 3;
+export const MIN_VERIFY_CONCURRENCY = 1;
+export const MAX_VERIFY_CONCURRENCY = 6;
 
 const REDACTED_HOME_PLACEHOLDER = '<redacted-home>';
 const MAX_GEO_VERIFICATION_AGE_MS = 30 * 60 * 1000;
 const DOCTOR_TOOL_TIMEOUT_MS = 2500;
+const MAX_PASSPHRASE_FILE_BYTES = 4096;
+const ENV_VAR_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const UNIX_DOCTOR_BIN_DIRS: readonly string[] = [
   '/opt/homebrew/bin',
   '/usr/local/bin',
@@ -182,6 +194,13 @@ export interface ParsedCliArgs {
   proxyHost?: string;
   proxyProtocol?: 'http' | 'socks5';
   timeoutMs?: number;
+  all: boolean;
+  concurrency?: number;
+  outFile?: string;
+  inFile?: string;
+  profiles: string[];
+  passphraseFile?: string;
+  passphraseEnv?: string;
   maxFiveHourPercent?: number;
   maxSevenDayPercent?: number;
   allowUnverifiedEgress: boolean;
@@ -324,6 +343,71 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
+export type BatchVerifyProfileStatus = 'verified' | 'failed' | 'skipped';
+
+export interface BatchVerifyProfileEntry {
+  profileId: string;
+  idPrefix: string;
+  profileName: string;
+  boundProxy: string;
+  dedicatedMixedPort: number;
+  expectedCountryCode: string | null;
+  localeMode: Profile['geo']['localeMode'];
+  status: BatchVerifyProfileStatus;
+  exitIp: string | null;
+  countryCode: string | null;
+  timezone: string | null;
+  alignedLocale: string | null;
+  alignedBrowserLang: string | null;
+  latencyMs: number | null;
+  reason: string | null;
+  egress: EgressCheckResult | null;
+}
+
+export interface BatchVerifyReport {
+  ok: boolean;
+  checkedAt: string;
+  dataDir: string;
+  concurrency: number;
+  total: number;
+  verifiedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  results: BatchVerifyProfileEntry[];
+}
+
+export interface BackupVerifiedProfileSummary {
+  id: string;
+  idPrefix: string;
+  name: string;
+  runtimeMode: Profile['runtimeMode'];
+  localeMode: Profile['geo']['localeMode'];
+  mountCount: number;
+}
+
+export interface BackupExportReport {
+  ok: true;
+  version: 3;
+  count: number;
+  byteLength: number;
+  outputPath: string;
+  profiles: Array<{ id: string; idPrefix: string; name: string }>;
+}
+
+export interface BackupVerifyReport {
+  ok: true;
+  inputPath: string;
+  format: string;
+  version: SupportedBackupVersion;
+  kdf: 'scrypt';
+  scryptN: number;
+  cipher: 'aes-256-gcm';
+  byteLength: number;
+  exportedAt: string;
+  count: number;
+  profiles: BackupVerifiedProfileSummary[];
+}
+
 export function formatCliHelp(version = CLI_VERSION): string {
   return [
     `ClaudeDeck CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
@@ -337,6 +421,12 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  doctor [--json] [--data-dir <path>]        Run read-only host runtime, permissions, vault, tool & fleet security diagnostics',
     '  verify <profileIdOrName> [--endpoint <url>] [--json]',
     '                                             Verify live egress through the profile dedicated mixed port (fail-closed)',
+    '  verify --all [--concurrency 1..6] [--endpoint <url>] [--json]',
+    '                                             Verify live egress across all bound profiles in parallel (default concurrency: 3)',
+    '  backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+    '                                             Export sanitized profiles into a v3 (.cdeck) encrypted backup (mode 0600, atomic write)',
+    '  backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+    '                                             Read-only decrypt & schema verification of a v1/v2/v3 (.cdeck) backup file',
     '  inspect <profileIdOrName> [--write-bundle] [--json]',
     '                                             Inspect isolation config (read-only by default; pass --write-bundle to write files)',
     '  dispatch [--strategy balanced|priority-order] [--json]',
@@ -354,10 +444,19 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --write-bundle                             Explicitly materialize bundle files to disk (requires valid proxy, matching country, and fresh <=30m geo verification)',
     '',
     'Verify Options:',
+    '  --all                                      Verify all profiles in state.json (unbound profiles skipped; missing targets or mismatches exit 1)',
+    '  --concurrency <1..6>                       Max concurrent egress checks for verify --all (default: 3)',
     '  --endpoint <url>                           Override GeoIP check endpoint URL',
     '  --proxy-host <host>                        Dedicated proxy listener host (default: 127.0.0.1)',
     '  --proxy-protocol <http|socks5>             Dedicated listener protocol (default: http)',
     '  --timeout-ms <ms>                          Egress probe timeout in milliseconds',
+    '',
+    'Backup Options (raw --passphrase CLI flag is forbidden for security):',
+    '  --out <file>                               Output .cdeck path for backup export (rejects symlinks; written atomically with 0600)',
+    '  --in <file>                                Input .cdeck path for backup verify (read-only; rejects symlinks & files >16 MiB)',
+    '  --profile <idOrName>                       Filter profile(s) to export (repeatable; defaults to all profiles)',
+    '  --passphrase-file <path>                   Read backup passphrase from a regular non-symlink file (trims single trailing newline)',
+    '  --passphrase-env <VAR>                     Read backup passphrase from environment variable <VAR>',
     '',
     'Dispatch Options:',
     '  --strategy <balanced|priority-order>       Ranking strategy (default: balanced)',
@@ -385,6 +484,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     command: '',
     positionals: [],
     json: false,
+    all: false,
+    profiles: [],
     allowUnverifiedEgress: false,
     writeBundle: false,
     help: false,
@@ -460,12 +561,65 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       case '--json':
         result.json = true;
         break;
+      case '--all':
+        result.all = true;
+        break;
       case '--allow-unverified-egress':
         result.allowUnverifiedEgress = true;
         break;
       case '--write-bundle':
         result.writeBundle = true;
         break;
+      case '--concurrency': {
+        const val = readFlagValue('--concurrency', inlineValue, indexRef);
+        if (val !== undefined) {
+          const num = parseFiniteNumberFlag('--concurrency', val, result.errors);
+          if (num !== undefined) {
+            if (!Number.isInteger(num) || num < MIN_VERIFY_CONCURRENCY || num > MAX_VERIFY_CONCURRENCY) {
+              result.errors.push(
+                `--concurrency must be an integer between ${MIN_VERIFY_CONCURRENCY} and ${MAX_VERIFY_CONCURRENCY}.`,
+              );
+            } else {
+              result.concurrency = num;
+            }
+          }
+        }
+        break;
+      }
+      case '--out': {
+        const val = readFlagValue('--out', inlineValue, indexRef);
+        if (val !== undefined) result.outFile = val;
+        break;
+      }
+      case '--in': {
+        const val = readFlagValue('--in', inlineValue, indexRef);
+        if (val !== undefined) result.inFile = val;
+        break;
+      }
+      case '--profile': {
+        const val = readFlagValue('--profile', inlineValue, indexRef);
+        if (val !== undefined) result.profiles.push(val);
+        break;
+      }
+      case '--passphrase-file': {
+        const val = readFlagValue('--passphrase-file', inlineValue, indexRef);
+        if (val !== undefined) result.passphraseFile = val;
+        break;
+      }
+      case '--passphrase-env': {
+        const val = readFlagValue('--passphrase-env', inlineValue, indexRef);
+        if (val !== undefined) result.passphraseEnv = val;
+        break;
+      }
+      case '--passphrase': {
+        // Immediately abort argument parsing without echoing any subsequent token (e.g. a
+        // hyphen-prefixed passphrase like "--passphrase -MySecret123") into error messages.
+        result.errors.length = 0;
+        result.errors.push(
+          'Flag --passphrase is forbidden because CLI arguments leak into process lists (ps aux) and shell history. Use --passphrase-file <path> or --passphrase-env <VAR> instead.',
+        );
+        return result;
+      }
       case '--data-dir': {
         const val = readFlagValue('--data-dir', inlineValue, indexRef);
         if (val !== undefined) result.dataDir = val;
@@ -1520,17 +1674,339 @@ function handleAuditCommand(
   };
 }
 
+async function verifySingleProfileForBatch(params: {
+  profile: Profile;
+  state: CliDeckState;
+  args: ParsedCliArgs;
+  proxyHost: string;
+  proxyProtocol: 'http' | 'socks5';
+  effectiveHomeDir: string;
+  verifyFn: typeof verifyExitThroughProxy;
+}): Promise<BatchVerifyProfileEntry> {
+  const { profile, state, args, proxyHost, proxyProtocol, effectiveHomeDir, verifyFn } = params;
+  const boundProxy = describeBoundProxy(profile, state);
+
+  const baseEntry = {
+    profileId: profile.id,
+    idPrefix: profile.id.slice(0, 8),
+    profileName: profile.name,
+    boundProxy: boundProxy.label,
+    dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+    expectedCountryCode: profile.proxy.expectedCountryCode,
+    localeMode: profile.geo.localeMode,
+  };
+
+  if (!boundProxy.bound) {
+    return {
+      ...baseEntry,
+      status: 'skipped',
+      exitIp: null,
+      countryCode: null,
+      timezone: null,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: null,
+      reason: 'Unbound proxy (no proxy node or chain configured).',
+      egress: null,
+    };
+  }
+
+  if (boundProxy.missingTarget) {
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: null,
+      countryCode: null,
+      timezone: null,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: null,
+      reason: `Fail-closed: bound proxy ${boundProxy.mode} "${boundProxy.targetId ?? ''}" is missing.`,
+      egress: null,
+    };
+  }
+
+  let egress: EgressCheckResult;
+  try {
+    egress = await verifyFn({
+      proxyHost,
+      mixedPort: profile.proxy.dedicatedMixedPort,
+      proxyProtocol,
+      expectedCountryCode: profile.proxy.expectedCountryCode,
+      localeMode: profile.geo.localeMode,
+      timeoutMs: args.timeoutMs,
+      endpointUrls: args.endpoint ? [args.endpoint] : undefined,
+    });
+  } catch (err) {
+    const safeError = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: null,
+      countryCode: null,
+      timezone: null,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: null,
+      reason: safeError,
+      egress: null,
+    };
+  }
+
+  if (!egress.ok) {
+    const safeError = redactHostHome(
+      egress.error ?? 'Egress verification failed (fail-closed).',
+      effectiveHomeDir,
+    );
+    const safeEgress: EgressCheckResult = {
+      ...egress,
+      error: safeError,
+    };
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: safeEgress.exitIp,
+      countryCode: safeEgress.countryCode,
+      timezone: safeEgress.timezone,
+      alignedLocale: safeEgress.alignedLocale,
+      alignedBrowserLang: safeEgress.alignedBrowserLang,
+      latencyMs: safeEgress.latencyMs,
+      reason: safeError,
+      egress: safeEgress,
+    };
+  }
+
+  // Defense-in-depth country guard + canonical IANA TZ / English locale alignment
+  const expectedCc = profile.proxy.expectedCountryCode?.trim().toUpperCase() ?? null;
+  const observedCc = egress.countryCode?.trim().toUpperCase() ?? null;
+  if (expectedCc && observedCc !== expectedCc) {
+    const mismatchMsg = `Exit country mismatch: expected "${expectedCc}", but proxy exited in "${observedCc ?? 'UNKNOWN'}"${egress.exitIp ? ` (IP ${egress.exitIp})` : ''}.`;
+    const failedEgress: EgressCheckResult = {
+      ...egress,
+      ok: false,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      error: mismatchMsg,
+    };
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: failedEgress.exitIp,
+      countryCode: observedCc,
+      timezone: failedEgress.timezone,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: failedEgress.latencyMs,
+      reason: mismatchMsg,
+      egress: failedEgress,
+    };
+  }
+
+  try {
+    const aligned = resolveAlignedGeoLocale(
+      {
+        timezone: egress.timezone,
+        countryCode: observedCc,
+      },
+      profile.geo.localeMode,
+    );
+    const verifiedEgress: EgressCheckResult = {
+      ...egress,
+      ok: true,
+      countryCode: observedCc,
+      timezone: aligned.tz,
+      alignedLocale: aligned.posixLocale,
+      alignedBrowserLang: aligned.browserLang,
+      error: null,
+    };
+    return {
+      ...baseEntry,
+      status: 'verified',
+      exitIp: verifiedEgress.exitIp,
+      countryCode: verifiedEgress.countryCode,
+      timezone: aligned.tz,
+      alignedLocale: aligned.posixLocale,
+      alignedBrowserLang: aligned.browserLang,
+      latencyMs: verifiedEgress.latencyMs,
+      reason: null,
+      egress: verifiedEgress,
+    };
+  } catch (err) {
+    const alignError = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    const failedEgress: EgressCheckResult = {
+      ...egress,
+      ok: false,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      error: alignError,
+    };
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: failedEgress.exitIp,
+      countryCode: observedCc,
+      timezone: failedEgress.timezone,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: failedEgress.latencyMs,
+      reason: alignError,
+      egress: failedEgress,
+    };
+  }
+}
+
+async function handleVerifyAllCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const displayDataDir = redactHostHome(state.dataDir, effectiveHomeDir);
+  const requestedConcurrency = args.concurrency ?? DEFAULT_VERIFY_CONCURRENCY;
+  const concurrency = Math.max(
+    MIN_VERIFY_CONCURRENCY,
+    Math.min(MAX_VERIFY_CONCURRENCY, Math.trunc(requestedConcurrency)),
+  );
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+  const proxyProtocol = args.proxyProtocol ?? 'http';
+  const verifyFn = options.verifyExitFn ?? verifyExitThroughProxy;
+  const checkedAt = new Date().toISOString();
+
+  const results: BatchVerifyProfileEntry[] = new Array<BatchVerifyProfileEntry>(
+    state.profiles.length,
+  );
+  let cursor = 0;
+
+  const workerCount = Math.min(concurrency, state.profiles.length);
+  const workers: Array<Promise<void>> = [];
+  for (let w = 0; w < workerCount; w += 1) {
+    workers.push(
+      (async () => {
+        while (cursor < state.profiles.length) {
+          const idx = cursor;
+          cursor += 1;
+          const profile = state.profiles[idx];
+          if (!profile) break;
+          results[idx] = await verifySingleProfileForBatch({
+            profile,
+            state,
+            args,
+            proxyHost,
+            proxyProtocol,
+            effectiveHomeDir,
+            verifyFn,
+          });
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+
+  const verifiedCount = results.filter((r) => r.status === 'verified').length;
+  const failedCount = results.filter((r) => r.status === 'failed').length;
+  const skippedCount = results.filter((r) => r.status === 'skipped').length;
+  const ok = failedCount === 0;
+  const exitCode = ok ? 0 : 1;
+
+  const report: BatchVerifyReport = {
+    ok,
+    checkedAt,
+    dataDir: displayDataDir,
+    concurrency,
+    total: results.length,
+    verifiedCount,
+    failedCount,
+    skippedCount,
+    results,
+  };
+
+  if (args.json) {
+    return {
+      exitCode,
+      stdout: redactHostHome(`${JSON.stringify(report, null, 2)}\n`, effectiveHomeDir),
+      stderr: '',
+    };
+  }
+
+  const lines: string[] = [
+    `Batch Egress Verification (concurrency=${concurrency}, dataDir=${displayDataDir})`,
+    `Summary: ${verifiedCount} verified, ${skippedCount} skipped, ${failedCount} failed (${results.length} total)`,
+  ];
+
+  if (results.length === 0) {
+    const suffix = state.exists ? '' : ' (state.json not found)';
+    lines.push(
+      `No profiles found in ${redactHostHome(state.stateFilePath, effectiveHomeDir)}${suffix}.`,
+    );
+  } else {
+    lines.push('');
+    const headers = [
+      'PROFILE',
+      'STATUS',
+      'EXIT IP',
+      'COUNTRY',
+      'ALIGNED TZ',
+      'ALIGNED LOCALE',
+      'LATENCY / REASON',
+    ];
+    const rows = results.map((entry) => {
+      const detail =
+        entry.status === 'verified'
+          ? entry.latencyMs !== null
+            ? `${entry.latencyMs}ms`
+            : 'ok'
+          : (entry.reason ?? '-');
+      return [
+        entry.profileName,
+        entry.status.toUpperCase(),
+        entry.exitIp ?? '-',
+        entry.countryCode ?? '-',
+        entry.timezone ?? '-',
+        entry.alignedLocale ?? '-',
+        detail,
+      ];
+    });
+    lines.push(formatAsciiTable(headers, rows));
+  }
+
+  return {
+    exitCode,
+    stdout: redactHostHome(`${lines.join('\n')}\n`, effectiveHomeDir),
+    stderr: '',
+  };
+}
+
 async function handleVerifyCommand(
   state: CliDeckState,
   args: ParsedCliArgs,
   options: CliRunOptions,
 ): Promise<CliCommandResult> {
+  if (args.all && args.positionals.length > 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr:
+        'Cannot combine --all with a profile selector.\nUsage: claudedeck verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
+    };
+  }
+
+  if (args.all) {
+    return handleVerifyAllCommand(state, args, options);
+  }
+
   const selector = args.positionals[0];
   if (!selector) {
     return {
       exitCode: 2,
       stdout: '',
-      stderr: 'Usage: claudedeck verify <profileIdOrName> [--endpoint <url>] [--json]\n',
+      stderr:
+        'Usage: claudedeck verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
     };
   }
 
@@ -2160,6 +2636,539 @@ function handleDispatchCommand(state: CliDeckState, args: ParsedCliArgs): CliCom
   };
 }
 
+// ---------------------------------------------------------------------------
+// Encrypted `.cdeck` Backup Export & Read-Only Verify (`claudedeck backup`)
+// ---------------------------------------------------------------------------
+
+class BackupUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackupUsageError';
+  }
+}
+
+function sanitizeBackupError(
+  err: unknown,
+  effectiveHomeDir: string,
+  passphrase?: string,
+): string {
+  let msg = err instanceof Error ? err.message : String(err);
+  if (passphrase && passphrase.length > 0) {
+    msg = msg.split(passphrase).join('<redacted-secret>');
+  }
+  return redactHostHome(msg, effectiveHomeDir);
+}
+
+function readRegularFileBoundedNoFollow(params: {
+  filePath: string;
+  label: string;
+  maxBytes: number;
+  effectiveHomeDir: string;
+}): Buffer {
+  const resolved = path.resolve(params.filePath);
+  const displayPath = redactHostHome(resolved, params.effectiveHomeDir);
+
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new Error(`${params.label} "${displayPath}" does not exist.`);
+    }
+    throw new Error(
+      `Unable to stat ${params.label.toLowerCase()} "${displayPath}": ${redactHostHome(err instanceof Error ? err.message : String(err), params.effectiveHomeDir)}`,
+    );
+  }
+
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Refusing to read ${params.label.toLowerCase()} from symbolic link "${displayPath}".`);
+  }
+  if (!lstat.isFile()) {
+    throw new Error(`${params.label} "${displayPath}" must be a regular file.`);
+  }
+  if (lstat.size > params.maxBytes) {
+    throw new Error(
+      `${params.label} "${displayPath}" exceeds maximum allowed size (${params.maxBytes} bytes).`,
+    );
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(resolved, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP') {
+      throw new Error(
+        `Refusing to read ${params.label.toLowerCase()} from symbolic link "${displayPath}".`,
+      );
+    }
+    throw new Error(
+      `Unable to open ${params.label.toLowerCase()} "${displayPath}": ${redactHostHome(err instanceof Error ? err.message : String(err), params.effectiveHomeDir)}`,
+    );
+  }
+
+  try {
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new Error(`${params.label} "${displayPath}" must be a regular file.`);
+    }
+    if (fdStat.size > params.maxBytes) {
+      throw new Error(
+        `${params.label} "${displayPath}" exceeds maximum allowed size (${params.maxBytes} bytes).`,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, params.maxBytes));
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const bytesRead = fs.readSync(fd, scratch, 0, scratch.length, null);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > params.maxBytes) {
+        throw new Error(
+          `${params.label} "${displayPath}" exceeds maximum allowed size (${params.maxBytes} bytes).`,
+        );
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    scratch.fill(0);
+    return Buffer.concat(chunks, totalBytes);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function loadBackupPassphrase(
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+  effectiveHomeDir: string,
+): string {
+  const hasFile = args.passphraseFile !== undefined;
+  const hasEnv = args.passphraseEnv !== undefined;
+
+  if (hasFile && hasEnv) {
+    throw new BackupUsageError(
+      'Specify either --passphrase-file <path> or --passphrase-env <VAR>, not both.',
+    );
+  }
+  if (!hasFile && !hasEnv) {
+    throw new BackupUsageError(
+      'A passphrase source is required: specify --passphrase-file <path> or --passphrase-env <VAR>.',
+    );
+  }
+
+  if (hasEnv) {
+    const envName = args.passphraseEnv!.trim();
+    if (!ENV_VAR_NAME_REGEX.test(envName)) {
+      throw new BackupUsageError(`Invalid environment variable name "${envName}" for --passphrase-env.`);
+    }
+    const envMap = options.env ?? process.env;
+    const raw = envMap[envName];
+    if (typeof raw !== 'string' || raw.length === 0) {
+      throw new Error(`Passphrase environment variable "${envName}" is not set or empty.`);
+    }
+    return raw;
+  }
+
+  const rawBuf = readRegularFileBoundedNoFollow({
+    filePath: args.passphraseFile!,
+    label: 'Passphrase file',
+    maxBytes: MAX_PASSPHRASE_FILE_BYTES,
+    effectiveHomeDir,
+  });
+  try {
+    const trimmed = rawBuf.toString('utf8').replace(/\r?\n$/, '');
+    if (trimmed.length === 0) {
+      const displayPath = redactHostHome(path.resolve(args.passphraseFile!), effectiveHomeDir);
+      throw new Error(`Passphrase file "${displayPath}" is empty.`);
+    }
+    return trimmed;
+  } finally {
+    rawBuf.fill(0);
+  }
+}
+
+function assertOutputTargetNotSymlink(resolvedOut: string, displayOut: string): void {
+  let existing: fs.Stats | null = null;
+  try {
+    existing = fs.lstatSync(resolvedOut);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  if (existing !== null) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing to write backup to symbolic link "${displayOut}".`);
+    }
+    if (!existing.isFile()) {
+      throw new Error(`Backup output path "${displayOut}" exists and is not a regular file.`);
+    }
+  }
+}
+
+function writeBackupAtomic0600(
+  outFile: string,
+  payload: string,
+  effectiveHomeDir: string,
+): { resolvedOut: string; displayOut: string; byteLength: number } {
+  const resolvedOut = path.resolve(outFile);
+  const displayOut = redactHostHome(resolvedOut, effectiveHomeDir);
+
+  assertOutputTargetNotSymlink(resolvedOut, displayOut);
+
+  const parentDir = path.dirname(resolvedOut);
+  if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  } else {
+    const parentStat = fs.statSync(parentDir);
+    if (!parentStat.isDirectory()) {
+      throw new Error(
+        `Backup parent path "${redactHostHome(parentDir, effectiveHomeDir)}" is not a directory.`,
+      );
+    }
+  }
+
+  const tmpName = `.claudedeck-backup-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp`;
+  const tmpPath = path.join(parentDir, tmpName);
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  const payloadBuf = Buffer.from(payload, 'utf8');
+  let fd: number | null = null;
+  let tmpCreated = false;
+
+  try {
+    fd = fs.openSync(tmpPath, openFlags, 0o600);
+    tmpCreated = true;
+
+    let offset = 0;
+    while (offset < payloadBuf.length) {
+      const written = fs.writeSync(fd, payloadBuf, offset, payloadBuf.length - offset);
+      offset += written;
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, 0o600);
+    }
+
+    assertOutputTargetNotSymlink(resolvedOut, displayOut);
+    fs.renameSync(tmpPath, resolvedOut);
+    tmpCreated = false;
+
+    return {
+      resolvedOut,
+      displayOut,
+      byteLength: payloadBuf.length,
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure during cleanup
+      }
+    }
+    if (tmpCreated) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore unlink failure during cleanup
+      }
+    }
+  }
+}
+
+function handleBackupExportCommand(
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+  effectiveHomeDir: string,
+): CliCommandResult {
+  if (args.positionals.length > 1) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr:
+        'Usage: claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+    };
+  }
+  if (!args.outFile) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr:
+        'Missing required flag --out <file>.\nUsage: claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+    };
+  }
+
+  const displayOutPath = redactHostHome(path.resolve(args.outFile), effectiveHomeDir);
+  let passphrase: string | undefined;
+
+  try {
+    passphrase = loadBackupPassphrase(args, options, effectiveHomeDir);
+
+    const state = readDeckState({
+      dataDir: args.dataDir ?? options.dataDir,
+      env: options.env,
+      platform: options.platform,
+      homeDir: options.homeDir,
+    });
+
+    let selectedProfiles: Profile[];
+    if (args.profiles.length > 0) {
+      const seenIds = new Set<string>();
+      selectedProfiles = [];
+      for (const selector of args.profiles) {
+        const resolved = resolveProfileByIdOrName(state.profiles, selector);
+        if (!seenIds.has(resolved.id)) {
+          seenIds.add(resolved.id);
+          selectedProfiles.push(resolved);
+        }
+      }
+    } else {
+      selectedProfiles = state.profiles;
+    }
+
+    if (selectedProfiles.length === 0) {
+      throw new Error('No profiles found to export.');
+    }
+
+    const encrypted = encryptProfileBackupEnvelope(selectedProfiles, passphrase);
+    const written = writeBackupAtomic0600(args.outFile, encrypted.payload, effectiveHomeDir);
+
+    const report: BackupExportReport = {
+      ok: true,
+      version: encrypted.version,
+      count: encrypted.count,
+      byteLength: written.byteLength,
+      outputPath: written.displayOut,
+      profiles: selectedProfiles.map((p) => ({
+        id: p.id,
+        idPrefix: p.id.slice(0, 8),
+        name: p.name,
+      })),
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: redactHostHome(`${JSON.stringify(report, null, 2)}\n`, effectiveHomeDir),
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      'Encrypted Backup Exported',
+      `Output Path: ${report.outputPath}`,
+      `Format:      claudedeck-backup v${report.version} (scrypt N=${SCRYPT_N_V3}, aes-256-gcm)`,
+      `Profiles:    ${report.count}`,
+      `Size:        ${report.byteLength} bytes`,
+    ];
+
+    return {
+      exitCode: 0,
+      stdout: redactHostHome(`${lines.join('\n')}\n`, effectiveHomeDir),
+      stderr: '',
+    };
+  } catch (err) {
+    const isUsage = err instanceof BackupUsageError;
+    const safeError = sanitizeBackupError(err, effectiveHomeDir, passphrase);
+    if (isUsage) {
+      return {
+        exitCode: 2,
+        stdout: '',
+        stderr: `${safeError}\n`,
+      };
+    }
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(
+          {
+            ok: false,
+            outputPath: displayOutPath,
+            error: safeError,
+          },
+          null,
+          2,
+        )}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeError}\n`,
+    };
+  }
+}
+
+function handleBackupVerifyCommand(
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+  effectiveHomeDir: string,
+): CliCommandResult {
+  if (args.positionals.length > 1) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr:
+        'Usage: claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+    };
+  }
+  if (!args.inFile) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr:
+        'Missing required flag --in <file>.\nUsage: claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+    };
+  }
+
+  const displayInPath = redactHostHome(path.resolve(args.inFile), effectiveHomeDir);
+  let passphrase: string | undefined;
+
+  try {
+    passphrase = loadBackupPassphrase(args, options, effectiveHomeDir);
+
+    const rawBuf = readRegularFileBoundedNoFollow({
+      filePath: args.inFile,
+      label: 'Backup file',
+      maxBytes: MAX_BACKUP_PAYLOAD_BYTES,
+      effectiveHomeDir,
+    });
+    const rawPayload = rawBuf.toString('utf8');
+
+    const header = inspectProfileBackupEnvelope(rawPayload);
+    const decrypted = decryptProfileBackupEnvelope(rawPayload, passphrase);
+
+    const profiles: BackupVerifiedProfileSummary[] = decrypted.profiles.map((p) => ({
+      id: p.id,
+      idPrefix: p.id.slice(0, 8),
+      name: p.name,
+      runtimeMode: p.runtimeMode,
+      localeMode: p.geo.localeMode,
+      mountCount: p.authorizedMounts.length,
+    }));
+
+    const report: BackupVerifyReport = {
+      ok: true,
+      inputPath: displayInPath,
+      format: header.format,
+      version: decrypted.version,
+      kdf: header.kdf,
+      scryptN: header.scryptN,
+      cipher: header.cipher,
+      byteLength: header.byteLength,
+      exportedAt: decrypted.exportedAt,
+      count: profiles.length,
+      profiles,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: redactHostHome(`${JSON.stringify(report, null, 2)}\n`, effectiveHomeDir),
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      'Backup Verification: VERIFIED',
+      `Input Path:  ${report.inputPath}`,
+      `Format:      ${report.format} v${report.version} (${report.kdf} N=${report.scryptN}, ${report.cipher})`,
+      `Exported At: ${report.exportedAt}`,
+      `Size:        ${report.byteLength} bytes`,
+      `Profiles:    ${report.count}`,
+      '',
+    ];
+
+    const headers = ['ID', 'NAME', 'MODE', 'LOCALE MODE', 'MOUNTS'];
+    const rows = profiles.map((p) => [
+      p.idPrefix,
+      p.name,
+      p.runtimeMode,
+      p.localeMode,
+      String(p.mountCount),
+    ]);
+    lines.push(formatAsciiTable(headers, rows));
+
+    return {
+      exitCode: 0,
+      stdout: redactHostHome(`${lines.join('\n')}\n`, effectiveHomeDir),
+      stderr: '',
+    };
+  } catch (err) {
+    const isUsage = err instanceof BackupUsageError;
+    const safeError = sanitizeBackupError(err, effectiveHomeDir, passphrase);
+    if (isUsage) {
+      return {
+        exitCode: 2,
+        stdout: '',
+        stderr: `${safeError}\n`,
+      };
+    }
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(
+          {
+            ok: false,
+            inputPath: displayInPath,
+            error: safeError,
+          },
+          null,
+          2,
+        )}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeError}\n`,
+    };
+  }
+}
+
+function handleBackupCommand(
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): CliCommandResult {
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const subcommand = args.positionals[0]?.trim().toLowerCase();
+
+  if (subcommand === 'export') {
+    return handleBackupExportCommand(args, options, effectiveHomeDir);
+  }
+  if (subcommand === 'verify') {
+    return handleBackupVerifyCommand(args, options, effectiveHomeDir);
+  }
+
+  return {
+    exitCode: 2,
+    stdout: '',
+    stderr: [
+      subcommand ? `Unknown backup subcommand "${subcommand}".` : 'Missing backup subcommand (expected "export" or "verify").',
+      'Usage:',
+      '  claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+      '  claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+      '',
+    ].join('\n'),
+  };
+}
+
 /**
  * Pure, testable CLI command runner that parses arguments, reads state.json without
  * exposing secrets, executes the requested subcommand, and returns `{ exitCode, stdout, stderr }`.
@@ -2202,7 +3211,15 @@ export async function runCliCommand(
     };
   }
 
-  const supportedCommands = new Set(['list', 'audit', 'doctor', 'verify', 'inspect', 'dispatch']);
+  const supportedCommands = new Set([
+    'list',
+    'audit',
+    'doctor',
+    'verify',
+    'backup',
+    'inspect',
+    'dispatch',
+  ]);
   if (!supportedCommands.has(parsed.command)) {
     return {
       exitCode: 2,
@@ -2213,6 +3230,10 @@ export async function runCliCommand(
 
   if (parsed.command === 'doctor') {
     return handleDoctorCommand(parsed, options);
+  }
+
+  if (parsed.command === 'backup') {
+    return handleBackupCommand(parsed, options);
   }
 
   const effectiveHomeDir = options.homeDir ?? os.homedir();

@@ -886,6 +886,12 @@ dialog::backdrop {
   color: #a7f3d0;
 }
 
+.alert--warn {
+  background: var(--status-warn-bg);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+
 .cell-stack {
   display: flex;
   flex-direction: column;
@@ -1595,4 +1601,130 @@ dialog::backdrop {
   opacity: 0;
   block-size: 0;
   overflow: hidden;
+}
+
+/* =========================================================================
+   M7: Subscription Refresh Source Cards, Proxy Search/Sort & Filter Toolbar
+   ========================================================================= */
+.proxy-sources-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.proxy-source-card {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4375rem 0.625rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  font-size: 0.75rem;
+}
+
+.proxy-source-card__name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.proxy-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.search-field--clearable .input--search {
+  padding-inline-end: 2.25rem;
+}
+
+.proxy-search-clear {
+  position: absolute;
+  inset-inline-end: 0.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .proxy-search-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+}
+
+.proxy-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.pill-btn {
+  min-block-size: 26px;
+}
+
+.btn--sm {
+  min-block-size: 26px;
+  min-inline-size: 26px;
+}
+
+@media (hover: hover) {
+  .pill-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+}
+
+@media (pointer: coarse) {
+  .pill-btn,
+  .proxy-search-clear {
+    min-block-size: 36px;
+    min-inline-size: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pill-btn,
+  .proxy-search-clear {
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+}
+
+@media (forced-colors: active) {
+  .pill-btn[aria-pressed='true'] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    color: HighlightText;
+    background: Highlight;
+  }
+}
+
+@media (width < 680px) {
+  .proxy-filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .search-field--clearable,
+  .search-field--clearable .input--search {
+    inline-size: 100%;
+  }
 }

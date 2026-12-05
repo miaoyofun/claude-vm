@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
@@ -25,18 +26,31 @@ export interface SecurityGuardrailsViewProps {
   profiles: readonly Profile[];
   proxiesState: ProxiesStateSnapshot;
   api?: ClaudeDeckBridgeApi;
+  batchVerifying?: boolean;
+  onVerifyAllEgress?: () => Promise<void> | void;
+  onRefresh?: () => Promise<void> | void;
 }
 
 export function SecurityGuardrailsView({
   profiles,
   proxiesState,
   api,
+  batchVerifying = false,
+  onVerifyAllEgress,
+  onRefresh,
 }: SecurityGuardrailsViewProps) {
   const [hostCaps, setHostCaps] = useState<HostRuntimeCapabilities | null>(null);
   const [auditReport, setAuditReport] = useState<FleetAuditReport | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [localBatchVerifying, setLocalBatchVerifying] = useState(false);
+  const [localBatchNotice, setLocalBatchNotice] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
   const auditReqSeqRef = useRef(0);
+  const localBatchVerifyingRef = useRef(false);
+  const isBatchVerifying = batchVerifying || localBatchVerifying;
 
   useEffect(() => {
     return () => {
@@ -83,6 +97,43 @@ export function SecurityGuardrailsView({
   useEffect(() => {
     void runFleetAudit();
   }, [runFleetAudit, profiles]);
+
+  const handleVerifyAllEgressClick = async () => {
+    if (isBatchVerifying || localBatchVerifyingRef.current) return;
+    if (onVerifyAllEgress) {
+      await onVerifyAllEgress();
+      return;
+    }
+    if (typeof api?.verifyAllProfilesEgress !== 'function') {
+      setLocalBatchNotice({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose verifyAllProfilesEgress.',
+      });
+      return;
+    }
+    localBatchVerifyingRef.current = true;
+    setLocalBatchVerifying(true);
+    setLocalBatchNotice(null);
+    try {
+      const res = await api.verifyAllProfilesEgress();
+      await onRefresh?.();
+      await runFleetAudit();
+      setLocalBatchNotice({
+        tone: res.failedCount > 0 ? 'warn' : 'ok',
+        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+      });
+    } catch (err) {
+      await onRefresh?.();
+      await runFleetAudit();
+      setLocalBatchNotice({
+        tone: 'error',
+        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      localBatchVerifyingRef.current = false;
+      setLocalBatchVerifying(false);
+    }
+  };
 
   const isCountryMismatch = (p: Profile): boolean =>
     Boolean(
@@ -217,6 +268,35 @@ export function SecurityGuardrailsView({
         </span>
       </header>
 
+      {!onVerifyAllEgress ? (
+        <div
+          role={localBatchNotice?.tone === 'error' ? 'alert' : 'status'}
+          aria-live={localBatchNotice?.tone === 'error' ? 'assertive' : 'polite'}
+          aria-atomic="true"
+          data-testid="guardrails-batch-egress-status"
+          className={
+            localBatchNotice
+              ? localBatchNotice.tone === 'error'
+                ? 'alert alert--error'
+                : localBatchNotice.tone === 'warn'
+                  ? 'alert alert--warn'
+                  : 'alert alert--ok'
+              : 'sr-only'
+          }
+        >
+          {localBatchNotice ? (
+            <>
+              {localBatchNotice.tone === 'ok' ? (
+                <CheckCircle2 size={16} aria-hidden="true" />
+              ) : (
+                <AlertTriangle size={16} aria-hidden="true" />
+              )}
+              <span>{localBatchNotice.message}</span>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Host Runtime Capabilities Matrix */}
       <div className="card" aria-label="Host Runtime Capabilities Matrix">
         <div className="card__header">
@@ -327,6 +407,19 @@ export function SecurityGuardrailsView({
                 {auditReport.scorePercent}% · {auditReport.passedChecks} / {auditReport.totalChecks} Checks
               </span>
             ) : null}
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={
+                isBatchVerifying ||
+                profiles.length === 0 ||
+                (!onVerifyAllEgress && typeof api?.verifyAllProfilesEgress !== 'function')
+              }
+              onClick={() => void handleVerifyAllEgressClick()}
+            >
+              <Activity size={13} aria-hidden="true" />
+              {isBatchVerifying ? '批量验证中...' : '批量验证出口'}
+            </button>
             <button
               type="button"
               className="btn btn--sm btn--primary"

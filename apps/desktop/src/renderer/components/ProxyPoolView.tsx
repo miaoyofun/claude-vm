@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  ArrowUpDown,
   Check,
   CheckCircle2,
   Copy,
@@ -11,10 +12,12 @@ import {
   Lock,
   Plus,
   Radar,
+  RefreshCw,
   Server,
   ShieldCheck,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
@@ -23,6 +26,7 @@ import type {
   MihomoInstallInfo,
   ProxiesStateSnapshot,
   ProxyProtocol,
+  ProxySource,
 } from '@claudedeck/shared';
 import { ModalDialog } from './ModalDialog.js';
 
@@ -42,6 +46,32 @@ const SAMPLE_SURGE_TEMPLATE = [
   'US-SJC-Surge-Static = socks5, us-sjc.isp-egress.example.net, 1080, username=acct01, password=pass01',
   'SG-Surge-Relay = trojan, sg-relay.edge-transit.example.net, 443, password=secret, sni=cdn.example.net',
 ].join('\n');
+
+const PROTOCOL_DISPLAY_LABELS: Readonly<Record<ProxyProtocol, string>> = {
+  vless: 'VLESS',
+  vmess: 'VMess',
+  trojan: 'Trojan',
+  ss: 'SS',
+  hysteria2: 'Hysteria2',
+  tuic: 'TUIC',
+  anytls: 'AnyTLS',
+  socks5: 'SOCKS5',
+  http: 'HTTP',
+  ssh: 'SSH',
+};
+
+const PROTOCOL_ORDER: readonly ProxyProtocol[] = [
+  'vless',
+  'vmess',
+  'trojan',
+  'ss',
+  'hysteria2',
+  'tuic',
+  'anytls',
+  'socks5',
+  'http',
+  'ssh',
+];
 
 export function ProxyPoolView({
   proxiesState,
@@ -95,6 +125,13 @@ export function ProxyPoolView({
   const [savingChain, setSavingChain] = useState(false);
   const [deletingChainIds, setDeletingChainIds] = useState<Set<string>>(() => new Set());
   const [deletingSourceIds, setDeletingSourceIds] = useState<Set<string>>(() => new Set());
+  const [refreshingSourceId, setRefreshingSourceId] = useState<string | null>(null);
+
+  // Instant node search, protocol filter pills, & latency sort state
+  const [nodeSearchQuery, setNodeSearchQuery] = useState('');
+  const [selectedProtocol, setSelectedProtocol] = useState<ProxyProtocol | 'ALL'>('ALL');
+  const [sortByLatency, setSortByLatency] = useState(false);
+  const [sortAnnouncement, setSortAnnouncement] = useState('');
 
   // Duplicate-submit in-flight guards
   const probingRef = useRef(false);
@@ -106,9 +143,12 @@ export function ProxyPoolView({
   const installingMihomoRef = useRef(false);
   const deletingChainIdsRef = useRef<Set<string>>(new Set());
   const deletingSourceIdsRef = useRef<Set<string>>(new Set());
+  const refreshingSourceIdRef = useRef<string | null>(null);
+  const proxySearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const mihomoUrlInputId = useId();
   const mihomoShaInputId = useId();
+  const proxySearchInputId = useId();
 
   useEffect(() => {
     let active = true;
@@ -420,7 +460,9 @@ export function ProxyPoolView({
   };
 
   const handleDeleteSource = async (sourceId: string) => {
-    if (deletingSourceIdsRef.current.has(sourceId)) return;
+    if (deletingSourceIdsRef.current.has(sourceId) || refreshingSourceIdRef.current === sourceId) {
+      return;
+    }
     deletingSourceIdsRef.current.add(sourceId);
     setDeletingSourceIds((prev) => new Set(prev).add(sourceId));
     setViewError(null);
@@ -437,6 +479,97 @@ export function ProxyPoolView({
         return next;
       });
     }
+  };
+
+  const handleRefreshSource = async (source: ProxySource) => {
+    if (
+      refreshingSourceIdRef.current !== null ||
+      deletingSourceIdsRef.current.has(source.id)
+    ) {
+      return;
+    }
+    if (typeof api.refreshProxySource !== 'function') {
+      setViewError('Current bridge does not expose refreshProxySource.');
+      return;
+    }
+    refreshingSourceIdRef.current = source.id;
+    setRefreshingSourceId(source.id);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const res = await api.refreshProxySource(source.id);
+      onProxiesUpdated(res.snapshot);
+      const warningSuffix =
+        res.warnings.length > 0 ? ` · 警告：${res.warnings.join('；')}` : '';
+      setViewInfo(
+        `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${warningSuffix}`,
+      );
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      refreshingSourceIdRef.current = null;
+      setRefreshingSourceId(null);
+    }
+  };
+
+  const protocolCounts = useMemo(() => {
+    const counts = new Map<ProxyProtocol, number>();
+    for (const node of proxiesState.nodes) {
+      counts.set(node.protocol, (counts.get(node.protocol) ?? 0) + 1);
+    }
+    return PROTOCOL_ORDER.filter((proto) => counts.has(proto)).map((proto) => ({
+      protocol: proto,
+      count: counts.get(proto) ?? 0,
+    }));
+  }, [proxiesState.nodes]);
+
+  useEffect(() => {
+    if (
+      selectedProtocol !== 'ALL' &&
+      !protocolCounts.some((entry) => entry.protocol === selectedProtocol)
+    ) {
+      setSelectedProtocol('ALL');
+    }
+  }, [protocolCounts, selectedProtocol]);
+
+  const displayedNodes = useMemo(() => {
+    const q = nodeSearchQuery.trim().toLowerCase();
+    const filtered = proxiesState.nodes.filter((node) => {
+      if (selectedProtocol !== 'ALL' && node.protocol !== selectedProtocol) {
+        return false;
+      }
+      if (!q) return true;
+      const endpoint = `${node.server}:${node.port}`.toLowerCase();
+      return (
+        node.name.toLowerCase().includes(q) ||
+        node.server.toLowerCase().includes(q) ||
+        node.protocol.toLowerCase().includes(q) ||
+        PROTOCOL_DISPLAY_LABELS[node.protocol].toLowerCase().includes(q) ||
+        String(node.port).includes(q) ||
+        endpoint.includes(q)
+      );
+    });
+    if (!sortByLatency) return filtered;
+    return [...filtered].sort((a, b) => {
+      const aHasLatency = a.latencyMs !== null && Number.isFinite(a.latencyMs);
+      const bHasLatency = b.latencyMs !== null && Number.isFinite(b.latencyMs);
+      if (aHasLatency && bHasLatency) {
+        return (a.latencyMs as number) - (b.latencyMs as number);
+      }
+      if (aHasLatency) return -1;
+      if (bHasLatency) return 1;
+      return 0;
+    });
+  }, [proxiesState.nodes, nodeSearchQuery, selectedProtocol, sortByLatency]);
+
+  const handleToggleSortByLatency = () => {
+    const next = !sortByLatency;
+    setSortByLatency(next);
+    setSortAnnouncement(
+      next
+        ? `已按延迟从低到高排序，共 ${displayedNodes.length} 个代理节点`
+        : `已恢复默认排序，共 ${displayedNodes.length} 个代理节点`,
+    );
   };
 
   const resolveNodeName = (id: string) =>
@@ -495,12 +628,20 @@ export function ProxyPoolView({
         </div>
       ) : null}
 
-      {viewInfo ? (
-        <div role="status" className="alert alert--ok">
-          <CheckCircle2 size={16} aria-hidden="true" />
-          <span>{viewInfo}</span>
-        </div>
-      ) : null}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="proxy-pool-status"
+        className={viewInfo ? 'alert alert--ok' : 'sr-only'}
+      >
+        {viewInfo ? (
+          <>
+            <CheckCircle2 size={16} aria-hidden="true" />
+            <span>{viewInfo}</span>
+          </>
+        ) : null}
+      </div>
 
       {/* Engine Status Banner */}
       <div className="grid-4">
@@ -929,25 +1070,126 @@ export function ProxyPoolView({
           <div className="card__header">
             <h2 className="card__title">订阅与导入源 (Proxy Sources)</h2>
           </div>
-          <div className="badge-row">
-            {proxiesState.sources.map((src) => (
-              <div key={src.id} className="badge" style={{ padding: '0.35rem 0.6rem', gap: '0.5rem' }}>
-                <Server size={12} aria-hidden="true" />
-                <span>
-                  {src.name} ({src.kind} · {src.nodeCount} nodes)
-                </span>
+          <div className="proxy-sources-list">
+            {proxiesState.sources.map((src) => {
+              const isSubscription = src.kind === 'subscription-url' && Boolean(src.secretRefId);
+              const isRefreshing = refreshingSourceId === src.id;
+              const isDeleting = deletingSourceIds.has(src.id);
+              return (
+                <div key={src.id} className="proxy-source-card">
+                  <div className="badge-row">
+                    <Server size={12} aria-hidden="true" />
+                    <span className="proxy-source-card__name">{src.name}</span>
+                    <span className="badge mono">
+                      {src.kind} · {src.nodeCount} nodes
+                    </span>
+                  </div>
+                  <div className="toolbar-group">
+                    {isSubscription ? (
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        disabled={refreshingSourceId !== null || isDeleting}
+                        onClick={() => void handleRefreshSource(src)}
+                      >
+                        <RefreshCw size={11} aria-hidden="true" />
+                        {isRefreshing ? '刷新中...' : '刷新订阅'}
+                        <span className="sr-only"> {src.name}</span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--danger"
+                      aria-label={`Delete proxy source ${src.name}`}
+                      disabled={isDeleting || isRefreshing}
+                      onClick={() => void handleDeleteSource(src.id)}
+                    >
+                      <Trash2 size={11} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Proxy Node Search, Protocol Filter Pills & Latency Sort Toolbar */}
+      {proxiesState.nodes.length > 0 ? (
+        <div className="proxy-filter-bar">
+          <div className="toolbar-group">
+            <div className="search-field search-field--clearable">
+              <label htmlFor={proxySearchInputId} className="sr-only">
+                搜索代理节点 (Search proxy nodes)
+              </label>
+              <input
+                ref={proxySearchInputRef}
+                id={proxySearchInputId}
+                type="search"
+                className="input input--search"
+                placeholder="搜索节点名称 / 服务器 / 协议 / 端口..."
+                value={nodeSearchQuery}
+                onChange={(e) => setNodeSearchQuery(e.target.value)}
+              />
+              {nodeSearchQuery.length > 0 ? (
                 <button
                   type="button"
-                  className="btn btn--sm btn--danger"
-                  aria-label={`Delete proxy source ${src.name}`}
-                  disabled={deletingSourceIds.has(src.id)}
-                  onClick={() => void handleDeleteSource(src.id)}
+                  className="proxy-search-clear"
+                  aria-label="清除搜索 (Clear proxy search)"
+                  onClick={() => {
+                    setNodeSearchQuery('');
+                    proxySearchInputRef.current?.focus();
+                  }}
                 >
-                  <Trash2 size={11} aria-hidden="true" />
+                  <X size={12} aria-hidden="true" />
                 </button>
-              </div>
-            ))}
+              ) : null}
+            </div>
+
+            <div
+              className="toolbar-group"
+              role="group"
+              aria-label="按协议筛选代理节点 (Filter proxy nodes by protocol)"
+            >
+              <button
+                type="button"
+                className="pill-btn"
+                aria-pressed={selectedProtocol === 'ALL'}
+                onClick={() => setSelectedProtocol('ALL')}
+              >
+                全部 ({proxiesState.nodes.length})
+              </button>
+              {protocolCounts.map(({ protocol, count }) => (
+                <button
+                  key={protocol}
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={selectedProtocol === protocol}
+                  onClick={() => setSelectedProtocol(protocol)}
+                >
+                  {PROTOCOL_DISPLAY_LABELS[protocol]} ({count})
+                </button>
+              ))}
+            </div>
           </div>
+
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="pill-btn proxy-sort-btn"
+              aria-pressed={sortByLatency}
+              onClick={handleToggleSortByLatency}
+            >
+              <ArrowUpDown size={12} aria-hidden="true" />
+              按延迟排序
+            </button>
+            <span className="badge">
+              显示 {displayedNodes.length} / {proxiesState.nodes.length}
+            </span>
+          </div>
+          <p role="status" aria-live="polite" className="sr-only">
+            {sortAnnouncement}
+          </p>
         </div>
       ) : null}
 
@@ -965,7 +1207,9 @@ export function ProxyPoolView({
               <th scope="col">协议 (Protocol)</th>
               <th scope="col">服务器与端口 (Endpoint)</th>
               <th scope="col">传输与 TLS (Transport)</th>
-              <th scope="col">TCP 延迟 (Latency)</th>
+              <th scope="col" aria-sort={sortByLatency ? 'ascending' : undefined}>
+                TCP 延迟 (Latency)
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -975,8 +1219,28 @@ export function ProxyPoolView({
                   暂无代理节点，请点击右上角「导入订阅 / YAML / Surge / URI」、「手动节点」或使用上方本机配置只读扫描。
                 </td>
               </tr>
+            ) : displayedNodes.length === 0 ? (
+              <tr>
+                <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
+                  <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
+                    <span role="status" aria-live="polite">
+                      没有匹配的代理节点 (No proxy nodes match the current search or protocol filter).
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => {
+                        setNodeSearchQuery('');
+                        setSelectedProtocol('ALL');
+                      }}
+                    >
+                      重置筛选
+                    </button>
+                  </div>
+                </td>
+              </tr>
             ) : (
-              proxiesState.nodes.map((node) => (
+              displayedNodes.map((node) => (
                 <tr key={node.id}>
                   <th scope="row">{node.name}</th>
                   <td data-label="协议 Protocol">

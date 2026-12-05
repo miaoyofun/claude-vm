@@ -18,6 +18,7 @@ const preloadCleanSharedPlugin = {
     }
     if (
       normalizedId.endsWith('/packages/shared/dist/mount-guard.js') ||
+      normalizedId.endsWith('/packages/shared/dist/backup-crypto.js') ||
       normalizedId.endsWith('/packages/shared/dist/env-sanitizer.js') ||
       normalizedId.endsWith('/packages/shared/dist/geo-locale.js')
     ) {

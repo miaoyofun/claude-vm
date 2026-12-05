@@ -17,7 +17,10 @@ function stripNodeOnlyMountGuardForRenderer(): Plugin {
       if (normalizedId.endsWith('/packages/shared/dist/fleet-audit.js')) {
         return FLEET_AUDIT_MAIN_ONLY_STUB;
       }
-      if (normalizedId.endsWith('/packages/shared/dist/mount-guard.js')) {
+      if (
+        normalizedId.endsWith('/packages/shared/dist/mount-guard.js') ||
+        normalizedId.endsWith('/packages/shared/dist/backup-crypto.js')
+      ) {
         return 'export {};';
       }
       return null;

@@ -46,6 +46,8 @@ export const IPC_CHANNELS = {
   PROXIES_DELETE_CHAIN: 'claudedeck:proxies:delete-chain',
   PROXIES_PROBE_LATENCY: 'claudedeck:proxies:probe-latency',
   PROXIES_VERIFY_PROFILE_EGRESS: 'claudedeck:proxies:verify-profile-egress',
+  PROXIES_REFRESH_SOURCE: 'claudedeck:proxies:refresh-source',
+  PROXIES_VERIFY_ALL_EGRESS: 'claudedeck:proxies:verify-all-egress',
   PROXIES_DISCOVER_LOCAL: 'claudedeck:proxies:discover-local',
   PROXIES_IMPORT_LOCAL_CLIENT: 'claudedeck:proxies:import-local-client',
   PROXIES_MIHOMO_INSTALL_INFO: 'claudedeck:proxies:mihomo-install-info',
@@ -388,6 +390,42 @@ export interface ProxiesStateSnapshot {
   mihomoBinaryPath: string | null;
 }
 
+export const RefreshProxySourceInputSchema = z.object({
+  sourceId: z.string().min(1),
+});
+export type RefreshProxySourceInput = z.infer<typeof RefreshProxySourceInputSchema>;
+
+export interface RefreshProxySourceResult {
+  snapshot: ProxiesStateSnapshot;
+  sourceId: string;
+  addedCount: number;
+  updatedCount: number;
+  removedCount: number;
+  warnings: string[];
+}
+
+export const VerifyAllProfilesEgressInputSchema = z.object({
+  profileIds: z.array(z.string().uuid()).max(200).optional(),
+});
+export type VerifyAllProfilesEgressInput = z.infer<typeof VerifyAllProfilesEgressInputSchema>;
+
+export interface BatchProfileEgressEntry {
+  profileId: string;
+  profileName: string;
+  status: 'verified' | 'failed' | 'skipped';
+  egress: EgressCheckResult | null;
+  reason?: string;
+}
+
+export interface VerifyAllProfilesEgressResult {
+  checkedAt: string;
+  total: number;
+  verifiedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  results: BatchProfileEgressEntry[];
+}
+
 export interface ProfileDiagnosticsReport {
   profile: Profile;
   runtime: RuntimeInstanceInfo | null;
@@ -423,6 +461,10 @@ export interface ClaudeDeckBridgeApi {
   deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot>;
   probeNodesLatency(nodeIds?: string[]): Promise<ProxiesStateSnapshot>;
   verifyProfileEgress(profileId: string): Promise<EgressCheckResult>;
+  refreshProxySource(sourceId: string): Promise<RefreshProxySourceResult>;
+  verifyAllProfilesEgress(
+    input?: VerifyAllProfilesEgressInput,
+  ): Promise<VerifyAllProfilesEgressResult>;
   discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]>;
   importLocalProxyClient(clientId: string): Promise<ProxiesStateSnapshot>;
   getMihomoInstallInfo(): Promise<MihomoInstallInfo>;

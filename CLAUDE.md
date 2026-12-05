@@ -14,21 +14,21 @@
    - Remote `JailedProjectBridge` disables host command execution by default (`allowExec: false`) and uses `O_NOFOLLOW` descriptor-bound reads/writes.
 3. **Zero Host `process.env` Inheritance**
    - Every `spawn` / `execFile` call MUST build its env from scratch via `buildIsolatedHostToolEnv` or `buildIsolatedGuestEnv` (`packages/shared/src/env-sanitizer.ts`), never inheriting `process.env`.
-4. **Fail-Closed Proxy, TLS Pinning, & Isolated Electron Preloads**
+4. **Fail-Closed Proxy, Resilient Pinned WSS Tunnel, Backup Crypto & Deep Anti-Detect Electron 45 Windows**
    - Mihomo configs MUST use `rules: ['MATCH,REJECT']` (zero `DIRECT` fallback).
-   - Remote WSS tunnels verify raw DER X.509 SHA-256 fingerprint via `crypto.timingSafeEqual` **before** HTTP `Upgrade` or Bearer auth.
-   - Isolated anti-detect windows use `isolated-window-preload.ts` (zero `window.claudedeck` IPC), `proxyBypassRules: '<-loopback>'`, `webRequest` public-HTTPS filter, `devTools: false`, CDP detach kill-switch, and wipe `persist:claudedeck-p-<id>` storage/cookies on Full Reset and Delete.
-   - Proxy passwords, UUIDs, SSH PEM keys, and nested `plugin-opts`/`headers` secrets are encrypted in `SecretVault` and stripped from `state.json` and renderer IPC.
+   - Remote WSS tunnels verify raw DER X.509 SHA-256 fingerprint via `crypto.timingSafeEqual` **before** HTTP `Upgrade` or Bearer auth, including across automatic exponential-backoff reconnects.
+   - Isolated anti-detect windows run on Electron 45 (Chromium 156) with `isolated-window-preload.ts` (zero `window.claudedeck` IPC), `proxyBypassRules: '<-loopback>'`, `webRequest` public-HTTPS filter, `devTools: false`, CDP detach kill-switch, deep anti-detect overrides (Client Hints `userAgentMetadata`, `Target.setAutoAttach` for Web Workers & OOPIFs, Audio/WebGL/Canvas fingerprint defenses), and full `persist:claudedeck-p-<id>` storage/cookie wipe on Full Reset and Delete.
+   - Proxy passwords, UUIDs, SSH PEM keys, and nested `plugin-opts`/`headers` secrets are encrypted in `SecretVault` and stripped from `state.json` and renderer IPC. Encrypted `.cdeck` backups (`packages/shared/src/backup-crypto.ts`) use v3 `scrypt` (`N=131072`) + `AES-256-GCM` with canonical header AAD (legacy v1/v2 `N=16384` decrypt support), strip stale `geo`/mounts/remote VPS secrets, and NEVER accept raw `--passphrase` CLI arguments.
 
 ## Monorepo Map
-- `packages/shared`: Zod schemas, IPC contracts, `geo-locale.ts`, `mount-guard.ts`, `env-sanitizer.ts`, `network-guard.ts`.
+- `packages/shared`: Zod schemas, 41 IPC contracts, `geo-locale.ts`, `mount-guard.ts`, `env-sanitizer.ts`, `network-guard.ts`, `fleet-audit.ts`, `backup-crypto.ts`.
 - `packages/fingerprint`: CSPRNG rejection-sampled device identity engine (68 PC/motherboard models, 12 USB audio interfaces).
 - `packages/proxy-core`: Clash/Mihomo YAML, 12 share URI schemes, Surge `.conf`, local client read-only discovery, Mihomo config compiler, local bridge, and SHA-256 binary installer.
-- `packages/tunnel`: Pre-upgrade SHA-256 pinned WSS tunnel, `JailedProjectBridge`, and `WsVncBridge`.
+- `packages/tunnel`: Resilient auto-reconnecting pre-upgrade SHA-256 pinned WSS tunnel, `JailedProjectBridge`, and `WsVncBridge`.
 - `packages/runtime-driver`: Preflight gate, bundle generator (`nftables.conf`, `lima-base.yaml`, `guest-env.json`), `ProfileRuntimeManager`, cross-platform drivers, and multi-account `AccountScheduler`.
-- `packages/cli`: `claudedeck` CLI (`list`, `audit`, `verify`, `inspect`, `dispatch`).
+- `packages/cli`: `claudedeck` CLI (`list`, `audit`, `doctor`, `verify [<profile> | --all]`, `backup export|verify`, `inspect`, `dispatch`).
 - `apps/server` + `deploy/`: Hardened non-root remote VPS tunnel server & Docker/Compose/installer kit.
-- `apps/desktop`: Electron main (`DeckService`, `IsolatedWindowManager`, `SecretVault`, `FleetAudit`, `.cdeck` backup), sandboxed preloads, and React 19 + Vite console UI.
+- `apps/desktop`: Electron 45 (Chromium 156) main (`DeckService`, `IsolatedWindowManager`, `SecretVault`, `.cdeck` backup), sandboxed preloads, and React 19 + Vite console UI (including RFC 6143 `VncAuth` + `DesktopSize` + Clipboard `RfbClient` / `VncCanvasViewer`).
 - `guest/`: Debian 13 `netns`/`nftables` isolation scripts and guest provisioning installer.
 
 ## Verification Commands (Verify-First Gate)

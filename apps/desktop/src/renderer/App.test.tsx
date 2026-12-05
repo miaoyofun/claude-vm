@@ -16,6 +16,7 @@ import {
 } from './components/ActiveWorkbenchView.js';
 import { ModalDialog } from './components/ModalDialog.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
+import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 import { VncCanvasViewer } from './components/VncCanvasViewer.js';
@@ -26,6 +27,9 @@ import type {
   FleetAuditReport,
   JailedMountDirEntry,
   JailedMountFilePreview,
+  ProxiesStateSnapshot,
+  RefreshProxySourceResult,
+  VerifyAllProfilesEgressResult,
 } from '@claudedeck/shared';
 
 beforeAll(() => {
@@ -2516,5 +2520,600 @@ describe('ClaudeDeck Desktop Console UI', () => {
     expect(parsed.runtime?.status).toBe('running');
     expect(parsed.isolatedWindow?.partition).toContain('persist:claudedeck-');
     expect(parsed.isolatedWindow?.currentUrlOrigin).toBe('https://claude.ai');
+  });
+
+  it('refreshes HTTPS subscription sources in ProxyPoolView with per-source loading guard, aria-live summary, and warnings', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    await baseApi.importProxyContent({
+      sourceName: 'Main HTTPS Sub',
+      kind: 'subscription-url',
+      contentOrUrl: 'https://sub.provider.example.com/api/v1/subscribe?token=abc',
+    });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Static URI List',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Static',
+    });
+
+    const subSource = proxies.sources.find((s) => s.kind === 'subscription-url')!;
+    expect(subSource).toBeTruthy();
+    expect(subSource.secretRefId).toBeTruthy();
+
+    let resolveRefresh!: (val: RefreshProxySourceResult) => void;
+    const pendingRefresh = new Promise<RefreshProxySourceResult>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const refreshSpy = vi.fn().mockReturnValue(pendingRefresh);
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      refreshProxySource: refreshSpy,
+    };
+
+    const onUpdated = vi.fn();
+    render(<ProxyPoolView proxiesState={proxies} api={customApi} onProxiesUpdated={onUpdated} />);
+
+    // Only the subscription-url source (with secretRefId) gets a "刷新订阅" button
+    const refreshButtons = screen.getAllByRole('button', { name: /刷新订阅/i });
+    expect(refreshButtons).toHaveLength(1);
+    const refreshBtn = refreshButtons[0] as HTMLButtonElement;
+    expect(refreshBtn.textContent).toContain('Main HTTPS Sub');
+
+    // Rapid double-click must only invoke refreshProxySource once
+    fireEvent.click(refreshBtn);
+    fireEvent.click(refreshBtn);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy).toHaveBeenCalledWith(subSource.id);
+    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.textContent).toContain('刷新中...');
+
+    const refreshedSnapshot: ProxiesStateSnapshot = {
+      ...proxies,
+      sources: proxies.sources.map((s) =>
+        s.id === subSource.id ? { ...s, nodeCount: s.nodeCount + 1 } : s,
+      ),
+    };
+    await act(async () => {
+      resolveRefresh({
+        snapshot: refreshedSnapshot,
+        sourceId: subSource.id,
+        addedCount: 2,
+        updatedCount: 3,
+        removedCount: 1,
+        warnings: ['Skipped 1 unsupported wireguard node'],
+      });
+      await pendingRefresh;
+    });
+
+    await waitFor(() => {
+      expect(onUpdated).toHaveBeenCalledWith(refreshedSnapshot);
+      const statusEl = screen.getByTestId('proxy-pool-status');
+      expect(statusEl.getAttribute('aria-live')).toBe('polite');
+      expect(statusEl.textContent).toContain('订阅已刷新');
+      expect(statusEl.textContent).toContain('新增 2 / 更新 3 / 移除 1 个节点');
+      expect(statusEl.textContent).toContain('Skipped 1 unsupported wireguard node');
+    });
+    expect(refreshBtn.disabled).toBe(false);
+  });
+
+  it('filters proxy nodes by search query and protocol pills, sorts by latency with null at bottom, and resets filtered empty state in ProxyPoolView', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const nowIso = new Date().toISOString();
+    const proxies: ProxiesStateSnapshot = {
+      sources: [
+        {
+          id: 'src_diverse',
+          name: 'Diverse Pool',
+          kind: 'yaml-import',
+          nodeCount: 5,
+          secretRefId: null,
+          updatedAt: nowIso,
+        },
+      ],
+      nodes: [
+        {
+          id: 'n_vless_slow',
+          name: 'DE-Frankfurt-VLESS',
+          sourceId: 'src_diverse',
+          protocol: 'vless',
+          server: 'de-fra.edge.example.net',
+          port: 443,
+          tls: true,
+          sni: 'cdn.example.net',
+          skipCertVerify: false,
+          transport: 'ws',
+          outboundConfig: { type: 'vless' },
+          secretRefId: 'sec_1',
+          latencyMs: 120,
+          lastError: null,
+        },
+        {
+          id: 'n_trojan_unprobed',
+          name: 'JP-Tokyo-Trojan',
+          sourceId: 'src_diverse',
+          protocol: 'trojan',
+          server: 'jp-tyo.isp.example.net',
+          port: 2083,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'trojan' },
+          secretRefId: 'sec_2',
+          latencyMs: null,
+          lastError: null,
+        },
+        {
+          id: 'n_socks_fast',
+          name: 'US-SJC-Residential',
+          sourceId: 'src_diverse',
+          protocol: 'socks5',
+          server: 'us-sjc.isp.example.net',
+          port: 1080,
+          tls: false,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'socks5' },
+          secretRefId: 'sec_3',
+          latencyMs: 35,
+          lastError: null,
+        },
+        {
+          id: 'n_hy2_mid',
+          name: 'SG-Hysteria-Relay',
+          sourceId: 'src_diverse',
+          protocol: 'hysteria2',
+          server: 'sg-sin.relay.example.net',
+          port: 8443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'udp',
+          outboundConfig: { type: 'hysteria2' },
+          secretRefId: 'sec_4',
+          latencyMs: 70,
+          lastError: null,
+        },
+        {
+          id: 'n_vless_timeout',
+          name: 'UK-London-VLESS',
+          sourceId: 'src_diverse',
+          protocol: 'vless',
+          server: 'uk-lon.edge.example.net',
+          port: 443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'vless' },
+          secretRefId: 'sec_5',
+          latencyMs: null,
+          lastError: 'ETIMEDOUT',
+        },
+      ],
+      chains: [],
+      mihomoRunning: true,
+      mihomoBinaryPath: '/usr/local/bin/mihomo',
+    };
+
+    render(<ProxyPoolView proxiesState={proxies} api={baseApi} onProxiesUpdated={vi.fn()} />);
+
+    const tableRegion = screen.getByRole('region', { name: 'Proxy Pool Nodes' });
+    const getBodyRowNames = () =>
+      Array.from(tableRegion.querySelectorAll('tbody tr th[scope="row"]')).map(
+        (th) => th.textContent?.trim() ?? '',
+      );
+
+    expect(getBodyRowNames()).toEqual([
+      'DE-Frankfurt-VLESS',
+      'JP-Tokyo-Trojan',
+      'US-SJC-Residential',
+      'SG-Hysteria-Relay',
+      'UK-London-VLESS',
+    ]);
+
+    // Protocol filter pills reflect exact pool contents & counts
+    const protoGroup = screen.getByRole('group', { name: /按协议筛选代理节点/i });
+    expect(within(protoGroup).getByRole('button', { name: '全部 (5)' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(protoGroup).getByRole('button', { name: 'VLESS (2)' })).toBeTruthy();
+    expect(within(protoGroup).getByRole('button', { name: 'Trojan (1)' })).toBeTruthy();
+    expect(within(protoGroup).getByRole('button', { name: 'Hysteria2 (1)' })).toBeTruthy();
+    expect(within(protoGroup).getByRole('button', { name: 'SOCKS5 (1)' })).toBeTruthy();
+    expect(within(protoGroup).queryByRole('button', { name: /VMess/i })).toBeNull();
+    expect(within(protoGroup).queryByRole('button', { name: /SSH/i })).toBeNull();
+
+    // Search by server, port, protocol, and name; then clear with clear button
+    const searchInput = screen.getByLabelText(/搜索代理节点/i) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: '8443' } });
+    expect(getBodyRowNames()).toEqual(['SG-Hysteria-Relay']);
+
+    fireEvent.change(searchInput, { target: { value: 'us-sjc.isp' } });
+    expect(getBodyRowNames()).toEqual(['US-SJC-Residential']);
+
+    fireEvent.change(searchInput, { target: { value: 'trojan' } });
+    expect(getBodyRowNames()).toEqual(['JP-Tokyo-Trojan']);
+
+    fireEvent.click(screen.getByRole('button', { name: /清除搜索/i }));
+    expect(searchInput.value).toBe('');
+    expect(getBodyRowNames()).toHaveLength(5);
+
+    // Filter by protocol pill (VLESS -> 2 rows)
+    const vlessPill = within(protoGroup).getByRole('button', { name: 'VLESS (2)' });
+    fireEvent.click(vlessPill);
+    expect(vlessPill.getAttribute('aria-pressed')).toBe('true');
+    expect(getBodyRowNames()).toEqual(['DE-Frankfurt-VLESS', 'UK-London-VLESS']);
+
+    fireEvent.click(within(protoGroup).getByRole('button', { name: '全部 (5)' }));
+    expect(getBodyRowNames()).toHaveLength(5);
+
+    // Toggle "按延迟排序": lowest latencyMs first, null latency nodes at bottom
+    const sortBtn = screen.getByRole('button', { name: /按延迟排序/i });
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(sortBtn);
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('true');
+    const latencyHeader = within(tableRegion).getByRole('columnheader', {
+      name: /TCP 延迟/i,
+    });
+    expect(latencyHeader.getAttribute('aria-sort')).toBe('ascending');
+    expect(getBodyRowNames()).toEqual([
+      'US-SJC-Residential', // 35 ms
+      'SG-Hysteria-Relay', // 70 ms
+      'DE-Frankfurt-VLESS', // 120 ms
+      'JP-Tokyo-Trojan', // null (Unprobed)
+      'UK-London-VLESS', // null (Timeout)
+    ]);
+
+    // Toggle off restores default order and removes aria-sort
+    fireEvent.click(sortBtn);
+    expect(sortBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(latencyHeader.getAttribute('aria-sort')).toBeNull();
+    expect(getBodyRowNames()[0]).toBe('DE-Frankfurt-VLESS');
+
+    // Filtered empty state ("没有匹配的代理节点" + "重置筛选")
+    fireEvent.change(searchInput, { target: { value: 'no-such-proxy-node-999' } });
+    expect(screen.getByText(/没有匹配的代理节点/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '重置筛选' }));
+    expect(searchInput.value).toBe('');
+    expect(getBodyRowNames()).toHaveLength(5);
+  });
+
+  it('runs one-click batch egress verification from ProfilesView, SecurityGuardrailsView, and App without double-submitting', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Batch Verify Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Batch-Exit',
+    });
+    const nodeId = proxies.nodes[0]!.id;
+
+    const validProf = await baseApi.createProfile({
+      name: 'Batch-Valid-US',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const mismatchProf = await baseApi.createProfile({
+      name: 'Batch-Mismatch-GB',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeId,
+      expectedCountryCode: 'GB',
+      initialMounts: [],
+    });
+    const unboundProf = await baseApi.createProfile({
+      name: 'Batch-Unbound',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#f43f5e',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    const initialProfiles = await baseApi.listProfiles();
+    const mockBatchResult: VerifyAllProfilesEgressResult = {
+      checkedAt: new Date().toISOString(),
+      total: 3,
+      verifiedCount: 1,
+      failedCount: 1,
+      skippedCount: 1,
+      results: [
+        {
+          profileId: validProf.id,
+          profileName: validProf.name,
+          status: 'verified',
+          egress: null,
+        },
+        {
+          profileId: mismatchProf.id,
+          profileName: mismatchProf.name,
+          status: 'failed',
+          egress: null,
+          reason: 'Country mismatch',
+        },
+        {
+          profileId: unboundProf.id,
+          profileName: unboundProf.name,
+          status: 'skipped',
+          egress: null,
+          reason: 'No proxy node or chain bound to profile.',
+        },
+      ],
+    };
+
+    // 1. Standalone ProfilesView: in-flight guard prevents double-submit & shows aria-live="polite" banner + calls onRefresh
+    let resolveProfilesBatch!: (val: VerifyAllProfilesEgressResult) => void;
+    const profilesBatchPromise = new Promise<VerifyAllProfilesEgressResult>((resolve) => {
+      resolveProfilesBatch = resolve;
+    });
+    const profilesVerifySpy = vi.fn().mockReturnValue(profilesBatchPromise);
+    const profilesRefreshSpy = vi.fn().mockResolvedValue(undefined);
+    const profilesApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      verifyAllProfilesEgress: profilesVerifySpy,
+    };
+
+    const { unmount: unmountProfiles } = render(
+      <ProfilesView
+        profiles={initialProfiles}
+        proxyNodes={proxies.nodes}
+        proxyChains={proxies.chains}
+        busyProfileIds={new Set()}
+        api={profilesApi}
+        onOpenCreateModal={vi.fn()}
+        onOpenEditModal={vi.fn()}
+        onLaunchProfile={vi.fn()}
+        onStopProfile={vi.fn()}
+        onOpenWorkbench={vi.fn()}
+        onVerifyEgress={vi.fn()}
+        onCloneProfile={vi.fn()}
+        onResetIdentity={vi.fn()}
+        onDeleteProfile={vi.fn()}
+        onSeedDemoSetup={vi.fn()}
+        onBatchVerifyEgress={vi.fn()}
+        onBatchLaunchProfiles={vi.fn()}
+        onBatchStopProfiles={vi.fn()}
+        onTileTwoProfiles={vi.fn()}
+        onOpenIsolatedWindow={vi.fn()}
+        onProfilesImported={vi.fn()}
+        onRefresh={profilesRefreshSpy}
+      />,
+    );
+
+    const profilesBtn = screen.getByRole('button', { name: /批量验证出口/i }) as HTMLButtonElement;
+    fireEvent.click(profilesBtn);
+    fireEvent.click(profilesBtn);
+    expect(profilesVerifySpy).toHaveBeenCalledTimes(1);
+    expect(profilesBtn.disabled).toBe(true);
+    expect(profilesBtn.textContent).toContain('批量验证中...');
+    // While batch egress verification is active, per-profile mutation/launch/verify buttons must be disabled
+    const guardedRowButtons = screen.getAllByRole('button', {
+      name: /启动 \(Launch\)|测出口 \(Verify IP & TZ\)|独立窗口 \(Isolated Window\)|自检页 \(Self-Test\)/i,
+    });
+    expect(guardedRowButtons.length).toBeGreaterThanOrEqual(4);
+    for (const rowBtn of guardedRowButtons) {
+      expect((rowBtn as HTMLButtonElement).disabled).toBe(true);
+    }
+
+    await act(async () => {
+      resolveProfilesBatch(mockBatchResult);
+      await profilesBatchPromise;
+    });
+
+    await waitFor(() => {
+      expect(profilesRefreshSpy).toHaveBeenCalledTimes(1);
+      const status = screen.getByTestId('profiles-batch-egress-status');
+      expect(status.getAttribute('aria-live')).toBe('polite');
+      expect(status.textContent).toContain('批量出口验证完成：通过 1 / 失败 1 / 跳过 1');
+    });
+    expect(profilesBtn.disabled).toBe(false);
+    for (const launchBtn of screen.getAllByRole('button', { name: /启动 \(Launch\)/i })) {
+      expect((launchBtn as HTMLButtonElement).disabled).toBe(false);
+    }
+    unmountProfiles();
+
+    // 2. Standalone SecurityGuardrailsView: in-flight guard + aria-live="polite" banner + reloads profile & fleet audit
+    let resolveGuardBatch!: (val: VerifyAllProfilesEgressResult) => void;
+    const guardBatchPromise = new Promise<VerifyAllProfilesEgressResult>((resolve) => {
+      resolveGuardBatch = resolve;
+    });
+    const guardVerifySpy = vi.fn().mockReturnValue(guardBatchPromise);
+    const guardAuditSpy = vi.spyOn(baseApi, 'runFleetIsolationAudit');
+    const guardRefreshSpy = vi.fn().mockResolvedValue(undefined);
+    const guardApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      verifyAllProfilesEgress: guardVerifySpy,
+    };
+
+    const { unmount: unmountGuard } = render(
+      <SecurityGuardrailsView
+        profiles={initialProfiles}
+        proxiesState={proxies}
+        api={guardApi}
+        onRefresh={guardRefreshSpy}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(guardAuditSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const guardBtn = screen.getByRole('button', { name: /批量验证出口/i }) as HTMLButtonElement;
+    fireEvent.click(guardBtn);
+    fireEvent.click(guardBtn);
+    expect(guardVerifySpy).toHaveBeenCalledTimes(1);
+    expect(guardBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolveGuardBatch(mockBatchResult);
+      await guardBatchPromise;
+    });
+
+    await waitFor(() => {
+      expect(guardRefreshSpy).toHaveBeenCalledTimes(1);
+      expect(guardAuditSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const status = screen.getByTestId('guardrails-batch-egress-status');
+      expect(status.getAttribute('aria-live')).toBe('polite');
+      expect(status.textContent).toContain('批量出口验证完成：通过 1 / 失败 1 / 跳过 1');
+    });
+    expect(guardBtn.disabled).toBe(false);
+    unmountGuard();
+
+    // 3. Full <App /> integration: shared handler updates ProfilesView & SecurityGuardrailsView + reloads state
+    const appVerifySpy = vi.spyOn(baseApi, 'verifyAllProfilesEgress');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Batch-Valid-US')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /批量验证出口/i }));
+    await waitFor(() => {
+      expect(appVerifySpy).toHaveBeenCalledTimes(1);
+      const appBanner = screen.getByTestId('app-notice-banner');
+      expect(appBanner.getAttribute('aria-live')).toBe('polite');
+      expect(appBanner.textContent).toContain('批量出口验证完成：通过 1 / 失败 1 / 跳过 1');
+    });
+    // Profile row reflects refreshed egress IP & aligned IANA timezone
+    expect(screen.getByText(/America\/Los_Angeles/)).toBeTruthy();
+
+    // Navigate to Security Guardrails and trigger shared batch verify there too
+    fireEvent.click(screen.getByRole('button', { name: /安全基线说明/i }));
+    const guardrailsActionBtn = await screen.findByRole('button', { name: /批量验证出口/i });
+    fireEvent.click(guardrailsActionBtn);
+    await waitFor(() => {
+      expect(appVerifySpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('app-notice-banner').textContent).toContain(
+        '批量出口验证完成：通过 1 / 失败 1 / 跳过 1',
+      );
+    });
+  });
+
+  it('enforces mock-bridge parity for refreshProxySource and verifyAllProfilesEgress', async () => {
+    const api = getBridgeApi({ DEV: false, MODE: 'test' });
+
+    // Import one subscription-url source and one non-subscription uri-list source
+    const afterSub = await api.importProxyContent({
+      sourceName: 'Parity HTTPS Sub',
+      kind: 'subscription-url',
+      contentOrUrl: 'https://sub.parity.example.com/clash.yaml',
+    });
+    const afterUri = await api.importProxyContent({
+      sourceName: 'Parity Manual URI',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Parity-Exit',
+    });
+
+    const subSource = afterSub.sources[0]!;
+    const uriSource = afterUri.sources.find((s) => s.kind === 'uri-list')!;
+    const originalUpdatedAt = subSource.updatedAt;
+
+    // 1. Non-subscription and unknown sources must be rejected
+    await expect(api.refreshProxySource(uriSource.id)).rejects.toThrow(/not an HTTPS subscription/i);
+    await expect(api.refreshProxySource('src_nonexistent')).rejects.toThrow(/not found/i);
+
+    // 2. First subscription refresh adds a synced node, updates existing nodes, and advances updatedAt
+    const refresh1 = await api.refreshProxySource(subSource.id);
+    expect(refresh1.sourceId).toBe(subSource.id);
+    expect(refresh1.addedCount).toBe(1);
+    expect(refresh1.updatedCount).toBe(2);
+    expect(refresh1.removedCount).toBe(0);
+    expect(refresh1.warnings).toEqual([]);
+    const refreshedSrc1 = refresh1.snapshot.sources.find((s) => s.id === subSource.id)!;
+    expect(refreshedSrc1.nodeCount).toBe(3);
+    expect(Date.parse(refreshedSrc1.updatedAt)).toBeGreaterThan(Date.parse(originalUpdatedAt));
+
+    // 3. Second refresh rotates the previous unbound synced node (removedCount === 1)
+    const refresh2 = await api.refreshProxySource(subSource.id);
+    expect(refresh2.addedCount).toBe(1);
+    expect(refresh2.updatedCount).toBe(2);
+    expect(refresh2.removedCount).toBe(1);
+
+    // Bind a profile to the newly synced node -> third refresh preserves it and emits a warning
+    const latestSyncedNode = refresh2.snapshot.nodes.find((n) => n.name.includes('#2'))!;
+    expect(latestSyncedNode).toBeTruthy();
+
+    const pValid = await api.createProfile({
+      name: 'Parity-Valid',
+      group: 'Parity',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: latestSyncedNode.id,
+      expectedCountryCode: 'GB',
+      initialMounts: [],
+    });
+
+    const refresh3 = await api.refreshProxySource(subSource.id);
+    expect(refresh3.removedCount).toBe(0);
+    expect(refresh3.warnings.length).toBe(1);
+    expect(refresh3.snapshot.nodes.some((n) => n.id === latestSyncedNode.id)).toBe(true);
+
+    // 4. verifyAllProfilesEgress handles verified, failed (country mismatch), and skipped (unbound)
+    const usNode = afterUri.nodes.find((n) => n.name === 'US-Parity-Exit')!;
+    const pMismatch = await api.createProfile({
+      name: 'Parity-Mismatch',
+      group: 'Parity',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: usNode.id,
+      expectedCountryCode: 'JP',
+      initialMounts: [],
+    });
+    const pUnbound = await api.createProfile({
+      name: 'Parity-Unbound',
+      group: 'Parity',
+      tags: [],
+      notes: '',
+      accentColor: '#f43f5e',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
+    const batchAll = await api.verifyAllProfilesEgress();
+    expect(batchAll.total).toBe(3);
+    expect(batchAll.verifiedCount).toBe(1);
+    expect(batchAll.failedCount).toBe(1);
+    expect(batchAll.skippedCount).toBe(1);
+    expect(batchAll.results.find((r) => r.profileId === pValid.id)?.status).toBe('verified');
+    expect(batchAll.results.find((r) => r.profileId === pMismatch.id)?.status).toBe('failed');
+    expect(batchAll.results.find((r) => r.profileId === pUnbound.id)?.status).toBe('skipped');
+
+    // Verified profile geo state is updated in store
+    const updatedProfiles = await api.listProfiles();
+    const updatedValid = updatedProfiles.find((p) => p.id === pValid.id)!;
+    expect(updatedValid.geo.resolvedCountryCode).toBe('GB');
+    expect(updatedValid.geo.resolvedTimezone).toBe('Europe/London');
+
+    // Subset profileIds filter
+    const batchSubset = await api.verifyAllProfilesEgress({
+      profileIds: [pValid.id, pUnbound.id],
+    });
+    expect(batchSubset.total).toBe(2);
+    expect(batchSubset.verifiedCount).toBe(1);
+    expect(batchSubset.failedCount).toBe(0);
+    expect(batchSubset.skippedCount).toBe(1);
   });
 });

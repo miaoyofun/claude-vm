@@ -11,6 +11,8 @@ import {
 } from 'electron';
 import {
   IPC_CHANNELS,
+  RefreshProxySourceInputSchema,
+  VerifyAllProfilesEgressInputSchema,
   type AddManualProxyInput,
   type CreateProfileInput,
   type DispatchAccountInput,
@@ -198,6 +200,16 @@ function registerIpcHandlers(service: DeckService): void {
   handleTrustedIpc(IPC_CHANNELS.PROXIES_VERIFY_PROFILE_EGRESS, (_e, profileId: string) =>
     service.verifyProfileEgress(profileId),
   );
+  handleTrustedIpc(IPC_CHANNELS.PROXIES_REFRESH_SOURCE, (_e, rawInput: unknown) => {
+    const parsed = RefreshProxySourceInputSchema.parse(
+      typeof rawInput === 'string' ? { sourceId: rawInput } : rawInput,
+    );
+    return service.refreshProxySource(parsed.sourceId);
+  });
+  handleTrustedIpc(IPC_CHANNELS.PROXIES_VERIFY_ALL_EGRESS, (_e, rawInput?: unknown) => {
+    const parsed = VerifyAllProfilesEgressInputSchema.parse(rawInput ?? {});
+    return service.verifyAllProfilesEgress(parsed);
+  });
   handleTrustedIpc(IPC_CHANNELS.PROXIES_DISCOVER_LOCAL, () =>
     service.discoverLocalProxyClients(),
   );
@@ -296,6 +308,7 @@ interface IsolatedWindowProofReport {
     webglPolicy: string;
     canvasPolicy: string;
     observedTimeZone: string;
+    observedTimezoneOffset: number;
     observedLanguage: string;
     observedUserAgent: string;
     observedUserAgentBrands: string[];
@@ -306,6 +319,9 @@ interface IsolatedWindowProofReport {
     observedWorkerLanguage: string;
     observedWorkerUserAgent: string;
     observedWorkerHardwareConcurrency: number;
+    observedAudioDeterministic: boolean;
+    observedBatteryLevel: number | null;
+    observedBatteryCharging: boolean | null;
     hasClaudeDeckBridge: boolean;
     hasNodeRequire: boolean;
     observedScreenWidth: number;
@@ -417,6 +433,21 @@ async function runLiveIsolatedWindowSmokeProof(
       `Smoke assertion failed: observedTimeZone="${inspection.observedTimeZone}" !== "America/Los_Angeles"`,
     );
   }
+  if (inspection.observedTimezoneOffset !== 420 && inspection.observedTimezoneOffset !== 480) {
+    throw new Error(
+      `Smoke assertion failed: observedTimezoneOffset=${String(inspection.observedTimezoneOffset)} not in [420, 480] for America/Los_Angeles`,
+    );
+  }
+  if (inspection.observedAudioDeterministic !== true) {
+    throw new Error(
+      `Smoke assertion failed: observedAudioDeterministic=${String(inspection.observedAudioDeterministic)} !== true`,
+    );
+  }
+  if (inspection.observedBatteryCharging !== true || inspection.observedBatteryLevel !== 1) {
+    throw new Error(
+      `Smoke assertion failed: observedBattery={charging:${String(inspection.observedBatteryCharging)}, level:${String(inspection.observedBatteryLevel)}} !== {charging:true, level:1}`,
+    );
+  }
   if (inspection.observedLanguage !== 'en-US') {
     throw new Error(
       `Smoke assertion failed: observedLanguage="${inspection.observedLanguage}" !== "en-US"`,
@@ -495,7 +526,19 @@ async function runLiveIsolatedWindowSmokeProof(
       `Smoke assertion failed: observedScreenHeight=${inspection.observedScreenHeight} !== expected ${profile.fingerprint.display.screenHeight}`,
     );
   }
-  const requiredProbes = ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver'];
+  const requiredProbes = [
+    'tz',
+    'tzOffset',
+    'locale',
+    'screen',
+    'webgl',
+    'canvas',
+    'webrtc',
+    'ipc',
+    'webdriver',
+    'audio',
+    'battery',
+  ];
   for (const probeKey of requiredProbes) {
     if (inspection.selfTestStatuses[probeKey] !== 'PASS') {
       throw new Error(
@@ -556,6 +599,7 @@ async function runLiveIsolatedWindowSmokeProof(
       webglPolicy: profile.fingerprint.browserPolicy.webgl,
       canvasPolicy: profile.fingerprint.browserPolicy.canvas,
       observedTimeZone: inspection.observedTimeZone,
+      observedTimezoneOffset: inspection.observedTimezoneOffset,
       observedLanguage: inspection.observedLanguage,
       observedUserAgent: inspection.observedUserAgent,
       observedUserAgentBrands: inspection.observedUserAgentBrands,
@@ -566,6 +610,9 @@ async function runLiveIsolatedWindowSmokeProof(
       observedWorkerLanguage: inspection.observedWorkerLanguage,
       observedWorkerUserAgent: inspection.observedWorkerUserAgent,
       observedWorkerHardwareConcurrency: inspection.observedWorkerHardwareConcurrency,
+      observedAudioDeterministic: inspection.observedAudioDeterministic,
+      observedBatteryLevel: inspection.observedBatteryLevel,
+      observedBatteryCharging: inspection.observedBatteryCharging,
       hasClaudeDeckBridge: inspection.hasClaudeDeckBridge,
       hasNodeRequire: inspection.hasNodeRequire,
       observedScreenWidth: inspection.observedScreenWidth,
@@ -643,6 +690,8 @@ function attachSmokeTestHarness(
         bridge !== null &&
         typeof bridge.runFleetIsolationAudit === 'function' &&
         typeof bridge.openIsolatedWindow === 'function' &&
+        typeof bridge.refreshProxySource === 'function' &&
+        typeof bridge.verifyAllProfilesEgress === 'function' &&
         typeof bridge.discoverLocalProxyClients === 'function' &&
         typeof bridge.importLocalProxyClient === 'function' &&
         typeof bridge.getMihomoInstallInfo === 'function' &&
@@ -672,8 +721,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 39) {
-        throw new Error('Smoke assertion failed: expected 39 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 41) {
+        throw new Error('Smoke assertion failed: expected 41 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');

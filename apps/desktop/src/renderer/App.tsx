@@ -25,7 +25,7 @@ import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
 interface BannerNotice {
-  tone: 'ok' | 'error' | 'info';
+  tone: 'ok' | 'warn' | 'error' | 'info';
   message: string;
 }
 
@@ -49,9 +49,11 @@ export function App() {
   const [selectedWorkbenchProfileId, setSelectedWorkbenchProfileId] = useState<string | null>(null);
   const [notice, setNotice] = useState<BannerNotice | null>(null);
   const [seeding, setSeeding] = useState(false);
+  const [batchVerifying, setBatchVerifying] = useState(false);
 
   const reloadReqSeqRef = useRef(0);
   const seedingRef = useRef(false);
+  const batchVerifyingRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -67,7 +69,7 @@ export function App() {
         api.getProxiesState(),
       ]);
       if (reqId !== reloadReqSeqRef.current) return;
-      setProfiles(loadedProfiles);
+      setProfiles(Array.isArray(loadedProfiles) ? [...loadedProfiles] : loadedProfiles);
       setProxiesState(loadedProxies);
     } catch (err) {
       if (reqId !== reloadReqSeqRef.current) return;
@@ -284,28 +286,77 @@ export function App() {
     });
   };
 
-  const handleBatchVerifyEgress = async (profileIds: string[]) => {
-    if (profileIds.length === 0) return;
-    markManyBusy(profileIds, true);
+  const handleVerifyAllProfilesEgress = useCallback(async () => {
+    if (batchVerifyingRef.current) return;
+    if (typeof api.verifyAllProfilesEgress !== 'function') {
+      setNotice({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose verifyAllProfilesEgress.',
+      });
+      return;
+    }
+    batchVerifyingRef.current = true;
+    setBatchVerifying(true);
     try {
-      let okCount = 0;
-      let failCount = 0;
-      for (const id of profileIds) {
-        try {
-          const res = await api.verifyProfileEgress(id);
-          if (res.ok) okCount += 1;
-          else failCount += 1;
-        } catch {
-          failCount += 1;
-        }
-      }
+      const res = await api.verifyAllProfilesEgress();
       await reloadAll();
       setNotice({
-        tone: failCount > 0 && okCount === 0 ? 'error' : 'ok',
-        message: `批量核验出口完成：${okCount} 个通过，${failCount} 个未通过（Fail-Closed）。`,
+        tone: res.failedCount > 0 ? 'warn' : 'ok',
+        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+      });
+    } catch (err) {
+      await reloadAll();
+      setNotice({
+        tone: 'error',
+        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      batchVerifyingRef.current = false;
+      setBatchVerifying(false);
+    }
+  }, [api, reloadAll]);
+
+  const handleBatchVerifyEgress = async (profileIds: string[]) => {
+    if (profileIds.length === 0 || batchVerifyingRef.current) return;
+    batchVerifyingRef.current = true;
+    setBatchVerifying(true);
+    markManyBusy(profileIds, true);
+    try {
+      if (typeof api.verifyAllProfilesEgress === 'function') {
+        const res = await api.verifyAllProfilesEgress({ profileIds });
+        await reloadAll();
+        setNotice({
+          tone: res.failedCount > 0 ? 'warn' : 'ok',
+          message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+        });
+      } else {
+        let okCount = 0;
+        let failCount = 0;
+        for (const id of profileIds) {
+          try {
+            const res = await api.verifyProfileEgress(id);
+            if (res.ok) okCount += 1;
+            else failCount += 1;
+          } catch {
+            failCount += 1;
+          }
+        }
+        await reloadAll();
+        setNotice({
+          tone: failCount > 0 ? 'warn' : 'ok',
+          message: `批量出口验证完成：通过 ${okCount} / 失败 ${failCount} / 跳过 0`,
+        });
+      }
+    } catch (err) {
+      await reloadAll();
+      setNotice({
+        tone: 'error',
+        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
       markManyBusy(profileIds, false);
+      batchVerifyingRef.current = false;
+      setBatchVerifying(false);
     }
   };
 
@@ -590,32 +641,41 @@ export function App() {
       </aside>
 
       <main className="main-pane">
-        {notice ? (
-          <div
-            role={notice.tone === 'error' ? 'alert' : 'status'}
-            className={
-              notice.tone === 'error'
+        <div
+          role={notice?.tone === 'error' ? 'alert' : 'status'}
+          aria-live={notice?.tone === 'error' ? 'assertive' : 'polite'}
+          aria-atomic="true"
+          data-testid="app-notice-banner"
+          className={
+            notice
+              ? notice.tone === 'error'
                 ? 'alert alert--error'
-                : notice.tone === 'ok'
-                  ? 'alert alert--ok'
-                  : 'alert alert--info'
-            }
-          >
-            {notice.tone === 'error' ? (
-              <AlertTriangle size={16} aria-hidden="true" />
-            ) : (
-              <CheckCircle2 size={16} aria-hidden="true" />
-            )}
-            <span style={{ flex: 1 }}>{notice.message}</span>
-            <button
-              type="button"
-              className="btn btn--sm"
-              onClick={() => setNotice(null)}
-            >
-              关闭
-            </button>
-          </div>
-        ) : null}
+                : notice.tone === 'warn'
+                  ? 'alert alert--warn'
+                  : notice.tone === 'ok'
+                    ? 'alert alert--ok'
+                    : 'alert alert--info'
+              : 'sr-only'
+          }
+        >
+          {notice ? (
+            <>
+              {notice.tone === 'error' || notice.tone === 'warn' ? (
+                <AlertTriangle size={16} aria-hidden="true" />
+              ) : (
+                <CheckCircle2 size={16} aria-hidden="true" />
+              )}
+              <span style={{ flex: 1 }}>{notice.message}</span>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => setNotice(null)}
+              >
+                关闭
+              </button>
+            </>
+          ) : null}
+        </div>
 
         {activeSection === 'profiles' ? (
           <ProfilesView
@@ -624,6 +684,7 @@ export function App() {
             proxyChains={proxiesState.chains}
             busyProfileIds={busyProfileIds}
             seedingDemo={seeding}
+            batchVerifying={batchVerifying}
             api={api}
             onOpenCreateModal={() => {
               setEditingProfile(null);
@@ -645,6 +706,8 @@ export function App() {
             onDeleteProfile={(id) => void handleDeleteProfile(id)}
             onSeedDemoSetup={() => void handleSeedDemoSetup()}
             onBatchVerifyEgress={(ids) => void handleBatchVerifyEgress(ids)}
+            onVerifyAllEgress={() => void handleVerifyAllProfilesEgress()}
+            onRefresh={reloadAll}
             onBatchLaunchProfiles={(ids) => void handleBatchLaunchProfiles(ids)}
             onBatchStopProfiles={(ids) => void handleBatchStopProfiles(ids)}
             onTileTwoProfiles={(pair) => void handleTileTwoProfiles(pair)}
@@ -698,6 +761,9 @@ export function App() {
             profiles={profiles}
             proxiesState={proxiesState}
             api={api}
+            batchVerifying={batchVerifying}
+            onVerifyAllEgress={() => void handleVerifyAllProfilesEgress()}
+            onRefresh={reloadAll}
           />
         ) : null}
       </main>

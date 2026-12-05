@@ -7,6 +7,7 @@ import {
   normalizeCertFingerprintSha256,
   type TunnelEndpointInfo,
   type TunnelHealthzPayload,
+  type TunnelSessionMetric,
 } from '@claudedeck/tunnel';
 
 export {
@@ -15,6 +16,7 @@ export {
   normalizeCertFingerprintSha256,
   type TunnelEndpointInfo,
   type TunnelHealthzPayload,
+  type TunnelSessionMetric,
 };
 
 export interface RemoteServerOptions {

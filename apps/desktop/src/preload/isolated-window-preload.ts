@@ -2,6 +2,7 @@ import { webFrame } from 'electron';
 
 const FP_ARG_PREFIX = '--claudedeck-fp-b64=';
 const LANG_TAG_REGEX = /^[a-z]{2}(?:-[A-Z]{2})?$/;
+const WEBGL_TEXT_REGEX = /^[A-Za-z0-9 ._,():/-]{2,128}$/;
 
 export type AllowedDeviceMemoryGb = 4 | 8 | 16 | 32;
 
@@ -15,6 +16,8 @@ export interface SanitizedIsolatedFingerprint {
   hardwareConcurrency: number;
   deviceMemory: AllowedDeviceMemoryGb;
   noiseSeed: number;
+  webglVendor: string | null;
+  webglRenderer: string | null;
 }
 
 function decodeBase64Utf8(b64: string): string | null {
@@ -147,6 +150,22 @@ export function parseSanitizedFingerprintArg(
     noiseSeed = rawSeed;
   }
 
+  let webglVendor: string | null = null;
+  if (record.webglVendor !== undefined && record.webglVendor !== null) {
+    if (typeof record.webglVendor !== 'string' || !WEBGL_TEXT_REGEX.test(record.webglVendor)) {
+      return null;
+    }
+    webglVendor = record.webglVendor;
+  }
+
+  let webglRenderer: string | null = null;
+  if (record.webglRenderer !== undefined && record.webglRenderer !== null) {
+    if (typeof record.webglRenderer !== 'string' || !WEBGL_TEXT_REGEX.test(record.webglRenderer)) {
+      return null;
+    }
+    webglRenderer = record.webglRenderer;
+  }
+
   const pixelRatio: 1 | 2 = rawRatio === 2 ? 2 : 1;
   const disableWebgl = record.webgl === 'disabled';
   const blockCanvasReadback = record.canvas === 'block-readback';
@@ -162,11 +181,22 @@ export function parseSanitizedFingerprintArg(
     hardwareConcurrency,
     deviceMemory,
     noiseSeed,
+    webglVendor,
+    webglRenderer,
   };
 }
 
 export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): string {
-  // Serialize strictly validated numeric/boolean/BCP-47 primitives only — zero untrusted text interpolation.
+  const safeWebglVendor =
+    typeof fp.webglVendor === 'string' && WEBGL_TEXT_REGEX.test(fp.webglVendor)
+      ? fp.webglVendor
+      : null;
+  const safeWebglRenderer =
+    typeof fp.webglRenderer === 'string' && WEBGL_TEXT_REGEX.test(fp.webglRenderer)
+      ? fp.webglRenderer
+      : null;
+
+  // Serialize strictly validated numeric/boolean/BCP-47/GPU-ASCII primitives only — zero untrusted text interpolation.
   const safeConfigLiteral = JSON.stringify({
     screenWidth: fp.screenWidth,
     screenHeight: fp.screenHeight,
@@ -177,6 +207,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     hardwareConcurrency: fp.hardwareConcurrency,
     deviceMemory: fp.deviceMemory,
     noiseSeed: fp.noiseSeed,
+    webglVendor: safeWebglVendor,
+    webglRenderer: safeWebglRenderer,
   });
 
   return `(() => {
@@ -209,6 +241,29 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       safeDefine(Navigator.prototype, 'webdriver', () => false);
       safeDefine(Navigator.prototype, 'hardwareConcurrency', () => cfg.hardwareConcurrency);
       safeDefine(Navigator.prototype, 'deviceMemory', () => cfg.deviceMemory);
+      if (
+        typeof Navigator.prototype.getBattery === 'function' &&
+        Navigator.prototype.getBattery.name !== 'patchedGetBattery'
+      ) {
+        const syntheticBattery = Object.freeze({
+          charging: true,
+          chargingTime: 0,
+          dischargingTime: Infinity,
+          level: 1,
+          onchargingchange: null,
+          onchargingtimechange: null,
+          ondischargingtimechange: null,
+          onlevelchange: null,
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() {
+            return false;
+          },
+        });
+        Navigator.prototype.getBattery = function patchedGetBattery() {
+          return Promise.resolve(syntheticBattery);
+        };
+      }
     }
 
     if (cfg.disableWebgl) {
@@ -246,6 +301,28 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           };
         }
       }
+    } else if (cfg.webglVendor && cfg.webglRenderer) {
+      const wrapWebglGetParameter = (ctor) => {
+        if (!ctor || !ctor.prototype) return;
+        const origGetParameter = ctor.prototype.getParameter;
+        if (
+          typeof origGetParameter !== 'function' ||
+          origGetParameter.name === 'patchedGetParameter'
+        ) {
+          return;
+        }
+        ctor.prototype.getParameter = function patchedGetParameter(pname) {
+          if (pname === 0x9245) return cfg.webglVendor;
+          if (pname === 0x9246) return cfg.webglRenderer;
+          return origGetParameter.call(this, pname);
+        };
+      };
+      wrapWebglGetParameter(
+        typeof WebGLRenderingContext !== 'undefined' ? WebGLRenderingContext : null,
+      );
+      wrapWebglGetParameter(
+        typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext : null,
+      );
     }
 
     if (cfg.blockCanvasReadback) {
@@ -327,6 +404,66 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
             return imageData;
           };
         }
+      }
+    }
+
+    if (cfg.noiseSeed > 0) {
+      if (
+        typeof AudioBuffer !== 'undefined' &&
+        AudioBuffer.prototype &&
+        typeof AudioBuffer.prototype.getChannelData === 'function' &&
+        AudioBuffer.prototype.getChannelData.name !== 'patchedGetChannelData'
+      ) {
+        const origGetChannelData = AudioBuffer.prototype.getChannelData;
+        const perturbedAudioBuffers = new WeakSet();
+        AudioBuffer.prototype.getChannelData = function patchedGetChannelData(channel) {
+          const channelData = origGetChannelData.call(this, channel);
+          if (
+            channelData &&
+            typeof channelData.length === 'number' &&
+            channelData.length > 0 &&
+            !perturbedAudioBuffers.has(channelData)
+          ) {
+            perturbedAudioBuffers.add(channelData);
+            const len = channelData.length;
+            let s =
+              ((cfg.noiseSeed | 0) ^
+                Math.imul((channel | 0) + 1, 2654435761) ^
+                Math.imul(len | 0, 2246822519)) >>>
+              0;
+            if (s === 0) {
+              s = 0x9e3779b9;
+            }
+            const nextRand = () => {
+              s = (s ^ (s << 13)) >>> 0;
+              s = (s ^ (s >>> 17)) >>> 0;
+              s = (s ^ (s << 5)) >>> 0;
+              return s;
+            };
+            const maxSamples = Math.min(len, 64);
+            const stride = Math.max(1, Math.floor(len / maxSamples));
+            let idx = 0;
+            let count = 0;
+            while (idx < len && count < maxSamples) {
+              const sample = channelData[idx];
+              if (Number.isFinite(sample)) {
+                const r = nextRand();
+                const sign = (r & 1) === 0 ? 1 : -1;
+                const mag = (2 + ((r >>> 1) % 8)) * 1e-7;
+                const nextSample = sample + sign * mag;
+                channelData[idx] =
+                  nextSample > 1
+                    ? sample - mag
+                    : nextSample < -1
+                      ? sample + mag
+                      : nextSample;
+              }
+              count += 1;
+              idx += stride;
+            }
+          }
+          return channelData;
+        };
       }
     }
   })();`;

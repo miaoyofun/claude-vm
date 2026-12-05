@@ -3241,4 +3241,690 @@ describe('DeckStateStore & DeckService', () => {
 
     await service.shutdown();
   });
+
+  it('refreshes subscription proxy sources preserving matching node IDs, rotating SecretVault creds post-commit, clearing stale geo/active sessions, and rejecting non-subscriptions', async () => {
+    const dataDir = makeWorkspaceTemp('svc-refresh-sub-');
+    const subUrl = 'https://sub.example.net/feed/team-pool.txt';
+
+    const oldPassB = 'old-tr0jan-secret-111';
+    const newPassB = 'rotated-tr0jan-secret-999';
+    const passA = 'stable-socks-pass-000';
+    const passC = 'removed-node-pass-222';
+    const passD = 'added-node-pass-333';
+
+    let currentFeed = [
+      `socks5://userA:${passA}@node-a.example.net:1080#US-Stable-A`,
+      `trojan://${oldPassB}@node-b.example.net:443?sni=b.example.net#US-Rotate-B`,
+      `trojan://${passC}@node-c.example.net:443?sni=c.example.net#US-Remove-C`,
+    ].join('\n');
+
+    let fetchedUrls: string[] = [];
+    let lastAppliedNodes: Array<{ id: string; name: string; outboundConfig: Record<string, unknown> }> = [];
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => lastAppliedNodes.length > 0,
+      async applyConfig(params) {
+        lastAppliedNodes = params.nodes.map((n) => ({
+          id: n.id,
+          name: n.name,
+          outboundConfig: structuredClone(n.outboundConfig),
+        }));
+        return {
+          running: params.nodes.length > 0,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        lastAppliedNodes = [];
+      },
+    };
+
+    const statuses = new Map<string, ReturnType<RuntimeDriverLike['getStatus']>>();
+    const stoppedProfileIds: string[] = [];
+    const spyRuntime: RuntimeDriverLike = {
+      async start(profile) {
+        const info = {
+          profileId: profile.id,
+          status: 'running' as const,
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        statuses.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        stoppedProfileIds.push(profileId);
+        const info = {
+          profileId,
+          status: 'stopped' as const,
+          runtimeMode: 'preview-sandbox' as const,
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+        statuses.set(profileId, info);
+        return info;
+      },
+      async openSurface(profileId) {
+        throw new Error(`Unsupported surface in spy: ${profileId}`);
+      },
+      getStatus(profileId) {
+        return statuses.get(profileId) ?? null;
+      },
+    };
+
+    let nextWinId = 4000;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+      runtimeManager: spyRuntime,
+      isolatedWindowManager,
+      fetchSubscriptionFn: async (url) => {
+        fetchedUrls.push(url);
+        return currentFeed;
+      },
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.22',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Los Angeles',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 22,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    // 1. Import subscription source + a non-subscription manual source
+    const initialSnap = await service.importProxyContent({
+      sourceName: 'Team Subscription',
+      kind: 'subscription-url',
+      contentOrUrl: subUrl,
+    });
+    const subSource = initialSnap.sources.find((s) => s.kind === 'subscription-url')!;
+    const nodeA = initialSnap.nodes.find((n) => n.name === 'US-Stable-A')!;
+    const nodeB = initialSnap.nodes.find((n) => n.name === 'US-Rotate-B')!;
+    const nodeC = initialSnap.nodes.find((n) => n.name === 'US-Remove-C')!;
+    const oldSecretB = nodeB.secretRefId!;
+    const oldSecretC = nodeC.secretRefId!;
+
+    const withManual = await service.addManualProxy({
+      name: 'Manual-NonSub',
+      protocol: 'http',
+      server: 'manual.example.net',
+      port: 8080,
+      tls: false,
+    });
+    const manualSource = withManual.sources.find((s) => s.kind === 'manual')!;
+
+    // Reject refreshing non-subscription and unknown sources
+    await expect(service.refreshProxySource(manualSource.id)).rejects.toThrow(
+      /not a refreshable subscription/i,
+    );
+    await expect(service.refreshProxySource('src_does_not_exist')).rejects.toThrow(/not found/i);
+
+    // Build a chain using Node C (will be broken when Node C is removed)
+    const withChain = await service.saveProxyChain({
+      name: 'Chain-With-C',
+      hopNodeIds: [nodeA.id, nodeC.id],
+    });
+    expect(withChain.chains).toHaveLength(1);
+
+    // Bind 3 profiles: P1 -> Node A (unchanged), P2 -> Node B (updated), P3 -> Node C (removed)
+    const p1 = await service.createProfile({
+      name: 'P1-Stable',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeA.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const p2 = await service.createProfile({
+      name: 'P2-Rotated',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeB.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const p3 = await service.createProfile({
+      name: 'P3-Removed',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: nodeC.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    await service.verifyProfileEgress(p1.id);
+    await service.verifyProfileEgress(p2.id);
+    await service.verifyProfileEgress(p3.id);
+    await service.startProfileRuntime(p2.id);
+    await service.openIsolatedWindow({ profileId: p2.id, target: 'self-test' });
+    await service.startProfileRuntime(p3.id);
+
+    // 2. Empty/invalid refresh MUST fail cleanly without destroying existing nodes or secrets
+    currentFeed = '# empty invalid feed';
+    await expect(service.refreshProxySource(subSource.id)).rejects.toThrow(/0 supported proxy nodes/i);
+    expect((await service.getProxiesState()).nodes.filter((n) => n.sourceId === subSource.id)).toHaveLength(3);
+    expect(service.vault.hasSecret(oldSecretB)).toBe(true);
+
+    // 3. M5 Important #8 rollback proof: if store.mutate throws, new secrets are rolled back & old secrets remain intact
+    currentFeed = [
+      `socks5://userA:${passA}@node-a.example.net:1080#US-Stable-A`,
+      `trojan://${newPassB}@node-b.example.net:443?sni=b.example.net#US-Rotate-B`,
+      `trojan://${passD}@node-d.example.net:443?sni=d.example.net#US-Added-D`,
+    ].join('\n');
+
+    const vaultPath = path.join(dataDir, 'secrets.enc.json');
+    const vaultKeysBeforeRollback = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    ).sort();
+    const origMutate = service.store.mutate.bind(service.store);
+    const mutateSpy = vi.spyOn(service.store, 'mutate').mockImplementationOnce(() => {
+      throw new Error('Simulated disk write failure');
+    });
+    await expect(service.refreshProxySource(subSource.id)).rejects.toThrow(
+      /Simulated disk write failure/,
+    );
+    mutateSpy.mockImplementation(origMutate);
+    mutateSpy.mockRestore();
+
+    const vaultKeysAfterRollback = Object.keys(
+      (JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as { records: Record<string, unknown> })
+        .records,
+    ).sort();
+    expect(vaultKeysAfterRollback).toEqual(vaultKeysBeforeRollback);
+    expect(service.vault.hasSecret(oldSecretB)).toBe(true);
+    expect(service.vault.hasSecret(oldSecretC)).toBe(true);
+
+    // Re-open P2 active window & runtime before happy-path refresh
+    await service.startProfileRuntime(p2.id);
+    await service.openIsolatedWindow({ profileId: p2.id, target: 'self-test' });
+    await service.startProfileRuntime(p3.id);
+    fetchedUrls = [];
+
+    // 4. Happy-path refresh: A unchanged, B secret rotated (ID preserved!), C removed, D added
+    const refreshResult = await service.refreshProxySource(subSource.id);
+    expect(fetchedUrls).toEqual([subUrl]);
+    expect(refreshResult.sourceId).toBe(subSource.id);
+    expect(refreshResult.addedCount).toBe(1);
+    expect(refreshResult.updatedCount).toBe(1);
+    expect(refreshResult.removedCount).toBe(1);
+
+    const refreshedNodes = refreshResult.snapshot.nodes.filter((n) => n.sourceId === subSource.id);
+    expect(refreshedNodes).toHaveLength(3);
+    const refreshedA = refreshedNodes.find((n) => n.name === 'US-Stable-A')!;
+    const refreshedB = refreshedNodes.find((n) => n.name === 'US-Rotate-B')!;
+    const refreshedD = refreshedNodes.find((n) => n.name === 'US-Added-D')!;
+
+    // Existing matching node IDs MUST be preserved
+    expect(refreshedA.id).toBe(nodeA.id);
+    expect(refreshedB.id).toBe(nodeB.id);
+    expect(refreshedNodes.find((n) => n.name === 'US-Remove-C')).toBeUndefined();
+
+    // Secret rotation: new secret written for B, old secrets for B & C deleted AFTER commit, zero plaintext in state/snapshot
+    expect(refreshedB.secretRefId).toBeTruthy();
+    expect(refreshedB.secretRefId).not.toBe(oldSecretB);
+    expect(service.vault.hasSecret(refreshedB.secretRefId!)).toBe(true);
+    expect(service.vault.hasSecret(oldSecretB)).toBe(false);
+    expect(service.vault.hasSecret(oldSecretC)).toBe(false);
+    expect(refreshedD.secretRefId).toBeTruthy();
+    expect(service.vault.hasSecret(refreshedD.secretRefId!)).toBe(true);
+
+    const stateJsonRaw = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    expect(stateJsonRaw).not.toContain(newPassB);
+    expect(stateJsonRaw).not.toContain(passD);
+    expect(stateJsonRaw).not.toContain(subUrl);
+    expect(refreshedB.outboundConfig).not.toHaveProperty('password');
+
+    // Mihomo sidecar re-synced with rotated secret for bound Node B
+    const mihomoB = lastAppliedNodes.find((n) => n.id === nodeB.id);
+    expect(mihomoB?.outboundConfig.password).toBe(newPassB);
+
+    // Broken chain referencing removed Node C was pruned
+    expect(refreshResult.snapshot.chains).toHaveLength(0);
+
+    // Profile impact assertions
+    const profilesAfter = await service.listProfiles();
+    const afterP1 = profilesAfter.find((p) => p.id === p1.id)!;
+    const afterP2 = profilesAfter.find((p) => p.id === p2.id)!;
+    const afterP3 = profilesAfter.find((p) => p.id === p3.id)!;
+
+    // P1 (unchanged Node A): binding and verified geo preserved!
+    expect(afterP1.proxy.targetId).toBe(nodeA.id);
+    expect(afterP1.geo.resolvedTimezone).toBe('America/Los_Angeles');
+    expect(afterP1.geo.lastVerifiedAt).toBeTruthy();
+
+    // P2 (updated Node B): binding preserved, runtime stopped, isolated window closed, geo cleared!
+    expect(afterP2.proxy.targetId).toBe(nodeB.id);
+    expect(afterP2.geo.resolvedTimezone).toBeNull();
+    expect(afterP2.geo.resolvedExitIp).toBeNull();
+    expect(afterP2.geo.lastVerifiedAt).toBeNull();
+    expect(afterP2.geo.resolvedLocale).toBe('en_US.UTF-8');
+    expect(afterP2.geo.resolvedBrowserLang).toBe('en-US');
+    expect(stoppedProfileIds).toContain(p2.id);
+    expect(await service.listIsolatedWindows()).toHaveLength(0);
+
+    // P3 (removed Node C): runtime stopped, targetId cleared to null, geo cleared!
+    expect(afterP3.proxy.targetId).toBeNull();
+    expect(afterP3.geo.resolvedTimezone).toBeNull();
+    expect(afterP3.geo.lastVerifiedAt).toBeNull();
+    expect(stoppedProfileIds).toContain(p3.id);
+
+    // Source metadata updated
+    const updatedSource = refreshResult.snapshot.sources.find((s) => s.id === subSource.id)!;
+    expect(updatedSource.nodeCount).toBe(3);
+
+    await service.shutdown();
+  });
+
+  it('verifies all profiles egress with bounded concurrency (<=3), skipping unbound and tallying verified vs failed/country-mismatch', async () => {
+    const dataDir = makeWorkspaceTemp('svc-batch-egress-');
+    let inFlight = 0;
+    let peakConcurrency = 0;
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      verifyExitFn: async ({ mixedPort, expectedCountryCode }) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        try {
+          await new Promise((r) => setTimeout(r, 25));
+          // Port 24103 simulates proxy timeout with sensitive path/token in error
+          if (mixedPort === 24103) {
+            return {
+              ok: false,
+              exitIp: null,
+              countryCode: null,
+              countryName: null,
+              city: null,
+              asn: null,
+              timezone: null,
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: null,
+              checkedAt: new Date().toISOString(),
+              error: `Timeout reading ${dataDir} Bearer secret_batch_tok_999`,
+            };
+          }
+          // Port 24104 simulates country mismatch (expected GB, exited US)
+          if (expectedCountryCode === 'GB') {
+            return {
+              ok: false,
+              exitIp: '198.51.100.55',
+              countryCode: 'US',
+              countryName: 'United States',
+              city: 'Los Angeles',
+              asn: 'AS15169',
+              timezone: 'America/Los_Angeles',
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: 30,
+              checkedAt: new Date().toISOString(),
+              error: 'Exit country mismatch: expected "GB", but proxy exited in "US".',
+            };
+          }
+          return {
+            ok: true,
+            exitIp: `198.51.100.${mixedPort - 24090}`,
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'Los Angeles',
+            asn: 'AS15169',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 18,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    const proxies = await service.importProxyContent({
+      sourceName: 'Batch Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-batch.example.net:1080#US-Batch',
+    });
+    const nodeId = proxies.nodes[0]!.id;
+
+    // Ports allocated sequentially: 24100, 24101, 24102 (ok), 24103 (fail), 24104 (country mismatch), 24105 (unbound)
+    const mk = (name: string, targetId: string | null, expectedCountryCode: string | null) =>
+      service.createProfile({
+        name,
+        group: 'Batch',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: targetId,
+        expectedCountryCode,
+        initialMounts: [],
+      });
+
+    const pOk1 = await mk('Batch-OK-1', nodeId, 'US');
+    const pOk2 = await mk('Batch-OK-2', nodeId, 'US');
+    const pOk3 = await mk('Batch-OK-3', nodeId, 'US');
+    const pFail = await mk('Batch-Fail', nodeId, 'US');
+    const pMismatch = await mk('Batch-Mismatch', nodeId, 'GB');
+    const pUnbound = await mk('Batch-Unbound', null, null);
+
+    const batch = await service.verifyAllProfilesEgress();
+    expect(batch.total).toBe(6);
+    expect(batch.verifiedCount).toBe(3);
+    expect(batch.failedCount).toBe(2);
+    expect(batch.skippedCount).toBe(1);
+    expect(batch.results).toHaveLength(6);
+
+    // Bounded concurrency strictly <= 3 (and actually ran concurrently > 1)
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(3);
+
+    const byId = new Map(batch.results.map((r) => [r.profileId, r]));
+    expect(byId.get(pOk1.id)?.status).toBe('verified');
+    expect(byId.get(pOk2.id)?.status).toBe('verified');
+    expect(byId.get(pOk3.id)?.status).toBe('verified');
+    expect(byId.get(pFail.id)?.status).toBe('failed');
+    expect(byId.get(pFail.id)?.reason).not.toContain(dataDir);
+    expect(byId.get(pFail.id)?.reason).not.toContain('secret_batch_tok_999');
+    expect(byId.get(pFail.id)?.reason).toContain('[REDACTED_PATH]');
+    expect(byId.get(pFail.id)?.reason).toContain('Bearer [REDACTED]');
+    // egress.error returned over IPC MUST also be redacted (never raw host paths or Bearer tokens)
+    expect(byId.get(pFail.id)?.egress?.error).not.toContain(dataDir);
+    expect(byId.get(pFail.id)?.egress?.error).not.toContain('secret_batch_tok_999');
+    expect(byId.get(pFail.id)?.egress?.error).toContain('[REDACTED_PATH]');
+    expect(byId.get(pFail.id)?.egress?.error).toContain('Bearer [REDACTED]');
+    const failDiag = await service.getProfileDiagnostics(pFail.id);
+    expect(failDiag.lastEgress?.error).not.toContain(dataDir);
+    expect(failDiag.lastEgress?.error).not.toContain('secret_batch_tok_999');
+    expect(byId.get(pMismatch.id)?.status).toBe('failed');
+    expect(byId.get(pMismatch.id)?.reason).toMatch(/country mismatch/i);
+    expect(byId.get(pUnbound.id)).toEqual({
+      profileId: pUnbound.id,
+      profileName: 'Batch-Unbound',
+      status: 'skipped',
+      egress: null,
+      reason: 'No proxy node or chain bound',
+    });
+
+    // Subset filtering via profileIds
+    const subset = await service.verifyAllProfilesEgress({
+      profileIds: [pOk1.id, pUnbound.id],
+    });
+    expect(subset.total).toBe(2);
+    expect(subset.verifiedCount).toBe(1);
+    expect(subset.failedCount).toBe(0);
+    expect(subset.skippedCount).toBe(1);
+
+    await service.shutdown();
+  });
+
+  it('serializes concurrent refreshProxySource commits, prunes chains created mid-refresh, redacts configured homeDir, and fails closed on null timezone', async () => {
+    const dataDir = makeWorkspaceTemp('svc-concurrent-refresh-');
+    const fakeHome = makeWorkspaceTemp('svc-fake-home-');
+    let fetchCount = 0;
+    let firstStopStarted!: () => void;
+    const firstStopStartedPromise = new Promise<void>((resolve) => {
+      firstStopStarted = resolve;
+    });
+    let releaseFirstStop!: () => void;
+    const releaseFirstStopPromise = new Promise<void>((resolve) => {
+      releaseFirstStop = resolve;
+    });
+    let runningProfileId: string | null = null;
+    let stopCalls = 0;
+
+    const service = new DeckService({
+      dataDir,
+      homeDir: fakeHome,
+      mihomoManager: createStubMihomo(),
+      fetchSubscriptionFn: async () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return [
+            'socks5://u1:pass-v1@us-1.example.net:1080#US-Node-1',
+            'socks5://u2:pass-v1@us-2.example.net:1080#US-Node-2',
+          ].join('\n');
+        }
+        if (fetchCount === 2) {
+          // Refresh #1 rotates pass-v1 -> pass-v2 and removes US-Node-2
+          return 'socks5://u1:pass-v2@us-1.example.net:1080#US-Node-1';
+        }
+        // Concurrent Refresh #2 rotates pass-v2 -> pass-v3
+        return 'socks5://u1:pass-v3@us-1.example.net:1080#US-Node-1';
+      },
+      runtimeManager: {
+        start: async () => {
+          throw new Error('unused');
+        },
+        stop: async (profileId) => {
+          stopCalls += 1;
+          if (stopCalls === 1) {
+            firstStopStarted();
+            await releaseFirstStopPromise;
+          }
+          if (runningProfileId === profileId) {
+            runningProfileId = null;
+          }
+          return {
+            profileId,
+            mode: 'preview-sandbox',
+            status: 'stopped',
+            startedAt: null,
+            activeSurfaces: [],
+            bundleDir: '/tmp/b',
+            appliedEnv: {},
+            tunnelConnected: false,
+          };
+        },
+        openSurface: async () => {
+          throw new Error('unused');
+        },
+        getStatus: (profileId) =>
+          runningProfileId === profileId
+            ? {
+                profileId,
+                mode: 'preview-sandbox',
+                status: 'running',
+                startedAt: new Date().toISOString(),
+                activeSurfaces: ['desktop'],
+                bundleDir: '/tmp/b',
+                appliedEnv: { TZ: 'America/Los_Angeles' },
+                tunnelConnected: false,
+              }
+            : null,
+        inspectDiagnostics: async () => ({ securityChecks: [] }),
+      },
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.55',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: null,
+        asn: null,
+        timezone: null, // Invalid: missing IANA TZ must fail closed even if ok=true
+        alignedLocale: null,
+        alignedBrowserLang: null,
+        latencyMs: 12,
+        checkedAt: new Date().toISOString(),
+        error: `probe failed near ${fakeHome}/secret-dir`,
+      }),
+    });
+
+    const initial = await service.importProxyContent({
+      sourceName: 'Concurrent Sub',
+      kind: 'subscription-url',
+      contentOrUrl: 'https://sub.example.net/concurrent',
+    });
+    const sourceId = initial.sources[0]!.id;
+    const node1Id = initial.nodes.find((n) => n.name === 'US-Node-1')!.id;
+    const node2Id = initial.nodes.find((n) => n.name === 'US-Node-2')!.id;
+
+    const pBound = await service.createProfile({
+      name: 'Concurrent-Bound',
+      group: 'Sub',
+      tags: [],
+      notes: '',
+      accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: node1Id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    // 1. Missing timezone must fail closed in BOTH verifyProfileEgress & verifyAllProfilesEgress,
+    // and configured homeDir must be redacted from returned egress.error & reason.
+    const singleNullTz = await service.verifyProfileEgress(pBound.id);
+    expect(singleNullTz.ok).toBe(false);
+    expect(singleNullTz.error).not.toContain(fakeHome);
+    expect(singleNullTz.error).toContain('[REDACTED_PATH]');
+
+    const batchNullTz = await service.verifyAllProfilesEgress({ profileIds: [pBound.id] });
+    expect(batchNullTz.verifiedCount).toBe(0);
+    expect(batchNullTz.failedCount).toBe(1);
+    expect(batchNullTz.results[0]?.status).toBe('failed');
+    expect(batchNullTz.results[0]?.egress?.ok).toBe(false);
+    expect(batchNullTz.results[0]?.egress?.error).not.toContain(fakeHome);
+    expect(batchNullTz.results[0]?.reason).not.toContain(fakeHome);
+
+    // 2. Concurrent refreshProxySource must serialize commits & prune chains created during await
+    runningProfileId = pBound.id;
+    const refresh1Promise = service.refreshProxySource(sourceId);
+    await firstStopStartedPromise;
+
+    // While refresh #1 is awaiting stopProfileRuntime, create a chain referencing removed node2Id
+    // and kick off concurrent refresh #2.
+    await service.saveProxyChain({
+      name: 'Mid-Refresh-Chain',
+      hopNodeIds: [node1Id, node2Id],
+    });
+    const refresh2Promise = service.refreshProxySource(sourceId);
+
+    releaseFirstStop();
+    const [r1, r2] = await Promise.all([refresh1Promise, refresh2Promise]);
+    expect(r1.removedCount).toBe(1);
+    expect(r2.updatedCount).toBe(1);
+
+    // Final persisted state must contain pass-v3 in Vault, zero dangling chains, and valid secretRefId
+    const finalProxies = await service.getProxiesState();
+    expect(finalProxies.chains).toHaveLength(0);
+    expect(finalProxies.nodes).toHaveLength(1);
+    const survivingSecretRef = finalProxies.nodes[0]!.secretRefId;
+    expect(survivingSecretRef).toBeTruthy();
+    expect(service.vault.getSecret(survivingSecretRef!)).toContain('pass-v3');
+
+    await service.shutdown();
+  });
 });

@@ -39,6 +39,7 @@ export interface ProfilesViewProps {
   proxyChains: readonly ProxyChain[];
   busyProfileIds: ReadonlySet<string>;
   seedingDemo?: boolean;
+  batchVerifying?: boolean;
   api: ClaudeDeckBridgeApi;
   onOpenCreateModal: () => void;
   onOpenEditModal: (profile: Profile) => void;
@@ -51,6 +52,8 @@ export interface ProfilesViewProps {
   onDeleteProfile: (profileId: string) => void;
   onSeedDemoSetup: () => void;
   onBatchVerifyEgress: (profileIds: string[]) => void;
+  onVerifyAllEgress?: () => Promise<void> | void;
+  onRefresh?: () => Promise<void> | void;
   onBatchLaunchProfiles: (profileIds: string[]) => void;
   onBatchStopProfiles: (profileIds: string[]) => void;
   onTileTwoProfiles: (profileIds: [string, string]) => void;
@@ -93,6 +96,7 @@ export function ProfilesView({
   proxyChains,
   busyProfileIds,
   seedingDemo = false,
+  batchVerifying = false,
   api,
   onOpenCreateModal,
   onOpenEditModal,
@@ -105,6 +109,8 @@ export function ProfilesView({
   onDeleteProfile,
   onSeedDemoSetup,
   onBatchVerifyEgress,
+  onVerifyAllEgress,
+  onRefresh,
   onBatchLaunchProfiles,
   onBatchStopProfiles,
   onTileTwoProfiles,
@@ -133,6 +139,14 @@ export function ProfilesView({
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
+
+  // Standalone one-click batch egress verification state (used when onVerifyAllEgress is not provided)
+  const [localBatchVerifying, setLocalBatchVerifying] = useState(false);
+  const [localBatchNotice, setLocalBatchNotice] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
+  const localBatchVerifyingRef = useRef(false);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -424,7 +438,44 @@ export function ProfilesView({
     }
   };
 
-  const anySelectedBusy = activeSelectedIds.some((id) => busyProfileIds.has(id));
+  const isBatchVerifying = batchVerifying || localBatchVerifying;
+  const anySelectedBusy =
+    isBatchVerifying || activeSelectedIds.some((id) => busyProfileIds.has(id));
+
+  const handleVerifyAllEgressClick = async () => {
+    if (isBatchVerifying || localBatchVerifyingRef.current) return;
+    if (onVerifyAllEgress) {
+      await onVerifyAllEgress();
+      return;
+    }
+    if (typeof api.verifyAllProfilesEgress !== 'function') {
+      setLocalBatchNotice({
+        tone: 'error',
+        message: 'Current Electron bridge does not expose verifyAllProfilesEgress.',
+      });
+      return;
+    }
+    localBatchVerifyingRef.current = true;
+    setLocalBatchVerifying(true);
+    setLocalBatchNotice(null);
+    try {
+      const res = await api.verifyAllProfilesEgress();
+      await onRefresh?.();
+      setLocalBatchNotice({
+        tone: res.failedCount > 0 ? 'warn' : 'ok',
+        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+      });
+    } catch (err) {
+      await onRefresh?.();
+      setLocalBatchNotice({
+        tone: 'error',
+        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      localBatchVerifyingRef.current = false;
+      setLocalBatchVerifying(false);
+    }
+  };
 
   return (
     <section aria-labelledby="profiles-heading" className="cell-stack" style={{ gap: '1rem' }}>
@@ -449,6 +500,15 @@ export function ProfilesView({
               {seedingDemo ? '注入中...' : '快速注入示例节点 (Seed Demo Proxy)'}
             </button>
           ) : null}
+          <button
+            type="button"
+            className="btn"
+            disabled={isBatchVerifying || profiles.length === 0}
+            onClick={() => void handleVerifyAllEgressClick()}
+          >
+            <Activity size={14} aria-hidden="true" />
+            {isBatchVerifying ? '批量验证中...' : '批量验证出口'}
+          </button>
           <button type="button" className="btn" onClick={openImportBackupModal}>
             <Upload size={14} aria-hidden="true" />
             导入 .cdeck 备份 (Import Backup)
@@ -458,6 +518,35 @@ export function ProfilesView({
           </button>
         </div>
       </header>
+
+      {!onVerifyAllEgress ? (
+        <div
+          role={localBatchNotice?.tone === 'error' ? 'alert' : 'status'}
+          aria-live={localBatchNotice?.tone === 'error' ? 'assertive' : 'polite'}
+          aria-atomic="true"
+          data-testid="profiles-batch-egress-status"
+          className={
+            localBatchNotice
+              ? localBatchNotice.tone === 'error'
+                ? 'alert alert--error'
+                : localBatchNotice.tone === 'warn'
+                  ? 'alert alert--warn'
+                  : 'alert alert--ok'
+              : 'sr-only'
+          }
+        >
+          {localBatchNotice ? (
+            <>
+              {localBatchNotice.tone === 'ok' ? (
+                <CheckCircle2 size={16} aria-hidden="true" />
+              ) : (
+                <AlertTriangle size={16} aria-hidden="true" />
+              )}
+              <span>{localBatchNotice.message}</span>
+            </>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="toolbar">
         <div className="toolbar-group">
@@ -577,7 +666,7 @@ export function ProfilesView({
             <button
               type="button"
               className="btn btn--sm"
-              disabled={anySelectedBusy}
+              disabled={anySelectedBusy || isBatchVerifying}
               onClick={() => onBatchVerifyEgress(activeSelectedIds)}
             >
               <Activity size={13} aria-hidden="true" />
@@ -709,7 +798,7 @@ export function ProfilesView({
               ) : (
                 filteredProfiles.map((profile) => {
                 const boundProxy = resolveBoundProxyInfo(profile);
-                const isBusy = busyProfileIds.has(profile.id);
+                const isBusy = isBatchVerifying || busyProfileIds.has(profile.id);
                 const isRunning = profile.status === 'running';
                 const isSelected = selectedIds.has(profile.id);
                 const countryMismatch = Boolean(

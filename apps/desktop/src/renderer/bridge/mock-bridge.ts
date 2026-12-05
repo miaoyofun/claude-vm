@@ -2,6 +2,7 @@ import type {
   AccountDispatchDecision,
   AddManualProxyInput,
   AuthorizedMount,
+  BatchProfileEgressEntry,
   ClaudeDeckBridgeApi,
   CreateProfileInput,
   DispatchAccountInput,
@@ -29,11 +30,14 @@ import type {
   ProxyNode,
   ProxySource,
   ReadJailedMountFileInput,
+  RefreshProxySourceResult,
   ResetIdentityMode,
   RuntimeInstanceInfo,
   SaveProxyChainInput,
   UpdateClaudeAccountMetaInput,
   UpdateProfileInput,
+  VerifyAllProfilesEgressInput,
+  VerifyAllProfilesEgressResult,
   WorkbenchSurface,
 } from '@claudedeck/shared';
 
@@ -593,6 +597,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   const runtimes = new Map<string, RuntimeInstanceInfo>();
   const lastEgressMap = new Map<string, EgressCheckResult>();
   const isolatedWindows = new Map<string, IsolatedWindowInfo>();
+  const subscriptionRefreshSeq = new Map<string, number>();
+  const ephemeralSyncedNodeIds = new Map<string, string>();
   let nextWindowId = 1001;
   let mockMihomoBinaryPath: string | null = null;
 
@@ -1129,6 +1135,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     },
 
     async deleteProxySource(sourceId: string) {
+      subscriptionRefreshSeq.delete(sourceId);
+      ephemeralSyncedNodeIds.delete(sourceId);
       sources = sources.filter((s) => s.id !== sourceId);
       const removedNodeIds = new Set(
         nodes.filter((n) => n.sourceId === sourceId).map((n) => n.id),
@@ -1318,6 +1326,207 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         updatedAt: checkedAt,
       };
       return okRes;
+    },
+
+    async refreshProxySource(sourceId: string): Promise<RefreshProxySourceResult> {
+      const trimmedId = sourceId.trim();
+      const srcIdx = sources.findIndex((s) => s.id === trimmedId);
+      if (srcIdx === -1) {
+        throw new Error(`Proxy source "${sourceId}" not found.`);
+      }
+      const source = sources[srcIdx]!;
+      if (source.kind !== 'subscription-url' || !source.secretRefId) {
+        throw new Error(
+          `Proxy source "${source.name}" (${source.kind}) is not an HTTPS subscription source and cannot be refreshed.`,
+        );
+      }
+
+      const refreshSeq = (subscriptionRefreshSeq.get(source.id) ?? 0) + 1;
+      subscriptionRefreshSeq.set(source.id, refreshSeq);
+
+      const boundNodeIds = new Set<string>();
+      for (const p of profiles) {
+        if (p.proxy.mode === 'node' && p.proxy.targetId) {
+          boundNodeIds.add(p.proxy.targetId);
+        }
+      }
+      for (const chain of chains) {
+        for (const hopId of chain.hopNodeIds) {
+          boundNodeIds.add(hopId);
+        }
+      }
+
+      const prevEphemeralId = ephemeralSyncedNodeIds.get(source.id) ?? null;
+      let removedCount = 0;
+      let updatedCount = 0;
+      const warnings: string[] = [];
+
+      const nextNodes: ProxyNode[] = [];
+      for (const node of nodes) {
+        if (node.sourceId !== source.id) {
+          nextNodes.push(node);
+          continue;
+        }
+        if (prevEphemeralId && node.id === prevEphemeralId) {
+          if (!boundNodeIds.has(node.id)) {
+            removedCount += 1;
+            continue;
+          }
+          warnings.push(
+            `保留了已被环境或链路绑定的旧节点 "${node.name}" 以防止断开连接。`,
+          );
+        }
+        updatedCount += 1;
+        nextNodes.push({
+          ...node,
+          latencyMs: 26 + ((updatedCount * 17 + refreshSeq * 7) % 68),
+          lastError: null,
+        });
+      }
+
+      const syncedNodeTemplates: ReadonlyArray<{
+        suffix: string;
+        protocol: ProxyNode['protocol'];
+        server: string;
+        port: number;
+        tls: boolean;
+        transport: ProxyNode['transport'];
+        latencyMs: number;
+      }> = [
+        {
+          suffix: 'JP-Tokyo Sync',
+          protocol: 'trojan',
+          server: 'jp-tokyo.sub-sync.example.net',
+          port: 443,
+          tls: true,
+          transport: 'tcp',
+          latencyMs: 39,
+        },
+        {
+          suffix: 'UK-London Sync',
+          protocol: 'tuic',
+          server: 'uk-london.sub-sync.example.net',
+          port: 8443,
+          tls: true,
+          transport: 'udp',
+          latencyMs: 58,
+        },
+        {
+          suffix: 'DE-Frankfurt Sync',
+          protocol: 'vless',
+          server: 'de-fra.sub-sync.example.net',
+          port: 443,
+          tls: true,
+          transport: 'ws',
+          latencyMs: 64,
+        },
+      ];
+      const tpl = syncedNodeTemplates[(refreshSeq - 1) % syncedNodeTemplates.length]!;
+      const addedNode: ProxyNode = {
+        id: `node_${randomHex(8)}`,
+        name: `${source.name} · ${tpl.suffix} #${refreshSeq}`,
+        sourceId: source.id,
+        protocol: tpl.protocol,
+        server: tpl.server,
+        port: tpl.port,
+        tls: tpl.tls,
+        sni: tpl.tls ? 'cdn.example.net' : undefined,
+        skipCertVerify: false,
+        transport: tpl.transport,
+        outboundConfig: { type: tpl.protocol, server: tpl.server, port: tpl.port },
+        secretRefId: `sec_${randomHex(8)}`,
+        latencyMs: tpl.latencyMs,
+        lastError: null,
+      };
+      nextNodes.push(addedNode);
+      ephemeralSyncedNodeIds.set(source.id, addedNode.id);
+
+      nodes = nextNodes;
+      const sourceNodeCount = nodes.filter((n) => n.sourceId === source.id).length;
+      const prevMs = Date.parse(source.updatedAt);
+      const nextMs = Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : Date.now());
+      sources[srcIdx] = {
+        ...source,
+        nodeCount: sourceNodeCount,
+        updatedAt: new Date(nextMs).toISOString(),
+      };
+
+      return {
+        snapshot: snapshotProxies(),
+        sourceId: source.id,
+        addedCount: 1,
+        updatedCount,
+        removedCount,
+        warnings,
+      };
+    },
+
+    async verifyAllProfilesEgress(
+      input?: VerifyAllProfilesEgressInput,
+    ): Promise<VerifyAllProfilesEgressResult> {
+      const requestedIds = input?.profileIds ? new Set(input.profileIds) : null;
+      const targetProfiles = requestedIds
+        ? profiles.filter((p) => requestedIds.has(p.id))
+        : [...profiles];
+
+      const results: BatchProfileEgressEntry[] = [];
+      let verifiedCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
+
+      for (const profile of targetProfiles) {
+        if (!profile.proxy.targetId || profile.proxy.targetId.trim() === '') {
+          skippedCount += 1;
+          results.push({
+            profileId: profile.id,
+            profileName: profile.name,
+            status: 'skipped',
+            egress: null,
+            reason: 'No proxy node or chain bound to profile.',
+          });
+          continue;
+        }
+
+        try {
+          const egress = await this.verifyProfileEgress(profile.id);
+          if (egress.ok) {
+            verifiedCount += 1;
+            results.push({
+              profileId: profile.id,
+              profileName: profile.name,
+              status: 'verified',
+              egress,
+            });
+          } else {
+            failedCount += 1;
+            results.push({
+              profileId: profile.id,
+              profileName: profile.name,
+              status: 'failed',
+              egress,
+              reason: egress.error ?? 'Egress verification failed.',
+            });
+          }
+        } catch (err) {
+          failedCount += 1;
+          results.push({
+            profileId: profile.id,
+            profileName: profile.name,
+            status: 'failed',
+            egress: null,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      return {
+        checkedAt: new Date().toISOString(),
+        total: targetProfiles.length,
+        verifiedCount,
+        failedCount,
+        skippedCount,
+        results,
+      };
     },
 
     async startProfileRuntime(profileId: string) {

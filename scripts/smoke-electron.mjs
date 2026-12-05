@@ -349,6 +349,7 @@ async function main() {
         : {};
     const requiredSelfTestKeys = [
       'tz',
+      'tzOffset',
       'locale',
       'screen',
       'webgl',
@@ -356,6 +357,8 @@ async function main() {
       'webrtc',
       'ipc',
       'webdriver',
+      'audio',
+      'battery',
     ];
     const observedUa =
       typeof proof?.window?.observedUserAgent === 'string' ? proof.window.observedUserAgent : '';
@@ -377,7 +380,7 @@ async function main() {
       renderedCsp.length === 0 ||
       /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
-      parsed.bridgeMethodCount !== 39 ||
+      parsed.bridgeMethodCount !== 41 ||
       !proof ||
       proof.egress?.ok !== true ||
       proof.egress?.exitIp !== '198.51.100.77' ||
@@ -388,6 +391,11 @@ async function main() {
       proof.window?.webglPolicy !== 'disabled' ||
       proof.window?.canvasPolicy !== 'block-readback' ||
       proof.window?.observedTimeZone !== 'America/Los_Angeles' ||
+      (proof.window?.observedTimezoneOffset !== 420 &&
+        proof.window?.observedTimezoneOffset !== 480) ||
+      proof.window?.observedAudioDeterministic !== true ||
+      proof.window?.observedBatteryCharging !== true ||
+      proof.window?.observedBatteryLevel !== 1 ||
       proof.window?.observedLanguage !== 'en-US' ||
       observedUa.length === 0 ||
       !/Chrome\//i.test(observedUa) ||

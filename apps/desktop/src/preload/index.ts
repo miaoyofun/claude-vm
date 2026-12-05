@@ -26,11 +26,14 @@ import {
   type ProfileDiagnosticsReport,
   type ProxiesStateSnapshot,
   type ReadJailedMountFileInput,
+  type RefreshProxySourceResult,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type VerifyAllProfilesEgressInput,
+  type VerifyAllProfilesEgressResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 
@@ -92,6 +95,14 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   },
   verifyProfileEgress(profileId: string): Promise<EgressCheckResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_VERIFY_PROFILE_EGRESS, profileId);
+  },
+  refreshProxySource(sourceId: string): Promise<RefreshProxySourceResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_REFRESH_SOURCE, { sourceId });
+  },
+  verifyAllProfilesEgress(
+    input?: VerifyAllProfilesEgressInput,
+  ): Promise<VerifyAllProfilesEgressResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_VERIFY_ALL_EGRESS, input);
   },
   discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_DISCOVER_LOCAL);

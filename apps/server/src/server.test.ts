@@ -505,4 +505,72 @@ describe('@claudedeck/server', () => {
     expect(dockerfile).toContain('COPY packages/cli/package.json ./packages/cli/package.json');
     expect(composeFile).toContain('CLAUDEDECK_PUBLIC_PORT');
   });
+
+  it('exposes zero-secret server session metrics refreshed by TunnelClient WS heartbeats while keeping /healthz strict', async () => {
+    const secretToken = 'session-metrics-secret-token-654321';
+    const instance = await startRemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      publicHost: '127.0.0.1',
+      token: secretToken,
+    });
+    running.push(instance);
+
+    expect(instance.server.getSessionMetrics()).toEqual([]);
+
+    const client = new TunnelClient({
+      endpointUrl: instance.endpointUrl,
+      pinnedCertSha256: instance.fingerprintSha256,
+      token: secretToken,
+      sessionId: 'srv-heartbeat-session-1',
+      profileId: 'srv-profile-alpha',
+      heartbeatIntervalMs: 30,
+      heartbeatTimeoutMs: 250,
+    });
+    await client.connect();
+
+    try {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && client.getConnectionMetrics().lastPingMs === null) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(client.getConnectionMetrics().lastPingMs).not.toBeNull();
+
+      const firstMetrics = instance.server.getSessionMetrics();
+      expect(firstMetrics).toHaveLength(1);
+      expect(firstMetrics[0]?.sessionId).toBe('srv-heartbeat-session-1');
+      expect(firstMetrics[0]?.profileId).toBe('srv-profile-alpha');
+
+      const serialized = JSON.stringify(firstMetrics);
+      expect(serialized).not.toContain(secretToken);
+      expect(serialized).not.toContain(instance.fingerprintSha256);
+      expect(serialized).not.toContain(os.homedir());
+      expect(serialized).not.toContain('BEGIN ');
+
+      const firstActivityTs = Date.parse(firstMetrics[0]!.lastActivityAt);
+      await new Promise((r) => setTimeout(r, 75));
+      const refreshedMetrics = instance.server.getSessionMetrics();
+      expect(Date.parse(refreshedMetrics[0]!.lastActivityAt)).toBeGreaterThan(firstActivityTs);
+
+      // /healthz remains strictly 4 zero-secret operational keys
+      const healthRes = await httpsGetJson(instance.port, '/healthz');
+      expect(healthRes.status).toBe(200);
+      const healthJson = JSON.parse(healthRes.body) as Record<string, unknown>;
+      expect(Object.keys(healthJson).sort()).toEqual([
+        'activeSessions',
+        'ok',
+        'status',
+        'uptimeSec',
+      ]);
+      expect(healthJson.activeSessions).toBe(1);
+    } finally {
+      await client.close();
+    }
+
+    const cleanupDeadline = Date.now() + 1_000;
+    while (Date.now() < cleanupDeadline && instance.server.getSessionMetrics().length > 0) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(instance.server.getSessionMetrics()).toEqual([]);
+  });
 });

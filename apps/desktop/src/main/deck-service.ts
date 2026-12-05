@@ -42,13 +42,16 @@ import {
   OpenIsolatedWindowInputSchema,
   ProfileSchema,
   ProxyChainSchema,
+  ProxyNodeSchema,
   ProxySourceSchema,
   ReadJailedMountFileInputSchema,
+  RefreshProxySourceInputSchema,
   RemoteVpsConfigSchema,
   ResetIdentityModeSchema,
   SaveProxyChainInputSchema,
   UpdateClaudeAccountMetaInputSchema,
   UpdateProfileInputSchema,
+  VerifyAllProfilesEgressInputSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
@@ -59,6 +62,7 @@ import {
   type AccountDispatchDecision,
   type AddManualProxyInput,
   type AuthorizedMount,
+  type BatchProfileEgressEntry,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type DispatchAccountInput,
@@ -85,12 +89,15 @@ import {
   type ProxyNode,
   type ProxySource,
   type ReadJailedMountFileInput,
+  type RefreshProxySourceResult,
   type RemoteVpsConfig,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type VerifyAllProfilesEgressInput,
+  type VerifyAllProfilesEgressResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import { runFleetIsolationAudit as runFleetIsolationAuditCore } from './fleet-audit.js';
@@ -124,10 +131,38 @@ export {
 const JAILED_PREVIEW_BINARY_SNIFF_BYTES = 4 * 1024;
 const JAILED_PREVIEW_MAX_UTF8_BYTES = 128 * 1024;
 const EGRESS_FRESHNESS_MAX_AGE_MS = 5 * 60 * 1000;
+const BATCH_EGRESS_MAX_CONCURRENCY = 3;
 
 const ClientIdSchema = z.string().min(1).max(128);
 const ProfileIdUuidSchema = z.string().uuid();
 const TileProfileIdsSchema = z.tuple([z.string().uuid(), z.string().uuid()]);
+
+function buildNodeRefreshIdentityKey(
+  node: Pick<ProxyNode, 'protocol' | 'server' | 'port' | 'name'>,
+): string {
+  return `${node.protocol}|${node.server.toLowerCase()}|${node.port}|${node.name}`;
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (isPlainRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function areCanonicalValuesEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(canonicalizeJsonValue(a)) === JSON.stringify(canonicalizeJsonValue(b));
+}
 
 export interface RuntimeDriverLike {
   start(
@@ -166,6 +201,7 @@ export interface DeckServiceOptions {
   safeStorage?: SafeStorageAdapter | null;
   directoryPicker?: () => Promise<string | null>;
   httpsFetch?: (url: string) => Promise<string>;
+  fetchSubscriptionFn?: (url: string) => Promise<string>;
   mihomoManager?: MihomoManagerLike;
   runtimeManager?: RuntimeDriverLike;
   isolatedWindowManager?: IsolatedWindowManager;
@@ -193,6 +229,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly egressEndpointUrls?: readonly string[];
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
   private readonly discoveredLocalClients = new Map<string, LocalProxyClientDiscovery>();
+  private readonly proxyRefreshLocks = new Map<string, Promise<void>>();
 
   constructor(options: DeckServiceOptions) {
     this.dataDir = path.resolve(options.dataDir);
@@ -203,7 +240,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
     this.store = new DeckStateStore({ dataDir: this.dataDir });
     this.directoryPicker = options.directoryPicker;
-    this.httpsFetch = options.httpsFetch ?? ((url) => defaultFetchHttpsText(url));
+    this.httpsFetch =
+      options.fetchSubscriptionFn ?? options.httpsFetch ?? ((url) => defaultFetchHttpsText(url));
     this.isolatedWindowManager = options.isolatedWindowManager;
     this.verifyExitFn = options.verifyExitFn ?? verifyExitThroughProxy;
     this.probeLatencyFn = options.probeLatencyFn ?? probeNodeTcpLatency;
@@ -827,6 +865,451 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     await this.syncMihomoSidecarSafe();
     return this.getProxiesState();
+  }
+
+  public async refreshProxySource(rawSourceId: string): Promise<RefreshProxySourceResult> {
+    const { sourceId } = RefreshProxySourceInputSchema.parse({ sourceId: rawSourceId });
+    const initialState = this.store.getState();
+    const initialSource = initialState.proxySources.find((s) => s.id === sourceId);
+    if (!initialSource) {
+      throw new Error(`Proxy source "${sourceId}" not found.`);
+    }
+    if (initialSource.kind !== 'subscription-url') {
+      throw new Error(
+        `Proxy source "${initialSource.name}" (kind "${initialSource.kind}") is not a refreshable subscription URL source.`,
+      );
+    }
+
+    const subscriptionUrl = initialSource.secretRefId
+      ? (this.vault.getSecret(initialSource.secretRefId)?.trim() ?? null)
+      : null;
+    if (!subscriptionUrl) {
+      throw new Error(
+        `Proxy source "${initialSource.name}" is missing its encrypted subscription URL in SecretVault.`,
+      );
+    }
+
+    const rawContent = await this.httpsFetch(subscriptionUrl);
+    const parsed = parseProxyContent({
+      sourceId: initialSource.id,
+      sourceName: initialSource.name,
+      content: rawContent,
+    });
+
+    if (parsed.nodes.length === 0) {
+      const warningSuffix = parsed.warnings.length > 0 ? ` (${parsed.warnings.join('; ')})` : '';
+      throw new Error(
+        `Subscription refresh for "${initialSource.name}" returned 0 supported proxy nodes; existing nodes were preserved.${warningSuffix}`,
+      );
+    }
+
+    return this.runExclusiveForSource(sourceId, async () => {
+      const preCommitState = this.store.getState();
+      const latestSource = preCommitState.proxySources.find((s) => s.id === sourceId);
+      if (!latestSource || latestSource.kind !== 'subscription-url') {
+        throw new Error(`Proxy source "${sourceId}" was removed while refresh was in progress.`);
+      }
+
+      const existingSourceNodes = preCommitState.proxyNodes.filter((n) => n.sourceId === sourceId);
+      const existingByKey = new Map<string, ProxyNode[]>();
+      for (const node of existingSourceNodes) {
+        const key = buildNodeRefreshIdentityKey(node);
+        const bucket = existingByKey.get(key);
+        if (bucket) {
+          bucket.push(node);
+        } else {
+          existingByKey.set(key, [node]);
+        }
+      }
+
+      const usedNodeIds = new Set<string>(
+        preCommitState.proxyNodes.filter((n) => n.sourceId !== sourceId).map((n) => n.id),
+      );
+      const nextSourceNodes: ProxyNode[] = [];
+      const changedNodeIds = new Set<string>();
+      const secretsToWrite: Array<{ secretRefId: string; payload: string }> = [];
+      const obsoleteSecretIds: string[] = [];
+
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    const parseExistingSecretRecord = (secretRefId: string | null): Record<string, unknown> => {
+      if (!secretRefId) {
+        return {};
+      }
+      const raw = this.vault.getSecret(secretRefId);
+      if (!raw) {
+        return {};
+      }
+      try {
+        const decoded: unknown = JSON.parse(raw);
+        return isPlainRecord(decoded) ? decoded : {};
+      } catch {
+        return {};
+      }
+    };
+
+    for (const parsedNode of parsed.nodes) {
+      const key = buildNodeRefreshIdentityKey(parsedNode);
+      const bucket = existingByKey.get(key);
+      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(
+        parsedNode.outboundConfig,
+      );
+      const hasNewSecrets = Object.keys(secretPayload).length > 0;
+
+      if (bucket && bucket.length > 0) {
+        const existing = bucket.shift()!;
+        usedNodeIds.add(existing.id);
+
+        const existingSanitized = extractAndStripNodeSecrets(
+          existing.outboundConfig,
+        ).sanitizedOutbound;
+        const existingSecrets = parseExistingSecretRecord(existing.secretRefId);
+
+        const changed =
+          existing.server !== parsedNode.server ||
+          existing.tls !== parsedNode.tls ||
+          (existing.sni ?? undefined) !== (parsedNode.sni ?? undefined) ||
+          existing.skipCertVerify !== parsedNode.skipCertVerify ||
+          existing.transport !== parsedNode.transport ||
+          !areCanonicalValuesEqual(existingSanitized, sanitizedOutbound) ||
+          !areCanonicalValuesEqual(existingSecrets, secretPayload);
+
+        if (changed) {
+          updatedCount += 1;
+          changedNodeIds.add(existing.id);
+
+          let nextSecretRefId: string | null = null;
+          if (hasNewSecrets) {
+            nextSecretRefId = `sec_${crypto.randomUUID()}`;
+            secretsToWrite.push({
+              secretRefId: nextSecretRefId,
+              payload: JSON.stringify(secretPayload),
+            });
+          }
+          if (existing.secretRefId) {
+            obsoleteSecretIds.push(existing.secretRefId);
+          }
+
+          nextSourceNodes.push(
+            ProxyNodeSchema.parse({
+              ...parsedNode,
+              id: existing.id,
+              sourceId,
+              outboundConfig: sanitizedOutbound,
+              secretRefId: nextSecretRefId,
+              latencyMs: null,
+              lastError: null,
+            }),
+          );
+        } else {
+          nextSourceNodes.push({
+            ...existing,
+            outboundConfig: existingSanitized,
+          });
+        }
+      } else {
+        addedCount += 1;
+        let candidateId = parsedNode.id;
+        while (usedNodeIds.has(candidateId)) {
+          candidateId = `node-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        }
+        usedNodeIds.add(candidateId);
+
+        let nextSecretRefId: string | null = null;
+        if (hasNewSecrets) {
+          nextSecretRefId = `sec_${crypto.randomUUID()}`;
+          secretsToWrite.push({
+            secretRefId: nextSecretRefId,
+            payload: JSON.stringify(secretPayload),
+          });
+        }
+
+        nextSourceNodes.push(
+          ProxyNodeSchema.parse({
+            ...parsedNode,
+            id: candidateId,
+            sourceId,
+            outboundConfig: sanitizedOutbound,
+            secretRefId: nextSecretRefId,
+            latencyMs: null,
+            lastError: null,
+          }),
+        );
+      }
+    }
+
+    const removedNodeIds = new Set<string>();
+    let removedCount = 0;
+    for (const remaining of existingByKey.values()) {
+      for (const removed of remaining) {
+        removedCount += 1;
+        removedNodeIds.add(removed.id);
+        if (removed.secretRefId) {
+          obsoleteSecretIds.push(removed.secretRefId);
+        }
+      }
+    }
+
+    const computeChainImpact = (chains: readonly ProxyChain[]) => {
+      const broken = new Set<string>();
+      const changed = new Set<string>();
+      for (const chain of chains) {
+        if (chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId))) {
+          broken.add(chain.id);
+        } else if (chain.hopNodeIds.some((hopId) => changedNodeIds.has(hopId))) {
+          changed.add(chain.id);
+        }
+      }
+      return { broken, changed };
+    };
+
+    const isProfileRemoved = (profile: Profile, brokenChainIds: ReadonlySet<string>): boolean =>
+      (profile.proxy.mode === 'node' &&
+        profile.proxy.targetId !== null &&
+        removedNodeIds.has(profile.proxy.targetId)) ||
+      (profile.proxy.mode === 'chain' &&
+        profile.proxy.targetId !== null &&
+        brokenChainIds.has(profile.proxy.targetId));
+
+    const isProfileChanged = (profile: Profile, changedChainIds: ReadonlySet<string>): boolean =>
+      (profile.proxy.mode === 'node' &&
+        profile.proxy.targetId !== null &&
+        changedNodeIds.has(profile.proxy.targetId)) ||
+      (profile.proxy.mode === 'chain' &&
+        profile.proxy.targetId !== null &&
+        changedChainIds.has(profile.proxy.targetId));
+
+    const stopAffectedProfiles = async (): Promise<void> => {
+      for (let pass = 0; pass < 3; pass += 1) {
+        const liveState = this.store.getState();
+        const { broken, changed } = computeChainImpact(liveState.proxyChains);
+        const openWindowProfileIds = new Set(
+          (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
+        );
+        const affectedToStop = liveState.profiles.filter(
+          (profile) =>
+            (isProfileRemoved(profile, broken) || isProfileChanged(profile, changed)) &&
+            (this.runtimeManager.getStatus(profile.id)?.status === 'running' ||
+              openWindowProfileIds.has(profile.id)),
+        );
+        if (affectedToStop.length === 0) {
+          return;
+        }
+        for (const profile of affectedToStop) {
+          if (this.runtimeManager.getStatus(profile.id)?.status === 'running') {
+            await this.stopProfileRuntime(profile.id);
+          }
+          if (openWindowProfileIds.has(profile.id)) {
+            await this.isolatedWindowManager?.closeWindow(profile.id).catch(() => undefined);
+          }
+          this.lastEgressByProfile.delete(profile.id);
+        }
+      }
+    };
+
+    await stopAffectedProfiles();
+
+    const nowIso = new Date().toISOString();
+    const writtenSecretIds: string[] = [];
+    try {
+      for (const entry of secretsToWrite) {
+        this.vault.putSecret(entry.payload, entry.secretRefId);
+        writtenSecretIds.push(entry.secretRefId);
+      }
+
+      this.store.mutate((draft) => {
+        const draftSource = draft.proxySources.find((s) => s.id === sourceId);
+        if (!draftSource || draftSource.kind !== 'subscription-url') {
+          throw new Error(`Proxy source "${sourceId}" was removed while refresh was in progress.`);
+        }
+
+        const { broken: liveBrokenChainIds, changed: liveChangedChainIds } = computeChainImpact(
+          draft.proxyChains,
+        );
+
+        draft.proxyNodes = [
+          ...draft.proxyNodes.filter((n) => n.sourceId !== sourceId),
+          ...nextSourceNodes,
+        ];
+        draft.proxyChains = draft.proxyChains.filter((c) => !liveBrokenChainIds.has(c.id));
+        draftSource.nodeCount = nextSourceNodes.length;
+        draftSource.updatedAt = nowIso;
+
+        for (const profile of draft.profiles) {
+          const removedBinding = isProfileRemoved(profile, liveBrokenChainIds);
+          const changedBinding = !removedBinding && isProfileChanged(profile, liveChangedChainIds);
+          if (removedBinding || changedBinding) {
+            if (removedBinding) {
+              profile.proxy.targetId = null;
+            }
+            profile.geo.resolvedExitIp = null;
+            profile.geo.resolvedCountryCode = null;
+            profile.geo.resolvedCity = null;
+            profile.geo.resolvedAsn = null;
+            profile.geo.resolvedTimezone = null;
+            profile.geo.resolvedLocale = 'en_US.UTF-8';
+            profile.geo.resolvedBrowserLang = 'en-US';
+            profile.geo.lastVerifiedAt = null;
+            profile.updatedAt = nowIso;
+            this.lastEgressByProfile.delete(profile.id);
+          }
+        }
+      });
+    } catch (err) {
+      for (const secretId of writtenSecretIds) {
+        this.vault.deleteSecret(secretId);
+      }
+      throw err;
+    }
+
+    for (const obsoleteId of obsoleteSecretIds) {
+      this.vault.deleteSecret(obsoleteId);
+    }
+
+    await this.syncMihomoSidecarSafe();
+    return {
+      snapshot: await this.getProxiesState(),
+      sourceId,
+      addedCount,
+      updatedCount,
+      removedCount,
+      warnings: parsed.warnings,
+    };
+    });
+  }
+
+  public async verifyAllProfilesEgress(
+    rawInput?: VerifyAllProfilesEgressInput,
+  ): Promise<VerifyAllProfilesEgressResult> {
+    const input = VerifyAllProfilesEgressInputSchema.parse(rawInput ?? {});
+    const allProfiles = this.store.getState().profiles;
+    const targets: Array<{ profileId: string; profile: Profile | null }> = [];
+
+    if (input.profileIds !== undefined) {
+      const byId = new Map(allProfiles.map((p) => [p.id, p]));
+      const seen = new Set<string>();
+      for (const profileId of input.profileIds) {
+        if (seen.has(profileId)) {
+          continue;
+        }
+        seen.add(profileId);
+        targets.push({ profileId, profile: byId.get(profileId) ?? null });
+      }
+    } else {
+      for (const profile of allProfiles) {
+        targets.push({ profileId: profile.id, profile });
+      }
+    }
+
+    const results = new Array<BatchProfileEgressEntry>(targets.length);
+    let nextIndex = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= targets.length) {
+          return;
+        }
+        const target = targets[index]!;
+        if (!target.profile) {
+          results[index] = {
+            profileId: target.profileId,
+            profileName: target.profileId,
+            status: 'failed',
+            egress: null,
+            reason: 'Profile not found.',
+          };
+          continue;
+        }
+
+        const profile = target.profile;
+        if (profile.proxy.targetId === null) {
+          results[index] = {
+            profileId: profile.id,
+            profileName: profile.name,
+            status: 'skipped',
+            egress: null,
+            reason: 'No proxy node or chain bound',
+          };
+          continue;
+        }
+
+        try {
+          const egress = await this.verifyProfileEgress(profile.id);
+          const mountPaths = profile.authorizedMounts.map((m) => m.hostPath);
+          const safeEgress: EgressCheckResult =
+            egress.error !== null
+              ? { ...egress, error: this.redactErrorForState(egress.error, mountPaths) }
+              : egress;
+          const countryMismatch = Boolean(
+            profile.proxy.expectedCountryCode &&
+              safeEgress.countryCode !== profile.proxy.expectedCountryCode,
+          );
+          if (safeEgress.ok && Boolean(safeEgress.timezone) && !countryMismatch) {
+            results[index] = {
+              profileId: profile.id,
+              profileName: profile.name,
+              status: 'verified',
+              egress: safeEgress,
+            };
+          } else {
+            const rawReason =
+              safeEgress.error ??
+              (countryMismatch
+                ? `Exit country mismatch: expected "${profile.proxy.expectedCountryCode}", got "${safeEgress.countryCode ?? 'UNKNOWN'}".`
+                : !safeEgress.timezone
+                  ? 'Proxy exit verification returned no valid IANA timezone.'
+                  : 'Proxy egress verification failed.');
+            results[index] = {
+              profileId: profile.id,
+              profileName: profile.name,
+              status: 'failed',
+              egress: safeEgress,
+              reason: this.redactErrorForState(rawReason, mountPaths),
+            };
+          }
+        } catch (err) {
+          const rawReason = err instanceof Error ? err.message : String(err);
+          results[index] = {
+            profileId: profile.id,
+            profileName: profile.name,
+            status: 'failed',
+            egress: null,
+            reason: this.redactErrorForState(
+              rawReason,
+              profile.authorizedMounts.map((m) => m.hostPath),
+            ),
+          };
+        }
+      }
+    };
+
+    const workerCount = Math.min(BATCH_EGRESS_MAX_CONCURRENCY, targets.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    let verifiedCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+    for (const entry of results) {
+      if (entry.status === 'verified') {
+        verifiedCount += 1;
+      } else if (entry.status === 'failed') {
+        failedCount += 1;
+      } else {
+        skippedCount += 1;
+      }
+    }
+
+    return {
+      checkedAt: new Date().toISOString(),
+      total: results.length,
+      verifiedCount,
+      failedCount,
+      skippedCount,
+      results,
+    };
   }
 
   public async discoverLocalProxyClients(): Promise<LocalProxyClientDiscovery[]> {
@@ -1506,25 +1989,43 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
     }
 
-    this.lastEgressByProfile.set(profileId, checkResult);
+    const mountPaths = latestProfile.authorizedMounts.map((m) => m.hostPath);
+    const sanitizedError = verificationFailed
+      ? this.redactErrorForState(
+          checkResult.error ??
+            (!checkResult.timezone
+              ? 'Proxy exit verification returned no valid IANA timezone.'
+              : 'Proxy egress verification failed.'),
+          mountPaths,
+        )
+      : checkResult.error !== null
+        ? this.redactErrorForState(checkResult.error, mountPaths)
+        : null;
+    const sanitizedResult: EgressCheckResult = {
+      ...checkResult,
+      ok: !verificationFailed,
+      error: sanitizedError,
+    };
+
+    this.lastEgressByProfile.set(profileId, sanitizedResult);
 
     const liveRuntimeAfter = this.runtimeManager.getStatus(profileId);
     this.store.mutate((draft) => {
       const target = draft.profiles.find((p) => p.id === profileId);
       if (!target) return;
 
-      if (checkResult.ok && checkResult.timezone) {
+      if (sanitizedResult.ok && sanitizedResult.timezone) {
         target.geo = {
           timezoneMode: 'auto-from-proxy',
           localeMode: target.geo.localeMode,
-          resolvedExitIp: checkResult.exitIp,
-          resolvedCountryCode: checkResult.countryCode,
-          resolvedCity: checkResult.city,
-          resolvedAsn: checkResult.asn,
-          resolvedTimezone: checkResult.timezone,
-          resolvedLocale: checkResult.alignedLocale ?? 'en_US.UTF-8',
-          resolvedBrowserLang: checkResult.alignedBrowserLang ?? 'en-US',
-          lastVerifiedAt: checkResult.checkedAt,
+          resolvedExitIp: sanitizedResult.exitIp,
+          resolvedCountryCode: sanitizedResult.countryCode,
+          resolvedCity: sanitizedResult.city,
+          resolvedAsn: sanitizedResult.asn,
+          resolvedTimezone: sanitizedResult.timezone,
+          resolvedLocale: sanitizedResult.alignedLocale ?? 'en_US.UTF-8',
+          resolvedBrowserLang: sanitizedResult.alignedBrowserLang ?? 'en-US',
+          lastVerifiedAt: sanitizedResult.checkedAt,
         };
         target.lastError = driftedWhileActive
           ? 'Proxy exit timezone/country changed while profile was active; runtime stopped and isolated window closed (fail-closed).'
@@ -1541,10 +2042,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           resolvedBrowserLang: 'en-US',
           lastVerifiedAt: null,
         };
-        target.lastError = this.redactErrorForState(
-          checkResult.error ?? 'Proxy egress verification failed.',
-          target.authorizedMounts.map((m) => m.hostPath),
-        );
+        target.lastError = sanitizedResult.error ?? 'Proxy egress verification failed.';
       }
 
       if (mustFailClosed) {
@@ -1555,7 +2053,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       target.updatedAt = new Date().toISOString();
     });
 
-    return checkResult;
+    return sanitizedResult;
   }
 
   public async startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
@@ -2204,6 +2702,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     addPathVariants(this.dataDir);
     addPathVariants(os.homedir());
+    if (this.homeDir) {
+      addPathVariants(this.homeDir);
+    }
     for (const extraPath of extraPaths) {
       if (extraPath) {
         addPathVariants(extraPath);
@@ -2215,6 +2716,29 @@ export class DeckService implements ClaudeDeckBridgeApi {
       cleaned = cleaned.split(needle).join('[REDACTED_PATH]');
     }
     return cleaned;
+  }
+
+  private async runExclusiveForSource<T>(sourceId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.proxyRefreshLocks.get(sourceId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = previous.then(
+      () => gate,
+      () => gate,
+    );
+    this.proxyRefreshLocks.set(sourceId, nextChain);
+
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.proxyRefreshLocks.get(sourceId) === nextChain) {
+        this.proxyRefreshLocks.delete(sourceId);
+      }
+    }
   }
 
   private async cleanupProfileRuntimeArtifacts(profileId: string): Promise<void> {

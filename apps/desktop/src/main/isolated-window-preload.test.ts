@@ -33,12 +33,46 @@ function createDomSandbox() {
   const origToBlob = vi.fn((cb?: (blob: unknown) => void) => cb?.({ size: 4 }));
   const origGetImageData = vi.fn(() => ({ data: new Uint8ClampedArray([1, 2, 3, 4]) }));
   const origConvertToBlob = vi.fn(async () => ({ size: 4 }));
+  const origGetBattery = vi.fn(async () => ({
+    charging: false,
+    chargingTime: Infinity,
+    dischargingTime: 1800,
+    level: 0.37,
+  }));
+  const origWebglGetParameter = vi.fn((pname: number) => {
+    if (pname === 0x9245) return 'Host GPU Vendor';
+    if (pname === 0x9246) return 'Host GPU Renderer';
+    if (pname === 0x1f02) return 'WebGL 1.0';
+    return null;
+  });
+  const origWebgl2GetParameter = vi.fn((pname: number) => {
+    if (pname === 0x9245) return 'Host GPU2 Vendor';
+    if (pname === 0x9246) return 'Host GPU2 Renderer';
+    if (pname === 0x1f02) return 'WebGL 2.0';
+    return null;
+  });
 
   class MockNavigator {}
   class MockHTMLCanvasElement {}
   class MockCanvasRenderingContext2D {}
   class MockOffscreenCanvas {}
+  class MockWebGLRenderingContext {}
+  class MockWebGL2RenderingContext {}
+  class MockAudioBuffer {
+    private readonly channels: Float32Array[];
+    constructor(length = 128, numberOfChannels = 1, fillValue = 0.25) {
+      this.channels = Array.from({ length: numberOfChannels }, () =>
+        new Float32Array(length).fill(fillValue),
+      );
+    }
+    getChannelData(channel: number): Float32Array {
+      return this.channels[channel]!;
+    }
+  }
 
+  Object.assign(MockNavigator.prototype, {
+    getBattery: origGetBattery,
+  });
   Object.assign(MockHTMLCanvasElement.prototype, {
     getContext: origCanvasGetContext,
     toDataURL: origToDataURL,
@@ -50,6 +84,12 @@ function createDomSandbox() {
   Object.assign(MockOffscreenCanvas.prototype, {
     getContext: origOffscreenGetContext,
     convertToBlob: origConvertToBlob,
+  });
+  Object.assign(MockWebGLRenderingContext.prototype, {
+    getParameter: origWebglGetParameter,
+  });
+  Object.assign(MockWebGL2RenderingContext.prototype, {
+    getParameter: origWebgl2GetParameter,
   });
 
   const screenObj: Record<string, unknown> = {
@@ -78,7 +118,16 @@ function createDomSandbox() {
     HTMLCanvasElement: MockHTMLCanvasElement,
     CanvasRenderingContext2D: MockCanvasRenderingContext2D,
     OffscreenCanvas: MockOffscreenCanvas,
+    WebGLRenderingContext: MockWebGLRenderingContext,
+    WebGL2RenderingContext: MockWebGL2RenderingContext,
+    AudioBuffer: MockAudioBuffer,
     DOMException: MockDOMException,
+    WeakSet,
+    Float32Array,
+    Number,
+    Math,
+    Object,
+    Promise,
   };
 
   return {
@@ -89,6 +138,9 @@ function createDomSandbox() {
     origToBlob,
     origGetImageData,
     origConvertToBlob,
+    origGetBattery,
+    origWebglGetParameter,
+    origWebgl2GetParameter,
   };
 }
 
@@ -409,6 +461,147 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(() => runBlocked.ctx2d.getImageData(0, 0, 8, 4)).toThrow(/Canvas readback is blocked/i);
   });
 
+  it('spoofs WebGL UNMASKED_VENDOR/RENDERER when native, keeps null when disabled, perturbs AudioBuffer deterministically, and normalizes navigator.getBattery()', async () => {
+    const spoofedVendor = 'Google Inc. (Apple)';
+    const spoofedRenderer = 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)';
+
+    // 1. Rejects unsafe / oversized webglVendor or webglRenderer values
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 2,
+        webgl: 'native',
+        canvas: 'native',
+        webglVendor: 'Evil";alert(1);//',
+        webglRenderer: spoofedRenderer,
+      }),
+    ).toBeNull();
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 2,
+        webgl: 'native',
+        canvas: 'native',
+        webglVendor: spoofedVendor,
+        webglRenderer: 'A'.repeat(129),
+      }),
+    ).toBeNull();
+
+    // 2. WebGL native spoofing + AudioBuffer deterministic noise + synthetic desktop BatteryManager
+    const runProfile = async (
+      noiseSeed: number,
+      webgl: 'native' | 'disabled',
+      canvasPolicy: 'native' | 'block-readback' = 'native',
+      applyTwice = false,
+    ) => {
+      const script = await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 2,
+        webgl,
+        canvas: canvasPolicy,
+        browserLang: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+        hardwareConcurrency: 8,
+        deviceMemory: 16,
+        noiseSeed,
+        webglVendor: spoofedVendor,
+        webglRenderer: spoofedRenderer,
+      });
+      expect(script).toBeTruthy();
+
+      const { sandbox, origWebglGetParameter, origWebgl2GetParameter } = createDomSandbox();
+      vm.runInNewContext(script!, sandbox);
+      if (applyTwice) {
+        vm.runInNewContext(script!, sandbox);
+      }
+      return { sandbox, origWebglGetParameter, origWebgl2GetParameter };
+    };
+
+    const nativeA = await runProfile(0x11223344, 'native', 'block-readback');
+    const gl1 = new nativeA.sandbox.WebGLRenderingContext() as unknown as {
+      getParameter(pname: number): unknown;
+    };
+    const gl2 = new nativeA.sandbox.WebGL2RenderingContext() as unknown as {
+      getParameter(pname: number): unknown;
+    };
+    expect(gl1.getParameter(0x9245)).toBe(spoofedVendor);
+    expect(gl1.getParameter(0x9246)).toBe(spoofedRenderer);
+    expect(gl1.getParameter(0x1f02)).toBe('WebGL 1.0');
+    expect(gl2.getParameter(0x9245)).toBe(spoofedVendor);
+    expect(gl2.getParameter(0x9246)).toBe(spoofedRenderer);
+    expect(gl2.getParameter(0x1f02)).toBe('WebGL 2.0');
+    expect(nativeA.origWebglGetParameter).toHaveBeenCalledTimes(1);
+    expect(nativeA.origWebgl2GetParameter).toHaveBeenCalledTimes(1);
+
+    // WebGL disabled continues returning null from getContext
+    const disabledProfile = await runProfile(0x11223344, 'disabled', 'block-readback');
+    const disabledCanvas = new disabledProfile.sandbox.HTMLCanvasElement() as unknown as {
+      getContext(type: string): unknown;
+    };
+    expect(disabledCanvas.getContext('webgl')).toBeNull();
+    expect(disabledCanvas.getContext('webgl2')).toBeNull();
+
+    // AudioBuffer.getChannelData(0): idempotent across repeated reads & double-injection, even when canvas is block-readback
+    const bufA = new nativeA.sandbox.AudioBuffer(128, 1, 0.25);
+    const read1 = Array.from(bufA.getChannelData(0));
+    const read2 = Array.from(bufA.getChannelData(0));
+    expect(read1).toEqual(read2);
+
+    const nativeATwice = await runProfile(0x11223344, 'native', 'block-readback', true);
+    const bufATwice = new nativeATwice.sandbox.AudioBuffer(128, 1, 0.25);
+    const readTwice = Array.from(bufATwice.getChannelData(0));
+    expect(readTwice).toEqual(read1);
+
+    // Verify micro-perturbation (~1e-7 scale, within [-1, 1], non-zero deltas)
+    const baseline = Array.from(new Float32Array(128).fill(0.25));
+    let perturbedCount = 0;
+    for (let i = 0; i < read1.length; i += 1) {
+      const diff = Math.abs(read1[i]! - baseline[i]!);
+      expect(read1[i]!).toBeGreaterThanOrEqual(-1);
+      expect(read1[i]!).toBeLessThanOrEqual(1);
+      expect(diff).toBeLessThan(1e-5);
+      if (diff > 0) {
+        perturbedCount += 1;
+      }
+    }
+    expect(perturbedCount).toBeGreaterThan(0);
+
+    // Different seed -> distinct AudioBuffer fingerprint
+    const nativeB = await runProfile(0x99887766, 'native', 'native');
+    const bufB = new nativeB.sandbox.AudioBuffer(128, 1, 0.25);
+    const readB = Array.from(bufB.getChannelData(0));
+    expect(readB).not.toEqual(read1);
+
+    // noiseSeed === 0 -> audio buffer untouched
+    const noNoise = await runProfile(0, 'native', 'native');
+    const bufZero = new noNoise.sandbox.AudioBuffer(128, 1, 0.25);
+    expect(Array.from(bufZero.getChannelData(0))).toEqual(baseline);
+
+    // Synthetic desktop BatteryManager overrides real laptop battery values
+    const nav = nativeA.sandbox.navigator as unknown as {
+      getBattery(): Promise<{
+        charging: boolean;
+        chargingTime: number;
+        dischargingTime: number;
+        level: number;
+        addEventListener(): void;
+        removeEventListener(): void;
+        dispatchEvent(): boolean;
+      }>;
+    };
+    const battery = await nav.getBattery();
+    expect(battery.charging).toBe(true);
+    expect(battery.chargingTime).toBe(0);
+    expect(battery.dischargingTime).toBe(Infinity);
+    expect(battery.level).toBe(1);
+    expect(typeof battery.addEventListener).toBe('function');
+    expect(typeof battery.removeEventListener).toBe('function');
+    expect(battery.dispatchEvent()).toBe(false);
+  });
+
   it('enforces WebRTC disable_non_proxied_udp protection and detects local LAN ICE leaks in self-test probe', async () => {
     let observedWebRtcPolicy: string | null = null;
 
@@ -540,7 +733,10 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     const match = /<script>([\s\S]*?)<\/script>/i.exec(html);
     expect(match).toBeTruthy();
 
-    const runSelfTestWithCandidates = async (candidates: string[]): Promise<Record<string, string>> => {
+    const runSelfTestWithCandidates = async (
+      candidates: string[],
+      mockTzOffsetMinutes = 480,
+    ): Promise<Record<string, string>> => {
       const elements = new Map<string, { textContent: string; replaceChildren: (el: { textContent: string }) => void }>();
       const getEl = (id: string) => {
         let el = elements.get(id);
@@ -573,6 +769,25 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
         close() {}
       }
 
+      // Fixed UTC instant 2026-12-05T02:00:00Z -> America/Los_Angeles (PST, UTC-8) is 2026-12-04 18:00:00 (offset +480)
+      const fixedNowMs = Date.UTC(2026, 11, 5, 2, 0, 0);
+      class MockDate {
+        getTime() {
+          return fixedNowMs;
+        }
+        getTimezoneOffset() {
+          return mockTzOffsetMinutes;
+        }
+        static UTC = Date.UTC;
+      }
+
+      class MockAudioBuffer {
+        private readonly data = new Float32Array(128).fill(0.125);
+        getChannelData() {
+          return this.data;
+        }
+      }
+
       const domCtx = {
         window: {
           screen: { width: 1920, height: 1080 },
@@ -592,6 +807,12 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
               { brand: 'Google Chrome', version: '156' },
             ],
           },
+          getBattery: async () => ({
+            charging: true,
+            chargingTime: 0,
+            dischargingTime: Infinity,
+            level: 1,
+          }),
         },
         document: {
           getElementById: (id: string) => getEl(id),
@@ -620,9 +841,25 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
           },
         },
         Intl: {
-          DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'America/Los_Angeles' }) }),
+          DateTimeFormat: function MockDateTimeFormat() {
+            return {
+              resolvedOptions: () => ({ timeZone: 'America/Los_Angeles' }),
+              formatToParts: () => [
+                { type: 'year', value: '2026' },
+                { type: 'month', value: '12' },
+                { type: 'day', value: '04' },
+                { type: 'hour', value: '18' },
+                { type: 'minute', value: '00' },
+                { type: 'second', value: '00' },
+              ],
+            };
+          },
         },
-        Date,
+        AudioBuffer: MockAudioBuffer,
+        Date: MockDate,
+        Object,
+        Math,
+        Promise,
         Set,
         Array,
         String,
@@ -631,19 +868,33 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       };
 
       vm.runInNewContext(match![1]!, domCtx);
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 15));
 
       const out: Record<string, string> = {};
-      for (const id of ['tz', 'locale', 'screen', 'webgl', 'canvas', 'webrtc', 'ipc', 'webdriver']) {
-        out[id] = elements.get(`status-${id}`)?.textContent ?? '';
+      const pairs: Array<[string, string]> = [
+        ['tz', 'status-tz'],
+        ['tzOffset', 'status-tz-offset'],
+        ['locale', 'status-locale'],
+        ['screen', 'status-screen'],
+        ['webgl', 'status-webgl'],
+        ['canvas', 'status-canvas'],
+        ['webrtc', 'status-webrtc'],
+        ['ipc', 'status-ipc'],
+        ['webdriver', 'status-webdriver'],
+        ['audio', 'status-audio'],
+        ['battery', 'status-battery'],
+      ];
+      for (const [key, domId] of pairs) {
+        out[key] = elements.get(domId)?.textContent ?? '';
       }
       return out;
     };
 
-    // Clean (no LAN candidates) -> PASS across all 8 probes
-    const cleanStatuses = await runSelfTestWithCandidates([]);
+    // Clean (no LAN candidates, aligned PST +480 offset) -> PASS across all 11 probes
+    const cleanStatuses = await runSelfTestWithCandidates([], 480);
     expect(cleanStatuses).toEqual({
       tz: 'PASS',
+      tzOffset: 'PASS',
       locale: 'PASS',
       screen: 'PASS',
       webgl: 'PASS',
@@ -651,7 +902,13 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       webrtc: 'PASS',
       ipc: 'PASS',
       webdriver: 'PASS',
+      audio: 'PASS',
+      battery: 'PASS',
     });
+
+    // Leaked host Asia/Shanghai offset (-480) -> tzOffset MUST report FAIL
+    const leakedOffsetStatuses = await runSelfTestWithCandidates([], -480);
+    expect(leakedOffsetStatuses.tzOffset).toBe('FAIL');
 
     // Private LAN IP leaked in ICE candidate -> webrtc MUST report FAIL
     const leakedStatuses = await runSelfTestWithCandidates([
