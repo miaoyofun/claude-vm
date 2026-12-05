@@ -182,6 +182,13 @@ const bridgeApi: ClaudeDeckBridgeApi = {
   importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, input);
   },
+
+  readClipboardText(): Promise<string> {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_TEXT);
+  },
+  writeClipboardText(text: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_WRITE_TEXT, text);
+  },
 };
 
 contextBridge.exposeInMainWorld('claudedeck', Object.freeze(bridgeApi));

@@ -5,11 +5,11 @@
  * - Version negotiation (RFB 003.008)
  * - SecurityType 2 (VncAuth DES-ECB challenge-response) & SecurityType 1 (None) handshake
  * - ClientInit (shared=1) & ServerInit framebuffer dimensions/name parsing
- * - SetPixelFormat (32bpp RGBA little-endian), SetEncodings (Raw=0, CopyRect=1, DesktopSize=-223)
+ * - SetPixelFormat (32bpp RGBA little-endian), SetEncodings (Raw=0, CopyRect=1, DesktopSize=-223, ExtendedClipboard=-1063131698)
  * - Fragmentation-safe Server->Client message loop:
  *   - FramebufferUpdate (Raw + CopyRect + DesktopSize dynamic resize) with automatic update requests
- *   - SetColourMapEntries, Bell, ServerCutText (Latin-1)
- * - Client->Server PointerEvent, KeyEvent, ClientCutText (Latin-1), and DOM-key-to-X11-keysym mapping
+ *   - SetColourMapEntries, Bell, ServerCutText (Latin-1 & RFB Extended Clipboard UTF-8)
+ * - Client->Server PointerEvent, KeyEvent, ClientCutText (Latin-1 & Extended Clipboard UTF-8), and DOM-key-to-X11-keysym mapping
  */
 
 import { encryptVncAuthChallenge } from './vnc-des.js';
@@ -72,6 +72,7 @@ export interface RfbClientCallbacks {
   onCopyRect?: (rect: RfbCopyRect) => void;
   onBell?: () => void;
   onServerCutText?: (text: string) => void;
+  onExtendedClipboardReady?: (supported: boolean) => void;
   onError?: (error: Error) => void;
   onStateChange?: (state: RfbClientState) => void;
 }
@@ -79,6 +80,13 @@ export interface RfbClientCallbacks {
 export const RFB_ENCODING_RAW = 0;
 export const RFB_ENCODING_COPY_RECT = 1;
 export const RFB_ENCODING_DESKTOP_SIZE = -223;
+export const RFB_ENCODING_EXTENDED_CLIPBOARD = -1063131698; // 0xC0A1E5CE
+export const RFB_EXT_CLIP_FORMAT_UTF8 = 1 << 0;
+export const RFB_EXT_CLIP_ACTION_CAPS = 1 << 24;
+export const RFB_EXT_CLIP_ACTION_REQUEST = 1 << 25;
+export const RFB_EXT_CLIP_ACTION_PEEK = 1 << 26;
+export const RFB_EXT_CLIP_ACTION_NOTIFY = 1 << 27;
+export const RFB_EXT_CLIP_ACTION_PROVIDE = 1 << 28;
 export const RFB_SECURITY_TYPE_NONE = 1;
 export const RFB_SECURITY_TYPE_VNC_AUTH = 2;
 export const MAX_FRAMEBUFFER_PIXELS = 16 * 1024 * 1024; // 16 MP = 64 MiB RGBA
@@ -98,6 +106,196 @@ const SHRINK_REMAINING_MAX = 128 * 1024;
 const EMPTY_UPDATE_RETRY_DELAY_MS = 50;
 
 const utf8Decoder = new TextDecoder('utf-8');
+const utf8Encoder = new TextEncoder();
+
+/**
+ * RFB Extended Clipboard (TigerVNC/rfbproto) mandates LF (`\n`) line endings and
+ * rejects CR (`\r`) bytes inside UTF-8 clipboard payloads.
+ */
+export function normalizeClipboardLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+/**
+ * Zero-dependency synchronous RFC 1950 zlib wrapper using stored (BTYPE=00)
+ * DEFLATE blocks + Adler-32 checksum. Decoded natively by TigerVNC / standard zlib.
+ */
+export function zlibWrapStored(input: Uint8Array): Uint8Array {
+  const MAX_BLOCK = 65535;
+  const numBlocks = Math.max(1, Math.ceil(input.byteLength / MAX_BLOCK));
+  const out = new Uint8Array(2 + input.byteLength + numBlocks * 5 + 4);
+  out[0] = 0x78; // CMF: deflate + 32KiB window
+  out[1] = 0x01; // FLG: fastest, valid FCHECK ((0x78*256 + 0x01) % 31 === 0)
+  let pos = 2;
+  let offset = 0;
+  for (let blockIdx = 0; blockIdx < numBlocks; blockIdx += 1) {
+    const remaining = input.byteLength - offset;
+    const len = Math.min(remaining, MAX_BLOCK);
+    out[pos++] = blockIdx === numBlocks - 1 ? 0x01 : 0x00; // BFINAL | BTYPE=00
+    out[pos++] = len & 0xff;
+    out[pos++] = (len >>> 8) & 0xff;
+    const nlen = ~len & 0xffff;
+    out[pos++] = nlen & 0xff;
+    out[pos++] = (nlen >>> 8) & 0xff;
+    if (len > 0) {
+      out.set(input.subarray(offset, offset + len), pos);
+      pos += len;
+      offset += len;
+    }
+  }
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < input.byteLength; i += 1) {
+    s1 = (s1 + input[i]!) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  const adler = ((s2 << 16) | s1) >>> 0;
+  out[pos++] = (adler >>> 24) & 0xff;
+  out[pos++] = (adler >>> 16) & 0xff;
+  out[pos++] = (adler >>> 8) & 0xff;
+  out[pos++] = adler & 0xff;
+  return out;
+}
+
+/**
+ * Inflates an RFC 1950 zlib stream using the standard Web Streams API with a
+ * strict output size ceiling to prevent memory exhaustion / zip bombs.
+ */
+export async function inflateZlibBounded(
+  compressed: Uint8Array,
+  maxOutputBytes: number,
+): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is unavailable in this runtime.');
+  }
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  const payloadCopy = new Uint8Array(compressed.byteLength);
+  payloadCopy.set(compressed);
+  const writePromise = writer
+    .write(payloadCopy)
+    .then(() => writer.close())
+    .catch(() => {
+      // Errors surface on the reader side cleanly
+    });
+
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxOutputBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Inflated clipboard data exceeded ${maxOutputBytes} bytes.`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    await writePromise;
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Encodes an RFB Extended Clipboard ClientCutText frame (type 6, negative int32 length).
+ */
+export function encodeExtendedClipboardMessage(flags: number, body?: Uint8Array): Uint8Array {
+  const payloadLen = 4 + (body ? body.byteLength : 0);
+  const out = new Uint8Array(8 + payloadLen);
+  const view = new DataView(out.buffer);
+  out[0] = 6; // ClientCutText
+  view.setInt32(4, -payloadLen, false);
+  view.setUint32(8, flags >>> 0, false);
+  if (body && body.byteLength > 0) {
+    out.set(body, 12);
+  }
+  return out;
+}
+
+export function encodeExtendedClipboardCaps(
+  maxUtf8UnsolicitedBytes = MAX_CUT_TEXT_BYTES,
+): Uint8Array {
+  const body = new Uint8Array(4);
+  new DataView(body.buffer).setUint32(0, maxUtf8UnsolicitedBytes >>> 0, false);
+  const flags =
+    RFB_EXT_CLIP_ACTION_CAPS |
+    RFB_EXT_CLIP_ACTION_REQUEST |
+    RFB_EXT_CLIP_ACTION_PEEK |
+    RFB_EXT_CLIP_ACTION_NOTIFY |
+    RFB_EXT_CLIP_ACTION_PROVIDE |
+    RFB_EXT_CLIP_FORMAT_UTF8;
+  return encodeExtendedClipboardMessage(flags, body);
+}
+
+/**
+ * Encodes a UTF-8 string into an RFB Extended Clipboard PROVIDE frame:
+ * flags = PROVIDE | UTF8, body = zlib([uint32be(utf8Len + 1), ...utf8Bytes, 0x00]).
+ */
+export function encodeExtendedClipboardUtf8Provide(text: string): Uint8Array {
+  const normalized = normalizeClipboardLineEndings(text);
+  let utf8 = utf8Encoder.encode(normalized);
+  const maxTextBytes = MAX_CUT_TEXT_BYTES - 1;
+  if (utf8.byteLength > maxTextBytes) {
+    let end = maxTextBytes;
+    // Avoid splitting a multi-byte UTF-8 sequence (continuation bytes match 10xxxxxx)
+    while (end > 0 && (utf8[end]! & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    utf8 = utf8.subarray(0, end);
+  }
+  const nulLen = utf8.byteLength + 1;
+  const raw = new Uint8Array(4 + nulLen);
+  new DataView(raw.buffer).setUint32(0, nulLen, false);
+  raw.set(utf8, 4);
+  raw[4 + utf8.byteLength] = 0;
+  const compressed = zlibWrapStored(raw);
+  return encodeExtendedClipboardMessage(
+    RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+    compressed,
+  );
+}
+
+/**
+ * Decodes the compressed body of an RFB Extended Clipboard PROVIDE (UTF-8) payload.
+ */
+export async function decodeExtendedClipboardUtf8Provide(
+  compressedPayload: Uint8Array,
+  maxBytes = MAX_CUT_TEXT_BYTES,
+): Promise<string | null> {
+  if (compressedPayload.byteLength === 0) {
+    return null;
+  }
+  const uncompressed = await inflateZlibBounded(compressedPayload, maxBytes + 8);
+  if (uncompressed.byteLength < 4) {
+    return null;
+  }
+  const view = new DataView(
+    uncompressed.buffer,
+    uncompressed.byteOffset,
+    uncompressed.byteLength,
+  );
+  const strLen = view.getUint32(0, false);
+  if (strLen > maxBytes || 4 + strLen > uncompressed.byteLength) {
+    return null;
+  }
+  let utf8Bytes = uncompressed.subarray(4, 4 + strLen);
+  if (utf8Bytes.byteLength > 0 && utf8Bytes[utf8Bytes.byteLength - 1] === 0) {
+    utf8Bytes = utf8Bytes.subarray(0, utf8Bytes.byteLength - 1);
+  }
+  return utf8Decoder.decode(utf8Bytes);
+}
 
 function clampUint16(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -437,6 +635,11 @@ export class RfbClient {
   private pendingUpdateRects = 0;
   private needsFullUpdateAfterRects = false;
   private emptyUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverExtClipboardSupported = false;
+  private serverExtClipboardFlags = 0;
+  private serverExtClipboardMaxUtf8 = 0;
+  private localClipboardText: string | null = null;
+  private sessionGeneration = 0;
 
   constructor(callbacks: RfbClientCallbacks) {
     const { vncPassword, ...safeCallbacks } = callbacks;
@@ -446,6 +649,10 @@ export class RfbClient {
 
   public getState(): RfbClientState {
     return this.state;
+  }
+
+  public supportsExtendedClipboard(): boolean {
+    return this.serverExtClipboardSupported;
   }
 
   public getFramebufferSize(): { width: number; height: number } {
@@ -515,17 +722,43 @@ export class RfbClient {
 
   public sendCutText(text: string): void {
     if (this.state !== 'connected') return;
+    const normalized = normalizeClipboardLineEndings(text);
+    this.localClipboardText = normalized;
+    if (this.serverExtClipboardSupported) {
+      const utf8WithNulLen = utf8Encoder.encode(normalized).byteLength + 1;
+      const canProvideUnsolicited =
+        this.serverExtClipboardMaxUtf8 > 0 &&
+        utf8WithNulLen + 4 <= this.serverExtClipboardMaxUtf8 &&
+        (this.serverExtClipboardFlags & RFB_EXT_CLIP_ACTION_PROVIDE) !== 0;
+      this.invokeCallback(() => {
+        if (canProvideUnsolicited) {
+          this.callbacks.send(encodeExtendedClipboardUtf8Provide(normalized));
+        } else {
+          this.callbacks.send(
+            encodeExtendedClipboardMessage(
+              RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8,
+            ),
+          );
+        }
+      });
+      return;
+    }
     this.invokeCallback(() => {
-      this.callbacks.send(encodeClientCutText(text));
+      this.callbacks.send(encodeClientCutText(normalized));
     });
   }
 
   public close(): void {
     if (this.state === 'closed') return;
+    this.sessionGeneration += 1;
     this.clearEmptyUpdateTimer();
     this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
     this.needsFullUpdateAfterRects = false;
+    this.serverExtClipboardSupported = false;
+    this.serverExtClipboardFlags = 0;
+    this.serverExtClipboardMaxUtf8 = 0;
+    this.localClipboardText = null;
     this.buffer.clear();
     this.setState('closed');
   }
@@ -571,10 +804,15 @@ export class RfbClient {
     if (this.state === 'error' || this.state === 'closed') {
       return;
     }
+    this.sessionGeneration += 1;
     this.clearEmptyUpdateTimer();
     this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
     this.needsFullUpdateAfterRects = false;
+    this.serverExtClipboardSupported = false;
+    this.serverExtClipboardFlags = 0;
+    this.serverExtClipboardMaxUtf8 = 0;
+    this.localClipboardText = null;
     this.buffer.clear();
     this.setState('error');
     try {
@@ -834,6 +1072,7 @@ export class RfbClient {
               RFB_ENCODING_RAW,
               RFB_ENCODING_COPY_RECT,
               RFB_ENCODING_DESKTOP_SIZE,
+              RFB_ENCODING_EXTENDED_CLIPBOARD,
             ]),
           );
         }
@@ -904,11 +1143,32 @@ export class RfbClient {
       }
 
       case 3: {
-        // ServerCutText (RFC 6143 §7.6.4): [3, pad, pad, pad, len: u32, latin1[len]]
+        // ServerCutText (RFC 6143 §7.6.4 + TigerVNC Extended Clipboard negative int32 length)
         if (this.buffer.length < 8) {
           return false;
         }
-        const length = this.buffer.peekUint32BE(4);
+        const signedLength = this.buffer.peekInt32BE(4);
+        if (signedLength < 0) {
+          if (signedLength === -0x80000000) {
+            this.fail(new Error('RFB Extended Clipboard payload length overflow.'));
+            return false;
+          }
+          const extLen = -signedLength;
+          if (extLen < 4 || extLen > MAX_CUT_TEXT_BYTES + 1024) {
+            this.fail(
+              new Error(`RFB Extended Clipboard payload length out of bounds (${extLen} bytes).`),
+            );
+            return false;
+          }
+          if (this.buffer.length < 8 + extLen) {
+            return false;
+          }
+          const extPayload = new Uint8Array(this.buffer.peekSlice(8, extLen));
+          this.buffer.consume(8 + extLen);
+          this.handleExtendedClipboard(extPayload);
+          return true;
+        }
+        const length = signedLength;
         if (length > MAX_CUT_TEXT_BYTES) {
           this.fail(new Error(`RFB ServerCutText payload exceeds safety cap (${length} bytes).`));
           return false;
@@ -927,6 +1187,88 @@ export class RfbClient {
       default:
         this.fail(new Error(`Unsupported RFB server message type: ${msgType}`));
         return false;
+    }
+  }
+
+  private handleExtendedClipboard(payload: Uint8Array): void {
+    if (payload.byteLength < 4 || this.state !== 'connected') {
+      return;
+    }
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const flags = view.getUint32(0, false);
+
+    if ((flags & RFB_EXT_CLIP_ACTION_CAPS) !== 0) {
+      const supportsUtf8 = (flags & RFB_EXT_CLIP_FORMAT_UTF8) !== 0;
+      this.serverExtClipboardSupported = supportsUtf8;
+      this.serverExtClipboardFlags = flags;
+      this.serverExtClipboardMaxUtf8 =
+        supportsUtf8 && payload.byteLength >= 8 ? view.getUint32(4, false) : 0;
+
+      this.invokeCallback(() => {
+        this.callbacks.send(encodeExtendedClipboardCaps(MAX_CUT_TEXT_BYTES));
+      });
+      this.invokeCallback(() => {
+        this.callbacks.onExtendedClipboardReady?.(supportsUtf8);
+      });
+      if (supportsUtf8 && this.localClipboardText !== null && this.state === 'connected') {
+        const queued = this.localClipboardText;
+        this.sendCutText(queued);
+      }
+      return;
+    }
+
+    if ((flags & RFB_EXT_CLIP_ACTION_NOTIFY) !== 0) {
+      if ((flags & RFB_EXT_CLIP_FORMAT_UTF8) !== 0) {
+        this.invokeCallback(() => {
+          this.callbacks.send(
+            encodeExtendedClipboardMessage(
+              RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8,
+            ),
+          );
+        });
+      }
+      return;
+    }
+
+    if ((flags & RFB_EXT_CLIP_ACTION_REQUEST) !== 0) {
+      if ((flags & RFB_EXT_CLIP_FORMAT_UTF8) !== 0 && this.localClipboardText !== null) {
+        const text = this.localClipboardText;
+        this.invokeCallback(() => {
+          this.callbacks.send(encodeExtendedClipboardUtf8Provide(text));
+        });
+      }
+      return;
+    }
+
+    if ((flags & RFB_EXT_CLIP_ACTION_PEEK) !== 0) {
+      const hasLocal = this.localClipboardText !== null && this.localClipboardText.length > 0;
+      const notifyFlags = hasLocal
+        ? RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8
+        : RFB_EXT_CLIP_ACTION_NOTIFY;
+      this.invokeCallback(() => {
+        this.callbacks.send(encodeExtendedClipboardMessage(notifyFlags));
+      });
+      return;
+    }
+
+    if ((flags & RFB_EXT_CLIP_ACTION_PROVIDE) !== 0) {
+      if ((flags & RFB_EXT_CLIP_FORMAT_UTF8) === 0 || payload.byteLength <= 4) {
+        return;
+      }
+      const compressed = payload.subarray(4);
+      const gen = this.sessionGeneration;
+      void decodeExtendedClipboardUtf8Provide(compressed, MAX_CUT_TEXT_BYTES)
+        .then((decoded) => {
+          if (decoded === null || this.sessionGeneration !== gen || this.state !== 'connected') {
+            return;
+          }
+          this.invokeCallback(() => {
+            this.callbacks.onServerCutText?.(decoded);
+          });
+        })
+        .catch(() => {
+          // Ignore malformed/oversized clipboard payload without killing the desktop session
+        });
     }
   }
 

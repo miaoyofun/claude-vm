@@ -579,6 +579,10 @@ OAUTH_BROWSER_PATH="${PROFILE_BIN_DIR}/claude-oauth-browser"
 cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export GTK_IM_MODULE="fcitx"
+export QT_IM_MODULE="fcitx"
+export XMODIFIERS="@im=fcitx"
+export SDL_IM_MODULE="fcitx"
 exec /usr/bin/chromium \
   --no-sandbox \
   --disable-gpu \
@@ -813,6 +817,55 @@ if [[ "${XVNC_STARTED}" -eq 1 ]]; then
 OB_EOF
   fi
 
+  # Pre-configure Fcitx5 + Chinese Pinyin IME (Ctrl+Space toggle) for workspaceUser without altering POSIX_LOCALE
+  FCITX_CONF_DIR="${WORKSPACE_HOME}/.config/fcitx5"
+  if command -v fcitx5 >/dev/null 2>&1 && [[ ! -f "${FCITX_CONF_DIR}/profile" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      mkdir -p "${FCITX_CONF_DIR}/conf"
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${FCITX_CONF_DIR}/profile" <<'FCITX_PROF_EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=keyboard-us
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=pinyin
+Layout=
+
+[GroupOrder]
+0=Default
+FCITX_PROF_EOF
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${FCITX_CONF_DIR}/config" <<'FCITX_CFG_EOF'
+[Hotkey]
+TriggerKeys=
+EnumerateWithTriggerKeys=True
+AltTriggerKeys=
+
+[Hotkey/TriggerKeys]
+0=Control+space
+
+[Behavior]
+ActiveByDefault=False
+ShareInputState=No
+PreeditEnabledByDefault=True
+ShowInputMethodInformation=True
+FCITX_CFG_EOF
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${FCITX_CONF_DIR}/conf/classicui.conf" <<'FCITX_UI_EOF'
+Vertical Candidate List=False
+PerScreenDPI=True
+Font="Noto Sans CJK SC 13"
+MenuFont="Noto Sans CJK SC 13"
+Theme=default-dark
+FCITX_UI_EOF
+  fi
+
   # Start clean dark backdrop + Openbox WM inside workspace Xvnc display
   if command -v xsetroot >/dev/null 2>&1; then
     runuser -u "${WORKSPACE_USER}" -- env -i \
@@ -853,6 +906,11 @@ if command -v claude-desktop >/dev/null 2>&1; then
       BROWSER="${OAUTH_BROWSER_PATH}" \
       GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \
+      GTK_IM_MODULE="fcitx" \
+      QT_IM_MODULE="fcitx" \
+      XMODIFIERS="@im=fcitx" \
+      SDL_IM_MODULE="fcitx" \
+      GLFW_IM_MODULE="ibus" \
       XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
       PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
       TZ="${TZ_IANA}" \
@@ -866,7 +924,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
       all_proxy="${PROXY_SOCKS_URL}" \
       NO_PROXY="127.0.0.1,localhost" \
       no_proxy="127.0.0.1,localhost" \
-      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=\"${SCREEN_SCALE}\""' \
+      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; if command -v fcitx5 >/dev/null 2>&1; then fcitx5 -d --disable=wayland >/dev/null 2>&1 || true; sleep 0.3; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=\"${SCREEN_SCALE}\""' \
       > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
   else
     runuser -u "${WORKSPACE_USER}" -- env -i \
@@ -877,6 +935,10 @@ if command -v claude-desktop >/dev/null 2>&1; then
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
       GDK_SCALE="${SCREEN_SCALE}" \
+      GTK_IM_MODULE="fcitx" \
+      QT_IM_MODULE="fcitx" \
+      XMODIFIERS="@im=fcitx" \
+      SDL_IM_MODULE="fcitx" \
       PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
       TZ="${TZ_IANA}" \
       LANG="${POSIX_LOCALE}" \

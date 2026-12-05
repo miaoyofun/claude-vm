@@ -1755,6 +1755,23 @@ dialog::backdrop {
   min-block-size: 460px;
 }
 
+.vnc-viewer__ime-proxy {
+  position: absolute;
+  width: 2px;
+  height: 22px;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  z-index: 1;
+}
+
 .vnc-viewer__stage--fit {
   overflow: hidden;
   display: flex;

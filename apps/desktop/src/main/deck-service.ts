@@ -3008,6 +3008,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
+  public async readClipboardText(): Promise<string> {
+    return '';
+  }
+
+  public async writeClipboardText(_text: string): Promise<void> {
+    // Handled directly by Electron main process clipboard IPC in desktop runtime
+  }
+
   private async syncMihomoSidecarSafe(): Promise<void> {
     try {
       await this.syncMihomoSidecar();

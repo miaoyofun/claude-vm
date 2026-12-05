@@ -103,7 +103,12 @@ install_base_packages() {
     openbox \
     xterm \
     x11-xserver-utils \
+    xclip \
     xdg-utils \
+    fcitx5 \
+    fcitx5-pinyin \
+    fcitx5-frontend-gtk3 \
+    fcitx5-module-punctuation \
     fonts-noto-core \
     fonts-noto-cjk \
     fonts-dejavu-core \

@@ -4,12 +4,14 @@ import {
   BrowserWindow,
   Menu,
   app,
+  clipboard,
   dialog,
   ipcMain,
   nativeImage,
   nativeTheme,
   safeStorage,
   session,
+  type BaseWindow,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron';
@@ -102,6 +104,23 @@ let mainWindow: BrowserWindow | null = null;
 const vncPopoutWindows = new Map<string, BrowserWindow>();
 let deckService: DeckService | null = null;
 let shuttingDown = false;
+
+function isVncPopoutWindow(win: BrowserWindow): boolean {
+  for (const popout of vncPopoutWindows.values()) {
+    if (popout === win && !popout.isDestroyed()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTrustedConsoleOrPopoutFrame(frame: IpcMainInvokeEvent['senderFrame']): boolean {
+  if (!frame) return false;
+  if (mainWindow && !mainWindow.isDestroyed() && frame === mainWindow.webContents.mainFrame) {
+    return true;
+  }
+  return getPopoutProfileIdForFrame(frame) !== null;
+}
 
 function getPopoutProfileIdForFrame(
   frame: IpcMainInvokeEvent['senderFrame'],
@@ -349,6 +368,35 @@ function registerIpcHandlers(service: DeckService): void {
   );
   handleTrustedIpc(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, (_e, input: ImportProfilesBackupInput) =>
     service.importProfilesBackup(input),
+  );
+
+  const MAX_HOST_CLIPBOARD_CHARS = 2 * 1024 * 1024;
+  ipcMain.handle(IPC_CHANNELS.CLIPBOARD_READ_TEXT, async (event: IpcMainInvokeEvent) => {
+    if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+      throw new Error(
+        `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.CLIPBOARD_READ_TEXT}".`,
+      );
+    }
+    const raw = await clipboard.readText();
+    return raw.length > MAX_HOST_CLIPBOARD_CHARS ? raw.slice(0, MAX_HOST_CLIPBOARD_CHARS) : raw;
+  });
+  ipcMain.handle(
+    IPC_CHANNELS.CLIPBOARD_WRITE_TEXT,
+    async (event: IpcMainInvokeEvent, rawText: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.CLIPBOARD_WRITE_TEXT}".`,
+        );
+      }
+      if (typeof rawText !== 'string') {
+        throw new Error('Clipboard write text payload must be a string.');
+      }
+      const bounded =
+        rawText.length > MAX_HOST_CLIPBOARD_CHARS
+          ? rawText.slice(0, MAX_HOST_CLIPBOARD_CHARS)
+          : rawText;
+      await clipboard.writeText(bounded);
+    },
   );
 }
 
@@ -771,6 +819,8 @@ function attachSmokeTestHarness(
         typeof bridge.dispatchNextClaudeAccount === 'function' &&
         typeof bridge.getHostRuntimeCapabilities === 'function' &&
         typeof bridge.openVncPopoutWindow === 'function' &&
+        typeof bridge.readClipboardText === 'function' &&
+        typeof bridge.writeClipboardText === 'function' &&
         typeof bridge.closeIsolatedWindow === 'function' &&
         typeof bridge.tileIsolatedWindows === 'function' &&
         typeof bridge.listIsolatedWindows === 'function' &&
@@ -793,8 +843,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 42) {
-        throw new Error('Smoke assertion failed: expected 42 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 44) {
+        throw new Error('Smoke assertion failed: expected 44 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -904,6 +954,34 @@ function attachSmokeTestHarness(
 
 function installApplicationMenu(): void {
   const isMac = process.platform === 'darwin';
+  const dispatchEditAction = (
+    action: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll',
+    targetWin?: BaseWindow,
+  ): void => {
+    const bw = targetWin instanceof BrowserWindow ? targetWin : BrowserWindow.getFocusedWindow();
+    if (!bw || bw.isDestroyed()) return;
+    const wc = bw.webContents;
+    // Never run executeJavaScript on untrusted isolated browser windows — only on trusted Claude-VM console/pop-out windows
+    if (bw !== mainWindow && !isVncPopoutWindow(bw)) {
+      wc[action]();
+      return;
+    }
+    void wc
+      .executeJavaScript(
+        `(function(){const el=document.activeElement;if(el&&el.dataset&&el.dataset.vncSurface==='true'){el.dispatchEvent(new CustomEvent('claudedeck-vnc-edit',{detail:${JSON.stringify(action)},bubbles:true}));return true;}return false;})()`,
+        true,
+      )
+      .then((handled: unknown) => {
+        if (!handled && !wc.isDestroyed()) {
+          wc[action]();
+        }
+      })
+      .catch(() => {
+        if (!wc.isDestroyed()) {
+          wc[action]();
+        }
+      });
+  };
   const template: MenuItemConstructorOptions[] = [
     ...(isMac
       ? [
@@ -926,13 +1004,37 @@ function installApplicationMenu(): void {
     {
       label: 'Edit',
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          click: (_item, win) => dispatchEditAction('undo', win),
+        },
+        {
+          label: 'Redo',
+          accelerator: isMac ? 'Shift+Cmd+Z' : 'Ctrl+Y',
+          click: (_item, win) => dispatchEditAction('redo', win),
+        },
         { type: 'separator' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' },
-        { role: 'selectAll' },
+        {
+          label: 'Cut',
+          accelerator: 'CmdOrCtrl+X',
+          click: (_item, win) => dispatchEditAction('cut', win),
+        },
+        {
+          label: 'Copy',
+          accelerator: 'CmdOrCtrl+C',
+          click: (_item, win) => dispatchEditAction('copy', win),
+        },
+        {
+          label: 'Paste',
+          accelerator: 'CmdOrCtrl+V',
+          click: (_item, win) => dispatchEditAction('paste', win),
+        },
+        {
+          label: 'Select All',
+          accelerator: 'CmdOrCtrl+A',
+          click: (_item, win) => dispatchEditAction('selectAll', win),
+        },
       ],
     },
     {

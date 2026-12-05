@@ -1947,6 +1947,27 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       return { opened: true };
     },
 
+    async readClipboardText(): Promise<string> {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        try {
+          return await navigator.clipboard.readText();
+        } catch {
+          return '';
+        }
+      }
+      return '';
+    },
+
+    async writeClipboardText(text: string): Promise<void> {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // Ignore clipboard permission errors in browser preview
+        }
+      }
+    },
+
     async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
       return {
         platform: 'darwin',

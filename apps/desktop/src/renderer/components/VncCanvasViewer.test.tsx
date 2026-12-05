@@ -8,10 +8,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   RFB_ENCODING_DESKTOP_SIZE,
+  RFB_EXT_CLIP_ACTION_CAPS,
+  RFB_EXT_CLIP_ACTION_NOTIFY,
+  RFB_EXT_CLIP_ACTION_PROVIDE,
+  RFB_EXT_CLIP_ACTION_REQUEST,
+  RFB_EXT_CLIP_FORMAT_UTF8,
   RFB_SECURITY_TYPE_VNC_AUTH,
   encodeClientCutText,
   encryptVncAuthChallenge,
   mapDomKeyToX11Keysym,
+  zlibWrapStored,
 } from '../rfb/rfb-client.js';
 import { VncCanvasViewer, mapClientPointToFramebuffer } from './VncCanvasViewer.js';
 
@@ -854,6 +860,157 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       expect(mockWs.instances[0]!.url).toBe('ws://127.0.0.1:50555/vnc?token=loopback-session-token');
     } finally {
       mockWs.restore();
+    }
+  });
+
+  it('supports bidirectional UTF-8 Extended Clipboard auto-sync, macOS Cmd+V paste, macOS Chinese IME compositionend delivery, and Ctrl+Space guest IME toggle', async () => {
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+    let hostClipboardValue = '外部macOS中文剪贴板🚀';
+    const readClipboardText = vi.fn(async () => hostClipboardValue);
+    const writeClipboardText = vi.fn(async (text: string) => {
+      hostClipboardValue = text;
+    });
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      readClipboardText,
+      writeClipboardText,
+    };
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3; // ServerCutText
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-IME"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC \(Connect\)/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 2560, 1600, 'IME-Desktop');
+
+      // Negotiate Extended Clipboard UTF-8 CAPS (TigerVNC maxUnsolicited=0)
+      ws.send.mockClear();
+      const capsBody = new Uint8Array(4);
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            capsBody,
+          ),
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText(/UTF-8/)).toBeTruthy();
+        expect(readClipboardText).toHaveBeenCalled();
+      });
+
+      // 1. Clicking "中/EN 输入法" sends Ctrl+Space (0xffe3 + 0x0020)
+      ws.send.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: /中\/EN 输入法/i }));
+      expect(ws.send).toHaveBeenCalledTimes(4);
+      const imeKeys = ws.send.mock.calls.map(([buf]) => {
+        const frame = buf as Uint8Array;
+        const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        return { type: frame[0], down: frame[1] === 1, keysym: view.getUint32(4, false) };
+      });
+      expect(imeKeys).toEqual([
+        { type: 4, down: true, keysym: 0xffe3 },
+        { type: 4, down: true, keysym: 0x0020 },
+        { type: 4, down: false, keysym: 0x0020 },
+        { type: 4, down: false, keysym: 0xffe3 },
+      ]);
+
+      // 2. macOS IME composition suppresses raw Latin keys during composing and commits Chinese via Extended Clipboard + Ctrl+V
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      ws.send.mockClear();
+      fireEvent.compositionStart(imeProxy);
+      fireEvent.keyDown(imeProxy, { key: 'n', code: 'KeyN' });
+      fireEvent.keyDown(imeProxy, { key: 'i', code: 'KeyI' });
+      // Zero raw 'n'/'i' KeyEvents leaked to X11 while composing!
+      expect(ws.send).toHaveBeenCalledTimes(0);
+
+      fireEvent.compositionEnd(imeProxy, { data: '你好世界' });
+      // Client immediately sends Extended Clipboard NOTIFY for '你好世界'
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      const notifyFrame = ws.send.mock.calls[0]![0] as Uint8Array;
+      expect(notifyFrame[0]).toBe(6);
+      expect(new DataView(notifyFrame.buffer).getUint32(8, false)).toBe(
+        (RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+      );
+
+      // Server requests UTF-8 data -> Client responds with UTF-8 PROVIDE for '你好世界'
+      ws.send.mockClear();
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      const provideFrame = ws.send.mock.calls[0]![0] as Uint8Array;
+      expect(new DataView(provideFrame.buffer).getUint32(8, false)).toBe(
+        (RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+      );
+
+      // After 20ms, Ctrl+V is sent into Linux Claude Desktop!
+      await waitFor(() => {
+        const keyFrames = ws.send.mock.calls
+          .map(([buf]) => buf as Uint8Array)
+          .filter((f) => f[0] === 4)
+          .map((f) => ({
+            down: f[1] === 1,
+            keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+          }));
+        expect(keyFrames).toEqual([
+          { down: true, keysym: 0xffe3 },
+          { down: true, keysym: 0x0076 },
+          { down: false, keysym: 0x0076 },
+          { down: false, keysym: 0xffe3 },
+        ]);
+      });
+
+      // 3. Guest copies UTF-8 Chinese text -> auto-sync writes directly to macOS host clipboard!
+      const guestUtf8 = new TextEncoder().encode('虚拟机复制中文OK\0');
+      const rawGuest = new Uint8Array(4 + guestUtf8.byteLength);
+      new DataView(rawGuest.buffer).setUint32(0, guestUtf8.byteLength, false);
+      rawGuest.set(guestUtf8, 4);
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+            zlibWrapStored(rawGuest),
+          ),
+        });
+      });
+
+      await waitFor(() => {
+        expect(writeClipboardText).toHaveBeenCalledWith('虚拟机复制中文OK');
+        expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).toBe(
+          '虚拟机复制中文OK',
+        );
+      });
+    } finally {
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
     }
   });
 });

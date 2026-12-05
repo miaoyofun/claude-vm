@@ -1,19 +1,30 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WsVncBridge } from '@claudedeck/tunnel';
 import {
   MAX_FRAMEBUFFER_PIXELS,
   RFB_ENCODING_COPY_RECT,
   RFB_ENCODING_DESKTOP_SIZE,
+  RFB_ENCODING_EXTENDED_CLIPBOARD,
   RFB_ENCODING_RAW,
+  RFB_EXT_CLIP_ACTION_CAPS,
+  RFB_EXT_CLIP_ACTION_NOTIFY,
+  RFB_EXT_CLIP_ACTION_PEEK,
+  RFB_EXT_CLIP_ACTION_PROVIDE,
+  RFB_EXT_CLIP_ACTION_REQUEST,
+  RFB_EXT_CLIP_FORMAT_UTF8,
   RFB_SECURITY_TYPE_VNC_AUTH,
   RfbClient,
+  decodeExtendedClipboardUtf8Provide,
   encodeClientCutText,
   encodeKeyEvent,
   encodePointerEvent,
   encryptVncAuthChallenge,
   mapDomKeyToX11Keysym,
+  normalizeClipboardLineEndings,
+  zlibWrapStored,
   type RfbCopyRect,
   type RfbFramebufferInit,
   type RfbRawRect,
@@ -228,13 +239,14 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     expect(setPixelFormat[16]).toBe(16); // bShift
 
     const setEncodings = sent[4]!;
-    expect(setEncodings.byteLength).toBe(16);
+    expect(setEncodings.byteLength).toBe(20);
     const encView = new DataView(setEncodings.buffer);
     expect(setEncodings[0]).toBe(2); // SetEncodings
-    expect(encView.getUint16(2, false)).toBe(3);
+    expect(encView.getUint16(2, false)).toBe(4);
     expect(encView.getInt32(4, false)).toBe(RFB_ENCODING_RAW);
     expect(encView.getInt32(8, false)).toBe(RFB_ENCODING_COPY_RECT);
     expect(encView.getInt32(12, false)).toBe(RFB_ENCODING_DESKTOP_SIZE);
+    expect(encView.getInt32(16, false)).toBe(RFB_ENCODING_EXTENDED_CLIPBOARD);
 
     const fbReq = sent[5]!;
     expect(fbReq.byteLength).toBe(10);
@@ -1231,5 +1243,118 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
 
       client.close();
     });
+  });
+
+  it('negotiates TigerVNC RFB Extended Clipboard (-1063131698) for full bidirectional UTF-8 Chinese/Emoji sync with CRLF->LF normalization', async () => {
+    const sent: Uint8Array[] = [];
+    const receivedCutTexts: string[] = [];
+    const extStates: boolean[] = [];
+
+    const client = new RfbClient({
+      send: (data) => sent.push(new Uint8Array(data)),
+      onServerCutText: (t) => receivedCutTexts.push(t),
+      onExtendedClipboardReady: (supported) => extStates.push(supported),
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(1280, 800, 'TigerVNC-UTF8'),
+      ),
+    );
+    expect(client.getState()).toBe('connected');
+    expect(client.supportsExtendedClipboard()).toBe(false);
+    sent.length = 0;
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): Uint8Array => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3; // ServerCutText
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out;
+    };
+
+    // 1. Server sends TigerVNC 1.15 CAPS (UTF8 with maxUnsolicitedSize = 0)
+    const serverCapsBody = new Uint8Array(4);
+    new DataView(serverCapsBody.buffer).setUint32(0, 0, false);
+    const serverCapsFlags =
+      RFB_EXT_CLIP_ACTION_CAPS |
+      RFB_EXT_CLIP_ACTION_REQUEST |
+      RFB_EXT_CLIP_ACTION_PEEK |
+      RFB_EXT_CLIP_ACTION_NOTIFY |
+      RFB_EXT_CLIP_ACTION_PROVIDE |
+      RFB_EXT_CLIP_FORMAT_UTF8;
+    feedFragmented(client, buildServerExtClip(serverCapsFlags, serverCapsBody), [2]);
+
+    expect(client.supportsExtendedClipboard()).toBe(true);
+    expect(extStates).toEqual([true]);
+    expect(sent).toHaveLength(1);
+    const clientCapsView = new DataView(sent[0]!.buffer);
+    expect(sent[0]![0]).toBe(6);
+    expect(clientCapsView.getInt32(4, false)).toBe(-8);
+    expect((clientCapsView.getUint32(8, false) & RFB_EXT_CLIP_ACTION_CAPS) !== 0).toBe(true);
+    expect((clientCapsView.getUint32(8, false) & RFB_EXT_CLIP_FORMAT_UTF8) !== 0).toBe(true);
+
+    // 2. Client sends Chinese + Emoji + CRLF -> TigerVNC maxUnsolicited=0 means client sends NOTIFY first
+    sent.length = 0;
+    client.sendCutText('你好Claude测试🚀\r\n第二行');
+    expect(sent).toHaveLength(1);
+    const notifyView = new DataView(sent[0]!.buffer);
+    expect(notifyView.getInt32(4, false)).toBe(-4);
+    expect(notifyView.getUint32(8, false)).toBe(
+      (RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+    );
+
+    // 3. Server sends REQUEST -> Client replies with zlib-wrapped UTF-8 PROVIDE (LF-only, NUL-terminated)
+    sent.length = 0;
+    client.feed(buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8));
+    expect(sent).toHaveLength(1);
+    const provideMsg = sent[0]!;
+    const provideView = new DataView(provideMsg.buffer);
+    expect(provideMsg[0]).toBe(6);
+    expect(provideView.getUint32(8, false)).toBe(
+      (RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+    );
+    const inflatedByNodeZlib = zlib.inflateSync(Buffer.from(provideMsg.subarray(12)));
+    const strLen = inflatedByNodeZlib.readUInt32BE(0);
+    expect(inflatedByNodeZlib[4 + strLen - 1]).toBe(0);
+    expect(inflatedByNodeZlib.subarray(4, 4 + strLen - 1).toString('utf8')).toBe(
+      '你好Claude测试🚀\n第二行',
+    );
+    expect(normalizeClipboardLineEndings('a\r\nb\rc')).toBe('a\nb\nc');
+
+    // 4. Server notifies guest copied Chinese text -> Client requests -> Server provides real Huffman zlib
+    sent.length = 0;
+    client.feed(buildServerExtClip(RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8));
+    expect(sent).toHaveLength(1);
+    expect(new DataView(sent[0]!.buffer).getUint32(8, false)).toBe(
+      (RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
+    );
+
+    const guestUtf8 = Buffer.from('来自Linux虚拟机中文复制✨\0', 'utf8');
+    const rawGuestBlock = Buffer.alloc(4 + guestUtf8.length);
+    rawGuestBlock.writeUInt32BE(guestUtf8.length, 0);
+    guestUtf8.copy(rawGuestBlock, 4);
+    const deflatedGuest = new Uint8Array(zlib.deflateSync(rawGuestBlock));
+    client.feed(
+      buildServerExtClip(RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8, deflatedGuest),
+    );
+
+    await vi.waitFor(() => {
+      expect(receivedCutTexts).toEqual(['来自Linux虚拟机中文复制✨']);
+    });
+
+    // 5. Verify decodeExtendedClipboardUtf8Provide enforces bounded maxBytes ceiling
+    const bigRaw = new Uint8Array(4 + 256);
+    new DataView(bigRaw.buffer).setUint32(0, 256, false);
+    const bigZlib = zlibWrapStored(bigRaw);
+    await expect(decodeExtendedClipboardUtf8Provide(bigZlib, 32)).rejects.toThrow(/exceeded/i);
+
+    client.close();
   });
 });

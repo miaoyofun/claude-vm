@@ -75,6 +75,9 @@ export const IPC_CHANNELS = {
   AUDIT_FLEET: 'claudedeck:audit:fleet',
   PROFILES_EXPORT_BACKUP: 'claudedeck:profiles:export-backup',
   PROFILES_IMPORT_BACKUP: 'claudedeck:profiles:import-backup',
+
+  CLIPBOARD_READ_TEXT: 'claudedeck:clipboard:read-text',
+  CLIPBOARD_WRITE_TEXT: 'claudedeck:clipboard:write-text',
 } as const;
 
 export const CreateProfileInputSchema = z.object({
@@ -500,6 +503,9 @@ export interface ClaudeDeckBridgeApi {
     input: ExportProfilesBackupInput,
   ): Promise<{ payload: string; count: number }>;
   importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]>;
+
+  readClipboardText(): Promise<string>;
+  writeClipboardText(text: string): Promise<void>;
 }
 
 export {
