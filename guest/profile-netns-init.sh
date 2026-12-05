@@ -579,8 +579,8 @@ OAUTH_BROWSER_PATH="${PROFILE_BIN_DIR}/claude-oauth-browser"
 cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export XDG_CURRENT_DESKTOP="GNOME"
-export DESKTOP_SESSION="gnome"
+export XDG_CURRENT_DESKTOP="XFCE"
+export DESKTOP_SESSION="xfce"
 export XDG_SESSION_TYPE="x11"
 export GTK_IM_MODULE="fcitx"
 export QT_IM_MODULE="fcitx"
@@ -945,8 +945,13 @@ LAUNCHER_EOF
   chown root:root "${DESKTOP_LAUNCHER_PATH}"
   chmod 0755 "${DESKTOP_LAUNCHER_PATH}"
 
+  # Create private XDG_RUNTIME_DIR before dbus-run-session starts
+  install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/tmp/xdg-${WORKSPACE_USER}"
+
   # Official Linux claude-desktop rejects --proxy-server/--host-resolver-rules CLI overrides;
   # proxy routing is enforced via HTTP_PROXY/HTTPS_PROXY/ALL_PROXY + fail-closed nftables policy drop.
+  # CRITICAL: Use XDG_CURRENT_DESKTOP=XFCE (NOT GNOME!) so Chromium BOTH selects gnome_libsecret
+  # for Electron safeStorage AND honors HTTP_PROXY/HTTPS_PROXY env vars instead of GNOME GSettings.
   if command -v dbus-run-session >/dev/null 2>&1; then
     runuser -u "${WORKSPACE_USER}" -- env -i \
       HOME="${WORKSPACE_HOME}" \
@@ -955,8 +960,8 @@ LAUNCHER_EOF
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
-      XDG_CURRENT_DESKTOP="GNOME" \
-      DESKTOP_SESSION="gnome" \
+      XDG_CURRENT_DESKTOP="XFCE" \
+      DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
       GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \
@@ -988,8 +993,8 @@ LAUNCHER_EOF
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OAUTH_BROWSER_PATH}" \
-      XDG_CURRENT_DESKTOP="GNOME" \
-      DESKTOP_SESSION="gnome" \
+      XDG_CURRENT_DESKTOP="XFCE" \
+      DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
       GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \

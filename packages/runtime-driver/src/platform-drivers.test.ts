@@ -585,7 +585,8 @@ describe('platform-drivers & guest provisioning', () => {
     expect(netnsInitContent).toContain('-AlwaysShared');
     expect(netnsInitContent).toContain('-SendPrimary=0');
     expect(netnsInitContent).toContain('-SetPrimary=0');
-    expect(netnsInitContent).toContain('XDG_CURRENT_DESKTOP="GNOME"');
+    expect(netnsInitContent).toContain('XDG_CURRENT_DESKTOP="XFCE"');
+    expect(netnsInitContent).not.toContain('XDG_CURRENT_DESKTOP="GNOME"');
     expect(netnsInitContent).toContain('gnome-keyring-daemon --unlock --daemonize --components=secrets');
     expect(netnsInitContent).toContain('--force-device-scale-factor="${SCREEN_SCALE}"');
     expect(netnsInitContent).not.toContain('claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --proxy-server=');
