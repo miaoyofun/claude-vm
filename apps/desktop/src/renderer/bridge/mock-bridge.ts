@@ -1,6 +1,9 @@
 import {
   buildAutoProxyDedupKey,
+  getDefaultLocaleForMode,
+  isAllowedPosixLocaleForMode,
   parseAutoProxyInput,
+  resolveAlignedGeoLocale,
   type AccountDispatchDecision,
   type AddManualProxyInput,
   type AuthorizedMount,
@@ -263,17 +266,8 @@ function synthesizeMockFingerprint(
   };
 }
 
-const COUNTRY_TO_ENGLISH_LOCALE: Readonly<Record<string, { posix: string; browser: string }>> = {
-  US: { posix: 'en_US.UTF-8', browser: 'en-US' },
-  GB: { posix: 'en_GB.UTF-8', browser: 'en-GB' },
-  CA: { posix: 'en_CA.UTF-8', browser: 'en-CA' },
-  AU: { posix: 'en_AU.UTF-8', browser: 'en-AU' },
-  NZ: { posix: 'en_NZ.UTF-8', browser: 'en-NZ' },
-  IE: { posix: 'en_IE.UTF-8', browser: 'en-IE' },
-  SG: { posix: 'en_SG.UTF-8', browser: 'en-SG' },
-};
-
 function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
+  const defaultLocale = getDefaultLocaleForMode(geo.localeMode);
   return {
     timezoneMode: 'auto-from-proxy',
     localeMode: geo.localeMode,
@@ -282,8 +276,8 @@ function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
     resolvedCity: null,
     resolvedAsn: null,
     resolvedTimezone: null,
-    resolvedLocale: 'en_US.UTF-8',
-    resolvedBrowserLang: 'en-US',
+    resolvedLocale: defaultLocale.posixLocale,
+    resolvedBrowserLang: defaultLocale.browserLang,
     lastVerifiedAt: null,
   };
 }
@@ -558,8 +552,6 @@ function buildMockMountFiles(guestAlias: string): Record<string, MockVirtualFile
   };
 }
 
-const ENGLISH_POSIX_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
-
 function isValidMockIanaTimezone(tz: string): boolean {
   const trimmed = tz.trim();
   if (!trimmed || trimmed.length > 64) return false;
@@ -642,6 +634,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const dnsPort = 34100 + (mixedPort - 24100);
       const nowIso = new Date().toISOString();
 
+      const localeMode = input.localeMode ?? 'en_US';
+      const defaultLocale = getDefaultLocaleForMode(localeMode);
+
       const profile: Profile = {
         id: globalThis.crypto.randomUUID(),
         name: input.name.trim(),
@@ -653,14 +648,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         fingerprint: synthesizeMockFingerprint(input.fingerprintOverrides),
         geo: {
           timezoneMode: 'auto-from-proxy',
-          localeMode: input.localeMode ?? 'en_US',
+          localeMode,
           resolvedExitIp: null,
           resolvedCountryCode: null,
           resolvedCity: null,
           resolvedAsn: null,
           resolvedTimezone: null,
-          resolvedLocale: 'en_US.UTF-8',
-          resolvedBrowserLang: 'en-US',
+          resolvedLocale: defaultLocale.posixLocale,
+          resolvedBrowserLang: defaultLocale.browserLang,
           lastVerifiedAt: null,
         },
         proxy: {
@@ -763,14 +758,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         lastEgressMap.delete(existing.id);
       }
 
+      const defaultNextLocale = getDefaultLocaleForMode(nextLocaleMode);
       const nextGeo: Profile['geo'] = proxyChanged
         ? clearStaleGeoVerification({ ...existing.geo, localeMode: nextLocaleMode })
         : localeModeChanged
           ? {
               ...existing.geo,
               localeMode: nextLocaleMode,
-              resolvedLocale: 'en_US.UTF-8',
-              resolvedBrowserLang: 'en-US',
+              resolvedLocale: defaultNextLocale.posixLocale,
+              resolvedBrowserLang: defaultNextLocale.browserLang,
             }
           : {
               ...existing.geo,
@@ -890,9 +886,20 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         },
         mode === 'quick' ? existing.fingerprint.guestUsers : undefined,
       );
+      const normalizedGeo = isAllowedPosixLocaleForMode(
+        existing.geo.resolvedLocale,
+        existing.geo.localeMode,
+      )
+        ? existing.geo
+        : {
+            ...existing.geo,
+            resolvedLocale: getDefaultLocaleForMode(existing.geo.localeMode).posixLocale,
+            resolvedBrowserLang: getDefaultLocaleForMode(existing.geo.localeMode).browserLang,
+          };
       const updated: Profile = {
         ...existing,
         fingerprint: { ...nextFp, createdAt: existing.fingerprint.createdAt },
+        geo: normalizedGeo,
         claudeAccount:
           mode === 'full'
             ? {
@@ -1372,13 +1379,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         return mismatch;
       }
 
-      const mappedLocale =
-        profile.geo.localeMode === 'auto-english-by-country' &&
-        Object.hasOwn(COUNTRY_TO_ENGLISH_LOCALE, geoInfo.cc)
-          ? COUNTRY_TO_ENGLISH_LOCALE[geoInfo.cc]!
-          : COUNTRY_TO_ENGLISH_LOCALE.US!;
-      const alignedLocale = mappedLocale.posix;
-      const alignedBrowserLang = mappedLocale.browser;
+      const aligned = resolveAlignedGeoLocale(
+        { timezone: geoInfo.tz, countryCode: geoInfo.cc },
+        profile.geo.localeMode,
+      );
+      const alignedLocale = aligned.posixLocale;
+      const alignedBrowserLang = aligned.browserLang;
 
       const okRes: EgressCheckResult = {
         ok: true,
@@ -1628,6 +1634,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         throw new Error(egress.error ?? 'Preflight egress verification failed.');
       }
 
+      const fallbackLocale = getDefaultLocaleForMode(profile.geo.localeMode).posixLocale;
+      const appliedLocale = egress.alignedLocale ?? fallbackLocale;
+
       const instance: RuntimeInstanceInfo = {
         profileId,
         status: 'running',
@@ -1644,8 +1653,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           LOGNAME: profile.fingerprint.guestUsers.workspaceUser,
           SHELL: '/bin/bash',
           TZ: egress.timezone,
-          LANG: egress.alignedLocale ?? 'en_US.UTF-8',
-          LC_ALL: egress.alignedLocale ?? 'en_US.UTF-8',
+          LANG: appliedLocale,
+          LC_ALL: appliedLocale,
           ALL_PROXY: `socks5h://127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
           HTTPS_PROXY: `http://127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
           NO_PROXY: '127.0.0.1,localhost',
@@ -1712,7 +1721,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const proxyBound = Boolean(profile.proxy.targetId);
       const egressOk = Boolean(profile.geo.resolvedExitIp && profile.geo.lastVerifiedAt);
       const tzOk = Boolean(
-        profile.geo.resolvedTimezone && /^en_[A-Z]{2}\.UTF-8$/.test(profile.geo.resolvedLocale),
+        profile.geo.resolvedTimezone &&
+          isAllowedPosixLocaleForMode(profile.geo.resolvedLocale, profile.geo.localeMode),
       );
 
       return {
@@ -1738,7 +1748,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           },
           {
             id: 'tz-locale-aligned',
-            label: 'Proxy Timezone & en_US.UTF-8 Locale Lock',
+            label:
+              profile.geo.localeMode === 'zh_CN'
+                ? 'Proxy Timezone & Explicit zh_CN.UTF-8 Locale Lock'
+                : 'Proxy Timezone & en_US.UTF-8 Locale Lock',
             passed: tzOk,
             detail: tzOk
               ? `TZ=${profile.geo.resolvedTimezone} · LANG=${profile.geo.resolvedLocale} (zero host TZ/Locale leak).`
@@ -1981,9 +1994,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       }
 
       const acceptLanguage =
-        profile.geo.resolvedBrowserLang === 'en-US'
-          ? 'en-US,en;q=0.9'
-          : `${profile.geo.resolvedBrowserLang},en-US;q=0.9,en;q=0.8`;
+        profile.geo.localeMode === 'zh_CN'
+          ? getDefaultLocaleForMode('zh_CN').acceptLanguage
+          : profile.geo.resolvedBrowserLang === 'en-US'
+            ? 'en-US,en;q=0.9'
+            : `${profile.geo.resolvedBrowserLang},en-US;q=0.9,en;q=0.8`;
 
       const existing = isolatedWindows.get(profile.id);
       const info: IsolatedWindowInfo = {
@@ -2230,8 +2245,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         }
 
         totalChecks += 1;
-        const hasValidTz = Boolean(p.geo.resolvedTimezone);
-        const hasValidLocale = /^en_[A-Z]{2}\.UTF-8$/.test(p.geo.resolvedLocale);
+        const hasValidTz = Boolean(
+          p.geo.resolvedTimezone && isValidMockIanaTimezone(p.geo.resolvedTimezone),
+        );
+        const hasValidLocale = isAllowedPosixLocaleForMode(
+          p.geo.resolvedLocale,
+          p.geo.localeMode,
+        );
         if (!hasValidTz || !hasValidLocale) {
           findings.push({
             id: `geo-alignment-${p.id}`,
@@ -2240,7 +2260,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             profileIds: [p.id],
             summary: `Profile "${p.name}" failed geo/locale alignment: ${!hasValidTz ? 'missing verified IANA timezone' : 'invalid locale'}.`,
             remediation:
-              'Verify profile egress through its bound proxy to align IANA timezone and en_XX.UTF-8 locale.',
+              p.geo.localeMode === 'zh_CN'
+                ? 'Verify profile egress through its bound proxy to align IANA timezone and zh_CN.UTF-8 locale.'
+                : 'Verify profile egress through its bound proxy to align IANA timezone and en_XX.UTF-8 locale.',
           });
         } else {
           passedChecks += 1;
@@ -2643,12 +2665,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           continue;
         }
 
-        // 3. Unconditional English POSIX locale lock (en_XX.UTF-8)
-        if (!ENGLISH_POSIX_LOCALE_REGEX.test(p.geo.resolvedLocale)) {
+        // 3. Explicit POSIX locale lock (en_XX.UTF-8 by default, or zh_CN.UTF-8 when explicitly opted in)
+        if (!isAllowedPosixLocaleForMode(p.geo.resolvedLocale, p.geo.localeMode)) {
           skippedProfiles.push({
             profileId: p.id,
             profileName: p.name,
-            reason: `Guest locale "${p.geo.resolvedLocale}" is not locked to en_XX.UTF-8`,
+            reason:
+              p.geo.localeMode === 'zh_CN'
+                ? `Guest locale "${p.geo.resolvedLocale}" is not locked to zh_CN.UTF-8`
+                : `Guest locale "${p.geo.resolvedLocale}" is not locked to en_XX.UTF-8`,
           });
           continue;
         }

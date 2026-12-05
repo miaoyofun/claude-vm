@@ -9,6 +9,7 @@ import {
   EnvIsolationError,
   FleetAuditReportSchema,
   GeoAlignmentError,
+  GeoAlignmentStateSchema,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
   MAX_AUTO_PROXY_LINES,
@@ -25,7 +26,10 @@ import {
   computeProfileSubnetSlot,
   decryptProfileBackupEnvelope,
   encryptProfileBackupEnvelope,
+  getDefaultLocaleForMode,
   inspectProfileBackupEnvelope,
+  isAllowedBrowserLangForMode,
+  isAllowedPosixLocaleForMode,
   isForbiddenPrivateIp,
   isPrivateOrLocalHostname,
   isSelfReferentialProxyLoopback,
@@ -116,6 +120,80 @@ describe('@claudedeck/shared security invariants', () => {
         'auto-english-by-country',
       );
       expect(uk.tz).toBe('Europe/London');
+    });
+
+    it('emits zh_CN.UTF-8 / zh-CN ONLY via explicit zh_CN localeMode while locking TZ to proxy exit', () => {
+      const zhAligned = resolveAlignedGeoLocale(
+        { timezone: 'America/Los_Angeles', countryCode: 'US' },
+        'zh_CN',
+      );
+      expect(zhAligned).toEqual({
+        tz: 'America/Los_Angeles',
+        posixLocale: 'zh_CN.UTF-8',
+        browserLang: 'zh-CN',
+        acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+      });
+
+      expect(getDefaultLocaleForMode('zh_CN')).toEqual({
+        posixLocale: 'zh_CN.UTF-8',
+        browserLang: 'zh-CN',
+        acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+      });
+      expect(getDefaultLocaleForMode('en_US')).toEqual({
+        posixLocale: 'en_US.UTF-8',
+        browserLang: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+      });
+
+      expect(isAllowedPosixLocaleForMode('zh_CN.UTF-8', 'zh_CN')).toBe(true);
+      expect(isAllowedPosixLocaleForMode('en_US.UTF-8', 'zh_CN')).toBe(false);
+      expect(isAllowedPosixLocaleForMode('zh_CN.UTF-8', 'en_US')).toBe(false);
+      expect(isAllowedPosixLocaleForMode('zh_CN.UTF-8', 'auto-english-by-country')).toBe(false);
+      expect(isAllowedBrowserLangForMode('zh-CN', 'zh_CN')).toBe(true);
+      expect(isAllowedBrowserLangForMode('en-US', 'zh_CN')).toBe(false);
+      expect(isAllowedBrowserLangForMode('zh-CN', 'en_US')).toBe(false);
+    });
+
+    it('enforces GeoAlignmentStateSchema superRefine between localeMode and resolved locale fields', () => {
+      expect(
+        GeoAlignmentStateSchema.safeParse({
+          localeMode: 'zh_CN',
+          resolvedLocale: 'zh_CN.UTF-8',
+          resolvedBrowserLang: 'zh-CN',
+        }).success,
+      ).toBe(true);
+
+      expect(
+        GeoAlignmentStateSchema.safeParse({
+          localeMode: 'en_US',
+          resolvedLocale: 'zh_CN.UTF-8',
+          resolvedBrowserLang: 'en-US',
+        }).success,
+      ).toBe(false);
+
+      expect(
+        GeoAlignmentStateSchema.safeParse({
+          localeMode: 'en_US',
+          resolvedLocale: 'en_US.UTF-8',
+          resolvedBrowserLang: 'zh-CN',
+        }).success,
+      ).toBe(false);
+
+      expect(
+        GeoAlignmentStateSchema.safeParse({
+          localeMode: 'zh_CN',
+          resolvedLocale: 'en_US.UTF-8',
+          resolvedBrowserLang: 'zh-CN',
+        }).success,
+      ).toBe(false);
+
+      expect(
+        GeoAlignmentStateSchema.safeParse({
+          localeMode: 'zh_CN',
+          resolvedLocale: 'zh_CN.UTF-8',
+          resolvedBrowserLang: 'en-US',
+        }).success,
+      ).toBe(false);
     });
   });
 
@@ -528,6 +606,87 @@ describe('@claudedeck/shared security invariants', () => {
         ),
       ).not.toThrow();
     });
+
+    it('allows zh_CN.UTF-8 guest env ONLY when localeMode is explicitly zh_CN and still fails closed otherwise', () => {
+      const zhEnv = buildIsolatedGuestEnv({
+        tz: 'America/New_York',
+        posixLocale: 'zh_CN.UTF-8',
+        localeMode: 'zh_CN',
+        workspaceUser: 'alex42',
+        workspaceHome: '/home/alex42',
+        proxyHost: '10.200.1.1',
+        proxyPort: 24101,
+      });
+
+      expect(zhEnv.TZ).toBe('America/New_York');
+      expect(zhEnv.LANG).toBe('zh_CN.UTF-8');
+      expect(zhEnv.LC_ALL).toBe('zh_CN.UTF-8');
+      expect(zhEnv.LANGUAGE).toBe('zh_CN');
+
+      // Passes assertZeroHostEnvLeak ONLY when localeMode: 'zh_CN' is explicitly passed
+      expect(() =>
+        assertZeroHostEnvLeak(zhEnv, {
+          hostHomeDir: os.homedir(),
+          hostUsername: os.userInfo().username,
+          localeMode: 'zh_CN',
+        }),
+      ).not.toThrow();
+
+      // Still fails closed if localeMode is omitted or English
+      expect(() =>
+        assertZeroHostEnvLeak(zhEnv, {
+          hostHomeDir: os.homedir(),
+          hostUsername: os.userInfo().username,
+        }),
+      ).toThrow(EnvIsolationError);
+
+      expect(() =>
+        assertZeroHostEnvLeak(zhEnv, {
+          hostHomeDir: os.homedir(),
+          hostUsername: os.userInfo().username,
+          localeMode: 'en_US',
+        }),
+      ).toThrow(EnvIsolationError);
+
+      // Even under localeMode: 'zh_CN', leaked zh_* values in unrelated env vars remain rejected
+      expect(() =>
+        assertZeroHostEnvLeak(
+          { ...zhEnv, CUSTOM_VAR: 'zh_CN.UTF-8' },
+          {
+            hostHomeDir: os.homedir(),
+            localeMode: 'zh_CN',
+          },
+        ),
+      ).toThrow(EnvIsolationError);
+
+      // buildIsolatedGuestEnv rejects zh_CN.UTF-8 when localeMode is omitted, en_US, or auto-english-by-country
+      for (const mode of [undefined, 'en_US', 'auto-english-by-country'] as const) {
+        expect(() =>
+          buildIsolatedGuestEnv({
+            tz: 'America/New_York',
+            posixLocale: 'zh_CN.UTF-8',
+            localeMode: mode,
+            workspaceUser: 'alex42',
+            workspaceHome: '/home/alex42',
+            proxyHost: '10.200.1.1',
+            proxyPort: 24101,
+          }),
+        ).toThrow(EnvIsolationError);
+      }
+
+      // buildIsolatedGuestEnv rejects en_US.UTF-8 when localeMode is explicitly zh_CN
+      expect(() =>
+        buildIsolatedGuestEnv({
+          tz: 'America/New_York',
+          posixLocale: 'en_US.UTF-8',
+          localeMode: 'zh_CN',
+          workspaceUser: 'alex42',
+          workspaceHome: '/home/alex42',
+          proxyHost: '10.200.1.1',
+          proxyPort: 24101,
+        }),
+      ).toThrow(EnvIsolationError);
+    });
   });
 
   describe('Hostname and MAC schemas', () => {
@@ -695,12 +854,16 @@ describe('@claudedeck/shared security invariants', () => {
       expectedCountryCode?: string | null;
       resolvedCountryCode?: string | null;
       resolvedTimezone?: string | null;
+      localeMode?: Profile['geo']['localeMode'];
       resolvedLocale?: string;
+      resolvedBrowserLang?: string;
       authorizedMounts?: Profile['authorizedMounts'];
     } = {}): Profile {
       const nowIso = new Date().toISOString();
       const hex2 = (n: number) => (n & 0xff).toString(16).padStart(2, '0');
       const alphaChar = String.fromCharCode('a'.charCodeAt(0) + (seed % 16));
+      const localeMode = overrides.localeMode ?? 'en_US';
+      const defaultLocale = getDefaultLocaleForMode(localeMode);
       const base = ProfileSchema.parse({
         id: crypto.randomUUID(),
         name: overrides.name ?? `Profile-${seed}`,
@@ -753,7 +916,7 @@ describe('@claudedeck/shared security invariants', () => {
         },
         geo: {
           timezoneMode: 'auto-from-proxy',
-          localeMode: 'en_US',
+          localeMode,
           resolvedExitIp: `198.51.100.${10 + seed}`,
           resolvedCountryCode:
             overrides.resolvedCountryCode !== undefined ? overrides.resolvedCountryCode : 'US',
@@ -763,8 +926,8 @@ describe('@claudedeck/shared security invariants', () => {
             overrides.resolvedTimezone !== undefined
               ? overrides.resolvedTimezone
               : 'America/Los_Angeles',
-          resolvedLocale: 'en_US.UTF-8',
-          resolvedBrowserLang: 'en-US',
+          resolvedLocale: defaultLocale.posixLocale,
+          resolvedBrowserLang: defaultLocale.browserLang,
           lastVerifiedAt: nowIso,
         },
         proxy: {
@@ -786,6 +949,9 @@ describe('@claudedeck/shared security invariants', () => {
 
       if (overrides.resolvedLocale !== undefined) {
         base.geo.resolvedLocale = overrides.resolvedLocale;
+      }
+      if (overrides.resolvedBrowserLang !== undefined) {
+        base.geo.resolvedBrowserLang = overrides.resolvedBrowserLang;
       }
       return base;
     }
@@ -977,6 +1143,53 @@ describe('@claudedeck/shared security invariants', () => {
         (f) => f.id === `geo-country-mismatch-${runningBad.id}`,
       );
       expect(runningCountry?.severity).toBe('critical');
+    });
+
+    it('passes explicit zh_CN opt-in profiles in runFleetIsolationAudit while still flagging leaked zh_CN on en_US profiles', () => {
+      const explicitZh = makeAuditProfile(21, {
+        name: 'Explicit-ZH',
+        localeMode: 'zh_CN',
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedBrowserLang: 'zh-CN',
+        resolvedTimezone: 'America/Los_Angeles',
+        expectedCountryCode: 'US',
+        resolvedCountryCode: 'US',
+      });
+      const cleanZhReport = runFleetIsolationAudit([explicitZh]);
+      expect(cleanZhReport.scorePercent).toBe(100);
+      expect(cleanZhReport.findings).toEqual([]);
+
+      const leakedZhOnEnglish = makeAuditProfile(22, {
+        name: 'Leaked-ZH-On-EN',
+        status: 'running',
+        localeMode: 'en_US',
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedTimezone: 'America/New_York',
+      });
+      const mismatchedEnOnZh = makeAuditProfile(23, {
+        name: 'Mismatched-EN-On-ZH',
+        status: 'stopped',
+        localeMode: 'zh_CN',
+        resolvedLocale: 'en_US.UTF-8',
+        resolvedTimezone: 'America/New_York',
+      });
+      const mixedReport = runFleetIsolationAudit([explicitZh, leakedZhOnEnglish, mismatchedEnOnZh]);
+
+      expect(mixedReport.findings.some((f) => f.id === `geo-alignment-${explicitZh.id}`)).toBe(
+        false,
+      );
+
+      const leakedFinding = mixedReport.findings.find(
+        (f) => f.id === `geo-alignment-${leakedZhOnEnglish.id}`,
+      );
+      expect(leakedFinding?.severity).toBe('critical');
+      expect(leakedFinding?.summary).toContain('zh_CN.UTF-8');
+
+      const mismatchFinding = mixedReport.findings.find(
+        (f) => f.id === `geo-alignment-${mismatchedEnOnZh.id}`,
+      );
+      expect(mismatchFinding?.severity).toBe('warning');
+      expect(mismatchFinding?.summary).toContain('en_US.UTF-8');
     });
 
     it('validates canonical state.json payloads with DeckStateSchema', () => {

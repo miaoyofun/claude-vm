@@ -1,4 +1,5 @@
-import { isValidIanaTimezone } from './geo-locale.js';
+import { isAllowedPosixLocaleForMode, isValidIanaTimezone } from './geo-locale.js';
+import type { LocaleMode } from './schemas.js';
 
 export class EnvIsolationError extends Error {
   constructor(message: string) {
@@ -12,6 +13,7 @@ const VALID_ENGLISH_UTF8_LOCALE = /^en_[A-Z]{2}\.UTF-8$/;
 export interface GuestEnvInput {
   tz: string;
   posixLocale: string;
+  localeMode?: LocaleMode;
   workspaceUser: string;
   workspaceHome: string;
   proxyHost: string;
@@ -75,9 +77,12 @@ export function buildIsolatedGuestEnv(input: GuestEnvInput): Record<string, stri
   if (!isValidIanaTimezone(input.tz)) {
     throw new EnvIsolationError(`Refusing to build guest env with invalid TZ "${input.tz}".`);
   }
-  if (!VALID_ENGLISH_UTF8_LOCALE.test(input.posixLocale)) {
+  const localeMode: LocaleMode = input.localeMode ?? 'en_US';
+  if (!isAllowedPosixLocaleForMode(input.posixLocale, localeMode)) {
     throw new EnvIsolationError(
-      `Refusing to build guest env with non-English locale "${input.posixLocale}" (must match en_XX.UTF-8).`,
+      localeMode === 'zh_CN'
+        ? `Refusing to build guest env with invalid zh_CN locale "${input.posixLocale}" (must be zh_CN.UTF-8).`
+        : `Refusing to build guest env with non-English locale "${input.posixLocale}" (must match en_XX.UTF-8 unless localeMode is explicitly "zh_CN").`,
     );
   }
   if (!input.workspaceHome.startsWith('/home/')) {
@@ -206,17 +211,20 @@ function isHostHomeOrSubpath(value: string, hostHomeDir: string): boolean {
  */
 export function assertZeroHostEnvLeak(
   candidateEnv: Readonly<Record<string, string>>,
-  hostInfo: { hostHomeDir: string; hostUsername?: string },
+  hostInfo: { hostHomeDir: string; hostUsername?: string; localeMode?: LocaleMode },
 ): void {
+  const localeMode: LocaleMode = hostInfo.localeMode ?? 'en_US';
   for (const [key, val] of Object.entries(candidateEnv)) {
     const upperKey = key.toUpperCase();
     if (upperKey === 'LANG' || upperKey === 'LC_ALL') {
       if (key !== 'LANG' && key !== 'LC_ALL') {
         throw new EnvIsolationError(`Leaked non-canonical locale env key: ${key}`);
       }
-      if (!VALID_ENGLISH_UTF8_LOCALE.test(val)) {
+      if (!isAllowedPosixLocaleForMode(val, localeMode)) {
         throw new EnvIsolationError(
-          `Leaked non-aligned locale "${val}" in env var ${key} (must match en_XX.UTF-8)`,
+          localeMode === 'zh_CN'
+            ? `Leaked non-aligned locale "${val}" in env var ${key} (expected zh_CN.UTF-8)`
+            : `Leaked non-aligned locale "${val}" in env var ${key} (must match en_XX.UTF-8)`,
         );
       }
     } else if (FORBIDDEN_ENV_KEY_PATTERNS.some((rx) => rx.test(key))) {
@@ -232,7 +240,12 @@ export function assertZeroHostEnvLeak(
     ) {
       throw new EnvIsolationError(`Leaked host username in env var ${key}`);
     }
-    if (/^zh_/i.test(val)) {
+    const isExplicitZhLocaleVar =
+      localeMode === 'zh_CN' &&
+      ((key === 'LANG' && val === 'zh_CN.UTF-8') ||
+        (key === 'LC_ALL' && val === 'zh_CN.UTF-8') ||
+        (key === 'LANGUAGE' && val === 'zh_CN'));
+    if (!isExplicitZhLocaleVar && /^zh_/i.test(val)) {
       throw new EnvIsolationError(`Leaked non-aligned locale "${val}" in env var ${key}`);
     }
   }

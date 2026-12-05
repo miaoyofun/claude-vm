@@ -68,9 +68,11 @@ beforeEach(() => {
   resetMockBridgeForTesting();
   try {
     window.localStorage.removeItem('claudedeck:color-scheme');
+    window.localStorage.removeItem('claudedeck:ui-lang');
   } catch {
     // ignore
   }
+  document.documentElement.lang = '';
   document.head.querySelector('meta[name="color-scheme"]')?.remove();
   if (originalClipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
@@ -87,9 +89,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   try {
     window.localStorage.removeItem('claudedeck:color-scheme');
+    window.localStorage.removeItem('claudedeck:ui-lang');
   } catch {
     // ignore
   }
+  document.documentElement.lang = '';
   document.head.querySelector('meta[name="color-scheme"]')?.remove();
   if (originalClipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
@@ -3378,5 +3382,156 @@ describe('ClaudeDeck Desktop Console UI', () => {
     Object.defineProperty(oversizedFile, 'size', { value: 2 * 1024 * 1024 + 1 });
     fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
     expect((await screen.findByRole('alert')).textContent).toMatch(/2 MiB/);
+  });
+
+  it('toggles sidebar 中文 / EN UI switcher, syncs document.documentElement.lang and localStorage, and translates Sidebar, ProfilesView, ProxyPoolView, and ProfileFormModal', async () => {
+    const { unmount } = render(<App />);
+
+    // 1. Default UI language is 'zh' with document.documentElement.lang === 'zh-CN'
+    expect(document.documentElement.lang).toBe('zh-CN');
+    const langSwitcher = screen.getByRole('group', { name: '界面语言' });
+    const zhBtn = within(langSwitcher).getByRole('button', { name: '中文' });
+    const enBtn = within(langSwitcher).getByRole('button', { name: 'EN' });
+    expect(zhBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(enBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByText('环境管理')).toBeTruthy();
+    expect(screen.getByText('隔离控制台')).toBeTruthy();
+
+    // 2. Toggle to English -> updates document.documentElement.lang, persists localStorage, and translates Sidebar + ProfilesView
+    fireEvent.click(enBtn);
+    expect(document.documentElement.lang).toBe('en');
+    expect(window.localStorage.getItem('claudedeck:ui-lang')).toBe('en');
+    expect(enBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(zhBtn.getAttribute('aria-pressed')).toBe('false');
+
+    expect(screen.getByText('Isolated Console')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Profiles/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Accounts/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Proxies/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Workbenches/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Guardrails/i })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Isolated Profiles' })).toBeTruthy();
+
+    const appearanceGroupEn = screen.getByRole('group', { name: 'Appearance' });
+    expect(within(appearanceGroupEn).getByRole('button', { name: 'Light' })).toBeTruthy();
+    expect(within(appearanceGroupEn).getByRole('button', { name: 'Auto' })).toBeTruthy();
+    expect(within(appearanceGroupEn).getByRole('button', { name: 'Dark' })).toBeTruthy();
+
+    // 3. Open ProfileFormModal in English -> crisp English labels and options
+    const newProfileBtns = screen.getAllByRole('button', { name: 'New Profile' });
+    fireEvent.click(newProfileBtns[0]!);
+    const modalEn = screen.getByRole('dialog', { name: 'New Isolated Profile' });
+    expect(within(modalEn).getByLabelText('Profile Name')).toBeTruthy();
+    expect(within(modalEn).getByLabelText('Guest Language')).toBeTruthy();
+    expect(within(modalEn).getByRole('option', { name: /English · Default/i })).toBeTruthy();
+    expect(within(modalEn).getByRole('option', { name: /Simplified Chinese/i })).toBeTruthy();
+    fireEvent.click(within(modalEn).getByRole('button', { name: 'Cancel' }));
+
+    // 4. Switch to ProxyPoolView in English -> clean English headers & quick import
+    fireEvent.click(screen.getByRole('button', { name: /Proxies/i }));
+    expect(await screen.findByRole('heading', { name: 'Proxy Pool & Chains' })).toBeTruthy();
+    expect(screen.getByLabelText('Paste proxy list')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add to Pool' })).toBeTruthy();
+
+    // 5. Toggle back to Chinese -> restores zh-CN, localStorage, and Chinese copy across views
+    fireEvent.click(zhBtn);
+    expect(document.documentElement.lang).toBe('zh-CN');
+    expect(window.localStorage.getItem('claudedeck:ui-lang')).toBe('zh');
+    expect(zhBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: /代理与链路/i })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /代理与链路/i })).toBeTruthy();
+    expect(screen.getByLabelText('批量粘贴代理 IP')).toBeTruthy();
+
+    // 6. Cross-window storage event syncs UI language cleanly
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'claudedeck:ui-lang',
+          newValue: 'en',
+        }),
+      );
+    });
+    expect(document.documentElement.lang).toBe('en');
+    expect(screen.getByRole('heading', { name: 'Proxy Pool & Chains' })).toBeTruthy();
+
+    // 7. Re-mounting hydrates persisted 'en' language from localStorage
+    unmount();
+    window.localStorage.setItem('claudedeck:ui-lang', 'en');
+    render(<App />);
+    expect(document.documentElement.lang).toBe('en');
+    expect(screen.getByRole('heading', { name: 'Isolated Profiles' })).toBeTruthy();
+  });
+
+  it('supports explicit zh_CN guest locale opt-in in ProfileFormModal and maintains full mock-bridge parity across egress, runtime, diagnostics, audit, and dispatch', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'ZH-Locale-Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-SJC-Exit',
+    });
+    window.claudedeck = baseApi;
+
+    render(<App />);
+
+    // Open New Profile modal and select Simplified Chinese (zh_CN)
+    const createBtns = await screen.findAllByRole('button', { name: /\+ 新建隔离环境/i });
+    fireEvent.click(createBtns[0]!);
+
+    const dialog = screen.getByRole('dialog', { name: /新建隔离环境/i });
+    fireEvent.change(within(dialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Claude-ZH-OptIn-01' },
+    });
+
+    const localeSelect = within(dialog).getByLabelText(/英文语言策略|语言策略/i) as HTMLSelectElement;
+    expect(localeSelect.value).toBe('en_US');
+    expect(within(dialog).queryByTestId('profile-locale-zh-hint')).toBeNull();
+
+    // Select zh_CN -> explicit opt-in amber hint appears
+    fireEvent.change(localeSelect, { target: { value: 'zh_CN' } });
+    expect(localeSelect.value).toBe('zh_CN');
+    const zhHint = within(dialog).getByTestId('profile-locale-zh-hint');
+    expect(zhHint.textContent).toContain('zh_CN.UTF-8');
+    expect(zhHint.textContent).toContain('绝不继承宿主机变量');
+
+    const proxySelect = within(dialog).getByLabelText(/目标节点 \/ 代理链/i) as HTMLSelectElement;
+    fireEvent.change(proxySelect, { target: { value: proxies.nodes[0]!.id } });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /创建隔离环境/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Claude-ZH-OptIn-01')).toBeTruthy();
+    });
+
+    // Verify created profile has zh_CN localeMode, resolvedLocale, and resolvedBrowserLang
+    const profiles = await baseApi.listProfiles();
+    const created = profiles.find((p) => p.name === 'Claude-ZH-OptIn-01');
+    expect(created).toBeTruthy();
+    expect(created!.geo.localeMode).toBe('zh_CN');
+    expect(created!.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+    expect(created!.geo.resolvedBrowserLang).toBe('zh-CN');
+
+    // Verify egress, runtime env, diagnostics, fleet audit, and smart dispatch all honor explicit zh_CN
+    const egress = await baseApi.verifyProfileEgress(created!.id);
+    expect(egress.ok).toBe(true);
+    expect(egress.alignedLocale).toBe('zh_CN.UTF-8');
+    expect(egress.alignedBrowserLang).toBe('zh-CN');
+
+    const runtime = await baseApi.startProfileRuntime(created!.id);
+    expect(runtime.appliedEnv.LANG).toBe('zh_CN.UTF-8');
+    expect(runtime.appliedEnv.LC_ALL).toBe('zh_CN.UTF-8');
+
+    const diag = await baseApi.getProfileDiagnostics(created!.id);
+    expect(diag.securityChecks.find((c) => c.id === 'tz-locale-aligned')?.passed).toBe(true);
+
+    const audit = await baseApi.runFleetIsolationAudit!();
+    expect(audit.findings.filter((f) => f.category === 'geo-alignment')).toHaveLength(0);
+
+    await baseApi.updateClaudeAccountMeta!({
+      profileId: created!.id,
+      desktopAuthorized: true,
+      autoDispatch: true,
+    });
+    const dispatch = await baseApi.dispatchNextClaudeAccount!({ strategy: 'balanced' });
+    expect(dispatch.selectedProfileId).toBe(created!.id);
   });
 });

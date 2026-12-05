@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getDefaultLocaleForMode } from './geo-locale.js';
 import { ProfileSchema, type Profile } from './schemas.js';
 
 export const BACKUP_FORMAT = 'claudedeck-backup' as const;
@@ -167,6 +168,7 @@ function decodeStrictBase64(value: unknown, fieldName: string): Buffer {
  * so backed-up/imported profiles must re-verify live proxy egress before launch.
  */
 export function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
+  const defaults = getDefaultLocaleForMode(geo.localeMode);
   return {
     timezoneMode: 'auto-from-proxy',
     localeMode: geo.localeMode,
@@ -175,8 +177,8 @@ export function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
     resolvedCity: null,
     resolvedAsn: null,
     resolvedTimezone: null,
-    resolvedLocale: 'en_US.UTF-8',
-    resolvedBrowserLang: 'en-US',
+    resolvedLocale: defaults.posixLocale,
+    resolvedBrowserLang: defaults.browserLang,
     lastVerifiedAt: null,
   };
 }

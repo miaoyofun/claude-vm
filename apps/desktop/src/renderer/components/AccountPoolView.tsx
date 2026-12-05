@@ -22,6 +22,7 @@ import type {
   IsolatedWindowTarget,
   Profile,
 } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
 export interface AccountPoolViewProps {
@@ -134,6 +135,7 @@ export function AccountPoolView({
   onVerifyEgress,
   onNotify,
 }: AccountPoolViewProps) {
+  const { isEn, t } = useUiLanguage();
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyAutoDispatch, setOnlyAutoDispatch] = useState(false);
 
@@ -268,7 +270,10 @@ export function AccountPoolView({
       await onProfilesChanged();
       onNotify?.({
         tone: 'ok',
-        message: `已${nextEnabled ? '开启' : '关闭'}环境 "${profile.name}" 的智能自动调度 (autoDispatch=${String(nextEnabled)})。`,
+        message: t(
+          `已${nextEnabled ? '开启' : '关闭'}环境 "${profile.name}" 的智能自动调度 (autoDispatch=${String(nextEnabled)})。`,
+          `${nextEnabled ? 'Enabled' : 'Disabled'} smart auto-dispatch for "${profile.name}".`,
+        ),
       });
     } catch (err) {
       onNotify?.({
@@ -293,31 +298,56 @@ export function AccountPoolView({
 
     const trimmedEmail = form.email.trim();
     if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setEditError('请输入有效的 Claude 账号邮箱地址 (Invalid email address).');
+      setEditError(
+        t(
+          '请输入有效的 Claude 账号邮箱地址 (Invalid email address).',
+          'Invalid email address.',
+        ),
+      );
       return;
     }
 
     const parsedPriority = parseStrictNumber(form.priority);
     if (!Number.isInteger(parsedPriority) || parsedPriority < 1 || parsedPriority > 999) {
-      setEditError('优先级必须为 1 到 999 之间的整数 (Priority must be integer 1..999).');
+      setEditError(
+        t(
+          '优先级必须为 1 到 999 之间的整数 (Priority must be integer 1..999).',
+          'Priority must be integer 1..999.',
+        ),
+      );
       return;
     }
 
     const parsed5h = parseStrictNumber(form.fiveHourUsagePercent);
     if (!Number.isFinite(parsed5h) || parsed5h < 0 || parsed5h > 100) {
-      setEditError('5h 滚动使用率必须在 0 到 100 之间 (5h usage must be 0..100).');
+      setEditError(
+        t(
+          '5h 滚动使用率必须在 0 到 100 之间 (5h usage must be 0..100).',
+          '5h usage must be 0..100.',
+        ),
+      );
       return;
     }
 
     const parsed7d = parseStrictNumber(form.sevenDayUsagePercent);
     if (!Number.isFinite(parsed7d) || parsed7d < 0 || parsed7d > 100) {
-      setEditError('7d 周额度使用率必须在 0 到 100 之间 (7d usage must be 0..100).');
+      setEditError(
+        t(
+          '7d 周额度使用率必须在 0 到 100 之间 (7d usage must be 0..100).',
+          '7d usage must be 0..100.',
+        ),
+      );
       return;
     }
 
     const parsedSessions = parseStrictNumber(form.activeSessionCount);
     if (!Number.isInteger(parsedSessions) || parsedSessions < 0) {
-      setEditError('活跃会话数必须为非负整数 (Active sessions must be integer >= 0).');
+      setEditError(
+        t(
+          '活跃会话数必须为非负整数 (Active sessions must be integer >= 0).',
+          'Active sessions must be integer >= 0.',
+        ),
+      );
       return;
     }
 
@@ -343,7 +373,10 @@ export function AccountPoolView({
       closeEditModal();
       onNotify?.({
         tone: 'ok',
-        message: `已保存环境 "${savedName}" 的 Claude 账号与额度配置 (5h ${parsed5h}% · 7d ${parsed7d}% · Priority #${parsedPriority})。`,
+        message: t(
+          `已保存环境 "${savedName}" 的 Claude 账号与额度配置 (5h ${parsed5h}% · 7d ${parsed7d}% · Priority #${parsedPriority})。`,
+          `Saved account & quota settings for "${savedName}" (5h ${parsed5h}% · 7d ${parsed7d}% · Priority #${parsedPriority}).`,
+        ),
       });
     } catch (err) {
       setEditError(err instanceof Error ? err.message : String(err));
@@ -361,12 +394,22 @@ export function AccountPoolView({
 
     const parsedMax5h = parseStrictNumber(maxFiveHourPercent);
     if (!Number.isFinite(parsedMax5h) || parsedMax5h < 1 || parsedMax5h > 100) {
-      setDispatchError('5h 额度上限必须在 1 到 100 之间 (Max 5h threshold must be 1..100).');
+      setDispatchError(
+        t(
+          '5h 额度上限必须在 1 到 100 之间 (Max 5h threshold must be 1..100).',
+          'Max 5h threshold must be 1..100.',
+        ),
+      );
       return;
     }
     const parsedMax7d = parseStrictNumber(maxSevenDayPercent);
     if (!Number.isFinite(parsedMax7d) || parsedMax7d < 1 || parsedMax7d > 100) {
-      setDispatchError('7d 周额度上限必须在 1 到 100 之间 (Max 7d threshold must be 1..100).');
+      setDispatchError(
+        t(
+          '7d 周额度上限必须在 1 到 100 之间 (Max 7d threshold must be 1..100).',
+          'Max 7d threshold must be 1..100.',
+        ),
+      );
       return;
     }
 
@@ -406,14 +449,25 @@ export function AccountPoolView({
       <header className="page-header">
         <div>
           <h1 id="accounts-heading" className="page-title">
-            账号池与调度<span className="sr-only"> · Multi-Account Pool &amp; Quota Scheduler</span>
+            {isEn ? (
+              'Accounts & Quota'
+            ) : (
+              <>
+                账号池与调度<span className="sr-only"> · Multi-Account Pool &amp; Quota Scheduler</span>
+              </>
+            )}
           </h1>
           <p className="page-subtitle">
-            监控多账号 5h / 7d 额度水位、授权状态与出口安全门禁调度
+            {t(
+              '监控多账号 5h / 7d 额度水位、授权状态与出口安全门禁调度',
+              'Track 5h / 7d rolling quotas, authorization status, and fail-closed account dispatch',
+            )}
           </p>
         </div>
         <div className="toolbar-meta">
-          <span className="status-meta">共 {profiles.length} 个</span>
+          <span className="status-meta">
+            {t(`共 ${profiles.length} 个`, `${profiles.length} Total`)}
+          </span>
           <span className="toolbar-meta__sep" aria-hidden="true">
             ·
           </span>
@@ -422,21 +476,28 @@ export function AccountPoolView({
               className={stats.autoDispatchCount > 0 ? 'status-dot status-dot--ok' : 'status-dot'}
               aria-hidden="true"
             />
-            <span>自动调度 {stats.autoDispatchCount}</span>
+            <span>
+              {t(`自动调度 ${stats.autoDispatchCount}`, `Auto-Dispatch ${stats.autoDispatchCount}`)}
+            </span>
           </span>
           <span className="sr-only">Auto-Dispatch: {stats.autoDispatchCount}</span>
           <span className="toolbar-meta__sep" aria-hidden="true">
             ·
           </span>
           <span className="status-meta">
-            已验出口 {stats.verifiedCount}/{profiles.length}
+            {t(
+              `已验出口 ${stats.verifiedCount}/${profiles.length}`,
+              `Verified ${stats.verifiedCount}/${profiles.length}`,
+            )}
           </span>
           {stats.highQuotaCount > 0 ? (
             <>
               <span className="toolbar-meta__sep" aria-hidden="true">
                 ·
               </span>
-              <span className="badge badge--err">额度 ≥ 90%: {stats.highQuotaCount}</span>
+              <span className="badge badge--err">
+                {t(`额度 ≥ 90%: ${stats.highQuotaCount}`, `Quota ≥ 90%: ${stats.highQuotaCount}`)}
+              </span>
             </>
           ) : null}
         </div>
@@ -448,21 +509,37 @@ export function AccountPoolView({
           <div className="badge-row">
             <Sparkles size={16} style={{ color: 'var(--accent-cyan)' }} aria-hidden="true" />
             <h2 className="card__title">
-              智能账号调度器<span className="sr-only"> (Smart Account Dispatcher)</span>
+              {isEn ? (
+                'Smart Account Dispatcher'
+              ) : (
+                <>
+                  智能账号调度器<span className="sr-only"> (Smart Account Dispatcher)</span>
+                </>
+              )}
             </h2>
             <span className="badge badge--cyan">
-              <ShieldCheck size={11} aria-hidden="true" /> Fail-Closed 门禁
+              <ShieldCheck size={11} aria-hidden="true" />{' '}
+              {t('Fail-Closed 门禁', 'Fail-Closed Gate')}
             </span>
           </div>
           <span className="field__hint">
-            自动过滤未核验出口、缺少时区对齐、额度触顶或未启用自动调度的隔离环境
+            {t(
+              '自动过滤未核验出口、缺少时区对齐、额度触顶或未启用自动调度的隔离环境',
+              'Automatically excludes profiles with unverified egress, missing timezone lock, saturated quota, or auto-dispatch disabled',
+            )}
           </span>
         </div>
 
         <div className="dispatch-controls">
           <div className="field" style={{ flex: '1.4 1 220px' }}>
             <label htmlFor={strategySelectId} className="field__label">
-              调度策略<span className="sr-only"> (Dispatch Strategy)</span>
+              {isEn ? (
+                'Dispatch Strategy'
+              ) : (
+                <>
+                  调度策略<span className="sr-only"> (Dispatch Strategy)</span>
+                </>
+              )}
             </label>
             <select
               id={strategySelectId}
@@ -470,14 +547,20 @@ export function AccountPoolView({
               value={strategy}
               onChange={(e) => setStrategy(e.target.value as AccountDispatchStrategy)}
             >
-              <option value="balanced">均衡分配 (Balanced)</option>
-              <option value="priority-order">按优先级顺序 (Priority Order)</option>
+              <option value="balanced">{t('均衡分配', 'Balanced Load')}</option>
+              <option value="priority-order">{t('按优先级顺序', 'Priority Order')}</option>
             </select>
           </div>
 
           <div className="field" style={{ flex: '0.8 1 130px' }}>
             <label htmlFor={max5hInputId} className="field__label">
-              5h 额度上限<span className="sr-only"> (Max 5h %)</span>
+              {isEn ? (
+                'Max 5h Quota (%)'
+              ) : (
+                <>
+                  5h 额度上限<span className="sr-only"> (Max 5h %)</span>
+                </>
+              )}
             </label>
             <input
               id={max5hInputId}
@@ -492,7 +575,13 @@ export function AccountPoolView({
 
           <div className="field" style={{ flex: '0.8 1 130px' }}>
             <label htmlFor={max7dInputId} className="field__label">
-              7d 额度上限<span className="sr-only"> (Max 7d %)</span>
+              {isEn ? (
+                'Max 7d Quota (%)'
+              ) : (
+                <>
+                  7d 额度上限<span className="sr-only"> (Max 7d %)</span>
+                </>
+              )}
             </label>
             <input
               id={max7dInputId}
@@ -515,7 +604,13 @@ export function AccountPoolView({
                 onChange={(e) => setRequireVerifiedEgress(e.target.checked)}
               />
               <span>
-                仅调度已核验出口 IP &amp; TZ<span className="sr-only"> (Verified Egress)</span>
+                {isEn ? (
+                  'Require Verified Egress & TZ'
+                ) : (
+                  <>
+                    仅调度已核验出口 IP &amp; TZ<span className="sr-only"> (Verified Egress)</span>
+                  </>
+                )}
               </span>
             </label>
 
@@ -527,7 +622,9 @@ export function AccountPoolView({
             >
               <PlayCircle size={15} aria-hidden="true" />
               {dispatching ? (
-                '调度计算中...'
+                t('调度计算中...', 'Dispatching...')
+              ) : isEn ? (
+                'Dispatch Next Account'
               ) : (
                 <>
                   智能分配下一可用账号
@@ -561,7 +658,10 @@ export function AccountPoolView({
                       aria-hidden="true"
                     />
                     <strong className="card__title">
-                      推荐调度目标：{dispatchDecision.selectedProfileName}
+                      {t(
+                        `推荐调度目标：${dispatchDecision.selectedProfileName}`,
+                        `Selected Target: ${dispatchDecision.selectedProfileName}`,
+                      )}
                     </strong>
                     <span className="badge badge--ok">
                       {dispatchDecision.strategy === 'balanced'
@@ -591,7 +691,7 @@ export function AccountPoolView({
                       }
                     >
                       <AppWindow size={13} aria-hidden="true" />
-                      打开隔离窗口
+                      {t('打开隔离窗口', 'Open Window')}
                     </button>
                     <button
                       type="button"
@@ -599,7 +699,7 @@ export function AccountPoolView({
                       onClick={() => onOpenWorkbench(dispatchDecision.selectedProfileId!)}
                     >
                       <MonitorPlay size={13} aria-hidden="true" />
-                      进入工作台
+                      {t('进入工作台', 'Workbench')}
                     </button>
                   </div>
                 </div>
@@ -630,7 +730,7 @@ export function AccountPoolView({
 
                 {dispatchDecision.rankedCandidates.length > 1 ? (
                   <div className="badge-row">
-                    <span className="field__hint">候选队列 (Ranked Queue):</span>
+                    <span className="field__hint">{t('候选队列:', 'Ranked Queue:')}</span>
                     {dispatchDecision.rankedCandidates.map((cand, index) => (
                       <span
                         key={cand.profileId}
@@ -654,8 +754,10 @@ export function AccountPoolView({
               <div className="card card--inset" style={{ gap: '0.5rem' }}>
                 <div className="card__header">
                   <strong className="card__title">
-                    已安全跳过的不可用环境 ({dispatchDecision.skippedProfiles.length} Skipped
-                    Ineligible Profiles)
+                    {t(
+                      `已安全跳过的不可用环境 (${dispatchDecision.skippedProfiles.length})`,
+                      `Skipped Ineligible Profiles (${dispatchDecision.skippedProfiles.length})`,
+                    )}
                   </strong>
                   <span className="badge badge--warn">Transparent Fail-Closed Audit</span>
                 </div>
@@ -668,8 +770,8 @@ export function AccountPoolView({
                   <table className="deck-table deck-table--skipped">
                     <thead>
                       <tr>
-                        <th scope="col">隔离环境 (Profile)</th>
-                        <th scope="col">安全跳过原因 (Skip Reason)</th>
+                        <th scope="col">{t('隔离环境', 'Profile')}</th>
+                        <th scope="col">{t('安全跳过原因', 'Skip Reason')}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -698,7 +800,10 @@ export function AccountPoolView({
             type="search"
             className="input input--search"
             aria-label="Search account pool profiles"
-            placeholder="搜索环境名 / 邮箱 / 方案 / IP / 时区..."
+            placeholder={t(
+              '搜索环境名 / 邮箱 / 方案 / IP / 时区...',
+              'Search profile, email, plan, IP, or TZ...',
+            )}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -709,7 +814,7 @@ export function AccountPoolView({
               aria-pressed={!onlyAutoDispatch}
               onClick={() => setOnlyAutoDispatch(false)}
             >
-              全部环境 ({profiles.length})
+              {t(`全部环境 (${profiles.length})`, `All Profiles (${profiles.length})`)}
             </button>
             <button
               type="button"
@@ -717,7 +822,10 @@ export function AccountPoolView({
               aria-pressed={onlyAutoDispatch}
               onClick={() => setOnlyAutoDispatch(true)}
             >
-              仅看自动调度 ({stats.autoDispatchCount})
+              {t(
+                `仅看自动调度 (${stats.autoDispatchCount})`,
+                `Auto-Dispatch (${stats.autoDispatchCount})`,
+              )}
             </button>
           </div>
         </div>
@@ -736,10 +844,19 @@ export function AccountPoolView({
             <Users size={26} />
           </div>
           <h2 className="empty-state__title">
-            暂无隔离环境账号<span className="sr-only"> (0 Profiles in Account Pool)</span>
+            {isEn ? (
+              'No Profiles in Account Pool'
+            ) : (
+              <>
+                暂无隔离环境账号<span className="sr-only"> (0 Profiles in Account Pool)</span>
+              </>
+            )}
           </h2>
           <p className="empty-state__desc">
-            前往「环境管理」创建隔离环境后，即可在此配置 Claude 订阅方案、额度水位与自动调度优先级。
+            {t(
+              '前往「环境管理」创建隔离环境后，即可在此配置 Claude 订阅方案、额度水位与自动调度优先级。',
+              'Create isolated profiles in Profiles to configure Claude plans, quota levels, and auto-dispatch priority here.',
+            )}
           </p>
         </div>
       ) : filteredProfiles.length === 0 ? (
@@ -747,7 +864,9 @@ export function AccountPoolView({
           <div className="empty-state__icon" aria-hidden="true">
             <Sliders size={22} />
           </div>
-          <h2 className="empty-state__title">当前筛选条件下无匹配账号</h2>
+          <h2 className="empty-state__title">
+            {t('当前筛选条件下无匹配账号', 'No accounts match the current filter')}
+          </h2>
           <button
             type="button"
             className="btn btn--sm"
@@ -756,7 +875,13 @@ export function AccountPoolView({
               setOnlyAutoDispatch(false);
             }}
           >
-            重置筛选<span className="sr-only"> (Reset Filters)</span>
+            {isEn ? (
+              'Reset Filters'
+            ) : (
+              <>
+                重置筛选<span className="sr-only"> (Reset Filters)</span>
+              </>
+            )}
           </button>
         </div>
       ) : (
@@ -770,22 +895,58 @@ export function AccountPoolView({
             <thead>
               <tr>
                 <th scope="col">
-                  环境与账号<span className="sr-only"> Profile &amp; Claude Account</span>
+                  {isEn ? (
+                    'Profile & Account'
+                  ) : (
+                    <>
+                      环境与账号<span className="sr-only"> Profile &amp; Claude Account</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  授权状态<span className="sr-only"> Auth</span>
+                  {isEn ? (
+                    'Authorization'
+                  ) : (
+                    <>
+                      授权状态<span className="sr-only"> Auth</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  5h / 7d 额度水位<span className="sr-only"> Quota</span>
+                  {isEn ? (
+                    '5h / 7d Quota'
+                  ) : (
+                    <>
+                      5h / 7d 额度水位<span className="sr-only"> Quota</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  出口与时区<span className="sr-only"> Egress &amp; TZ</span>
+                  {isEn ? (
+                    'Egress & Locale'
+                  ) : (
+                    <>
+                      出口与时区<span className="sr-only"> Egress &amp; TZ</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  自动调度<span className="sr-only"> Dispatch</span>
+                  {isEn ? (
+                    'Auto-Dispatch'
+                  ) : (
+                    <>
+                      自动调度<span className="sr-only"> Dispatch</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  操作<span className="sr-only"> Actions</span>
+                  {isEn ? (
+                    'Actions'
+                  ) : (
+                    <>
+                      操作<span className="sr-only"> Actions</span>
+                    </>
+                  )}
                 </th>
               </tr>
             </thead>
@@ -829,7 +990,7 @@ export function AccountPoolView({
                           </span>
                         </div>
                         <span className="field__hint mono">
-                          {prof.claudeAccount.email ?? '未绑定邮箱 (No Email Linked)'}
+                          {prof.claudeAccount.email ?? t('未绑定邮箱', 'No Email Linked')}
                         </span>
                         <div className="badge-row">
                           <span className={getPlanBadgeClass(prof.claudeAccount.plan)}>
@@ -922,7 +1083,13 @@ export function AccountPoolView({
                               onClick={() => onVerifyEgress(prof.id)}
                             >
                               <Activity size={12} aria-hidden="true" />
-                              测出口<span className="sr-only"> (Verify IP &amp; TZ)</span>
+                              {isEn ? (
+                                'Verify IP'
+                              ) : (
+                                <>
+                                  测出口<span className="sr-only"> (Verify IP &amp; TZ)</span>
+                                </>
+                              )}
                             </button>
                           </div>
                         ) : null}
@@ -967,8 +1134,14 @@ export function AccountPoolView({
                           onClick={() => openEditModal(prof)}
                         >
                           <Edit3 size={12} aria-hidden="true" />
-                          编辑账号
-                          <span className="sr-only"> · 编辑额度/账号 (Edit Account)</span>
+                          {isEn ? (
+                            'Edit Account'
+                          ) : (
+                            <>
+                              编辑账号
+                              <span className="sr-only"> · 编辑额度/账号 (Edit Account)</span>
+                            </>
+                          )}
                         </button>
                         <button
                           type="button"
@@ -976,7 +1149,7 @@ export function AccountPoolView({
                           onClick={() => onOpenWorkbench(prof.id)}
                         >
                           <MonitorPlay size={12} aria-hidden="true" />
-                          进入工作台
+                          {t('进入工作台', 'Workbench')}
                         </button>
                       </div>
                     </td>
@@ -994,10 +1167,16 @@ export function AccountPoolView({
         disableClose={savingAccount}
         title={
           editingProfile
-            ? `编辑额度与账号 · ${editingProfile.name}`
-            : '编辑额度与账号 (Edit Account)'
+            ? t(
+                `编辑额度与账号 · ${editingProfile.name}`,
+                `Edit Account & Quota · ${editingProfile.name}`,
+              )
+            : t('编辑额度与账号', 'Edit Account & Quota')
         }
-        subtitle="配置绑定 Claude 邮箱、订阅套餐、5h/7d 额度水位及智能调度优先级"
+        subtitle={t(
+          '配置绑定 Claude 邮箱、订阅套餐、5h/7d 额度水位及智能调度优先级',
+          'Configure Claude email, subscription plan, 5h/7d quota usage, and dispatch priority',
+        )}
         onClose={closeEditModal}
         footer={
           <>
@@ -1007,7 +1186,13 @@ export function AccountPoolView({
               disabled={savingAccount}
               onClick={closeEditModal}
             >
-              取消<span className="sr-only"> (Cancel)</span>
+              {isEn ? (
+                'Cancel'
+              ) : (
+                <>
+                  取消<span className="sr-only"> (Cancel)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1016,7 +1201,9 @@ export function AccountPoolView({
               onClick={() => void handleSaveAccountMeta()}
             >
               {savingAccount ? (
-                '保存中...'
+                t('保存中...', 'Saving...')
+              ) : isEn ? (
+                'Save Account'
               ) : (
                 <>
                   保存账号配置<span className="sr-only"> (Save Account)</span>
@@ -1036,7 +1223,7 @@ export function AccountPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor={emailInputId} className="field__label">
-              Claude 账号邮箱 (Claude Email)
+              {t('Claude 账号邮箱', 'Claude Email')}
             </label>
             <input
               id={emailInputId}
@@ -1052,7 +1239,7 @@ export function AccountPoolView({
 
           <div className="field">
             <label htmlFor={planSelectId} className="field__label">
-              订阅方案 (Subscription Plan)
+              {t('订阅方案', 'Subscription Plan')}
             </label>
             <select
               id={planSelectId}
@@ -1060,7 +1247,7 @@ export function AccountPoolView({
               value={form.plan}
               onChange={(e) => setForm((prev) => ({ ...prev, plan: e.target.value }))}
             >
-              <option value="">未设置 (Unspecified)</option>
+              <option value="">{t('未设置', 'Unspecified')}</option>
               {KNOWN_PLANS.map((planName) => (
                 <option key={planName} value={planName}>
                   {planName}
@@ -1077,7 +1264,7 @@ export function AccountPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor={fiveHourInputId} className="field__label">
-              5h 滚动额度使用率 (5h Rolling Usage %)
+              {t('5h 滚动额度使用率 (%)', '5h Rolling Usage (%)')}
             </label>
             <input
               id={fiveHourInputId}
@@ -1101,7 +1288,7 @@ export function AccountPoolView({
 
           <div className="field">
             <label htmlFor={sevenDayInputId} className="field__label">
-              7d 周额度使用率 (7d Weekly Usage %)
+              {t('7d 周额度使用率 (%)', '7d Weekly Usage (%)')}
             </label>
             <input
               id={sevenDayInputId}
@@ -1127,7 +1314,7 @@ export function AccountPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor={priorityInputId} className="field__label">
-              调度优先级 (Priority 1..999)
+              {t('调度优先级 (1–999)', 'Dispatch Priority (1–999)')}
             </label>
             <input
               id={priorityInputId}
@@ -1139,12 +1326,14 @@ export function AccountPoolView({
               value={form.priority}
               onChange={(e) => setForm((prev) => ({ ...prev, priority: e.target.value }))}
             />
-            <span className="field__hint">数值越小优先级越高（1 为最高优先级）</span>
+            <span className="field__hint">
+              {t('数值越小优先级越高（1 为最高优先级）', 'Lower number = higher priority (1 is highest)')}
+            </span>
           </div>
 
           <div className="field">
             <label htmlFor={activeSessionsInputId} className="field__label">
-              当前活跃会话数 (Active Sessions)
+              {t('当前活跃会话数', 'Active Sessions')}
             </label>
             <input
               id={activeSessionsInputId}
@@ -1161,7 +1350,7 @@ export function AccountPoolView({
         </div>
 
         <div className="card card--inset" style={{ gap: '0.5rem' }}>
-          <span className="field__label">授权与自动调度开关 (Authorizations &amp; Dispatch)</span>
+          <span className="field__label">{t('授权与自动调度开关', 'Authorizations & Dispatch')}</span>
           <div className="toolbar-group" style={{ gap: '1rem' }}>
             <label className="table-select-label">
               <input
@@ -1172,7 +1361,7 @@ export function AccountPoolView({
                   setForm((prev) => ({ ...prev, desktopAuthorized: e.target.checked }))
                 }
               />
-              <span>Desktop 已授权 (Desktop Authorized)</span>
+              <span>{t('Desktop 已授权', 'Desktop Authorized')}</span>
             </label>
 
             <label className="table-select-label">
@@ -1184,7 +1373,7 @@ export function AccountPoolView({
                   setForm((prev) => ({ ...prev, codeAuthorized: e.target.checked }))
                 }
               />
-              <span>Code 已授权 (Code Authorized)</span>
+              <span>{t('Code 已授权', 'Code Authorized')}</span>
             </label>
 
             <label className="table-select-label">
@@ -1196,7 +1385,7 @@ export function AccountPoolView({
                   setForm((prev) => ({ ...prev, autoDispatch: e.target.checked }))
                 }
               />
-              <span>启用自动调度 (Auto-Dispatch)</span>
+              <span>{t('启用自动调度', 'Auto-Dispatch')}</span>
             </label>
           </div>
         </div>

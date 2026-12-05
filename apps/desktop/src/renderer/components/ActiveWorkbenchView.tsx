@@ -30,6 +30,7 @@ import type {
   RuntimeInstanceInfo,
   WorkbenchSurface,
 } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { VncCanvasViewer } from './VncCanvasViewer.js';
 
 export interface ActiveWorkbenchViewProps {
@@ -47,12 +48,13 @@ const SURFACE_TABS: ReadonlyArray<{
   id: WorkbenchSurface;
   zh: string;
   en: string;
+  enLabel: string;
 }> = [
-  { id: 'claude-desktop', zh: 'Claude Desktop', en: 'Isolated GUI' },
-  { id: 'auth-browser', zh: '独立授权浏览器', en: 'Auth Browser' },
-  { id: 'claude-code', zh: 'Claude Code 终端', en: 'Clean-Room CLI' },
-  { id: 'project-files', zh: '项目挂载隧道', en: 'Project Mounts' },
-  { id: 'diagnostics', zh: '安全与指纹自检', en: 'Security Audit' },
+  { id: 'claude-desktop', zh: 'Claude Desktop', en: 'Isolated GUI', enLabel: 'Claude Desktop' },
+  { id: 'auth-browser', zh: '独立授权浏览器', en: 'Auth Browser', enLabel: 'Auth Browser' },
+  { id: 'claude-code', zh: 'Claude Code 终端', en: 'Clean-Room CLI', enLabel: 'Claude Code CLI' },
+  { id: 'project-files', zh: '项目挂载隧道', en: 'Project Mounts', enLabel: 'Project Mounts' },
+  { id: 'diagnostics', zh: '安全与指纹自检', en: 'Security Audit', enLabel: 'Security Audit' },
 ];
 
 function formatBytes(size: number): string {
@@ -405,13 +407,20 @@ function IsolatedWindowControlBar({
   onOpen,
   onClose,
 }: IsolatedWindowControlBarProps) {
+  const { isEn, t } = useUiLanguage();
   return (
     <div className="isolated-window-bar" aria-label="Isolated Anti-Detect Window Controls">
       <div className="card__header">
         <div className="badge-row">
           <AppWindow size={15} aria-hidden="true" />
           <strong className="card__title">
-            独立反关联隔离窗口<span className="sr-only"> (Isolated Anti-Detect Window)</span>
+            {isEn ? (
+              'Isolated Anti-Detect Window'
+            ) : (
+              <>
+                独立反关联隔离窗口<span className="sr-only"> (Isolated Anti-Detect Window)</span>
+              </>
+            )}
           </strong>
           {windowInfo ? (
             <span className="badge badge--ok">● Window Open (#{windowInfo.windowId})</span>
@@ -432,7 +441,7 @@ function IsolatedWindowControlBar({
           onClick={() => onOpen('claude-web')}
         >
           <AppWindow size={13} aria-hidden="true" />
-          打开 Claude.ai 独立隔离窗口
+          {t('打开 Claude.ai 独立隔离窗口', 'Open Claude.ai Window')}
         </button>
         <button
           type="button"
@@ -441,7 +450,13 @@ function IsolatedWindowControlBar({
           onClick={() => onOpen('ip-check')}
         >
           <Globe size={13} aria-hidden="true" />
-          出口 IP 核验<span className="sr-only"> (ip.sb)</span>
+          {isEn ? (
+            'Verify Exit IP'
+          ) : (
+            <>
+              出口 IP 核验<span className="sr-only"> (ip.sb)</span>
+            </>
+          )}
         </button>
         <button
           type="button"
@@ -450,7 +465,13 @@ function IsolatedWindowControlBar({
           onClick={() => onOpen('self-test')}
         >
           <ShieldCheck size={13} aria-hidden="true" />
-          离线指纹自检页<span className="sr-only"> / TZ / WebRTC 自检页</span>
+          {isEn ? (
+            'Fingerprint Self-Test'
+          ) : (
+            <>
+              离线指纹自检页<span className="sr-only"> / TZ / WebRTC 自检页</span>
+            </>
+          )}
         </button>
         <button
           type="button"
@@ -459,7 +480,7 @@ function IsolatedWindowControlBar({
           onClick={onClose}
         >
           <XCircle size={13} aria-hidden="true" />
-          关闭独立窗口
+          {t('关闭独立窗口', 'Close Window')}
         </button>
       </div>
 
@@ -506,6 +527,7 @@ export function ActiveWorkbenchView({
   onStopProfile,
   onStateChanged,
 }: ActiveWorkbenchViewProps) {
+  const { isEn, t } = useUiLanguage();
   const runningProfiles = profiles.filter((p) => p.status === 'running');
   const activeProfile =
     runningProfiles.find((p) => p.id === selectedProfileId) ??
@@ -873,10 +895,19 @@ export function ActiveWorkbenchView({
         <header className="page-header">
           <div>
             <h1 id="wb-heading" className="page-title">
-              隔离工作台<span className="sr-only"> · Multi-Profile Isolated Workbenches</span>
+              {isEn ? (
+                'Active Workbenches'
+              ) : (
+                <>
+                  隔离工作台<span className="sr-only"> · Multi-Profile Isolated Workbenches</span>
+                </>
+              )}
             </h1>
             <p className="page-subtitle">
-              并行运行多个完全隔离的 Claude Desktop、独立授权浏览器与终端会话
+              {t(
+                '并行运行多个完全隔离的 Claude Desktop、独立授权浏览器与终端会话',
+                'Run multiple isolated Claude Desktop, Auth Browser, and CLI sessions in parallel',
+              )}
             </p>
           </div>
         </header>
@@ -885,10 +916,19 @@ export function ActiveWorkbenchView({
             <Monitor size={26} />
           </div>
           <h2 className="empty-state__title">
-            暂无运行中的隔离环境<span className="sr-only"> (0 Running Workbenches)</span>
+            {isEn ? (
+              'No Running Workbenches'
+            ) : (
+              <>
+                暂无运行中的隔离环境<span className="sr-only"> (0 Running Workbenches)</span>
+              </>
+            )}
           </h2>
           <p className="empty-state__desc">
-            前往「环境管理」启动任一环境，通过出口 IP 与时区安全预检后即可进入隔离工作台。
+            {t(
+              '前往「环境管理」启动任一环境，通过出口 IP 与时区安全预检后即可进入隔离工作台。',
+              'Launch any profile from Profiles after egress IP & timezone verification to open its workbench.',
+            )}
           </p>
         </div>
       </section>
@@ -929,15 +969,30 @@ export function ActiveWorkbenchView({
     );
     const json = JSON.stringify(snapshot, null, 2);
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      announceDiagCopyFeedback('剪贴板 API 不可用，无法复制脱敏诊断 JSON', false);
+      announceDiagCopyFeedback(
+        t(
+          '剪贴板 API 不可用，无法复制脱敏诊断 JSON',
+          'Clipboard API unavailable; cannot copy diagnostic JSON',
+        ),
+        false,
+      );
       return;
     }
     try {
       await navigator.clipboard.writeText(json);
-      announceDiagCopyFeedback('已复制脱敏诊断 JSON（已剥离密钥、VNC 凭据与宿主机路径）', true);
+      announceDiagCopyFeedback(
+        t(
+          '已复制脱敏诊断 JSON（已剥离密钥、VNC 凭据与宿主机路径）',
+          'Copied redacted diagnostic JSON (secrets, VNC tokens, and host paths stripped)',
+        ),
+        true,
+      );
     } catch (err) {
       announceDiagCopyFeedback(
-        `复制脱敏诊断 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
+        t(
+          `复制脱敏诊断 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to copy diagnostic JSON: ${err instanceof Error ? err.message : String(err)}`,
+        ),
         false,
       );
     }
@@ -948,10 +1003,19 @@ export function ActiveWorkbenchView({
       <header className="page-header">
         <div>
           <h1 id="wb-heading" className="page-title">
-            隔离工作台<span className="sr-only"> · Active Multi-Profile Workbench</span>
+            {isEn ? (
+              'Active Workbenches'
+            ) : (
+              <>
+                隔离工作台<span className="sr-only"> · Active Multi-Profile Workbench</span>
+              </>
+            )}
           </h1>
           <p className="page-subtitle">
-            每个标签页对应独立隔离实例，互不共享 Cookie、机器码与宿主机环境变量
+            {t(
+              '每个标签页对应独立隔离实例，互不共享 Cookie、机器码与宿主机环境变量',
+              'Each tab runs a fully isolated instance with separate cookies, hardware IDs, and sanitized env',
+            )}
           </p>
         </div>
         {activeProfile ? (
@@ -966,7 +1030,7 @@ export function ActiveWorkbenchView({
               ) : (
                 <Copy size={13} aria-hidden="true" />
               )}
-              复制脱敏诊断 JSON
+              {t('复制脱敏诊断 JSON', 'Copy Redacted JSON')}
             </button>
             <span
               className="diag-copy-status field__hint"
@@ -983,7 +1047,13 @@ export function ActiveWorkbenchView({
               onClick={() => void refreshTelemetry(activeProfile.id)}
             >
               <RefreshCw size={13} aria-hidden="true" />
-              刷新自检<span className="sr-only"> (Refresh Telemetry)</span>
+              {isEn ? (
+                'Refresh Telemetry'
+              ) : (
+                <>
+                  刷新自检<span className="sr-only"> (Refresh Telemetry)</span>
+                </>
+              )}
             </button>
             {activeProfile.status === 'running' ? (
               <button
@@ -993,7 +1063,13 @@ export function ActiveWorkbenchView({
                 onClick={() => onStopProfile(activeProfile.id)}
               >
                 <Square size={12} aria-hidden="true" />
-                停止实例<span className="sr-only"> (Stop Runtime)</span>
+                {isEn ? (
+                  'Stop Runtime'
+                ) : (
+                  <>
+                    停止实例<span className="sr-only"> (Stop Runtime)</span>
+                  </>
+                )}
               </button>
             ) : (
               <button
@@ -1003,7 +1079,13 @@ export function ActiveWorkbenchView({
                 onClick={() => onLaunchProfile(activeProfile.id)}
               >
                 <Play size={12} aria-hidden="true" />
-                启动实例<span className="sr-only"> (Launch Runtime)</span>
+                {isEn ? (
+                  'Launch Runtime'
+                ) : (
+                  <>
+                    启动实例<span className="sr-only"> (Launch Runtime)</span>
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -1079,8 +1161,8 @@ export function ActiveWorkbenchView({
                   tabIndex={selected ? 0 : -1}
                   onClick={() => void handleActivateSurface(surf.id)}
                 >
-                  <span>{surf.zh}</span>
-                  <span className="sr-only"> ({surf.en})</span>
+                  <span>{isEn ? surf.enLabel : surf.zh}</span>
+                  {!isEn ? <span className="sr-only"> ({surf.en})</span> : null}
                 </button>
               );
             })}
@@ -1097,11 +1179,16 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    Claude Desktop 隔离图形桌面 ({activeProfile.fingerprint.hostname})
+                    {t(
+                      `Claude Desktop 隔离图形桌面 (${activeProfile.fingerprint.hostname})`,
+                      `Claude Desktop Isolated GUI (${activeProfile.fingerprint.hostname})`,
+                    )}
                   </h2>
                   <span className="field__hint">
-                    运行于独立普通账户 {activeProfile.fingerprint.guestUsers.workspaceUser} (
-                    {activeProfile.fingerprint.guestUsers.workspaceHome})，与授权浏览器账户物理分离
+                    {t(
+                      `运行于独立普通账户 ${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome})，与授权浏览器账户物理分离`,
+                      `Runs under isolated guest account ${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome}), separated from browser user`,
+                    )}
                   </span>
                 </div>
                 <span className="badge badge--ok">
@@ -1188,12 +1275,21 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <Globe size={15} aria-hidden="true" /> 独立授权浏览器
-                    <span className="sr-only"> · Isolated OAuth &amp; Web Session Browser</span>
+                    <Globe size={15} aria-hidden="true" />{' '}
+                    {isEn ? (
+                      'Isolated Auth Browser'
+                    ) : (
+                      <>
+                        独立授权浏览器
+                        <span className="sr-only"> · Isolated OAuth &amp; Web Session Browser</span>
+                      </>
+                    )}
                   </h2>
                   <span className="field__hint">
-                    使用独立 Linux 用户 {activeProfile.fingerprint.guestUsers.browserUser} (
-                    {activeProfile.fingerprint.guestUsers.browserHome}) 运行，阻断 WebRTC 非代理 UDP 与语言/时区指纹穿透
+                    {t(
+                      `使用独立 Linux 用户 ${activeProfile.fingerprint.guestUsers.browserUser} (${activeProfile.fingerprint.guestUsers.browserHome}) 运行，阻断 WebRTC 非代理 UDP 与语言/时区指纹穿透`,
+                      `Runs under separate Linux user ${activeProfile.fingerprint.guestUsers.browserUser} (${activeProfile.fingerprint.guestUsers.browserHome}), blocking WebRTC UDP and locale/timezone leaks`,
+                    )}
                   </span>
                 </div>
                 <span className="badge badge--cyan">
@@ -1241,11 +1337,21 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <Terminal size={15} aria-hidden="true" /> Claude Code 净室终端环境
-                    <span className="sr-only"> (Clean-Room Guest Environment)</span>
+                    <Terminal size={15} aria-hidden="true" />{' '}
+                    {isEn ? (
+                      'Claude Code Clean-Room CLI'
+                    ) : (
+                      <>
+                        Claude Code 净室终端环境
+                        <span className="sr-only"> (Clean-Room Guest Environment)</span>
+                      </>
+                    )}
                   </h2>
                   <span className="field__hint">
-                    完全从空对象构造环境变量，零继承宿主机 process.env（ANTHROPIC_*、SSH_*、$HOME、zh_CN 全部剥离）
+                    {t(
+                      '完全从空对象构造环境变量，零继承宿主机 process.env（ANTHROPIC_*、SSH_*、$HOME 全部剥离）',
+                      'Constructed from a clean empty object with zero host process.env inheritance (ANTHROPIC_*, SSH_*, $HOME stripped)',
+                    )}
                   </span>
                 </div>
                 <span className="badge mono">
@@ -1266,7 +1372,10 @@ export function ActiveWorkbenchView({
                 </div>
               ) : (
                 <p className="field__hint" style={{ margin: 0 }}>
-                  启动该隔离环境后将在此处实时展示注入容器的净室环境变量快照 (appliedEnv)。
+                  {t(
+                    '启动该隔离环境后将在此处实时展示注入容器的净室环境变量快照 (appliedEnv)。',
+                    'Start this isolated profile to inspect the live sanitized guest environment snapshot (appliedEnv).',
+                  )}
                 </p>
               )}
             </div>
@@ -1283,11 +1392,21 @@ export function ActiveWorkbenchView({
               <div className="card__header">
                 <div>
                   <h2 className="card__title">
-                    <FolderLock size={15} aria-hidden="true" /> 白名单项目隧道与沙箱文件浏览器
-                    <span className="sr-only"> (Jailed Mounts &amp; Explorer)</span>
+                    <FolderLock size={15} aria-hidden="true" />{' '}
+                    {isEn ? (
+                      'Jailed Project Mounts & Explorer'
+                    ) : (
+                      <>
+                        白名单项目隧道与沙箱文件浏览器
+                        <span className="sr-only"> (Jailed Mounts &amp; Explorer)</span>
+                      </>
+                    )}
                   </h2>
                   <span className="field__hint">
-                    点击下方任一已授权挂载目录，即可通过只读沙箱通道浏览 /workspace/projects/&lt;alias&gt; 内文件
+                    {t(
+                      '点击下方任一已授权挂载目录，即可通过只读沙箱通道浏览 /workspace/projects/<alias> 内文件',
+                      'Click any authorized mount below to browse /workspace/projects/<alias> read-only',
+                    )}
                   </span>
                 </div>
                 {activeProfile.runtimeMode === 'remote-vps' ? (
@@ -1305,7 +1424,12 @@ export function ActiveWorkbenchView({
               {activeProfile.authorizedMounts.length === 0 ? (
                 <div className="alert alert--info">
                   <ShieldCheck size={16} aria-hidden="true" />
-                  <span>当前环境未挂载任何宿主机目录（Strict Zero-Mount 模式，宿主机文件系统 100% 不可见）。</span>
+                  <span>
+                    {t(
+                      '当前环境未挂载任何宿主机目录（Strict Zero-Mount 模式，宿主机文件系统 100% 不可见）。',
+                      'No host directories mounted (Strict Zero-Mount mode; host filesystem is completely invisible).',
+                    )}
+                  </span>
                 </div>
               ) : (
                 <>
@@ -1329,7 +1453,10 @@ export function ActiveWorkbenchView({
                               /workspace/projects/{m.guestAlias}
                             </span>
                             <span className="field__hint">
-                              点击浏览沙箱项目文件 · Click to open Jailed Read-Only File Explorer
+                              {t(
+                                '点击浏览沙箱项目文件',
+                                'Click to open jailed read-only file explorer',
+                              )}
                             </span>
                           </div>
                           <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
@@ -1388,9 +1515,13 @@ export function ActiveWorkbenchView({
                       <div className="file-explorer__layout">
                         <div className="file-explorer__list" aria-label="Directory entries">
                           {loadingDir ? (
-                            <span className="field__hint">正在读取目录...</span>
+                            <span className="field__hint">
+                              {t('正在读取目录...', 'Loading directory...')}
+                            </span>
                           ) : dirEntries.length === 0 ? (
-                            <span className="field__hint">目录为空 (Empty directory)</span>
+                            <span className="field__hint">
+                              {t('目录为空', 'Empty directory')}
+                            </span>
                           ) : (
                             dirEntries.map((entry) => {
                               const isSelectedFile =
@@ -1442,7 +1573,9 @@ export function ActiveWorkbenchView({
 
                         <div className="file-explorer__preview" aria-label="Jailed file preview">
                           {loadingFile ? (
-                            <span className="field__hint">正在加载文件只读预览...</span>
+                            <span className="field__hint">
+                              {t('正在加载文件只读预览...', 'Loading read-only preview...')}
+                            </span>
                           ) : filePreview ? (
                             <div className="cell-stack" style={{ gap: '0.5rem' }}>
                               <div className="card__header">
@@ -1469,7 +1602,10 @@ export function ActiveWorkbenchView({
                               {filePreview.isBinary ? (
                                 <div className="alert alert--info">
                                   <span>
-                                    二进制文件不支持纯文本预览 (Binary payload — {formatBytes(filePreview.size)})。
+                                    {t(
+                                      `二进制文件不支持纯文本预览 (Binary payload — ${formatBytes(filePreview.size)})。`,
+                                      `Binary payload cannot be previewed as plain text (${formatBytes(filePreview.size)}).`,
+                                    )}
                                   </span>
                                 </div>
                               ) : (
@@ -1478,7 +1614,10 @@ export function ActiveWorkbenchView({
                             </div>
                           ) : (
                             <span className="field__hint">
-                              点击左侧任一文件即可在此只读预览内容（宿主机真实路径已完全脱敏）。
+                              {t(
+                                '点击左侧任一文件即可在此只读预览内容（宿主机真实路径已完全脱敏）。',
+                                'Select any file on the left for read-only preview (host paths are fully redacted).',
+                              )}
                             </span>
                           )}
                         </div>
@@ -1494,7 +1633,7 @@ export function ActiveWorkbenchView({
                     `# Materialized Isolation Bundle Artifacts`,
                     `${activeRuntimeInfo.bundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
                     `${activeRuntimeInfo.bundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
-                    `${activeRuntimeInfo.bundleDir}/guest-env.json       #Clean-room TZ + en_US.UTF-8 snapshot`,
+                    `${activeRuntimeInfo.bundleDir}/guest-env.json       #Clean-room TZ + ${activeProfile.geo.resolvedLocale} snapshot`,
                     `${activeRuntimeInfo.bundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
                     `${activeRuntimeInfo.bundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
                   ].join('\n')}
@@ -1513,8 +1652,14 @@ export function ActiveWorkbenchView({
             <div className="tabpanel-body">
               <div className="card__header">
                 <h2 className="card__title">
-                  五项强制安全基线实时审计
-                  <span className="sr-only"> (5-Point Security Diagnostics)</span>
+                  {isEn ? (
+                    '5-Point Security Diagnostics'
+                  ) : (
+                    <>
+                      五项强制安全基线实时审计
+                      <span className="sr-only"> (5-Point Security Diagnostics)</span>
+                    </>
+                  )}
                 </h2>
                 <span className="badge badge--cyan">Preflight &amp; Live Invariants</span>
               </div>

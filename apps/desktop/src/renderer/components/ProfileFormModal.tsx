@@ -22,6 +22,7 @@ import type {
   WebGLPolicy,
 } from '@claudedeck/shared';
 import { validateMountPathClientPreview } from '../bridge/mock-bridge.js';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
 export interface ProfileFormModalProps {
@@ -59,6 +60,7 @@ export function ProfileFormModal({
   onClose,
   onSaved,
 }: ProfileFormModalProps) {
+  const { isEn, t } = useUiLanguage();
   const [name, setName] = useState('');
   const [group, setGroup] = useState('Production');
   const [tagsInput, setTagsInput] = useState('');
@@ -287,12 +289,17 @@ export function ProfileFormModal({
   const handleSave = async () => {
     if (savingRef.current) return;
     if (!name.trim()) {
-      setSubmitError('请输入隔离环境名称 (Profile Name is required).');
+      setSubmitError(t('请输入隔离环境名称。', 'Profile name is required.'));
       return;
     }
     const ccTrimmed = expectedCountryCode.trim().toUpperCase();
     if (ccTrimmed && !/^[A-Z]{2}$/.test(ccTrimmed)) {
-      setSubmitError('Expected Country Code must be a 2-letter ISO code (e.g. US, SG, JP, GB).');
+      setSubmitError(
+        t(
+          '期望出口国家码必须为 2 位 ISO 字母（例如 US、SG、JP、GB）。',
+          'Expected Country Code must be a 2-letter ISO code (e.g. US, SG, JP, GB).',
+        ),
+      );
       return;
     }
 
@@ -380,15 +387,19 @@ export function ProfileFormModal({
       disableClose={saving}
       title={
         editingProfile
-          ? `编辑隔离环境 · Edit Profile (${editingProfile.name})`
-          : '新建隔离环境 · New Isolated Claude Profile'
+          ? t(`编辑隔离环境 · ${editingProfile.name}`, `Edit Profile · ${editingProfile.name}`)
+          : t('新建隔离环境', 'New Isolated Profile')
       }
-      subtitle="每个环境拥有独立硬件指纹、独立 Mihomo 混合监听端口、出口时区自动对齐与白名单项目挂载"
+      subtitle={t(
+        '每个环境拥有独立硬件指纹、专属代理监听端口、出口时区对齐与白名单项目挂载',
+        'Dedicated hardware fingerprint, isolated proxy listener, exit timezone alignment, and jailed project mounts',
+      )}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn" disabled={saving} onClick={onClose}>
-            取消 (Cancel)
+            {t('取消', 'Cancel')}
+            {!isEn ? <span className="sr-only"> (Cancel)</span> : null}
           </button>
           <button
             type="button"
@@ -397,10 +408,10 @@ export function ProfileFormModal({
             onClick={() => void handleSave()}
           >
             {saving
-              ? '保存中...'
+              ? t('保存中...', 'Saving...')
               : editingProfile
-                ? '保存修改 (Save Profile)'
-                : '创建隔离环境 (Create Profile)'}
+                ? t('保存修改', 'Save Changes')
+                : t('创建隔离环境', 'Create Profile')}
           </button>
         </>
       }
@@ -416,7 +427,7 @@ export function ProfileFormModal({
       <div className="grid-3">
         <div className="field">
           <label htmlFor="pf-name" className="field__label">
-            环境名称 (Profile Name)
+            {t('环境名称', 'Profile Name')}
           </label>
           <input
             id="pf-name"
@@ -430,7 +441,7 @@ export function ProfileFormModal({
         </div>
         <div className="field">
           <label htmlFor="pf-group" className="field__label">
-            分组 (Group)
+            {t('分组', 'Group')}
           </label>
           <input
             id="pf-group"
@@ -442,7 +453,7 @@ export function ProfileFormModal({
         </div>
         <div className="field">
           <label htmlFor="pf-runtime" className="field__label">
-            隔离运行模式 (Runtime Mode)
+            {t('隔离运行模式', 'Runtime Mode')}
           </label>
           <select
             id="pf-runtime"
@@ -450,10 +461,18 @@ export function ProfileFormModal({
             value={runtimeMode}
             onChange={(e) => setRuntimeMode(e.target.value as RuntimeMode)}
           >
-            <option value="local-container">Local Container (NetNS + nftables)</option>
-            <option value="local-vm">Local VM (Apple VZ / Lima Debian 13)</option>
-            <option value="remote-vps">Remote VPS (WSS SHA-256 Cert-Pinned)</option>
-            <option value="preview-sandbox">Preview Sandbox (Bundle Verify)</option>
+            <option value="local-container">
+              {t('本地容器 (NetNS + nftables)', 'Local Container (NetNS + nftables)')}
+            </option>
+            <option value="local-vm">
+              {t('本地虚拟机 (Apple VZ / Lima Debian 13)', 'Local VM (Apple VZ / Lima Debian 13)')}
+            </option>
+            <option value="remote-vps">
+              {t('远程 VPS 隧道 (WSS SHA-256 证书固定)', 'Remote VPS (WSS SHA-256 Cert-Pinned)')}
+            </option>
+            <option value="preview-sandbox">
+              {t('预览沙箱 (配置包校验)', 'Preview Sandbox (Bundle Verify)')}
+            </option>
           </select>
         </div>
       </div>
@@ -461,7 +480,7 @@ export function ProfileFormModal({
       <div className="grid-2">
         <div className="field">
           <label htmlFor="pf-tags" className="field__label">
-            标签 (Tags, comma separated)
+            {t('标签（逗号分隔）', 'Tags (comma separated)')}
           </label>
           <input
             id="pf-tags"
@@ -472,7 +491,7 @@ export function ProfileFormModal({
           />
         </div>
         <div className="field">
-          <span className="field__label">环境标识色 (Profile Accent)</span>
+          <span className="field__label">{t('环境标识色', 'Profile Accent')}</span>
           <div className="badge-row">
             {ACCENT_PALETTE.map((hex) => (
               <button
@@ -495,13 +514,17 @@ export function ProfileFormModal({
       {runtimeMode === 'remote-vps' ? (
         <div className="card card--inset">
           <div className="card__header">
-            <h2 className="card__title">Remote VPS 加密隧道配置 (WSS + TLS SHA-256 Pinning)</h2>
-            <span className="badge badge--cyan">Zero Plaintext · SecretVault Encrypted</span>
+            <h2 className="card__title">
+              {t('远程 VPS 加密隧道配置', 'Remote VPS Encrypted Tunnel')}
+            </h2>
+            <span className="badge badge--cyan">
+              {t('零明文 · SecretVault 加密', 'Zero Plaintext · SecretVault Encrypted')}
+            </span>
           </div>
           <div className="grid-3">
             <div className="field">
               <label htmlFor="pf-vps-url" className="field__label">
-                WSS Endpoint URL
+                {t('WSS 隧道地址', 'WSS Endpoint URL')}
               </label>
               <input
                 id="pf-vps-url"
@@ -513,25 +536,29 @@ export function ProfileFormModal({
             </div>
             <div className="field">
               <label htmlFor="pf-vps-pin" className="field__label">
-                Pinned Cert SHA-256 Fingerprint
+                {t('固定证书 SHA-256 指纹', 'Pinned Cert SHA-256 Fingerprint')}
               </label>
               <input
                 id="pf-vps-pin"
                 className="input input--mono"
-                placeholder="64-hex or AA:BB:... SHA-256"
+                placeholder={t('64 位十六进制或 AA:BB:... 指纹', '64-hex or AA:BB:... SHA-256')}
                 value={vpsCertPin}
                 onChange={(e) => setVpsCertPin(e.target.value)}
               />
             </div>
             <div className="field">
               <label htmlFor="pf-vps-token" className="field__label">
-                Bearer Credential Token
+                {t('Bearer 认证令牌', 'Bearer Credential Token')}
               </label>
               <input
                 id="pf-vps-token"
                 type="password"
                 className="input input--mono"
-                placeholder={editingProfile ? '(Unchanged if blank)' : 'Min 8 chars'}
+                placeholder={
+                  editingProfile
+                    ? t('留空则保持不变', 'Unchanged if blank')
+                    : t('至少 8 位字符', 'Min 8 chars')
+                }
                 value={vpsToken}
                 onChange={(e) => setVpsToken(e.target.value)}
               />
@@ -544,7 +571,9 @@ export function ProfileFormModal({
       <div className="card card--inset">
         <div className="card__header">
           <div>
-            <h2 className="card__title">硬件与浏览器反关联指纹预览 (Live Fingerprint Identity)</h2>
+            <h2 className="card__title">
+              {t('硬件与浏览器反关联指纹预览', 'Live Fingerprint Identity')}
+            </h2>
           </div>
           {!editingProfile ? (
             <button
@@ -553,35 +582,39 @@ export function ProfileFormModal({
               onClick={() => void handleRandomizeFingerprint()}
             >
               <RefreshCw size={13} aria-hidden="true" />
-              重新随机指纹 (Randomize)
+              {t('重新随机指纹', 'Randomize')}
             </button>
           ) : (
-            <span className="badge">Use Quick/Full Reset in table to rotate</span>
+            <span className="badge">
+              {t('请在列表中通过换机/重置轮换', 'Use Quick/Full Reset in table to rotate')}
+            </span>
           )}
         </div>
 
         {fpPreview ? (
           <div className="kv-list">
             <div className="kv-item">
-              <span className="kv-item__key">Hostname / SMBIOS</span>
+              <span className="kv-item__key">{t('主机名 / SMBIOS', 'Hostname / SMBIOS')}</span>
               <span className="kv-item__val">
                 {fpPreview.hostname} · {fpPreview.smbios.vendor} {fpPreview.smbios.productModel}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">NIC LAA MAC / Gateway MAC</span>
+              <span className="kv-item__key">
+                {t('网卡 MAC / 网关 MAC', 'NIC LAA MAC / Gateway MAC')}
+              </span>
               <span className="kv-item__val">
                 {fpPreview.macAddress} / {fpPreview.gatewayMacAddress}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">Guest Accounts (Isolated)</span>
+              <span className="kv-item__key">{t('隔离访客账户', 'Guest Accounts (Isolated)')}</span>
               <span className="kv-item__val">
                 ws:{fpPreview.guestUsers.workspaceUser} · br:{fpPreview.guestUsers.browserUser}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-item__key">USB Audio &amp; Display</span>
+              <span className="kv-item__key">{t('USB 音频与显示器', 'USB Audio & Display')}</span>
               <span className="kv-item__val">
                 {fpPreview.audioDevice.vendor} {fpPreview.audioDevice.model} ·{' '}
                 {fpPreview.display.screenWidth}×{fpPreview.display.screenHeight}
@@ -594,7 +627,7 @@ export function ProfileFormModal({
           <div className="grid-3">
             <div className="field">
               <label htmlFor="pf-webgl" className="field__label">
-                WebGL Policy
+                {t('WebGL 策略', 'WebGL Policy')}
               </label>
               <select
                 id="pf-webgl"
@@ -602,13 +635,17 @@ export function ProfileFormModal({
                 value={webglPolicy}
                 onChange={(e) => setWebglPolicy(e.target.value as WebGLPolicy)}
               >
-                <option value="native">native (Hardware ANGLE)</option>
-                <option value="disabled">disabled (--disable-webgl)</option>
+                <option value="native">
+                  {t('原生硬件 ANGLE (native)', 'Native (Hardware ANGLE)')}
+                </option>
+                <option value="disabled">
+                  {t('禁用 (--disable-webgl)', 'Disabled (--disable-webgl)')}
+                </option>
               </select>
             </div>
             <div className="field">
               <label htmlFor="pf-canvas" className="field__label">
-                Canvas Readback Policy
+                {t('Canvas 读取策略', 'Canvas Readback Policy')}
               </label>
               <select
                 id="pf-canvas"
@@ -616,13 +653,15 @@ export function ProfileFormModal({
                 value={canvasPolicy}
                 onChange={(e) => setCanvasPolicy(e.target.value as CanvasPolicy)}
               >
-                <option value="block-readback">block-readback (Anti-Fingerprint)</option>
-                <option value="native">native</option>
+                <option value="block-readback">
+                  {t('阻断读取（防指纹追踪）', 'Block Readback (Anti-Fingerprint)')}
+                </option>
+                <option value="native">{t('原生 (native)', 'Native')}</option>
               </select>
             </div>
             <div className="field">
               <label htmlFor="pf-gfx" className="field__label">
-                Graphics Backend
+                {t('图形渲染后端', 'Graphics Backend')}
               </label>
               <select
                 id="pf-gfx"
@@ -640,19 +679,22 @@ export function ProfileFormModal({
         ) : null}
       </div>
 
-      {/* Proxy Binding + Mandatory Timezone & en_US.UTF-8 Lock */}
+      {/* Proxy Binding + Mandatory Timezone & Guest Language Lock */}
       <div className="card card--inset">
         <div className="card__header">
-          <h2 className="card__title">专属代理绑定与强制时区/语言对齐 (Fail-Closed Proxy &amp; Geo Lock)</h2>
+          <h2 className="card__title">
+            {t('专属代理绑定与时区语言策略', 'Proxy Binding & Geo/Locale Policy')}
+          </h2>
           <span className="badge badge--ok">
-            <ShieldCheck size={12} aria-hidden="true" /> MATCH,REJECT · Zero Direct
+            <ShieldCheck size={12} aria-hidden="true" /> MATCH,REJECT ·{' '}
+            {t('零直连', 'Zero Direct')}
           </span>
         </div>
 
         <div className="grid-3">
           <div className="field">
             <label htmlFor="pf-proxy-mode" className="field__label">
-              路由模式 (Proxy Binding Mode)
+              {t('路由模式', 'Proxy Binding Mode')}
             </label>
             <select
               id="pf-proxy-mode"
@@ -666,14 +708,14 @@ export function ProfileFormModal({
                 );
               }}
             >
-              <option value="node">单节点直绑 (Single Proxy Node)</option>
-              <option value="chain">多跳链式代理 (Multi-Hop Chain)</option>
+              <option value="node">{t('单节点直绑', 'Single Proxy Node')}</option>
+              <option value="chain">{t('多跳链式代理', 'Multi-Hop Chain')}</option>
             </select>
           </div>
 
           <div className="field">
             <label htmlFor="pf-proxy-target" className="field__label">
-              目标节点 / 代理链 (Target Node or Chain)
+              {t('目标节点 / 代理链', 'Target Node or Chain')}
             </label>
             <select
               id="pf-proxy-target"
@@ -681,7 +723,9 @@ export function ProfileFormModal({
               value={proxyTargetId}
               onChange={(e) => setProxyTargetId(e.target.value)}
             >
-              <option value="">-- 未绑定 (Blocked at Preflight) --</option>
+              <option value="">
+                {t('-- 未绑定（启动预检拦截） --', '-- Unbound (Blocked at Preflight) --')}
+              </option>
               {proxyMode === 'node'
                 ? proxyNodes.map((n) => (
                     <option key={n.id} value={n.id}>
@@ -698,13 +742,13 @@ export function ProfileFormModal({
 
           <div className="field">
             <label htmlFor="pf-cc-guard" className="field__label">
-              期望出口国家守卫 (Expected Country Guard)
+              {t('期望出口国家守卫', 'Expected Country Guard')}
             </label>
             <input
               id="pf-cc-guard"
               className="input input--mono"
               maxLength={2}
-              placeholder="Optional ISO-2, e.g. US"
+              placeholder={t('可选 2 位国家码，如 US', 'Optional ISO-2, e.g. US')}
               value={expectedCountryCode}
               onChange={(e) => setExpectedCountryCode(e.target.value.toUpperCase())}
             />
@@ -714,15 +758,32 @@ export function ProfileFormModal({
         <div className="grid-2">
           <div className="kv-item">
             <span className="kv-item__key">
-              <Lock size={11} aria-hidden="true" /> Timezone Policy (Read-Only Mandatory)
+              <Lock size={11} aria-hidden="true" /> {t('时区策略', 'Timezone Policy')}
             </span>
             <span className="kv-item__val">
-              Timezone: Auto-aligned from Proxy Exit IP (Mandatory)
+              {isEn ? (
+                'Timezone: Auto-aligned from Proxy Exit IP (Mandatory)'
+              ) : (
+                <>
+                  按代理出口 IP 自动对齐（强制）
+                  <span className="sr-only">
+                    {' '}
+                    Timezone: Auto-aligned from Proxy Exit IP (Mandatory)
+                  </span>
+                </>
+              )}
             </span>
           </div>
           <div className="field">
             <label htmlFor="pf-locale-mode" className="field__label">
-              <Lock size={11} aria-hidden="true" /> 英文语言策略 (Locale Mode · Zero zh_CN Leak)
+              <Lock size={11} aria-hidden="true" />{' '}
+              {isEn ? (
+                'Guest Language'
+              ) : (
+                <>
+                  语言策略<span className="sr-only"> 英文语言策略</span>
+                </>
+              )}
             </label>
             <select
               id="pf-locale-mode"
@@ -730,16 +791,48 @@ export function ProfileFormModal({
               value={localeMode}
               onChange={(e) => setLocaleMode(e.target.value as LocaleMode)}
             >
-              <option value="en_US">en_US (Strict US English UTF-8)</option>
+              <option value="en_US">
+                {t('英文 · 推荐默认 (en_US.UTF-8)', 'English · Default (en_US.UTF-8)')}
+              </option>
               <option value="auto-english-by-country">
-                auto-english-by-country (Country-Aligned English UTF-8, e.g. en_GB)
+                {t(
+                  '按出口国家英文 (en_GB / en_CA / en_AU)',
+                  'Country-Matched English (en_GB / en_CA / en_AU)',
+                )}
+              </option>
+              <option value="zh_CN">
+                {t('简体中文 (zh_CN.UTF-8)', 'Simplified Chinese (zh_CN.UTF-8)')}
               </option>
             </select>
-            <span className="field__hint">
-              {localeMode === 'en_US'
-                ? 'Locale: en_US.UTF-8 (Locked · Zero zh_CN Leak)'
-                : 'Locale: Auto-English UTF-8 by Exit Country (Locked · Zero zh_CN Leak)'}
-            </span>
+            {localeMode === 'zh_CN' ? (
+              <span className="field__hint field__hint--warn" data-testid="profile-locale-zh-hint">
+                {t(
+                  '已手动启用简体中文（zh_CN.UTF-8，绝不继承宿主机变量）；如使用海外节点且注重防关联，建议保持默认英文。',
+                  'Simplified Chinese (zh_CN.UTF-8) explicitly enabled (zero host env inheritance). For overseas proxies, default en_US is recommended to minimize locale mismatch.',
+                )}
+              </span>
+            ) : localeMode === 'en_US' ? (
+              <span className="field__hint">
+                {isEn ? (
+                  'Locale: en_US.UTF-8 (Locked · Zero zh_CN Leak)'
+                ) : (
+                  <>
+                    默认锁定 en_US.UTF-8，绝不继承宿主机变量
+                    <span className="sr-only">
+                      {' '}
+                      Locale: en_US.UTF-8 (Locked · Zero zh_CN Leak)
+                    </span>
+                  </>
+                )}
+              </span>
+            ) : (
+              <span className="field__hint">
+                {t(
+                  '按出口国家自动匹配英文区域（en_GB / en_CA / en_AU），绝不继承宿主机变量。',
+                  'Auto-matches English locale to exit country (en_GB / en_CA / en_AU) with zero host env inheritance.',
+                )}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -748,12 +841,19 @@ export function ProfileFormModal({
       <div className="card card--inset">
         <div className="card__header">
           <div>
-            <h2 className="card__title">项目目录白名单挂载 (Authorized Project Mounts)</h2>
+            <h2 className="card__title">
+              {t('项目目录白名单挂载', 'Authorized Project Mounts')}
+            </h2>
             <span className="field__hint">
-              仅挂载至容器内 /workspace/projects/&lt;alias&gt;；严禁挂载 /、$HOME、~/.ssh、~/.claude 等宿主机敏感目录
+              {t(
+                '仅挂载至容器内 /workspace/projects/<alias>；严禁挂载 /、$HOME、~/.ssh、~/.claude 等宿主机敏感目录',
+                'Mounted strictly at /workspace/projects/<alias>; root /, $HOME, ~/.ssh, and ~/.claude are forbidden.',
+              )}
             </span>
           </div>
-          <span className="badge">{mounts.length} / 16 Mounted</span>
+          <span className="badge">
+            {t(`${mounts.length} / 16 已挂载`, `${mounts.length} / 16 Mounted`)}
+          </span>
         </div>
 
         {mountError ? (
@@ -766,7 +866,7 @@ export function ProfileFormModal({
         <div className="grid-3">
           <div className="field">
             <label htmlFor="pf-mount-path" className="field__label">
-              宿主机项目路径 (Host Project Folder)
+              {t('宿主机项目路径', 'Host Project Folder')}
             </label>
             <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
               <input
@@ -783,14 +883,14 @@ export function ProfileFormModal({
                 aria-label="Browse host project folder"
               >
                 <FolderOpen size={14} aria-hidden="true" />
-                浏览
+                {t('浏览', 'Browse')}
               </button>
             </div>
           </div>
 
           <div className="field">
             <label htmlFor="pf-mount-alias" className="field__label">
-              容器内别名 (Guest Alias -&gt; /workspace/projects/...)
+              {t('容器内别名', 'Guest Alias')}
             </label>
             <input
               id="pf-mount-alias"
@@ -809,7 +909,7 @@ export function ProfileFormModal({
           </div>
 
           <div className="field">
-            <span className="field__label">挂载权限与添加 (Access Mode)</span>
+            <span className="field__label">{t('挂载权限', 'Access Mode')}</span>
             <div className="toolbar-group">
               <label className="badge" style={{ cursor: 'pointer', padding: '0.35rem 0.6rem' }}>
                 <input
@@ -817,7 +917,7 @@ export function ProfileFormModal({
                   checked={mountReadOnly}
                   onChange={(e) => setMountReadOnly(e.target.checked)}
                 />
-                只读 (Read-Only)
+                {t('只读', 'Read-Only')}
               </label>
               <button
                 type="button"
@@ -825,7 +925,8 @@ export function ProfileFormModal({
                 onClick={() => void handleAddMount()}
               >
                 <Plus size={14} aria-hidden="true" />
-                添加挂载 (Add Mount)
+                {t('添加挂载', 'Add Mount')}
+                {!isEn ? <span className="sr-only"> (Add Mount)</span> : null}
               </button>
             </div>
           </div>
@@ -841,7 +942,9 @@ export function ProfileFormModal({
                       /workspace/projects/{m.guestAlias}
                     </span>
                     <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
-                      {m.readOnly ? 'RO (Read-Only)' : 'RW (Read-Write)'}
+                      {m.readOnly
+                        ? t('只读 (RO)', 'Read-Only')
+                        : t('读写 (RW)', 'Read-Write')}
                     </span>
                   </div>
                   <span className="mono field__hint">{m.hostPath}</span>
@@ -853,14 +956,17 @@ export function ProfileFormModal({
                   onClick={() => void handleRemoveMount(idx, m)}
                 >
                   <Trash2 size={13} aria-hidden="true" />
-                  移除
+                  {t('移除', 'Remove')}
                 </button>
               </div>
             ))}
           </div>
         ) : (
           <p className="field__hint" style={{ margin: 0 }}>
-            当前为 0 挂载模式（完全文件隔离，宿主机文件系统零暴露）。
+            {t(
+              '当前为 0 挂载模式（完全文件隔离，宿主机文件系统零暴露）。',
+              'Zero-mount mode active (complete filesystem isolation; zero host paths exposed).',
+            )}
           </p>
         )}
       </div>

@@ -30,8 +30,8 @@ Required plain KEY=VALUE lines in bootstrap.env:
   GUEST_HOSTNAME       Neutral PC/workstation hostname
   MACHINE_ID           32-hex /etc/machine-id
   TZ_IANA              Verified proxy exit IANA timezone (e.g. America/Los_Angeles)
-  POSIX_LOCALE         Locked English UTF-8 locale (default: en_US.UTF-8)
-  BROWSER_LANG         Locked browser BCP-47 tag (default: en-US)
+  POSIX_LOCALE         Locked UTF-8 locale (default: en_US.UTF-8; opt-in: zh_CN.UTF-8)
+  BROWSER_LANG         Locked browser BCP-47 tag (default: en-US; opt-in: zh-CN)
   WORKSPACE_USER       Non-reserved Linux account for Claude Desktop & Claude Code
   WORKSPACE_HOME       Home path for WORKSPACE_USER (e.g. /home/dev_ws)
   BROWSER_USER         Distinct Linux account for Chromium auth browser
@@ -258,8 +258,8 @@ if [[ "${TZ_IANA}" == *".."* ]]; then
   echo "Error: TZ_IANA must not contain '..'" >&2
   exit 2
 fi
-assert_regex "POSIX_LOCALE" "${POSIX_LOCALE}" '^en_[A-Z]{2}\.UTF-8$'
-assert_regex "BROWSER_LANG" "${BROWSER_LANG}" '^en-[A-Z]{2}$'
+assert_regex "POSIX_LOCALE" "${POSIX_LOCALE}" '^(en_[A-Z]{2}|zh_CN)\.UTF-8$'
+assert_regex "BROWSER_LANG" "${BROWSER_LANG}" '^(en-[A-Z]{2}|zh-CN)$'
 assert_regex "WORKSPACE_USER" "${WORKSPACE_USER}" '^[a-z][a-z0-9_]{2,23}$'
 assert_regex "BROWSER_USER" "${BROWSER_USER}" '^[a-z][a-z0-9_]{2,23}$'
 assert_regex "WORKSPACE_HOME" "${WORKSPACE_HOME}" '^/home/[a-zA-Z][a-zA-Z0-9._-]{0,62}$'

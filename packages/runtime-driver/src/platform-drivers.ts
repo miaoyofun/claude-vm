@@ -7,6 +7,7 @@ import {
   HostRuntimeCapabilitiesSchema,
   assertZeroHostEnvLeak,
   buildIsolatedHostToolEnv,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   type HostRuntimeCapabilities,
   type Profile,
@@ -40,7 +41,6 @@ const SAFE_VM_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
 const SAFE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
 const SAFE_MAC_REGEX = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 const SAFE_HOSTNAME_REGEX = /^[A-Za-z][A-Za-z0-9-]{1,13}[A-Za-z0-9]$/;
-const SAFE_ENGLISH_UTF8_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
 const SAFE_GUEST_USER_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
 const SAFE_GUEST_HOME_REGEX = /^\/home\/[a-zA-Z][a-zA-Z0-9._-]{0,62}$/;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
@@ -560,9 +560,11 @@ export function generateLinuxNativeNetnsPlan(
     );
   }
   const alignedLocale = profile.geo.resolvedLocale?.trim();
-  if (!alignedLocale || !SAFE_ENGLISH_UTF8_LOCALE_REGEX.test(alignedLocale)) {
+  if (!alignedLocale || !isAllowedPosixLocaleForMode(alignedLocale, profile.geo.localeMode)) {
     throw new Error(
-      `Fail-closed: profile "${safeProfileId}" has invalid or missing resolvedLocale ("${profile.geo.resolvedLocale ?? ''}"); must match en_XX.UTF-8.`,
+      profile.geo.localeMode === 'zh_CN'
+        ? `Fail-closed: profile "${safeProfileId}" has invalid or missing resolvedLocale ("${profile.geo.resolvedLocale ?? ''}"); must be zh_CN.UTF-8 when localeMode is "zh_CN".`
+        : `Fail-closed: profile "${safeProfileId}" has invalid or missing resolvedLocale ("${profile.geo.resolvedLocale ?? ''}"); must match en_XX.UTF-8.`,
     );
   }
 

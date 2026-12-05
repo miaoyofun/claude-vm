@@ -62,7 +62,7 @@ function getSafeHostUsername(): string | undefined {
  * 1. Verifies `profile.proxy.targetId` is assigned (refuses direct internet launch).
  * 2. Executes live `verifyEgress(profile)` — aborts if `!egress.ok` or country mismatches.
  * 3. Locks `TZ` to verified exit node IANA timezone and `LANG`/`LC_ALL` to `en_US.UTF-8`
- *    (or country-matched English UTF-8 locale).
+ *    (or country-matched English UTF-8 locale, or `zh_CN.UTF-8` strictly via explicit user opt-in).
  * 4. Re-validates every mount in `profile.authorizedMounts` via `validateAuthorizedMount`
  *    to defeat post-creation symlink swaps, `$HOME` mounts, or dot-directory leaks.
  * 5. Constructs clean-room guest env via `buildIsolatedGuestEnv` and runs `assertZeroHostEnvLeak`.
@@ -165,6 +165,7 @@ export async function runProfilePreflightGate(
     guestEnv = buildIsolatedGuestEnv({
       tz: alignedGeo.tz,
       posixLocale: alignedGeo.posixLocale,
+      localeMode: profile.geo.localeMode,
       workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
       workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
       proxyHost: proxyGatewayIp,
@@ -175,6 +176,7 @@ export async function runProfilePreflightGate(
     assertZeroHostEnvLeak(guestEnv, {
       hostHomeDir,
       hostUsername: deps.hostUsername ?? getSafeHostUsername(),
+      localeMode: profile.geo.localeMode,
     });
   } catch (err) {
     if (err instanceof EnvIsolationError) {

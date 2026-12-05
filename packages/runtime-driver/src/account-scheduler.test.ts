@@ -582,4 +582,50 @@ describe('selectNextClaudeAccount', () => {
     expect(skippedById.get(wrongCountryUnverified.id)).toBe('Exit country mismatch');
     expect(skippedById.get(stoppingProfile.id)).toBe('Profile is currently stopping');
   });
+
+  it('allows explicit opt-in zh_CN profiles while rejecting leaked zh_CN on en_US and mismatched en_US on zh_CN', () => {
+    const optInZhProfile = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000081',
+      name: 'Opt-In zh_CN Account',
+      geo: {
+        localeMode: 'zh_CN',
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedBrowserLang: 'zh-CN',
+        resolvedTimezone: 'America/Los_Angeles',
+      },
+      claudeAccount: { fiveHourUsagePercent: 10, sevenDayUsagePercent: 10 },
+    });
+    const leakedZhOnEnglish = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000082',
+      name: 'Leaked zh_CN on en_US',
+      geo: {
+        localeMode: 'en_US',
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedBrowserLang: 'en-US',
+      },
+      claudeAccount: { fiveHourUsagePercent: 1, sevenDayUsagePercent: 1 },
+    });
+    const mismatchedEnOnZh = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000083',
+      name: 'Mismatched en_US on zh_CN',
+      geo: {
+        localeMode: 'zh_CN',
+        resolvedLocale: 'en_US.UTF-8',
+        resolvedBrowserLang: 'zh-CN',
+      },
+      claudeAccount: { fiveHourUsagePercent: 1, sevenDayUsagePercent: 1 },
+    });
+
+    const decision = selectNextClaudeAccount(
+      [leakedZhOnEnglish, mismatchedEnOnZh, optInZhProfile],
+      {},
+      fixedNow,
+    );
+
+    expect(decision.selectedProfileId).toBe(optInZhProfile.id);
+    expect(decision.rankedCandidates.map((c) => c.profileId)).toEqual([optInZhProfile.id]);
+    const skippedById = new Map(decision.skippedProfiles.map((s) => [s.profileId, s.reason]));
+    expect(skippedById.get(leakedZhOnEnglish.id)).toBe('Locale is not locked to en_XX.UTF-8');
+    expect(skippedById.get(mismatchedEnOnZh.id)).toBe('Locale is not locked to zh_CN.UTF-8');
+  });
 });

@@ -4,9 +4,9 @@
 **ClaudeDeck** is an anti-detect / fingerprint-browser-style desktop application & CLI workbench isolating multiple **Claude Desktop**, **Claude Code**, and **Chromium Browser** environments across local containers/VMs, native Electron anti-detect windows, and remote Linux VPS encrypted tunnels.
 
 ## Hard Security & Anti-Correlation Invariants (NEVER VIOLATE)
-1. **Mandatory Proxy Exit `TZ` & `Locale` (`en_US.UTF-8`) Auto-Alignment**
+1. **Mandatory Proxy Exit `TZ` & `Locale` (`en_US.UTF-8` default; `zh_CN.UTF-8` explicit opt-in) Auto-Alignment**
    - Every profile launch and isolated window MUST verify live egress through its dedicated local proxy listener and canonicalize the resolved IANA timezone (`packages/shared/src/geo-locale.ts`).
-   - `TZ` is locked to the exit IP's IANA timezone; `LANG`/`LC_ALL` default to `en_US.UTF-8` (`en-US`), **never** inheriting host timezone (`Asia/Shanghai`) or host locale (`zh_CN`).
+   - `TZ` is locked to the exit IP's IANA timezone; default `LANG`/`LC_ALL` is `en_US.UTF-8` (`en-US`) with zero host `process.env` inheritance, and `zh_CN.UTF-8` (`zh-CN`) is permitted ONLY via explicit user opt-in (`localeMode: 'zh_CN'`) — **never** inherited from host timezone (`Asia/Shanghai`) or host locale (`zh_CN`).
    - Running profiles and open isolated windows MUST block hot-swapping proxy/locale/runtime config.
 2. **Strict Project-Only Mount & Tunnel Whitelist (Zero Host `$HOME` Leak)**
    - `packages/shared/src/mount-guard.ts` canonicalizes paths via `realpath` + downward `lstat` walk (blocking `/`, `$HOME`, sibling user homes, OS dirs, `$HOME/Library`, any `$HOME/.*` dot-directory, and dangling symlinks).

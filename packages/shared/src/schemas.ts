@@ -18,7 +18,7 @@ export const ProfileStatusSchema = z.enum([
 ]);
 export type ProfileStatus = z.infer<typeof ProfileStatusSchema>;
 
-export const LocaleModeSchema = z.enum(['en_US', 'auto-english-by-country']);
+export const LocaleModeSchema = z.enum(['en_US', 'auto-english-by-country', 'zh_CN']);
 export type LocaleMode = z.infer<typeof LocaleModeSchema>;
 
 export const TimezoneModeSchema = z.literal('auto-from-proxy');
@@ -181,18 +181,53 @@ export const FingerprintIdentitySchema = z
   });
 export type FingerprintIdentity = z.infer<typeof FingerprintIdentitySchema>;
 
-export const GeoAlignmentStateSchema = z.object({
-  timezoneMode: TimezoneModeSchema.default('auto-from-proxy'),
-  localeMode: LocaleModeSchema.default('en_US'),
-  resolvedExitIp: z.string().nullable().default(null),
-  resolvedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
-  resolvedCity: z.string().nullable().default(null),
-  resolvedAsn: z.string().nullable().default(null),
-  resolvedTimezone: z.string().nullable().default(null),
-  resolvedLocale: z.string().regex(/^en_[A-Z]{2}\.UTF-8$/).default('en_US.UTF-8'),
-  resolvedBrowserLang: z.string().regex(/^en-[A-Z]{2}$/).default('en-US'),
-  lastVerifiedAt: z.string().datetime().nullable().default(null),
-});
+export const GeoAlignmentStateSchema = z
+  .object({
+    timezoneMode: TimezoneModeSchema.default('auto-from-proxy'),
+    localeMode: LocaleModeSchema.default('en_US'),
+    resolvedExitIp: z.string().nullable().default(null),
+    resolvedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+    resolvedCity: z.string().nullable().default(null),
+    resolvedAsn: z.string().nullable().default(null),
+    resolvedTimezone: z.string().nullable().default(null),
+    resolvedLocale: z.string().regex(/^(?:en_[A-Z]{2}|zh_CN)\.UTF-8$/).default('en_US.UTF-8'),
+    resolvedBrowserLang: z.string().regex(/^(?:en-[A-Z]{2}|zh-CN)$/).default('en-US'),
+    lastVerifiedAt: z.string().datetime().nullable().default(null),
+  })
+  .superRefine((geo, ctx) => {
+    const expectsZh = geo.localeMode === 'zh_CN';
+    if (expectsZh) {
+      if (geo.resolvedLocale !== 'zh_CN.UTF-8') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['resolvedLocale'],
+          message: 'zh_CN localeMode requires resolvedLocale "zh_CN.UTF-8"',
+        });
+      }
+      if (geo.resolvedBrowserLang !== 'zh-CN') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['resolvedBrowserLang'],
+          message: 'zh_CN localeMode requires resolvedBrowserLang "zh-CN"',
+        });
+      }
+    } else {
+      if (!/^en_[A-Z]{2}\.UTF-8$/.test(geo.resolvedLocale)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['resolvedLocale'],
+          message: 'English localeMode forbids non-English resolvedLocale',
+        });
+      }
+      if (!/^en-[A-Z]{2}$/.test(geo.resolvedBrowserLang)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['resolvedBrowserLang'],
+          message: 'English localeMode forbids non-English resolvedBrowserLang',
+        });
+      }
+    }
+  });
 export type GeoAlignmentState = z.infer<typeof GeoAlignmentStateSchema>;
 
 export const AuthorizedMountSchema = z.object({

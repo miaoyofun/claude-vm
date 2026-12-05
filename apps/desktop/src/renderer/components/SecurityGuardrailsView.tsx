@@ -21,6 +21,7 @@ import type {
   Profile,
   ProxiesStateSnapshot,
 } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 
 export interface SecurityGuardrailsViewProps {
   profiles: readonly Profile[];
@@ -39,6 +40,7 @@ export function SecurityGuardrailsView({
   onVerifyAllEgress,
   onRefresh,
 }: SecurityGuardrailsViewProps) {
+  const { isEn, t } = useUiLanguage();
   const [hostCaps, setHostCaps] = useState<HostRuntimeCapabilities | null>(null);
   const [auditReport, setAuditReport] = useState<FleetAuditReport | null>(null);
   const [auditing, setAuditing] = useState(false);
@@ -120,14 +122,20 @@ export function SecurityGuardrailsView({
       await runFleetAudit();
       setLocalBatchNotice({
         tone: res.failedCount > 0 ? 'warn' : 'ok',
-        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+        message: t(
+          `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+          `Batch egress verification complete: ${res.verifiedCount} verified / ${res.failedCount} failed / ${res.skippedCount} skipped`,
+        ),
       });
     } catch (err) {
       await onRefresh?.();
       await runFleetAudit();
       setLocalBatchNotice({
         tone: 'error',
-        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       localBatchVerifyingRef.current = false;
@@ -248,13 +256,22 @@ export function SecurityGuardrailsView({
       <header className="page-header">
         <div>
           <h1 id="guardrails-heading" className="page-title">
-            安全基线
-            <span className="sr-only">
-              说明 · Anti-Correlation &amp; Fail-Closed Security Guardrails
-            </span>
+            {isEn ? (
+              'Security Guardrails'
+            ) : (
+              <>
+                安全基线
+                <span className="sr-only">
+                  说明 · Anti-Correlation &amp; Fail-Closed Security Guardrails
+                </span>
+              </>
+            )}
           </h1>
           <p className="page-subtitle">
-            网络防直连泄漏、出口时区与语言锁、白名单挂载与硬件指纹碰撞审计
+            {t(
+              '网络防直连泄漏、出口时区与语言锁、白名单挂载与硬件指纹碰撞审计',
+              'Fail-closed routing, exit timezone & guest locale locks, jailed mounts, and fleet fingerprint collision audit',
+            )}
           </p>
         </div>
         <span className={headerBadge.className} data-testid="guardrails-header-badge">
@@ -306,8 +323,14 @@ export function SecurityGuardrailsView({
           <div className="badge-row">
             <Cpu size={15} aria-hidden="true" />
             <h2 className="card__title">
-              宿主机隔离运行时能力矩阵
-              <span className="sr-only"> (Host Runtime Capabilities Matrix)</span>
+              {isEn ? (
+                'Host Runtime Capabilities Matrix'
+              ) : (
+                <>
+                  宿主机隔离运行时能力矩阵
+                  <span className="sr-only"> (Host Runtime Capabilities Matrix)</span>
+                </>
+              )}
             </h2>
           </div>
           {hostCaps ? (
@@ -390,7 +413,12 @@ export function SecurityGuardrailsView({
             </div>
           </div>
         ) : (
-          <span className="field__hint">正在探测宿主机虚拟化与隔离能力...</span>
+          <span className="field__hint">
+            {t(
+              '正在探测宿主机虚拟化与隔离能力...',
+              'Probing host virtualization and isolation capabilities...',
+            )}
+          </span>
         )}
       </div>
 
@@ -399,11 +427,21 @@ export function SecurityGuardrailsView({
         <div className="card__header">
           <div>
             <h2 className="card__title">
-              <ShieldAlert size={15} aria-hidden="true" /> 全队列防关联碰撞审计
-              <span className="sr-only"> (Fleet Isolation Audit Dashboard)</span>
+              <ShieldAlert size={15} aria-hidden="true" />{' '}
+              {isEn ? (
+                'Fleet Isolation Audit'
+              ) : (
+                <>
+                  全队列防关联碰撞审计
+                  <span className="sr-only"> (Fleet Isolation Audit Dashboard)</span>
+                </>
+              )}
             </h2>
             <span className="field__hint">
-              全量扫描主机名、MAC、machineId、hardwareUuid、SMBIOS 序列号、访客账号、代理端口、/30 虚拟子网槽位与出口对齐状态
+              {t(
+                '全量扫描主机名、MAC、machineId、hardwareUuid、SMBIOS 序列号、访客账号、代理端口、/30 虚拟子网槽位与出口对齐状态',
+                'Scans hostnames, MACs, machineId, hardwareUuid, SMBIOS serials, guest accounts, proxy ports, /30 subnets, and egress alignment',
+              )}
             </span>
           </div>
           <div className="toolbar-group">
@@ -423,7 +461,9 @@ export function SecurityGuardrailsView({
               onClick={() => void handleVerifyAllEgressClick()}
             >
               <Activity size={13} aria-hidden="true" />
-              {isBatchVerifying ? '批量验证中...' : '批量验证出口'}
+              {isBatchVerifying
+                ? t('批量验证中...', 'Verifying...')
+                : t('批量验证出口', 'Verify All Egress')}
             </button>
             <button
               type="button"
@@ -433,7 +473,9 @@ export function SecurityGuardrailsView({
             >
               <RefreshCw size={13} aria-hidden="true" />
               {auditing ? (
-                '审计执行中...'
+                t('审计执行中...', 'Auditing...')
+              ) : isEn ? (
+                'Re-run Fleet Audit'
               ) : (
                 <>
                   重新执行全队列审计<span className="sr-only"> (Re-run Fleet Audit)</span>
@@ -455,7 +497,10 @@ export function SecurityGuardrailsView({
             <div role="status" className="alert alert--ok">
               <CheckCircle2 size={16} aria-hidden="true" />
               <span>
-                全队列 {auditReport.totalProfiles} 个隔离环境零防关联碰撞、零策略告警 ({auditReport.passedChecks}/{auditReport.totalChecks} Passed · {auditReport.scorePercent}%)。
+                {t(
+                  `全队列 ${auditReport.totalProfiles} 个隔离环境零防关联碰撞、零策略告警 (${auditReport.passedChecks}/${auditReport.totalChecks} Passed · ${auditReport.scorePercent}%)。`,
+                  `All ${auditReport.totalProfiles} isolated profile(s) passed with zero fingerprint collisions and zero warnings (${auditReport.passedChecks}/${auditReport.totalChecks} Passed · ${auditReport.scorePercent}%).`,
+                )}
               </span>
             </div>
           ) : (
@@ -499,7 +544,13 @@ export function SecurityGuardrailsView({
                   {finding.profileIds.length > 0 ? (
                     <div className="badge-row">
                       <span className="field__hint">
-                        受影响环境<span className="sr-only"> (Affected)</span>:
+                        {isEn ? (
+                          'Affected:'
+                        ) : (
+                          <>
+                            受影响环境<span className="sr-only"> (Affected)</span>:
+                          </>
+                        )}
                       </span>
                       {finding.profileIds.map((pid) => (
                         <span key={pid} className="badge mono">
@@ -511,7 +562,13 @@ export function SecurityGuardrailsView({
 
                   <p className="audit-finding__remediation">
                     <strong>
-                      修复建议<span className="sr-only"> (Remediation)</span>:
+                      {isEn ? (
+                        'Remediation:'
+                      ) : (
+                        <>
+                          修复建议<span className="sr-only"> (Remediation)</span>:
+                        </>
+                      )}
                     </strong>{' '}
                     {finding.remediation}
                   </p>
@@ -520,7 +577,12 @@ export function SecurityGuardrailsView({
             </div>
           )
         ) : (
-          <span className="field__hint">正在执行全队列跨 Profile 防关联审计...</span>
+          <span className="field__hint">
+            {t(
+              '正在执行全队列跨 Profile 防关联审计...',
+              'Running fleet-wide anti-correlation audit...',
+            )}
+          </span>
         )}
       </div>
 
@@ -528,15 +590,30 @@ export function SecurityGuardrailsView({
         <div className="card">
           <div className="card__header">
             <h2 className="card__title">
-              <Network size={15} aria-hidden="true" /> 1. Mihomo 独立端口与 Fail-Closed 防泄漏路由
+              <Network size={15} aria-hidden="true" />{' '}
+              {t(
+                '1. Mihomo 独立端口与 Fail-Closed 防泄漏路由',
+                '1. Dedicated Proxy Port & Fail-Closed Routing',
+              )}
             </h2>
             <span className="badge badge--ok">MATCH,REJECT</span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
-            每个 Profile 分配独立本地混合端口（24100+）与独立 DNS 端口（34100+）。Mihomo 配置强制启用{' '}
-            <code className="mono">rules: [&apos;MATCH,REJECT&apos;]</code>、禁用 IPv6、启用 Fake-IP + DoH；容器内{' '}
-            <code className="mono">nftables</code> 默认 <code className="mono">policy drop</code>，彻底阻断 WebRTC
-            STUN UDP、QUIC 直连与 DNS 抢答泄漏。
+            {isEn ? (
+              <>
+                Each profile gets an isolated local mixed port (24100+) and DNS port (34100+).
+                Mihomo enforces <code className="mono">rules: [&apos;MATCH,REJECT&apos;]</code>,
+                IPv6 off, and Fake-IP + DoH; guest <code className="mono">nftables</code> defaults
+                to <code className="mono">policy drop</code> to block WebRTC UDP, QUIC, and DNS leaks.
+              </>
+            ) : (
+              <>
+                每个 Profile 分配独立本地混合端口（24100+）与独立 DNS 端口（34100+）。Mihomo 配置强制启用{' '}
+                <code className="mono">rules: [&apos;MATCH,REJECT&apos;]</code>、禁用 IPv6、启用 Fake-IP + DoH；容器内{' '}
+                <code className="mono">nftables</code> 默认 <code className="mono">policy drop</code>，彻底阻断 WebRTC
+                STUN UDP、QUIC 直连与 DNS 抢答泄漏。
+              </>
+            )}
           </p>
           <div className="badge-row">
             <span className="badge badge--cyan">
@@ -550,51 +627,101 @@ export function SecurityGuardrailsView({
         <div className="card">
           <div className="card__header">
             <h2 className="card__title">
-              <Globe size={15} aria-hidden="true" /> 2. 代理出口时区自动对齐 &amp; en_US.UTF-8 锁定
+              <Globe size={15} aria-hidden="true" />{' '}
+              {t(
+                '2. 代理出口时区自动对齐与独立语言锁',
+                '2. Exit Timezone Alignment & Explicit Locale Lock',
+              )}
             </h2>
-            <span className="badge badge--cyan">Zero TZ / zh_CN Leak</span>
+            <span className="badge badge--cyan">Zero Host TZ / Env Leak</span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
-            启动前预检（Preflight Gate）强制通过专属代理端口探测真实公网出口 IP 与有效 IANA 时区（如{' '}
-            <code className="mono">America/Los_Angeles</code>），自动锁定容器{' '}
-            <code className="mono">TZ</code>，并将 <code className="mono">LANG / LC_ALL</code> 锁定为{' '}
-            <code className="mono">en_US.UTF-8</code>，杜绝宿主机系统时区或中文语言环境泄露。
+            {isEn ? (
+              <>
+                Preflight Gate probes the live public exit IP and valid IANA timezone (e.g.{' '}
+                <code className="mono">America/Los_Angeles</code>) through the profile&apos;s proxy,
+                locks guest <code className="mono">TZ</code>, and defaults{' '}
+                <code className="mono">LANG / LC_ALL</code> to{' '}
+                <code className="mono">en_US.UTF-8</code> (or explicit per-profile{' '}
+                <code className="mono">zh_CN.UTF-8</code> opt-in with zero host env inheritance).
+              </>
+            ) : (
+              <>
+                启动前预检（Preflight Gate）强制通过专属代理端口探测真实公网出口 IP 与有效 IANA 时区（如{' '}
+                <code className="mono">America/Los_Angeles</code>），自动锁定容器{' '}
+                <code className="mono">TZ</code>，并将 <code className="mono">LANG / LC_ALL</code> 默认锁定为{' '}
+                <code className="mono">en_US.UTF-8</code>（亦支持单环境手动显式选择{' '}
+                <code className="mono">zh_CN.UTF-8</code>，绝不继承宿主机环境变量）。
+              </>
+            )}
           </p>
           <div className="badge-row">
             <span className={verifiedBadgeClass}>
               Verified Profiles: {verifiedCount} / {profiles.length}
             </span>
-            <span className="badge">Browser Lang: en-US</span>
+            <span className="badge">Default Locale: en_US.UTF-8</span>
           </div>
         </div>
 
         <div className="card">
           <div className="card__header">
             <h2 className="card__title">
-              <FolderLock size={15} aria-hidden="true" /> 3. 白名单项目挂载与证书固定远程隧道
+              <FolderLock size={15} aria-hidden="true" />{' '}
+              {t(
+                '3. 白名单项目挂载与证书固定远程隧道',
+                '3. Jailed Project Mounts & Cert-Pinned WSS Tunnel',
+              )}
             </h2>
             <span className="badge badge--ok">Canonical realpath Guard</span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
-            严禁挂载根目录 <code className="mono">/</code>、宿主机 <code className="mono">$HOME</code>、系统目录及任何隐藏点目录（
-            <code className="mono">~/.ssh</code>、<code className="mono">~/.claude</code>、
-            <code className="mono">~/.config</code>）。所有项目经符号链接逃逸校验后仅挂载至{' '}
-            <code className="mono">/workspace/projects/&lt;alias&gt;</code>；Remote VPS 模式强制使用 WSS +
-            常量时间 SHA-256 TLS 证书指纹校验。
+            {isEn ? (
+              <>
+                Forbids mounting <code className="mono">/</code>, host{' '}
+                <code className="mono">$HOME</code>, OS dirs, and any hidden dot-directories (
+                <code className="mono">~/.ssh</code>, <code className="mono">~/.claude</code>,{' '}
+                <code className="mono">~/.config</code>). Authorized projects mount solely at{' '}
+                <code className="mono">/workspace/projects/&lt;alias&gt;</code>; Remote VPS enforces
+                WSS with constant-time SHA-256 certificate pinning.
+              </>
+            ) : (
+              <>
+                严禁挂载根目录 <code className="mono">/</code>、宿主机 <code className="mono">$HOME</code>、系统目录及任何隐藏点目录（
+                <code className="mono">~/.ssh</code>、<code className="mono">~/.claude</code>、
+                <code className="mono">~/.config</code>）。所有项目经符号链接逃逸校验后仅挂载至{' '}
+                <code className="mono">/workspace/projects/&lt;alias&gt;</code>；Remote VPS 模式强制使用 WSS +
+                常量时间 SHA-256 TLS 证书指纹校验。
+              </>
+            )}
           </p>
         </div>
 
         <div className="card">
           <div className="card__header">
             <h2 className="card__title">
-              <Lock size={15} aria-hidden="true" /> 4. 硬件指纹反关联与净室环境变量
+              <Lock size={15} aria-hidden="true" />{' '}
+              {t(
+                '4. 硬件指纹反关联与净室环境变量',
+                '4. Anti-Correlation Fingerprints & Clean-Room Env',
+              )}
             </h2>
             <span className="badge badge--ok">Crypto Rejection Sampled</span>
           </div>
           <p className="field__hint" style={{ margin: 0 }}>
-            基于真实 Lenovo / Dell / HP / ASRock 硬件目录与 USB 声卡生成无模偏差随机标识（RFC-1123 Hostname、LAA
-            单播 MAC、SMBIOS 序列号、独立双普通用户、32 位扩展 ID）。环境变量由空对象白名单构建，严禁传入{' '}
-            <code className="mono">process.env</code>。
+            {isEn ? (
+              <>
+                Generates unbiased cryptographic identities (RFC-1123 hostname, LAA MAC, SMBIOS
+                serials, dual isolated Linux users, 32-char extension ID) from real Lenovo / Dell /
+                HP / ASRock hardware catalogs. Guest environments are built from an empty allowlist
+                without inheriting host <code className="mono">process.env</code>.
+              </>
+            ) : (
+              <>
+                基于真实 Lenovo / Dell / HP / ASRock 硬件目录与 USB 声卡生成无模偏差随机标识（RFC-1123 Hostname、LAA
+                单播 MAC、SMBIOS 序列号、独立双普通用户、32 位扩展 ID）。环境变量由空对象白名单构建，严禁传入{' '}
+                <code className="mono">process.env</code>。
+              </>
+            )}
           </p>
         </div>
       </div>
@@ -602,12 +729,21 @@ export function SecurityGuardrailsView({
       <div className="card">
         <div className="card__header">
           <h2 className="card__title">
-            各环境实时对齐快照<span className="sr-only"> (Live Profile Guardrail Matrix)</span>
+            {isEn ? (
+              'Live Profile Guardrail Matrix'
+            ) : (
+              <>
+                各环境实时对齐快照<span className="sr-only"> (Live Profile Guardrail Matrix)</span>
+              </>
+            )}
           </h2>
         </div>
         {profiles.length === 0 ? (
           <p className="field__hint" style={{ margin: 0 }}>
-            创建隔离环境后，此处将汇总展示所有环境的出口时区、Locale 锁与白名单挂载审计状态。
+            {t(
+              '创建隔离环境后，此处将汇总展示所有环境的出口时区、Locale 锁与白名单挂载审计状态。',
+              'Create isolated profiles to monitor exit timezone, locale lock, and jailed mount status across your fleet.',
+            )}
           </p>
         ) : (
           <div className="cell-stack">

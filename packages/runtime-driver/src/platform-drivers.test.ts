@@ -531,6 +531,20 @@ describe('platform-drivers & guest provisioning', () => {
     expect(() => generateLinuxNativeNetnsPlan(invalidLocaleProfile, bundle)).toThrow(
       /resolvedLocale/i,
     );
+
+    // Explicit opt-in zh_CN profile succeeds in generateLinuxNativeNetnsPlan and emits LANG=zh_CN.UTF-8
+    const optInZhProfile = createTestProfile({
+      geo: {
+        ...profile.geo,
+        localeMode: 'zh_CN',
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedBrowserLang: 'zh-CN',
+      },
+    });
+    const zhPlan = generateLinuxNativeNetnsPlan(optInZhProfile, bundle);
+    const zhUnshareCmd = zhPlan.setupCommands.find((cmd) => cmd.args.includes('unshare'));
+    expect(zhUnshareCmd?.args).toContain('LANG=zh_CN.UTF-8');
+    expect(zhUnshareCmd?.args).toContain('LC_ALL=zh_CN.UTF-8');
   });
 
   it('validates guest/install-claude-guest.sh syntax and golden-image template cleanup', async () => {
@@ -546,6 +560,7 @@ describe('platform-drivers & guest provisioning', () => {
     expect(content).toContain('dbus-x11');
     expect(content).toContain('@anthropic-ai/claude-code');
     expect(content).toContain('claude-desktop');
+    expect(content).toContain('"zh_CN.UTF-8"');
     expect(content).toContain('--prepare-template');
     expect(content).toContain('truncate -s 0 /etc/machine-id');
     expect(content).toContain('rm -f /var/lib/dbus/machine-id');
@@ -557,5 +572,12 @@ describe('platform-drivers & guest provisioning', () => {
 
     const { stderr } = await execFileAsync('bash', ['-n', guestScriptPath]);
     expect(stderr).toBe('');
+
+    const netnsInitPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const netnsInitContent = await fs.promises.readFile(netnsInitPath, 'utf8');
+    expect(netnsInitContent).toContain("assert_regex \"POSIX_LOCALE\" \"${POSIX_LOCALE}\" '^(en_[A-Z]{2}|zh_CN)\\.UTF-8$'");
+    expect(netnsInitContent).toContain("assert_regex \"BROWSER_LANG\" \"${BROWSER_LANG}\" '^(en-[A-Z]{2}|zh-CN)$'");
+    const { stderr: netnsStderr } = await execFileAsync('bash', ['-n', netnsInitPath]);
+    expect(netnsStderr).toBe('');
   });
 });

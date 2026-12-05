@@ -1527,4 +1527,80 @@ describe('@claudedeck/tunnel', () => {
     expect(failedCount).toBe(0);
     expect(server2.isClientConnected()).toBe(false);
   });
+
+  it('accepts zh_CN.UTF-8 on JailedProjectBridge ONLY with localeMode zh_CN while keeping host exec env en_US.UTF-8', async () => {
+    const rwMount = validateAuthorizedMount(
+      {
+        hostPath: rwProjectDir,
+        guestAlias: 'zh-repo',
+        readOnly: false,
+      },
+      [],
+      { homeDir: '/tmp/claudedeck-nonexistent-home-zh' },
+    );
+
+    // Fail-closed: zh_CN.UTF-8 rejected when localeMode is omitted or en_US
+    expect(
+      () =>
+        new JailedProjectBridge({
+          authorizedMounts: [rwMount],
+          scratchToolDir,
+          alignedTz: 'America/Los_Angeles',
+          alignedLocale: 'zh_CN.UTF-8',
+          hostHomeDir: '/tmp/claudedeck-nonexistent-home-zh',
+        }),
+    ).toThrow(MountSecurityError);
+
+    expect(
+      () =>
+        new JailedProjectBridge({
+          authorizedMounts: [rwMount],
+          scratchToolDir,
+          alignedTz: 'America/Los_Angeles',
+          alignedLocale: 'zh_CN.UTF-8',
+          localeMode: 'en_US',
+          hostHomeDir: '/tmp/claudedeck-nonexistent-home-zh',
+        }),
+    ).toThrow(MountSecurityError);
+
+    // Mismatched en_US.UTF-8 rejected when localeMode is explicitly zh_CN
+    expect(
+      () =>
+        new JailedProjectBridge({
+          authorizedMounts: [rwMount],
+          scratchToolDir,
+          alignedTz: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          localeMode: 'zh_CN',
+          hostHomeDir: '/tmp/claudedeck-nonexistent-home-zh',
+        }),
+    ).toThrow(MountSecurityError);
+
+    // Explicit localeMode: 'zh_CN' with alignedLocale: 'zh_CN.UTF-8' constructs cleanly
+    const zhBridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+      allowExec: true,
+      allowedCommands: ['node'],
+      alignedTz: 'America/Los_Angeles',
+      alignedLocale: 'zh_CN.UTF-8',
+      localeMode: 'zh_CN',
+      hostHomeDir: '/tmp/claudedeck-nonexistent-home-zh',
+    });
+
+    const execRes = await zhBridge.execInProject('zh-repo', 'node', [
+      '-e',
+      'console.log(JSON.stringify({ TZ: process.env.TZ, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL }))',
+    ]);
+    expect(execRes.exitCode).toBe(0);
+    const parsed = JSON.parse(execRes.stdout.trim()) as {
+      TZ: string;
+      LANG: string;
+      LC_ALL: string;
+    };
+    expect(parsed.TZ).toBe('America/Los_Angeles');
+    // Host-side exec tool environment stays clean English UTF-8
+    expect(parsed.LANG).toBe('en_US.UTF-8');
+    expect(parsed.LC_ALL).toBe('en_US.UTF-8');
+  });
 });

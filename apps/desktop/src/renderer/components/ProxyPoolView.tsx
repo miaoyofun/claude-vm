@@ -42,6 +42,7 @@ import {
   type ProxyProtocol,
   type ProxySource,
 } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
 export interface ProxyPoolViewProps {
@@ -52,11 +53,18 @@ export interface ProxyPoolViewProps {
 
 const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB strict client-side guard
 
-const AUTO_FORMAT_EXAMPLES = [
+const AUTO_FORMAT_EXAMPLES_ZH = [
   '198.51.100.1:8000:账号:密码',
   '198.51.100.1:8000{备注}',
   'socks5://账号:密码@198.51.100.1:8000',
   'vless:// · Clash YAML · Surge · HTTPS 订阅',
+] as const;
+
+const AUTO_FORMAT_EXAMPLES_EN = [
+  '198.51.100.1:8000:user:pass',
+  '198.51.100.1:8000{remark}',
+  'socks5://user:pass@198.51.100.1:8000',
+  'vless:// · Clash YAML · Surge · HTTPS Subscription',
 ] as const;
 
 const SAMPLE_URI_TEMPLATE = [
@@ -143,6 +151,7 @@ export function ProxyPoolView({
   api,
   onProxiesUpdated,
 }: ProxyPoolViewProps) {
+  const { isEn, t } = useUiLanguage();
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [probing, setProbing] = useState(false);
@@ -155,7 +164,8 @@ export function ProxyPoolView({
   const [quickInputText, setQuickInputText] = useState('');
   const [quickDefaultProtocol, setQuickDefaultProtocol] =
     useState<DefaultProxyProtocol>('socks5');
-  const [quickSourceName, setQuickSourceName] = useState('代理池');
+  const [quickSourceName, setQuickSourceName] = useState<string | null>(null);
+  const resolvedQuickSourceName = quickSourceName ?? t('代理池', 'Proxy Pool');
   const [quickDedup, setQuickDedup] = useState(true);
   const [quickImporting, setQuickImporting] = useState(false);
   const [quickFileError, setQuickFileError] = useState<string | null>(null);
@@ -305,7 +315,12 @@ export function ProxyPoolView({
     setQuickFileError(null);
     setViewError(null);
     if (file.size > MAX_IMPORT_FILE_BYTES) {
-      setQuickFileError('所选文件超过 2 MiB 上限，请拆分后再导入。');
+      setQuickFileError(
+        t(
+          '所选文件超过 2 MiB 上限，请拆分后再导入。',
+          'Selected file exceeds the 2 MiB limit; please split it before importing.',
+        ),
+      );
       return;
     }
     try {
@@ -315,7 +330,11 @@ export function ProxyPoolView({
       setQuickLoadedFileName(displayName);
       setQuickSourceName(sourceStem);
     } catch (err) {
-      setQuickFileError(err instanceof Error ? err.message : '读取文件失败，请重试。');
+      setQuickFileError(
+        err instanceof Error
+          ? err.message
+          : t('读取文件失败，请重试。', 'Failed to read file; please try again.'),
+      );
     }
   };
 
@@ -351,7 +370,7 @@ export function ProxyPoolView({
 
   const handleQuickImportSubmit = async () => {
     if (quickImportingRef.current || !canQuickImport) return;
-    const targetSourceName = quickSourceName.trim() || '代理池';
+    const targetSourceName = resolvedQuickSourceName.trim() || t('代理池', 'Proxy Pool');
     const expectedAdded = quickSummary.validLines.length;
     const detectedKind = quickSummary.detectedKind;
 
@@ -373,8 +392,14 @@ export function ProxyPoolView({
       setQuickLoadedFileName(null);
       setViewInfo(
         detectedKind === 'proxy-lines'
-          ? `已添加 ${expectedAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`
-          : `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+          ? t(
+              `已添加 ${expectedAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+              `Added ${expectedAdded} proxy node(s) to "${targetSourceName}" (${next.nodes.length} total in pool).`,
+            )
+          : t(
+              `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+              `Imported "${targetSourceName}" (${next.nodes.length} total nodes in pool).`,
+            ),
       );
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
@@ -389,7 +414,10 @@ export function ProxyPoolView({
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
       setCopiedBrew(false);
       setViewError(
-        '剪贴板写入不可用，请手动复制安装命令 (Clipboard API unavailable; please copy manually).',
+        t(
+          '剪贴板写入不可用，请手动复制安装命令 (Clipboard API unavailable; please copy manually).',
+          'Clipboard API unavailable; please copy the install command manually.',
+        ),
       );
       return;
     }
@@ -399,7 +427,10 @@ export function ProxyPoolView({
     } catch (err) {
       setCopiedBrew(false);
       setViewError(
-        `复制安装命令到剪贴板失败 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+        t(
+          `复制安装命令到剪贴板失败 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+          `Clipboard copy failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       );
     }
   };
@@ -413,7 +444,10 @@ export function ProxyPoolView({
     const trimmedSha = mihomoExpectedSha256.trim();
     if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
       setMihomoInstallError(
-        '安装 Mihomo 前必须填写有效的 64 位十六进制 SHA-256 校验摘要 (expectedSha256 must be exactly 64 hex characters).',
+        t(
+          '安装 Mihomo 前必须填写有效的 64 位十六进制 SHA-256 校验摘要 (expectedSha256 must be exactly 64 hex characters).',
+          'expectedSha256 must be exactly 64 hex characters before installing Mihomo.',
+        ),
       );
       return;
     }
@@ -423,12 +457,17 @@ export function ProxyPoolView({
       try {
         parsed = new URL(trimmedUrl);
       } catch {
-        setMihomoInstallError('Mihomo 下载链接 URL 格式无效 (Invalid download URL).');
+        setMihomoInstallError(
+          t('Mihomo 下载链接 URL 格式无效 (Invalid download URL).', 'Invalid Mihomo download URL.'),
+        );
         return;
       }
       if (parsed.protocol !== 'https:') {
         setMihomoInstallError(
-          'Mihomo 下载链接必须使用 https:// 协议 (Only HTTPS GitHub release URLs are permitted).',
+          t(
+            'Mihomo 下载链接必须使用 https:// 协议 (Only HTTPS GitHub release URLs are permitted).',
+            'Only HTTPS GitHub release URLs are permitted for Mihomo download.',
+          ),
         );
         return;
       }
@@ -457,7 +496,10 @@ export function ProxyPoolView({
       setMihomoDownloadUrl('');
       setMihomoExpectedSha256('');
       setViewInfo(
-        `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${result.binaryPath} (${result.sha256.slice(0, 12)}…)。`,
+        t(
+          `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${result.binaryPath} (${result.sha256.slice(0, 12)}…)。`,
+          `Mihomo core verified via SHA-256 and installed to ${result.binaryPath} (${result.sha256.slice(0, 12)}…).`,
+        ),
       );
     } catch (err) {
       setMihomoInstallError(err instanceof Error ? err.message : String(err));
@@ -503,7 +545,10 @@ export function ProxyPoolView({
       const next = await api.importLocalProxyClient(client.id);
       onProxiesUpdated(next);
       setViewInfo(
-        `已只读导入本机配置「${client.clientName} · ${client.profileName}」（共 ${next.nodes.length} 个可用节点，原客户端文件零修改）。`,
+        t(
+          `已只读导入本机配置「${client.clientName} · ${client.profileName}」（共 ${next.nodes.length} 个可用节点，原客户端文件零修改）。`,
+          `Imported "${client.clientName} · ${client.profileName}" read-only (${next.nodes.length} nodes in pool; original files untouched).`,
+        ),
       );
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
@@ -533,7 +578,10 @@ export function ProxyPoolView({
     if (importingRef.current) return;
     if (!sourceName.trim() || !contentOrUrl.trim()) {
       setImportModalError(
-        '请填写订阅/来源名称与节点内容 (Source name and content/URL required).',
+        t(
+          '请填写订阅/来源名称与节点内容 (Source name and content/URL required).',
+          'Source name and content or URL are required.',
+        ),
       );
       return;
     }
@@ -562,7 +610,12 @@ export function ProxyPoolView({
     if (savingManualRef.current) return;
     const portNum = Number.parseInt(manualPort, 10);
     if (!manualName.trim() || !manualServer.trim() || Number.isNaN(portNum)) {
-      setManualModalError('请填写完整节点名称、服务器地址与有效端口。');
+      setManualModalError(
+        t(
+          '请填写完整节点名称、服务器地址与有效端口。',
+          'Node name, server host, and a valid port are required.',
+        ),
+      );
       return;
     }
     savingManualRef.current = true;
@@ -618,7 +671,10 @@ export function ProxyPoolView({
       validHops.length !== hopIds.length
     ) {
       setViewError(
-        '链式代理需填写名称并完整选择 2 至 5 个有序节点（中转 Relay -> ... -> 落地 Exit）。',
+        t(
+          '链式代理需填写名称并完整选择 2 至 5 个有序节点（中转 Relay -> ... -> 落地 Exit）。',
+          'Provide a chain name and select 2 to 5 ordered nodes (Relay -> ... -> Exit).',
+        ),
       );
       return;
     }
@@ -701,10 +757,15 @@ export function ProxyPoolView({
     try {
       const res = await api.refreshProxySource(source.id);
       onProxiesUpdated(res.snapshot);
-      const warningSuffix =
+      const warningSuffixZh =
         res.warnings.length > 0 ? ` · 警告：${res.warnings.join('；')}` : '';
+      const warningSuffixEn =
+        res.warnings.length > 0 ? ` · Warnings: ${res.warnings.join('; ')}` : '';
       setViewInfo(
-        `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${warningSuffix}`,
+        t(
+          `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${warningSuffixZh}`,
+          `Subscription refreshed (${source.name}): +${res.addedCount} added / ${res.updatedCount} updated / -${res.removedCount} removed${warningSuffixEn}`,
+        ),
       );
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
@@ -769,23 +830,40 @@ export function ProxyPoolView({
     setSortByLatency(next);
     setSortAnnouncement(
       next
-        ? `已按延迟从低到高排序，共 ${displayedNodes.length} 个代理节点`
-        : `已恢复默认排序，共 ${displayedNodes.length} 个代理节点`,
+        ? t(
+            `已按延迟从低到高排序，共 ${displayedNodes.length} 个代理节点`,
+            `Sorted ${displayedNodes.length} proxy nodes by latency ascending`,
+          )
+        : t(
+            `已恢复默认排序，共 ${displayedNodes.length} 个代理节点`,
+            `Restored default order for ${displayedNodes.length} proxy nodes`,
+          ),
     );
   };
 
   const resolveNodeName = (id: string) =>
     proxiesState.nodes.find((n) => n.id === id)?.name ?? id;
 
+  const autoFormatExamples = isEn ? AUTO_FORMAT_EXAMPLES_EN : AUTO_FORMAT_EXAMPLES_ZH;
+
   return (
     <section aria-labelledby="proxies-heading" className="cell-stack" style={{ gap: '1.125rem' }}>
       <header className="page-header">
         <div>
           <h1 id="proxies-heading" className="page-title">
-            代理与链路<span className="sr-only"> · Mihomo Proxy Pool &amp; Multi-Hop Chain Studio</span>
+            {isEn ? (
+              'Proxy Pool & Chains'
+            ) : (
+              <>
+                代理与链路<span className="sr-only"> · Mihomo Proxy Pool &amp; Multi-Hop Chain Studio</span>
+              </>
+            )}
           </h1>
           <p className="page-subtitle">
-            粘贴或拖入代理 IP 列表自动识别，支持 Webshare、SOCKS5 / HTTP / HTTPS / SSH、VLESS 与 Clash / Surge
+            {t(
+              '粘贴或拖入代理 IP 列表自动识别，支持 Webshare、SOCKS5 / HTTP / HTTPS / SSH、VLESS 与 Clash / Surge',
+              'Paste or drop proxy lists for instant auto-detection: Webshare, SOCKS5 / HTTP / HTTPS / SSH, VLESS, Clash, and Surge',
+            )}
           </p>
         </div>
         <div className="toolbar-group">
@@ -797,7 +875,9 @@ export function ProxyPoolView({
           >
             <Activity size={14} aria-hidden="true" />
             {probing ? (
-              '测速中...'
+              t('测速中...', 'Probing...')
+            ) : isEn ? (
+              'Probe Latency'
             ) : (
               <>
                 批量测速<span className="sr-only"> (Probe Latency)</span>
@@ -813,7 +893,13 @@ export function ProxyPoolView({
             }}
           >
             <Plus size={14} aria-hidden="true" />
-            手动节点<span className="sr-only"> (Manual Proxy)</span>
+            {isEn ? (
+              'Manual Proxy'
+            ) : (
+              <>
+                手动节点<span className="sr-only"> (Manual Proxy)</span>
+              </>
+            )}
           </button>
           <button
             type="button"
@@ -824,7 +910,13 @@ export function ProxyPoolView({
             }}
           >
             <Download size={14} aria-hidden="true" />
-            订阅导入<span className="sr-only">导入代理 · 导入订阅 / YAML / Surge / URI</span>
+            {isEn ? (
+              'Import Subscription'
+            ) : (
+              <>
+                订阅导入<span className="sr-only">导入代理 · 导入订阅 / YAML / Surge / URI</span>
+              </>
+            )}
           </button>
         </div>
       </header>
@@ -852,14 +944,19 @@ export function ProxyPoolView({
       </div>
 
       {/* Hero Section #1 — Smart Auto-Recognize Quick Import Card */}
-      <div className="card quick-import-card" aria-label="自动识别批量导入代理">
+      <div
+        className="card quick-import-card"
+        aria-label={t('自动识别批量导入代理', 'Smart Auto-Detect Proxy Import')}
+      >
         <div className="quick-import-grid">
           {/* Left column: Compact Format Guide + File Drop Zone */}
           <div className="quick-import-guide">
             <div className="cell-stack" style={{ gap: '0.5rem' }}>
-              <h2 className="quick-import-guide__title">支持格式（自动识别）</h2>
+              <h2 className="quick-import-guide__title">
+                {t('支持格式（自动识别）', 'Supported Formats (Auto-Detect)')}
+              </h2>
               <ul className="quick-import-guide__examples">
-                {AUTO_FORMAT_EXAMPLES.map((example) => (
+                {autoFormatExamples.map((example) => (
                   <li key={example} className="quick-import-example mono">
                     {example}
                   </li>
@@ -875,14 +972,19 @@ export function ProxyPoolView({
               onDrop={handleDropZoneDrop}
             >
               <Upload size={16} className="file-drop-zone__icon" aria-hidden="true" />
-              <p className="file-drop-zone__hint">拖入文本或配置文件自动识别</p>
+              <p className="file-drop-zone__hint">
+                {t('拖入文本或配置文件自动识别', 'Drop a proxy list or config file here')}
+              </p>
               <input
                 ref={fileInputRef}
                 id={quickFileInputId}
                 type="file"
                 accept=".txt,.conf,.yaml,.yml,.list"
                 className="sr-only"
-                aria-label="选择代理文件 (.txt / .yaml / .conf)"
+                aria-label={t(
+                  '选择代理文件 (.txt / .yaml / .conf)',
+                  'Choose proxy file (.txt / .yaml / .conf)',
+                )}
                 disabled={quickImporting}
                 onChange={(e) => void handleFileInputChange(e)}
               />
@@ -893,7 +995,7 @@ export function ProxyPoolView({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <FileText size={12} aria-hidden="true" />
-                选择文件 (.txt / .yaml / .conf)
+                {t('选择文件 (.txt / .yaml / .conf)', 'Choose File (.txt / .yaml / .conf)')}
               </button>
               {quickLoadedFileName ? (
                 <span className="badge mono quick-import-file-pill" title={quickLoadedFileName}>
@@ -908,11 +1010,11 @@ export function ProxyPoolView({
             <div className="quick-import-controls">
               <div className="quick-import-control">
                 <label htmlFor={quickProtoId} className="quick-import-control-label">
-                  默认协议
+                  {t('默认协议', 'Default Protocol')}
                 </label>
                 <select
                   id={quickProtoId}
-                  aria-label="默认代理协议"
+                  aria-label={t('默认代理协议', 'Default Proxy Protocol')}
                   className="select select--compact"
                   value={quickDefaultProtocol}
                   disabled={quickImporting}
@@ -929,15 +1031,15 @@ export function ProxyPoolView({
 
               <div className="quick-import-control">
                 <label htmlFor={quickSourceId} className="quick-import-control-label">
-                  分组名称
+                  {t('分组名称', 'Group Name')}
                 </label>
                 <input
                   id={quickSourceId}
-                  aria-label="代理来源名称"
+                  aria-label={t('代理来源名称', 'Proxy Source Name')}
                   className="input input--compact"
-                  placeholder="代理池"
+                  placeholder={t('代理池', 'Proxy Pool')}
                   maxLength={80}
-                  value={quickSourceName}
+                  value={resolvedQuickSourceName}
                   disabled={quickImporting}
                   onChange={(e) => setQuickSourceName(e.target.value)}
                 />
@@ -952,23 +1054,32 @@ export function ProxyPoolView({
                   disabled={quickImporting}
                   onChange={(e) => setQuickDedup(e.target.checked)}
                 />
-                <span>校验重复项</span>
+                <span>{t('校验重复项', 'Deduplicate')}</span>
               </label>
             </div>
 
             <textarea
               id={quickTextareaId}
-              aria-label="批量粘贴代理 IP"
+              aria-label={t('批量粘贴代理 IP', 'Paste proxy list')}
               className="textarea textarea--mono quick-import-textarea"
               rows={5}
               spellCheck={false}
               disabled={quickImporting}
-              placeholder={[
-                '粘贴 Webshare (ip:port:账号:密码)、ip:port{备注}、socks5://、vless://、Clash YAML 或 HTTPS 订阅：',
-                '198.51.100.10:8000:user01:pass01',
-                '203.0.113.20:1080{US-Static}',
-                'socks5://user01:pass01@198.51.100.11:8000#US-Residential',
-              ].join('\n')}
+              placeholder={
+                isEn
+                  ? [
+                      'Paste Webshare (ip:port:user:pass), ip:port{remark}, socks5://, vless://, Clash YAML, or HTTPS subscription:',
+                      '198.51.100.10:8000:user01:pass01',
+                      '203.0.113.20:1080{US-Static}',
+                      'socks5://user01:pass01@198.51.100.11:8000#US-Residential',
+                    ].join('\n')
+                  : [
+                      '粘贴 Webshare (ip:port:账号:密码)、ip:port{备注}、socks5://、vless://、Clash YAML 或 HTTPS 订阅：',
+                      '198.51.100.10:8000:user01:pass01',
+                      '203.0.113.20:1080{US-Static}',
+                      'socks5://user01:pass01@198.51.100.11:8000#US-Residential',
+                    ].join('\n')
+              }
               value={quickInputText}
               onChange={(e) => {
                 setQuickInputText(e.target.value);
@@ -986,7 +1097,12 @@ export function ProxyPoolView({
             <div className="quick-import-footer">
               <div className="quick-import-summary" aria-live="polite">
                 {quickSummary.detectedKind === 'empty' ? (
-                  <span className="field__hint">粘贴或拖入文件后立即自动识别，密码仅加密落盘</span>
+                  <span className="field__hint">
+                    {t(
+                      '粘贴或拖入文件后立即自动识别，密码仅加密落盘',
+                      'Instant auto-detection on paste or drop; credentials are encrypted at rest',
+                    )}
+                  </span>
                 ) : quickSummary.detectedKind === 'proxy-lines' ? (
                   <>
                     <span
@@ -994,30 +1110,48 @@ export function ProxyPoolView({
                         quickSummary.validLines.length > 0 ? 'badge badge--ok' : 'badge'
                       }
                     >
-                      已识别 {quickSummary.validLines.length} 条
+                      {t(
+                        `已识别 ${quickSummary.validLines.length} 条`,
+                        `${quickSummary.validLines.length} Valid`,
+                      )}
                     </span>
                     {quickSummary.duplicateLines.length > 0 ? (
                       <span className="badge badge--warn">
-                        重复 {quickSummary.duplicateLines.length} 条
+                        {t(
+                          `重复 ${quickSummary.duplicateLines.length} 条`,
+                          `${quickSummary.duplicateLines.length} Duplicate`,
+                        )}
                       </span>
                     ) : null}
                     {quickSummary.invalidLines.length > 0 ? (
                       <span className="badge badge--err">
-                        无效 {quickSummary.invalidLines.length} 条
+                        {t(
+                          `无效 ${quickSummary.invalidLines.length} 条`,
+                          `${quickSummary.invalidLines.length} Invalid`,
+                        )}
                       </span>
                     ) : null}
                     {quickSummary.truncatedCount > 0 ? (
                       <span className="badge badge--warn">
-                        超出上限已截断 {quickSummary.truncatedCount} 条
+                        {t(
+                          `超出上限已截断 ${quickSummary.truncatedCount} 条`,
+                          `Truncated ${quickSummary.truncatedCount} over limit`,
+                        )}
                       </span>
                     ) : null}
                   </>
                 ) : quickSummary.detectedKind === 'clash-yaml' ? (
-                  <span className="badge badge--cyan">已自动识别为 Clash YAML</span>
+                  <span className="badge badge--cyan">
+                    {t('已自动识别为 Clash YAML', 'Detected Clash YAML')}
+                  </span>
                 ) : quickSummary.detectedKind === 'surge-conf' ? (
-                  <span className="badge badge--cyan">已自动识别为 Surge 配置</span>
+                  <span className="badge badge--cyan">
+                    {t('已自动识别为 Surge 配置', 'Detected Surge Config')}
+                  </span>
                 ) : (
-                  <span className="badge badge--cyan">已自动识别为 HTTPS 订阅链接</span>
+                  <span className="badge badge--cyan">
+                    {t('已自动识别为 HTTPS 订阅链接', 'Detected HTTPS Subscription')}
+                  </span>
                 )}
               </div>
 
@@ -1033,7 +1167,7 @@ export function ProxyPoolView({
                       setQuickFileError(null);
                     }}
                   >
-                    清空
+                    {t('清空', 'Clear')}
                   </button>
                 ) : null}
                 <button
@@ -1043,11 +1177,14 @@ export function ProxyPoolView({
                   onClick={() => void handleQuickImportSubmit()}
                 >
                   {quickImporting
-                    ? '导入中...'
+                    ? t('导入中...', 'Importing...')
                     : quickSummary.detectedKind === 'proxy-lines' &&
                         quickSummary.validLines.length > 0
-                      ? `添加到代理池 (${quickSummary.validLines.length})`
-                      : '添加到代理池'}
+                      ? t(
+                          `添加到代理池 (${quickSummary.validLines.length})`,
+                          `Add to Pool (${quickSummary.validLines.length})`,
+                        )
+                      : t('添加到代理池', 'Add to Pool')}
                 </button>
               </div>
             </div>
@@ -1059,19 +1196,19 @@ export function ProxyPoolView({
           <div
             tabIndex={0}
             role="region"
-            aria-label="自动识别代理预览"
+            aria-label={t('自动识别代理预览', 'Auto-Detected Proxy Preview')}
             className="quick-import-preview"
           >
             <table className="quick-import-preview__table">
               <thead>
                 <tr>
-                  <th scope="col">代理类型</th>
-                  <th scope="col">代理主机</th>
-                  <th scope="col">代理端口</th>
-                  <th scope="col">代理账号</th>
-                  <th scope="col">代理密码</th>
-                  <th scope="col">备注</th>
-                  <th scope="col">状态</th>
+                  <th scope="col">{t('代理类型', 'Type')}</th>
+                  <th scope="col">{t('代理主机', 'Host')}</th>
+                  <th scope="col">{t('代理端口', 'Port')}</th>
+                  <th scope="col">{t('代理账号', 'Username')}</th>
+                  <th scope="col">{t('代理密码', 'Password')}</th>
+                  <th scope="col">{t('备注', 'Remark')}</th>
+                  <th scope="col">{t('状态', 'Status')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1086,7 +1223,9 @@ export function ProxyPoolView({
                     </td>
                     <td className="mono">
                       {line.server ?? (
-                        <span className="field__hint">第 {line.lineNumber} 行</span>
+                        <span className="field__hint">
+                          {t(`第 ${line.lineNumber} 行`, `Line ${line.lineNumber}`)}
+                        </span>
                       )}
                     </td>
                     <td className="mono">
@@ -1095,7 +1234,10 @@ export function ProxyPoolView({
                     <td className="mono">{line.username ? line.username : '—'}</td>
                     <td>
                       {line.password ? (
-                        <span className="password-mask" aria-label="已隐藏密码">
+                        <span
+                          className="password-mask"
+                          aria-label={t('已隐藏密码', 'Masked password')}
+                        >
                           ••••••
                         </span>
                       ) : (
@@ -1105,14 +1247,14 @@ export function ProxyPoolView({
                     <td>{line.remark ?? '—'}</td>
                     <td>
                       {line.status === 'valid' ? (
-                        <span className="badge badge--ok">有效</span>
+                        <span className="badge badge--ok">{t('有效', 'Valid')}</span>
                       ) : line.status === 'duplicate' ? (
                         <span className="badge badge--warn" title={line.reason}>
-                          重复
+                          {t('重复', 'Duplicate')}
                         </span>
                       ) : (
                         <span className="badge badge--err" title={line.reason}>
-                          无效
+                          {t('无效', 'Invalid')}
                         </span>
                       )}
                     </td>
@@ -1124,18 +1266,27 @@ export function ProxyPoolView({
         ) : null}
       </div>
 
-      {/* Section #2 — Clean Proxy List Table (已添加代理) */}
+      {/* Section #2 — Clean Proxy List Table */}
       <div className="cell-stack proxy-pool-section" style={{ gap: '0.75rem' }}>
         <div className="toolbar">
           <div className="toolbar-group">
             <h2 className="card__title">
-              已添加代理<span className="sr-only"> (Proxy Pool List)</span>
+              {isEn ? (
+                'Proxy Nodes'
+              ) : (
+                <>
+                  已添加代理<span className="sr-only"> (Proxy Pool List)</span>
+                </>
+              )}
             </h2>
             <span className="badge">{proxiesState.nodes.length}</span>
           </div>
 
           {proxiesState.sources.length > 0 ? (
-            <div className="proxy-sources-list" aria-label="代理来源分组">
+            <div
+              className="proxy-sources-list"
+              aria-label={t('代理来源分组', 'Proxy Sources')}
+            >
               {proxiesState.sources.map((src) => {
                 const isSubscription = src.kind === 'subscription-url' && Boolean(src.secretRefId);
                 const isRefreshing = refreshingSourceId === src.id;
@@ -1156,7 +1307,9 @@ export function ProxyPoolView({
                           onClick={() => void handleRefreshSource(src)}
                         >
                           <RefreshCw size={11} aria-hidden="true" />
-                          {isRefreshing ? '刷新中...' : '刷新订阅'}
+                          {isRefreshing
+                            ? t('刷新中...', 'Refreshing...')
+                            : t('刷新订阅', 'Refresh')}
                           <span className="sr-only"> {src.name}</span>
                         </button>
                       ) : null}
@@ -1183,14 +1336,17 @@ export function ProxyPoolView({
             <div className="toolbar-group">
               <div className="search-field search-field--clearable">
                 <label htmlFor={proxySearchInputId} className="sr-only">
-                  搜索代理节点 (Search proxy nodes)
+                  {t('搜索代理节点 (Search proxy nodes)', 'Search proxy nodes')}
                 </label>
                 <input
                   ref={proxySearchInputRef}
                   id={proxySearchInputId}
                   type="search"
                   className="input input--search"
-                  placeholder="搜索节点名称 / 服务器 / 协议 / 端口..."
+                  placeholder={t(
+                    '搜索节点名称 / 服务器 / 协议 / 端口...',
+                    'Search node, host, protocol, or port...',
+                  )}
                   value={nodeSearchQuery}
                   onChange={(e) => setNodeSearchQuery(e.target.value)}
                 />
@@ -1198,7 +1354,7 @@ export function ProxyPoolView({
                   <button
                     type="button"
                     className="proxy-search-clear"
-                    aria-label="清除搜索 (Clear proxy search)"
+                    aria-label={t('清除搜索 (Clear proxy search)', 'Clear proxy search')}
                     onClick={() => {
                       setNodeSearchQuery('');
                       proxySearchInputRef.current?.focus();
@@ -1212,7 +1368,10 @@ export function ProxyPoolView({
               <div
                 className="segmented-control"
                 role="group"
-                aria-label="按协议筛选代理节点 (Filter proxy nodes by protocol)"
+                aria-label={t(
+                  '按协议筛选代理节点 (Filter proxy nodes by protocol)',
+                  'Filter proxy nodes by protocol',
+                )}
               >
                 <button
                   type="button"
@@ -1220,7 +1379,7 @@ export function ProxyPoolView({
                   aria-pressed={selectedProtocol === 'ALL'}
                   onClick={() => setSelectedProtocol('ALL')}
                 >
-                  全部 ({proxiesState.nodes.length})
+                  {t(`全部 (${proxiesState.nodes.length})`, `All (${proxiesState.nodes.length})`)}
                 </button>
                 {protocolCounts.map(({ protocol, count }) => (
                   <button
@@ -1244,10 +1403,13 @@ export function ProxyPoolView({
                 onClick={handleToggleSortByLatency}
               >
                 <ArrowUpDown size={12} aria-hidden="true" />
-                按延迟排序
+                {t('按延迟排序', 'Sort by Latency')}
               </button>
               <span className="badge">
-                显示 {displayedNodes.length} / {proxiesState.nodes.length}
+                {t(
+                  `显示 ${displayedNodes.length} / ${proxiesState.nodes.length}`,
+                  `Showing ${displayedNodes.length} / ${proxiesState.nodes.length}`,
+                )}
               </span>
             </div>
             <p role="status" aria-live="polite" className="sr-only">
@@ -1267,19 +1429,49 @@ export function ProxyPoolView({
             <thead>
               <tr>
                 <th scope="col">
-                  节点名称<span className="sr-only"> (Node Name)</span>
+                  {isEn ? (
+                    'Node Name'
+                  ) : (
+                    <>
+                      节点名称<span className="sr-only"> (Node Name)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  协议<span className="sr-only"> (Protocol)</span>
+                  {isEn ? (
+                    'Protocol'
+                  ) : (
+                    <>
+                      协议<span className="sr-only"> (Protocol)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  服务器与端口<span className="sr-only"> (Endpoint)</span>
+                  {isEn ? (
+                    'Endpoint'
+                  ) : (
+                    <>
+                      服务器与端口<span className="sr-only"> (Endpoint)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  传输与 TLS<span className="sr-only"> (Transport)</span>
+                  {isEn ? (
+                    'Transport & TLS'
+                  ) : (
+                    <>
+                      传输与 TLS<span className="sr-only"> (Transport)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col" aria-sort={sortByLatency ? 'ascending' : undefined}>
-                  TCP 延迟<span className="sr-only"> (Latency)</span>
+                  {isEn ? (
+                    'TCP Latency'
+                  ) : (
+                    <>
+                      TCP 延迟<span className="sr-only"> (Latency)</span>
+                    </>
+                  )}
                 </th>
               </tr>
             </thead>
@@ -1291,9 +1483,14 @@ export function ProxyPoolView({
                       <div className="empty-state__icon" aria-hidden="true">
                         <Server size={22} />
                       </div>
-                      <strong className="empty-state__title">暂无代理节点</strong>
+                      <strong className="empty-state__title">
+                        {t('暂无代理节点', 'No Proxy Nodes Yet')}
+                      </strong>
                       <span className="empty-state__desc">
-                        在上方粘贴代理 IP 列表或拖入文件自动识别，也可使用右上角「手动节点」或「订阅导入」。
+                        {t(
+                          '在上方粘贴代理 IP 列表或拖入文件自动识别，也可使用右上角「手动节点」或「订阅导入」。',
+                          'Paste proxy lines or drop a file above for auto-detection, or use Manual Proxy / Import Subscription.',
+                        )}
                       </span>
                     </div>
                   </td>
@@ -1303,11 +1500,17 @@ export function ProxyPoolView({
                   <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
                     <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
                       <span role="status" aria-live="polite">
-                        没有匹配的代理节点
-                        <span className="sr-only">
-                          {' '}
-                          (No proxy nodes match the current search or protocol filter).
-                        </span>
+                        {isEn ? (
+                          'No proxy nodes match the current search or protocol filter.'
+                        ) : (
+                          <>
+                            没有匹配的代理节点
+                            <span className="sr-only">
+                              {' '}
+                              (No proxy nodes match the current search or protocol filter).
+                            </span>
+                          </>
+                        )}
                       </span>
                       <button
                         type="button"
@@ -1317,7 +1520,7 @@ export function ProxyPoolView({
                           setSelectedProtocol('ALL');
                         }}
                       >
-                        重置筛选
+                        {t('重置筛选', 'Reset Filters')}
                       </button>
                     </div>
                   </td>
@@ -1326,15 +1529,15 @@ export function ProxyPoolView({
                 displayedNodes.map((node) => (
                   <tr key={node.id}>
                     <th scope="row">{node.name}</th>
-                    <td data-label="协议 Protocol">
+                    <td data-label={t('协议 Protocol', 'Protocol')}>
                       <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
                     </td>
-                    <td data-label="服务器与端口 Endpoint">
+                    <td data-label={t('服务器与端口 Endpoint', 'Endpoint')}>
                       <span className="mono">
                         {node.server}:{node.port}
                       </span>
                     </td>
-                    <td data-label="传输与 TLS Transport">
+                    <td data-label={t('传输与 TLS Transport', 'Transport & TLS')}>
                       <div className="badge-row">
                         <span className="badge">{node.transport.toUpperCase()}</span>
                         {node.tls ? (
@@ -1347,7 +1550,7 @@ export function ProxyPoolView({
                         )}
                       </div>
                     </td>
-                    <td data-label="TCP 延迟 Latency">
+                    <td data-label={t('TCP 延迟 Latency', 'TCP Latency')}>
                       {node.latencyMs !== null ? (
                         <span
                           className={
@@ -1378,8 +1581,17 @@ export function ProxyPoolView({
             <span className="deck-disclosure__label">
               <Link2 size={15} aria-hidden="true" />
               <span>
-                多跳链式代理（进阶）
-                <span className="sr-only"> · 链式代理工坊 (Multi-Hop dialer-proxy Chain Studio)</span>
+                {isEn ? (
+                  'Multi-Hop Proxy Chains (Advanced)'
+                ) : (
+                  <>
+                    多跳链式代理（进阶）
+                    <span className="sr-only">
+                      {' '}
+                      · 链式代理工坊 (Multi-Hop dialer-proxy Chain Studio)
+                    </span>
+                  </>
+                )}
               </span>
             </span>
             <span className="badge badge--cyan">{proxiesState.chains.length} Active Chains</span>
@@ -1388,7 +1600,10 @@ export function ProxyPoolView({
           <div className="deck-disclosure__body">
             <div className="toolbar">
               <span className="field__hint">
-                按顺序选择 2 至 5 个节点（中转 Relay → 落地 Exit），自动编译 Mihomo dialer-proxy 链路
+                {t(
+                  '按顺序选择 2 至 5 个节点（中转 Relay → 落地 Exit），自动编译 Mihomo dialer-proxy 链路',
+                  'Select 2 to 5 ordered nodes (Relay → Exit) to compile a Mihomo dialer-proxy chain',
+                )}
               </span>
               <button
                 type="button"
@@ -1397,14 +1612,26 @@ export function ProxyPoolView({
                 onClick={handleAddHopSlot}
               >
                 <Plus size={12} aria-hidden="true" />
-                添加跳点 ({hopIds.length}/5)<span className="sr-only"> (+ Add Hop)</span>
+                {isEn ? (
+                  `Add Hop (${hopIds.length}/5)`
+                ) : (
+                  <>
+                    添加跳点 ({hopIds.length}/5)<span className="sr-only"> (+ Add Hop)</span>
+                  </>
+                )}
               </button>
             </div>
 
             <div className="grid-3">
               <div className="field">
                 <label htmlFor="chain-name" className="field__label">
-                  链路名称<span className="sr-only"> (Chain Name)</span>
+                  {isEn ? (
+                    'Chain Name'
+                  ) : (
+                    <>
+                      链路名称<span className="sr-only"> (Chain Name)</span>
+                    </>
+                  )}
                 </label>
                 <input
                   id="chain-name"
@@ -1419,15 +1646,15 @@ export function ProxyPoolView({
                 const isFirst = idx === 0;
                 const isLast = idx === hopIds.length - 1;
                 const hopLabel = isFirst
-                  ? '第 1 跳：中转入口 (Hop 1 · Relay Node)'
+                  ? t('第 1 跳：中转入口', 'Hop 1 · Relay Entry')
                   : isLast
-                    ? `第 ${idx + 1} 跳：落地出口 (Hop ${idx + 1} · Exit Node)`
-                    : `第 ${idx + 1} 跳：中间中转 (Hop ${idx + 1} · Transit Relay)`;
+                    ? t(`第 ${idx + 1} 跳：落地出口`, `Hop ${idx + 1} · Exit Node`)
+                    : t(`第 ${idx + 1} 跳：中间中转`, `Hop ${idx + 1} · Transit Relay`);
                 const placeholderText = isFirst
-                  ? '-- 选择中转节点 (Select Relay) --'
+                  ? t('-- 选择中转节点 --', '-- Select Relay Node --')
                   : isLast
-                    ? '-- 选择落地节点 (Select Exit) --'
-                    : `-- 选择第 ${idx + 1} 跳中转节点 --`;
+                    ? t('-- 选择落地节点 --', '-- Select Exit Node --')
+                    : t(`-- 选择第 ${idx + 1} 跳中转节点 --`, `-- Select Hop ${idx + 1} Node --`);
 
                 return (
                   <div key={`hop-slot-${idx}`} className="field">
@@ -1470,7 +1697,9 @@ export function ProxyPoolView({
                           onClick={() => void handleSaveChain()}
                         >
                           {savingChain ? (
-                            '保存中...'
+                            t('保存中...', 'Saving...')
+                          ) : isEn ? (
+                            'Save Chain'
                           ) : (
                             <>
                               合成链路<span className="sr-only"> (Save Chain)</span>
@@ -1518,7 +1747,7 @@ export function ProxyPoolView({
                       onClick={() => void handleDeleteChain(chain.id)}
                     >
                       <Trash2 size={12} aria-hidden="true" />
-                      删除链路
+                      {t('删除链路', 'Delete Chain')}
                     </button>
                   </div>
                 ))}
@@ -1533,7 +1762,13 @@ export function ProxyPoolView({
             <span className="deck-disclosure__label">
               <Radar size={15} aria-hidden="true" />
               <span>
-                本机代理软件只读发现<span className="sr-only"> (Auto-Discover Local Clients)</span>
+                {isEn ? (
+                  'Local Proxy Client Discovery'
+                ) : (
+                  <>
+                    本机代理软件只读发现<span className="sr-only"> (Auto-Discover Local Clients)</span>
+                  </>
+                )}
               </span>
             </span>
             <span className="badge">
@@ -1544,7 +1779,10 @@ export function ProxyPoolView({
           <div className="deck-disclosure__body">
             <div className="toolbar">
               <span className="field__hint">
-                仅以只读模式扫描常见本地代理客户端配置文件，绝不修改原客户端配置或篡改系统代理设置。
+                {t(
+                  '仅以只读模式扫描常见本地代理客户端配置文件，绝不修改原客户端配置或篡改系统代理设置。',
+                  'Scans common local proxy client configs strictly read-only without modifying client files or system proxy settings.',
+                )}
               </span>
               <button
                 type="button"
@@ -1554,7 +1792,9 @@ export function ProxyPoolView({
               >
                 <Radar size={13} aria-hidden="true" />
                 {scanningLocal ? (
-                  '扫描中...'
+                  t('扫描中...', 'Scanning...')
+                ) : isEn ? (
+                  'Scan Local Clients'
                 ) : (
                   <>
                     扫描本机配置<span className="sr-only"> (Scan Local Clients)</span>
@@ -1566,7 +1806,12 @@ export function ProxyPoolView({
             {hasScannedLocal ? (
               discoveredClients.length === 0 ? (
                 <div role="status" className="alert alert--info">
-                  <span>未在默认目录发现已知代理客户端配置文件，可直接使用上方自动识别粘贴区导入。</span>
+                  <span>
+                    {t(
+                      '未在默认目录发现已知代理客户端配置文件，可直接使用上方自动识别粘贴区导入。',
+                      'No known local proxy client configs found in default folders; paste or drop files above instead.',
+                    )}
+                  </span>
                 </div>
               ) : (
                 <div className="cell-stack">
@@ -1599,7 +1844,9 @@ export function ProxyPoolView({
                           >
                             <Download size={12} aria-hidden="true" />
                             {importingClientId === client.id ? (
-                              '导入中...'
+                              t('导入中...', 'Importing...')
+                            ) : isEn ? (
+                              'Import'
                             ) : (
                               <>
                                 导入<span className="sr-only"> (Import)</span>
@@ -1621,12 +1868,12 @@ export function ProxyPoolView({
                             {client.format === 'encrypted-unsupported' ? (
                               <>
                                 <Lock size={12} aria-hidden="true" />
-                                加密配置 · 不支持直读
+                                {t('加密配置 · 不支持直读', 'Encrypted · Not Readable')}
                               </>
                             ) : (
                               <>
                                 <AlertTriangle size={12} aria-hidden="true" />
-                                {client.reason ?? '不可导入'}
+                                {client.reason ?? t('不可导入', 'Not Importable')}
                               </>
                             )}
                           </button>
@@ -1638,7 +1885,10 @@ export function ProxyPoolView({
               )
             ) : (
               <span className="field__hint">
-                点击「扫描本机配置 (Scan Local Clients)」立即发现本机 Clash Verge Rev、Mihomo Party、ClashX、Surge 与 FlClash 配置文件。
+                {t(
+                  '点击「扫描本机配置」立即发现本机 Clash Verge Rev、Mihomo Party、ClashX、Surge 与 FlClash 配置文件。',
+                  'Click Scan Local Clients to discover Clash Verge Rev, Mihomo Party, ClashX, Surge, and FlClash configs.',
+                )}
               </span>
             )}
           </div>
@@ -1653,8 +1903,14 @@ export function ProxyPoolView({
             <span className="deck-disclosure__label">
               <Terminal size={15} aria-hidden="true" />
               <span>
-                Mihomo 代理内核与回退引擎
-                <span className="sr-only"> (Mihomo Core &amp; Fallback Engine)</span>
+                {isEn ? (
+                  'Mihomo Core & Fallback Engine'
+                ) : (
+                  <>
+                    Mihomo 代理内核与回退引擎
+                    <span className="sr-only"> (Mihomo Core &amp; Fallback Engine)</span>
+                  </>
+                )}
               </span>
             </span>
             <span className="badge-row">
@@ -1662,10 +1918,12 @@ export function ProxyPoolView({
                 mihomoInfo.installed ? (
                   <span className="badge badge--ok">Mihomo Core Installed</span>
                 ) : (
-                  <span className="badge badge--cyan">Pure-Node HTTP/SOCKS5 已就绪</span>
+                  <span className="badge badge--cyan">
+                    {t('Pure-Node HTTP/SOCKS5 已就绪', 'Pure-Node HTTP/SOCKS5 Ready')}
+                  </span>
                 )
               ) : (
-                <span className="badge">检测中...</span>
+                <span className="badge">{t('检测中...', 'Checking...')}</span>
               )}
               {mihomoInfo ? (
                 <span className="badge mono">
@@ -1679,7 +1937,7 @@ export function ProxyPoolView({
             {mihomoInfo ? (
               mihomoInfo.installed && mihomoInfo.binaryPath ? (
                 <div className="badge-row">
-                  <span className="field__hint">Binary Path:</span>
+                  <span className="field__hint">{t('内核路径:', 'Binary Path:')}</span>
                   <code className="badge badge--ok mono">{mihomoInfo.binaryPath}</code>
                 </div>
               ) : (
@@ -1695,7 +1953,9 @@ export function ProxyPoolView({
                   <div className="badge-row">
                     {mihomoInfo.brewCommand ? (
                       <>
-                        <span className="field__hint">Homebrew 推荐安装命令:</span>
+                        <span className="field__hint">
+                          {t('Homebrew 推荐安装命令:', 'Homebrew Install:')}
+                        </span>
                         <code className="badge badge--cyan mono">{mihomoInfo.brewCommand}</code>
                         <button
                           type="button"
@@ -1704,11 +1964,11 @@ export function ProxyPoolView({
                         >
                           {copiedBrew ? (
                             <>
-                              <Check size={11} aria-hidden="true" /> 已复制
+                              <Check size={11} aria-hidden="true" /> {t('已复制', 'Copied')}
                             </>
                           ) : (
                             <>
-                              <Copy size={11} aria-hidden="true" /> 复制命令
+                              <Copy size={11} aria-hidden="true" /> {t('复制命令', 'Copy Command')}
                             </>
                           )}
                         </button>
@@ -1726,7 +1986,10 @@ export function ProxyPoolView({
                     </div>
                   ) : null}
                   <span className="field__hint">
-                    未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。
+                    {t(
+                      '未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。',
+                      'Without Mihomo, HTTP and SOCKS5 nodes run seamlessly via the built-in Pure-Node fail-closed bridge. Install Mihomo to unlock VLESS, VMess, Trojan, Hysteria2, and multi-hop dialer-proxy.',
+                    )}
                   </span>
                   {typeof api.installMihomoBinary === 'function' ? (
                     <div
@@ -1743,7 +2006,7 @@ export function ProxyPoolView({
                       <div className="grid-2">
                         <div className="field">
                           <label htmlFor={mihomoShaInputId} className="field__label">
-                            SHA-256 校验摘要 (Required 64-Hex SHA-256 Digest)
+                            {t('SHA-256 校验摘要（64 位十六进制）', 'SHA-256 Digest (64 hex chars)')}
                           </label>
                           <input
                             id={mihomoShaInputId}
@@ -1759,12 +2022,18 @@ export function ProxyPoolView({
                             spellCheck={false}
                           />
                           <span className="field__hint">
-                            安全策略强制要求 64 位十六进制 SHA-256 摘要，安装前执行常量时间完整性校验。
+                            {t(
+                              '安全策略强制要求 64 位十六进制 SHA-256 摘要，安装前执行常量时间完整性校验。',
+                              'Requires an exact 64-character hex SHA-256 digest verified in constant time before install.',
+                            )}
                           </span>
                         </div>
                         <div className="field">
                           <label htmlFor={mihomoUrlInputId} className="field__label">
-                            Mihomo Release 下载链接 (Optional HTTPS GitHub URL)
+                            {t(
+                              'Mihomo Release 下载链接（可选 HTTPS）',
+                              'Mihomo Release URL (Optional HTTPS)',
+                            )}
                           </label>
                           <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
                             <input
@@ -1786,7 +2055,9 @@ export function ProxyPoolView({
                               onClick={() => void handleInstallMihomo()}
                             >
                               <Download size={12} aria-hidden="true" />
-                              {installingMihomo ? '校验安装中...' : '校验并安装 Mihomo'}
+                              {installingMihomo
+                                ? t('校验安装中...', 'Installing...')
+                                : t('校验并安装 Mihomo', 'Verify & Install Mihomo')}
                             </button>
                           </div>
                         </div>
@@ -1797,7 +2068,10 @@ export function ProxyPoolView({
               )
             ) : (
               <span className="field__hint">
-                正在检测本机 Mihomo 二进制状态与 Pure-Node HTTP/SOCKS5 回退引擎...
+                {t(
+                  '正在检测本机 Mihomo 二进制状态与 Pure-Node HTTP/SOCKS5 回退引擎...',
+                  'Checking local Mihomo binary and Pure-Node HTTP/SOCKS5 fallback engine...',
+                )}
               </span>
             )}
           </div>
@@ -1808,8 +2082,11 @@ export function ProxyPoolView({
       <ModalDialog
         open={importModalOpen}
         disableClose={importing}
-        title="导入代理池配置"
-        subtitle="凭据与订阅链接将在落盘时通过 SecretVault (safeStorage / AES-256-GCM) 自动加密"
+        title={t('导入代理池配置', 'Import Proxy Pool Config')}
+        subtitle={t(
+          '凭据与订阅链接将在落盘时通过 SecretVault (safeStorage / AES-256-GCM) 自动加密',
+          'Credentials and subscription URLs are encrypted at rest via SecretVault (safeStorage / AES-256-GCM)',
+        )}
         onClose={() => {
           setImportModalError(null);
           setImportModalOpen(false);
@@ -1826,7 +2103,9 @@ export function ProxyPoolView({
                 )
               }
             >
-              {importKind === 'surge-import' ? '填入 Surge 示例模板' : '填入示例 URI 模板'}
+              {importKind === 'surge-import'
+                ? t('填入 Surge 示例模板', 'Fill Surge Example')
+                : t('填入示例 URI 模板', 'Fill Sample URIs')}
             </button>
             <button
               type="button"
@@ -1837,7 +2116,13 @@ export function ProxyPoolView({
                 setImportModalOpen(false);
               }}
             >
-              取消<span className="sr-only"> (Cancel)</span>
+              {isEn ? (
+                'Cancel'
+              ) : (
+                <>
+                  取消<span className="sr-only"> (Cancel)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1846,7 +2131,9 @@ export function ProxyPoolView({
               onClick={() => void handleImportSubmit()}
             >
               {importing ? (
-                '解析导入中...'
+                t('解析导入中...', 'Importing...')
+              ) : isEn ? (
+                'Import Nodes'
               ) : (
                 <>
                   确认导入<span className="sr-only"> (Import Nodes)</span>
@@ -1866,7 +2153,7 @@ export function ProxyPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor="imp-name" className="field__label">
-              来源名称 (Source Name)
+              {t('来源名称', 'Source Name')}
             </label>
             <input
               id="imp-name"
@@ -1879,7 +2166,7 @@ export function ProxyPoolView({
           </div>
           <div className="field">
             <label htmlFor="imp-kind" className="field__label">
-              导入格式 (Import Kind)
+              {t('导入格式', 'Import Format')}
             </label>
             <select
               id="imp-kind"
@@ -1889,10 +2176,21 @@ export function ProxyPoolView({
                 setImportKind(e.target.value as ImportProxyContentInput['kind'])
               }
             >
-              <option value="uri-list">Base64 / 分享链接列表 (vless/vmess/trojan/ss/hy2/socks5)</option>
-              <option value="yaml-import">Clash / Mihomo YAML 粘贴</option>
-              <option value="surge-import">Surge (.conf) 配置粘贴</option>
-              <option value="subscription-url">HTTPS 远程订阅 URL (Strict https://)</option>
+              <option value="uri-list">
+                {t(
+                  'Base64 / 分享链接列表 (vless/vmess/trojan/ss/hy2/socks5)',
+                  'Base64 / Share URI List (vless/vmess/trojan/ss/hy2/socks5)',
+                )}
+              </option>
+              <option value="yaml-import">
+                {t('Clash / Mihomo YAML 粘贴', 'Clash / Mihomo YAML')}
+              </option>
+              <option value="surge-import">
+                {t('Surge (.conf) 配置粘贴', 'Surge (.conf) Config')}
+              </option>
+              <option value="subscription-url">
+                {t('HTTPS 远程订阅 URL (Strict https://)', 'HTTPS Subscription URL (Strict https://)')}
+              </option>
             </select>
           </div>
         </div>
@@ -1900,10 +2198,10 @@ export function ProxyPoolView({
         <div className="field">
           <label htmlFor="imp-content" className="field__label">
             {importKind === 'subscription-url'
-              ? 'HTTPS 订阅地址 (Subscription URL)'
+              ? t('HTTPS 订阅地址', 'HTTPS Subscription URL')
               : importKind === 'surge-import'
-                ? 'Surge (.conf) [Proxy] 配置内容'
-                : '节点内容 (Paste YAML / Base64 / Share URIs)'}
+                ? t('Surge (.conf) [Proxy] 配置内容', 'Surge (.conf) [Proxy] Content')
+                : t('节点内容（粘贴 YAML / Base64 / 分享链接）', 'Node Content (YAML / Base64 / Share URIs)')}
           </label>
           <textarea
             id="imp-content"
@@ -1925,8 +2223,11 @@ export function ProxyPoolView({
       <ModalDialog
         open={manualModalOpen}
         disableClose={savingManual}
-        title="添加手动代理节点"
-        subtitle="支持静态住宅 ISP HTTP / SOCKS5 / SSH / Trojan / VLESS 节点直连绑定"
+        title={t('添加手动代理节点', 'Add Manual Proxy Node')}
+        subtitle={t(
+          '支持静态住宅 ISP HTTP / SOCKS5 / SSH / Trojan / VLESS 节点直连绑定',
+          'Add static residential HTTP, SOCKS5, SSH, Trojan, or VLESS proxy nodes',
+        )}
         onClose={() => {
           setManualModalError(null);
           setManualModalOpen(false);
@@ -1942,7 +2243,13 @@ export function ProxyPoolView({
                 setManualModalOpen(false);
               }}
             >
-              取消<span className="sr-only"> (Cancel)</span>
+              {isEn ? (
+                'Cancel'
+              ) : (
+                <>
+                  取消<span className="sr-only"> (Cancel)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1951,7 +2258,9 @@ export function ProxyPoolView({
               onClick={() => void handleAddManualSubmit()}
             >
               {savingManual ? (
-                '保存中...'
+                t('保存中...', 'Saving...')
+              ) : isEn ? (
+                'Add Node'
               ) : (
                 <>
                   保存节点<span className="sr-only"> (Add Node)</span>
@@ -1971,7 +2280,7 @@ export function ProxyPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor="man-name" className="field__label">
-              节点名称 (Node Name)
+              {t('节点名称', 'Node Name')}
             </label>
             <input
               id="man-name"
@@ -1985,7 +2294,7 @@ export function ProxyPoolView({
           </div>
           <div className="field">
             <label htmlFor="man-proto" className="field__label">
-              协议类型 (Protocol)
+              {t('协议类型', 'Protocol')}
             </label>
             <select
               id="man-proto"
@@ -2005,7 +2314,7 @@ export function ProxyPoolView({
         <div className="grid-2">
           <div className="field">
             <label htmlFor="man-server" className="field__label">
-              服务器地址 (Server Host / IP)
+              {t('服务器地址', 'Server Host / IP')}
             </label>
             <input
               id="man-server"
@@ -2017,7 +2326,7 @@ export function ProxyPoolView({
           </div>
           <div className="field">
             <label htmlFor="man-port" className="field__label">
-              端口 (Port)
+              {t('端口', 'Port')}
             </label>
             <input
               id="man-port"
@@ -2033,8 +2342,8 @@ export function ProxyPoolView({
           <div className="field">
             <label htmlFor="man-user" className="field__label">
               {manualProtocol === 'vless'
-                ? 'UUID (VLESS User ID · Stored Encrypted)'
-                : '用户名 (Username · Optional)'}
+                ? t('UUID（VLESS 用户 ID · 加密存储）', 'UUID (VLESS User ID · Encrypted)')
+                : t('用户名（可选）', 'Username (Optional)')}
             </label>
             <input
               id="man-user"
@@ -2048,7 +2357,7 @@ export function ProxyPoolView({
           </div>
           <div className="field">
             <label htmlFor="man-pass" className="field__label">
-              密码 (Password · Stored Encrypted)
+              {t('密码（加密存储）', 'Password (Encrypted)')}
             </label>
             <input
               id="man-pass"
@@ -2063,7 +2372,7 @@ export function ProxyPoolView({
         {manualProtocol === 'ssh' ? (
           <div className="field">
             <label htmlFor="man-ssh-key" className="field__label">
-              SSH 私钥 PEM (SSH Private Key PEM · Optional, Stored Encrypted)
+              {t('SSH 私钥 PEM（可选 · 加密存储）', 'SSH Private Key PEM (Optional · Encrypted)')}
             </label>
             <textarea
               id="man-ssh-key"
@@ -2077,7 +2386,7 @@ export function ProxyPoolView({
 
         <div className="grid-2">
           <div className="field">
-            <span className="field__label">TLS 加密传输</span>
+            <span className="field__label">{t('TLS 加密传输', 'TLS Transport')}</span>
             <label className="badge" style={{ cursor: 'pointer', padding: '0.4rem 0.65rem' }}>
               <input
                 type="checkbox"
@@ -2085,12 +2394,12 @@ export function ProxyPoolView({
                 checked={manualTls}
                 onChange={(e) => setManualTls(e.target.checked)}
               />
-              启用 TLS (Enable TLS)
+              {t('启用 TLS', 'Enable TLS')}
             </label>
           </div>
           <div className="field">
             <label htmlFor="man-sni" className="field__label">
-              SNI (Optional)
+              {t('SNI（可选）', 'SNI (Optional)')}
             </label>
             <input
               id="man-sni"

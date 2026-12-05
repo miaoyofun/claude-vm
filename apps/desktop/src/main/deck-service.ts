@@ -56,6 +56,9 @@ import {
   assertZeroHostEnvLeak,
   buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
+  getDefaultLocaleForMode,
+  isAllowedBrowserLangForMode,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   toGuestMountPath,
@@ -337,6 +340,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     const ports = allocateDedicatedPorts(current.profiles.map((p) => p.proxy));
     const fingerprint = generateFingerprint(input.fingerprintOverrides);
+    const defaultLocale = getDefaultLocaleForMode(input.localeMode);
     const nowIso = new Date().toISOString();
 
     const profile = ProfileSchema.parse({
@@ -356,8 +360,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
         resolvedCity: null,
         resolvedAsn: null,
         resolvedTimezone: null,
-        resolvedLocale: 'en_US.UTF-8',
-        resolvedBrowserLang: 'en-US',
+        resolvedLocale: defaultLocale.posixLocale,
+        resolvedBrowserLang: defaultLocale.browserLang,
         lastVerifiedAt: null,
       },
       proxy: {
@@ -505,11 +509,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
     }
 
+    const nextDefaultLocale = getDefaultLocaleForMode(nextLocaleMode);
     const resetLocaleFields =
       proxyChanged || localeModeChanged
         ? {
-            resolvedLocale: 'en_US.UTF-8',
-            resolvedBrowserLang: 'en-US',
+            resolvedLocale: nextDefaultLocale.posixLocale,
+            resolvedBrowserLang: nextDefaultLocale.browserLang,
           }
         : {};
 
@@ -646,6 +651,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         }
       }
 
+      const sourceDefaultLocale = getDefaultLocaleForMode(source.geo.localeMode);
       const candidate = ProfileSchema.parse({
         ...source,
         id: crypto.randomUUID(),
@@ -659,8 +665,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
           resolvedCity: null,
           resolvedAsn: null,
           resolvedTimezone: null,
-          resolvedLocale: 'en_US.UTF-8',
-          resolvedBrowserLang: 'en-US',
+          resolvedLocale: sourceDefaultLocale.posixLocale,
+          resolvedBrowserLang: sourceDefaultLocale.browserLang,
           lastVerifiedAt: null,
         },
         proxy: {
@@ -1183,13 +1189,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
             if (removedBinding) {
               profile.proxy.targetId = null;
             }
+            const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
             profile.geo.resolvedExitIp = null;
             profile.geo.resolvedCountryCode = null;
             profile.geo.resolvedCity = null;
             profile.geo.resolvedAsn = null;
             profile.geo.resolvedTimezone = null;
-            profile.geo.resolvedLocale = 'en_US.UTF-8';
-            profile.geo.resolvedBrowserLang = 'en-US';
+            profile.geo.resolvedLocale = defaultLocale.posixLocale;
+            profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
             profile.geo.lastVerifiedAt = null;
             profile.updatedAt = nowIso;
             this.lastEgressByProfile.delete(profile.id);
@@ -1681,13 +1688,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
             removedChainIds.has(profile.proxy.targetId))
         ) {
           profile.proxy.targetId = null;
+          const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
           profile.geo.resolvedExitIp = null;
           profile.geo.resolvedCountryCode = null;
           profile.geo.resolvedCity = null;
           profile.geo.resolvedAsn = null;
           profile.geo.resolvedTimezone = null;
-          profile.geo.resolvedLocale = 'en_US.UTF-8';
-          profile.geo.resolvedBrowserLang = 'en-US';
+          profile.geo.resolvedLocale = defaultLocale.posixLocale;
+          profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
           profile.geo.lastVerifiedAt = null;
           profile.updatedAt = new Date().toISOString();
         }
@@ -1769,13 +1777,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
         const nowIso = new Date().toISOString();
         for (const profile of draft.profiles) {
           if (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) {
+            const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
             profile.geo.resolvedExitIp = null;
             profile.geo.resolvedCountryCode = null;
             profile.geo.resolvedCity = null;
             profile.geo.resolvedAsn = null;
             profile.geo.resolvedTimezone = null;
-            profile.geo.resolvedLocale = 'en_US.UTF-8';
-            profile.geo.resolvedBrowserLang = 'en-US';
+            profile.geo.resolvedLocale = defaultLocale.posixLocale;
+            profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
             profile.geo.lastVerifiedAt = null;
             profile.updatedAt = nowIso;
             this.lastEgressByProfile.delete(profile.id);
@@ -1806,13 +1815,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
       for (const profile of draft.profiles) {
         if (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) {
           profile.proxy.targetId = null;
+          const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
           profile.geo.resolvedExitIp = null;
           profile.geo.resolvedCountryCode = null;
           profile.geo.resolvedCity = null;
           profile.geo.resolvedAsn = null;
           profile.geo.resolvedTimezone = null;
-          profile.geo.resolvedLocale = 'en_US.UTF-8';
-          profile.geo.resolvedBrowserLang = 'en-US';
+          profile.geo.resolvedLocale = defaultLocale.posixLocale;
+          profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
           profile.geo.lastVerifiedAt = null;
           profile.updatedAt = new Date().toISOString();
         }
@@ -1932,6 +1942,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.store.mutate((draft) => {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (target) {
+          const defaultLocale = getDefaultLocaleForMode(target.geo.localeMode);
           target.geo = {
             ...target.geo,
             resolvedExitIp: null,
@@ -1939,8 +1950,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
             resolvedCity: null,
             resolvedAsn: null,
             resolvedTimezone: null,
-            resolvedLocale: 'en_US.UTF-8',
-            resolvedBrowserLang: 'en-US',
+            resolvedLocale: defaultLocale.posixLocale,
+            resolvedBrowserLang: defaultLocale.browserLang,
             lastVerifiedAt: null,
           };
           if (isActiveRuntime) {
@@ -2054,6 +2065,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       const target = draft.profiles.find((p) => p.id === profileId);
       if (!target) return;
 
+      const defaultLocale = getDefaultLocaleForMode(target.geo.localeMode);
       if (sanitizedResult.ok && sanitizedResult.timezone) {
         target.geo = {
           timezoneMode: 'auto-from-proxy',
@@ -2063,8 +2075,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
           resolvedCity: sanitizedResult.city,
           resolvedAsn: sanitizedResult.asn,
           resolvedTimezone: sanitizedResult.timezone,
-          resolvedLocale: sanitizedResult.alignedLocale ?? 'en_US.UTF-8',
-          resolvedBrowserLang: sanitizedResult.alignedBrowserLang ?? 'en-US',
+          resolvedLocale:
+            sanitizedResult.alignedLocale &&
+            isAllowedPosixLocaleForMode(sanitizedResult.alignedLocale, target.geo.localeMode)
+              ? sanitizedResult.alignedLocale
+              : defaultLocale.posixLocale,
+          resolvedBrowserLang:
+            sanitizedResult.alignedBrowserLang &&
+            isAllowedBrowserLangForMode(sanitizedResult.alignedBrowserLang, target.geo.localeMode)
+              ? sanitizedResult.alignedBrowserLang
+              : defaultLocale.browserLang,
           lastVerifiedAt: sanitizedResult.checkedAt,
         };
         target.lastError = driftedWhileActive
@@ -2078,8 +2098,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
           resolvedCity: null,
           resolvedAsn: null,
           resolvedTimezone: null,
-          resolvedLocale: 'en_US.UTF-8',
-          resolvedBrowserLang: 'en-US',
+          resolvedLocale: defaultLocale.posixLocale,
+          resolvedBrowserLang: defaultLocale.browserLang,
           lastVerifiedAt: null,
         };
         target.lastError = sanitizedResult.error ?? 'Proxy egress verification failed.';
@@ -2117,7 +2137,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
           if (instance.appliedEnv.TZ && isValidIanaTimezone(instance.appliedEnv.TZ)) {
             target.geo.resolvedTimezone = instance.appliedEnv.TZ;
           }
-          if (instance.appliedEnv.LANG && /^en_[A-Z]{2}\.UTF-8$/.test(instance.appliedEnv.LANG)) {
+          if (
+            instance.appliedEnv.LANG &&
+            isAllowedPosixLocaleForMode(instance.appliedEnv.LANG, target.geo.localeMode)
+          ) {
             target.geo.resolvedLocale = instance.appliedEnv.LANG;
           }
           target.updatedAt = new Date().toISOString();
@@ -2207,12 +2230,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
     const hasValidTz = Boolean(
       profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone),
     );
-    const hasValidEnglishLocale = /^en_[A-Z]{2}\.UTF-8$/.test(profile.geo.resolvedLocale);
+    const hasValidLocale = isAllowedPosixLocaleForMode(
+      profile.geo.resolvedLocale,
+      profile.geo.localeMode,
+    );
     const runtimeTzMatches =
       !isRuntimeRunning ||
       (runtime.appliedEnv.TZ === profile.geo.resolvedTimezone &&
         runtime.appliedEnv.LANG === profile.geo.resolvedLocale);
-    const tzLocalePassed = hasValidTz && hasValidEnglishLocale && runtimeTzMatches;
+    const tzLocalePassed = hasValidTz && hasValidLocale && runtimeTzMatches;
 
     // 4. mounts-jailed
     let mountsPassed = true;
@@ -2254,6 +2280,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         : buildIsolatedGuestEnv({
             tz: candidateTz,
             posixLocale: profile.geo.resolvedLocale,
+            localeMode: profile.geo.localeMode,
             workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
             workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
             proxyHost: '127.0.0.1',
@@ -2269,6 +2296,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       assertZeroHostEnvLeak(envToCheck, {
         hostHomeDir: os.homedir(),
         hostUsername,
+        localeMode: profile.geo.localeMode,
       });
       envDetail = `Zero host process.env inheritance — ANTHROPIC_*, CLAUDE_*, SSH_*, $HOME, and $USER stripped (guest HOME=${profile.fingerprint.guestUsers.workspaceHome}).`;
     } catch (err) {
@@ -2299,11 +2327,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
         },
         {
           id: 'tz-locale-aligned',
-          label: 'Proxy Timezone & en_US.UTF-8 Locale Lock',
+          label:
+            profile.geo.localeMode === 'zh_CN'
+              ? 'Proxy Timezone & zh_CN.UTF-8 Locale Lock (Opt-In)'
+              : 'Proxy Timezone & en_US.UTF-8 Locale Lock',
           passed: tzLocalePassed,
           detail: tzLocalePassed
             ? `TZ locked to ${profile.geo.resolvedTimezone} · LANG=${profile.geo.resolvedLocale} · Browser=${profile.geo.resolvedBrowserLang} (zero host TZ/Locale leak).`
-            : 'Awaiting verified proxy exit IANA timezone to lock guest TZ alongside en_US.UTF-8.',
+            : profile.geo.localeMode === 'zh_CN'
+              ? 'Awaiting verified proxy exit IANA timezone to lock guest TZ alongside opt-in zh_CN.UTF-8.'
+              : 'Awaiting verified proxy exit IANA timezone to lock guest TZ alongside en_US.UTF-8.',
         },
         {
           id: 'mounts-jailed',
@@ -2579,6 +2612,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             ? validNodeIds.has(profile.proxy.targetId)
             : validChainIds.has(profile.proxy.targetId));
 
+        const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
         return ProfileSchema.parse({
           ...profile,
           geo: {
@@ -2589,8 +2623,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
             resolvedCity: null,
             resolvedAsn: null,
             resolvedTimezone: null,
-            resolvedLocale: 'en_US.UTF-8',
-            resolvedBrowserLang: 'en-US',
+            resolvedLocale: defaultLocale.posixLocale,
+            resolvedBrowserLang: defaultLocale.browserLang,
             lastVerifiedAt: null,
           },
           proxy: {
@@ -2645,9 +2679,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
       profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone)
         ? profile.geo.resolvedTimezone
         : 'UTC';
-    const alignedLocale = /^en_[A-Z]{2}\.UTF-8$/.test(profile.geo.resolvedLocale)
+    const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
+    const alignedLocale = isAllowedPosixLocaleForMode(
+      profile.geo.resolvedLocale,
+      profile.geo.localeMode,
+    )
       ? profile.geo.resolvedLocale
-      : 'en_US.UTF-8';
+      : defaultLocale.posixLocale;
 
     return new JailedProjectBridge({
       authorizedMounts: validatedMounts,
@@ -2655,6 +2693,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       allowExec: false,
       alignedTz,
       alignedLocale,
+      localeMode: profile.geo.localeMode,
     });
   }
 

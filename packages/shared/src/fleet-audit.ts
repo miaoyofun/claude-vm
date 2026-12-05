@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isValidIanaTimezone } from './geo-locale.js';
+import { isAllowedPosixLocaleForMode, isValidIanaTimezone } from './geo-locale.js';
 import {
   FleetAuditReportSchema,
   type FleetAuditFinding,
@@ -10,8 +10,6 @@ import {
 import { toGuestMountPath, validateAuthorizedMount } from './mount-guard.js';
 import { computeProfileSubnetSlot } from './network-guard.js';
 import type { AuthorizedMount, Profile } from './schemas.js';
-
-const EN_UTF8_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
 
 export interface FleetAuditOptions {
   homeDir?: string;
@@ -421,9 +419,12 @@ export function runFleetIsolationAudit(
     const hasValidTz =
       typeof profile.geo.resolvedTimezone === 'string' &&
       isValidIanaTimezone(profile.geo.resolvedTimezone);
-    const hasValidEnLocale = EN_UTF8_LOCALE_REGEX.test(profile.geo.resolvedLocale);
+    const hasValidLocale = isAllowedPosixLocaleForMode(
+      profile.geo.resolvedLocale,
+      profile.geo.localeMode,
+    );
 
-    if (!hasValidTz || !hasValidEnLocale) {
+    if (!hasValidTz || !hasValidLocale) {
       const reasons: string[] = [];
       if (!hasValidTz) {
         reasons.push(
@@ -432,8 +433,12 @@ export function runFleetIsolationAudit(
             : 'missing verified IANA timezone',
         );
       }
-      if (!hasValidEnLocale) {
-        reasons.push(`non-English/non-UTF-8 locale "${profile.geo.resolvedLocale}"`);
+      if (!hasValidLocale) {
+        reasons.push(
+          profile.geo.localeMode === 'zh_CN'
+            ? `invalid zh_CN locale "${profile.geo.resolvedLocale}" (expected zh_CN.UTF-8)`
+            : `non-English/non-UTF-8 locale "${profile.geo.resolvedLocale}"`,
+        );
       }
 
       findings.push({
@@ -443,7 +448,9 @@ export function runFleetIsolationAudit(
         profileIds: [profile.id],
         summary: `Profile "${profile.name}" failed geo/locale alignment: ${reasons.join('; ')}.`,
         remediation:
-          'Verify profile egress through its bound proxy to align IANA timezone and en_XX.UTF-8 locale.',
+          profile.geo.localeMode === 'zh_CN'
+            ? 'Verify profile egress through its bound proxy to align IANA timezone and zh_CN.UTF-8 locale.'
+            : 'Verify profile egress through its bound proxy to align IANA timezone and en_XX.UTF-8 locale.',
       });
     } else {
       passedChecks += 1;

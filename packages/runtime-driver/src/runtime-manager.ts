@@ -7,6 +7,7 @@ import {
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildIsolatedHostToolEnv,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   validateAuthorizedMount,
   type AuthorizedMount,
@@ -268,6 +269,7 @@ export class ProfileRuntimeManager {
       allowExec: false,
       alignedTz: preflight.alignedGeo.tz,
       alignedLocale: preflight.alignedGeo.posixLocale,
+      localeMode: profile.geo.localeMode,
       hostHomeDir: this.hostHomeDir,
     });
 
@@ -341,10 +343,16 @@ export class ProfileRuntimeManager {
             recursive: true,
             mode: 0o700,
           });
+          const limaHostLocale = isAllowedPosixLocaleForMode(
+            preflight.alignedGeo.posixLocale,
+            'en_US',
+          )
+            ? preflight.alignedGeo.posixLocale
+            : 'en_US.UTF-8';
           const limaEnv = buildIsolatedHostToolEnv({
             scratchHomeDir: limaScratch,
             tz: preflight.alignedGeo.tz,
-            posixLocale: preflight.alignedGeo.posixLocale,
+            posixLocale: limaHostLocale,
           });
           assertZeroHostEnvLeak(limaEnv, {
             hostHomeDir: this.hostHomeDir,
@@ -651,7 +659,7 @@ export class ProfileRuntimeManager {
           ? `Exit IP ${effectiveEgress?.exitIp} (${effectiveEgress?.countryCode ?? '??'}) mismatches expected country ${profile.proxy.expectedCountryCode}.`
           : `Verified exit IP ${effectiveEgress?.exitIp} (${effectiveEgress?.countryCode ?? 'US'}) via dedicated mixed port ${profile.proxy.dedicatedMixedPort}; MATCH,REJECT + nftables policy drop active.`;
 
-    // Check 2: Proxy Exit TZ & English Locale Alignment
+    // Check 2: Proxy Exit TZ & Locale Alignment
     const resolvedTz =
       (isRuntimeRunning ? runtimeInfo.appliedEnv.TZ : undefined) ??
       effectiveEgress?.timezone ??
@@ -662,7 +670,7 @@ export class ProfileRuntimeManager {
       effectiveEgress?.alignedLocale ??
       profile.geo.resolvedLocale;
     const tzValid = Boolean(resolvedTz && isValidIanaTimezone(resolvedTz));
-    const localeValid = /^en_[A-Z]{2}\.UTF-8$/.test(resolvedLocale);
+    const localeValid = isAllowedPosixLocaleForMode(resolvedLocale, profile.geo.localeMode);
     const geoPassed = tzValid && localeValid;
     const geoDetail = geoPassed
       ? `Locked TZ=${resolvedTz} and LANG=LC_ALL=${resolvedLocale} (${profile.geo.resolvedBrowserLang}); host TZ/locale stripped.`
@@ -704,6 +712,7 @@ export class ProfileRuntimeManager {
         assertZeroHostEnvLeak(runtimeInfo.appliedEnv, {
           hostHomeDir: this.hostHomeDir,
           hostUsername: this.hostUsername,
+          localeMode: profile.geo.localeMode,
         });
         envDetail = `Verified ${Object.keys(runtimeInfo.appliedEnv).length} isolated guest env vars (HOME=${runtimeInfo.appliedEnv.HOME ?? ''}, USER=${runtimeInfo.appliedEnv.USER ?? ''}).`;
       } catch (err) {
@@ -777,7 +786,10 @@ export class ProfileRuntimeManager {
         },
         {
           id: 'geo-tz-locale',
-          label: 'Proxy Exit Timezone & en_US.UTF-8 Lock',
+          label:
+            profile.geo.localeMode === 'zh_CN'
+              ? 'Proxy Exit Timezone & Locale Lock (zh_CN.UTF-8 Opt-In)'
+              : 'Proxy Exit Timezone & en_US.UTF-8 Lock',
           passed: geoPassed,
           detail: geoDetail,
         },

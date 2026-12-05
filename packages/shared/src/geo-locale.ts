@@ -17,6 +17,50 @@ const COUNTRY_TO_ENGLISH_LOCALE: Readonly<Record<string, { posix: string; browse
   SG: { posix: 'en_SG.UTF-8', browser: 'en-SG' },
 };
 
+export const ENGLISH_POSIX_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
+export const ENGLISH_BROWSER_LANG_REGEX = /^en-[A-Z]{2}$/;
+export const SUPPORTED_POSIX_LOCALE_REGEX = /^(?:en_[A-Z]{2}|zh_CN)\.UTF-8$/;
+export const SUPPORTED_BROWSER_LANG_REGEX = /^(?:en-[A-Z]{2}|zh-CN)$/;
+
+export function getDefaultLocaleForMode(localeMode: LocaleMode): {
+  posixLocale: string;
+  browserLang: string;
+  acceptLanguage: string;
+} {
+  if (localeMode === 'zh_CN') {
+    return {
+      posixLocale: 'zh_CN.UTF-8',
+      browserLang: 'zh-CN',
+      acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
+  }
+  return {
+    posixLocale: 'en_US.UTF-8',
+    browserLang: 'en-US',
+    acceptLanguage: 'en-US,en;q=0.9',
+  };
+}
+
+export function isAllowedPosixLocaleForMode(
+  posixLocale: string,
+  localeMode: LocaleMode = 'en_US',
+): boolean {
+  if (localeMode === 'zh_CN') {
+    return posixLocale === 'zh_CN.UTF-8';
+  }
+  return ENGLISH_POSIX_LOCALE_REGEX.test(posixLocale);
+}
+
+export function isAllowedBrowserLangForMode(
+  browserLang: string,
+  localeMode: LocaleMode = 'en_US',
+): boolean {
+  if (localeMode === 'zh_CN') {
+    return browserLang === 'zh-CN';
+  }
+  return ENGLISH_BROWSER_LANG_REGEX.test(browserLang);
+}
+
 export interface AlignedGeoLocale {
   tz: string;
   posixLocale: string;
@@ -45,7 +89,8 @@ export function isValidIanaTimezone(tz: string): boolean {
 /**
  * Enforces the mandatory invariant:
  * - TZ MUST come from the verified proxy exit node's IANA timezone (never host TZ).
- * - Locale MUST be en_US.UTF-8 (or country-matched English locale), never host locale (e.g. zh_CN).
+ * - Locale defaults strictly to en_US.UTF-8 (or country-matched English locale), and ONLY emits
+ *   zh_CN.UTF-8 when the user explicitly opts into `localeMode === 'zh_CN'` — never inherited from host env.
  */
 export function resolveAlignedGeoLocale(
   egress: { timezone: string | null | undefined; countryCode?: string | null | undefined },
@@ -64,6 +109,15 @@ export function resolveAlignedGeoLocale(
     throw new GeoAlignmentError(
       `Proxy exit node timezone "${rawTz}" resolved to invalid IANA timezone "${canonicalTz || 'empty'}"; aborting profile launch to prevent timezone leak.`,
     );
+  }
+
+  if (localeMode === 'zh_CN') {
+    return {
+      tz: canonicalTz,
+      posixLocale: 'zh_CN.UTF-8',
+      browserLang: 'zh-CN',
+      acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
   }
 
   const cc = egress.countryCode?.trim().toUpperCase() ?? 'US';

@@ -4066,4 +4066,170 @@ describe('DeckStateStore & DeckService', () => {
 
     await service.shutdown();
   });
+
+  it('supports explicit opt-in localeMode zh_CN end-to-end across create, egress verify, launch, diagnostics, reset, clone, and update without inheriting host env', async () => {
+    const dataDir = makeWorkspaceTemp('deck-zh-cn-');
+    const prevHostLang = process.env.LANG;
+    const prevHostSecret = process.env.ANTHROPIC_API_KEY;
+    process.env.LANG = 'ja_JP.UTF-8';
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-host-leak-guard-zh-test';
+
+    let shouldFailEgress = false;
+    const service = new DeckService({
+      dataDir,
+      mihomo: createStubMihomo(),
+      verifyExitFn: async ({ localeMode }) => {
+        if (shouldFailEgress) {
+          return {
+            ok: false,
+            exitIp: null,
+            countryCode: null,
+            countryName: null,
+            city: null,
+            asn: null,
+            timezone: null,
+            alignedLocale: null,
+            alignedBrowserLang: null,
+            latencyMs: null,
+            checkedAt: new Date().toISOString(),
+            error: 'Simulated upstream proxy outage',
+          };
+        }
+        const isZh = localeMode === 'zh_CN';
+        return {
+          ok: true,
+          exitIp: '198.51.100.77',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'San Jose',
+          asn: 'AS13335',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: isZh ? 'zh_CN.UTF-8' : 'en_US.UTF-8',
+          alignedBrowserLang: isZh ? 'zh-CN' : 'en-US',
+          latencyMs: 32,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        };
+      },
+    });
+
+    try {
+      const proxies = await service.addManualProxy({
+        name: 'US-West-Node',
+        protocol: 'socks5',
+        server: '198.51.100.77',
+        port: 1080,
+      });
+      const nodeId = proxies.nodes[0]!.id;
+
+      // 1. Create profile with explicit localeMode: 'zh_CN' -> initializes to zh_CN.UTF-8 / zh-CN
+      const created = await service.createProfile({
+        name: 'Zh-OptIn-Workspace',
+        group: 'Default',
+        tags: ['zh-opt-in'],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-container',
+        localeMode: 'zh_CN',
+        proxyMode: 'node',
+        proxyTargetId: nodeId,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      expect(created.geo.localeMode).toBe('zh_CN');
+      expect(created.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(created.geo.resolvedBrowserLang).toBe('zh-CN');
+
+      // 2. Verify egress locks TZ to proxy exit (America/Los_Angeles) while keeping zh_CN.UTF-8 / zh-CN
+      const egress = await service.verifyProfileEgress(created.id);
+      expect(egress.ok).toBe(true);
+      expect(egress.timezone).toBe('America/Los_Angeles');
+      expect(egress.alignedLocale).toBe('zh_CN.UTF-8');
+      expect(egress.alignedBrowserLang).toBe('zh-CN');
+
+      const afterVerify = (await service.listProfiles()).find((p) => p.id === created.id)!;
+      expect(afterVerify.geo.resolvedTimezone).toBe('America/Los_Angeles');
+      expect(afterVerify.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(afterVerify.geo.resolvedBrowserLang).toBe('zh-CN');
+
+      // 3. Launch runtime -> clean-room appliedEnv has LANG=zh_CN.UTF-8, LC_ALL=zh_CN.UTF-8, LANGUAGE=zh_CN, and zero host env leak
+      const instance = await service.startProfileRuntime(created.id);
+      expect(instance.status).toBe('running');
+      expect(instance.appliedEnv.TZ).toBe('America/Los_Angeles');
+      expect(instance.appliedEnv.LANG).toBe('zh_CN.UTF-8');
+      expect(instance.appliedEnv.LC_ALL).toBe('zh_CN.UTF-8');
+      expect(instance.appliedEnv.LANGUAGE).toBe('zh_CN');
+      expect(instance.appliedEnv.ANTHROPIC_API_KEY).toBeUndefined();
+
+      // 4. Diagnostics pass all 5 security checks cleanly
+      const diag = await service.getProfileDiagnostics(created.id);
+      expect(diag.securityChecks.every((c) => c.passed)).toBe(true);
+      const tzLocaleCheck = diag.securityChecks.find((c) => c.id === 'tz-locale-aligned');
+      expect(tzLocaleCheck?.label).toContain('zh_CN.UTF-8');
+      expect(tzLocaleCheck?.detail).toContain('LANG=zh_CN.UTF-8');
+      expect(tzLocaleCheck?.detail).toContain('Browser=zh-CN');
+
+      // 5. Resetting identity (quick and full) stops runtime and preserves valid zh_CN.UTF-8 / zh-CN geo state
+      const afterQuickReset = await service.resetProfileIdentity(created.id, 'quick');
+      expect(afterQuickReset.status).toBe('stopped');
+      expect(afterQuickReset.geo.localeMode).toBe('zh_CN');
+      expect(afterQuickReset.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(afterQuickReset.geo.resolvedBrowserLang).toBe('zh-CN');
+
+      const afterFullReset = await service.resetProfileIdentity(created.id, 'full');
+      expect(afterFullReset.geo.localeMode).toBe('zh_CN');
+      expect(afterFullReset.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(afterFullReset.geo.resolvedBrowserLang).toBe('zh-CN');
+
+      // Stopped diagnostics still validate clean-room env for zh_CN
+      const stoppedDiag = await service.getProfileDiagnostics(created.id);
+      expect(stoppedDiag.securityChecks.find((c) => c.id === 'env-sanitized')?.passed).toBe(true);
+
+      // 6. Clone preserves localeMode: 'zh_CN' with schema-valid zh_CN.UTF-8 / zh-CN defaults
+      const cloned = await service.cloneProfile(created.id, 'Zh-OptIn-Clone');
+      expect(cloned.geo.localeMode).toBe('zh_CN');
+      expect(cloned.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(cloned.geo.resolvedBrowserLang).toBe('zh-CN');
+      expect(cloned.geo.resolvedTimezone).toBeNull();
+
+      // 7. Failed egress clears exit metadata while keeping zh_CN.UTF-8 / zh-CN defaults
+      shouldFailEgress = true;
+      const failedEgress = await service.verifyProfileEgress(created.id);
+      expect(failedEgress.ok).toBe(false);
+      const afterFail = (await service.listProfiles()).find((p) => p.id === created.id)!;
+      expect(afterFail.geo.resolvedTimezone).toBeNull();
+      expect(afterFail.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(afterFail.geo.resolvedBrowserLang).toBe('zh-CN');
+
+      // 8. Switching localeMode from zh_CN -> en_US resets resolvedLocale/resolvedBrowserLang cleanly to en_US.UTF-8 / en-US
+      const switchedToEn = await service.updateProfile({
+        id: created.id,
+        localeMode: 'en_US',
+      });
+      expect(switchedToEn.geo.localeMode).toBe('en_US');
+      expect(switchedToEn.geo.resolvedLocale).toBe('en_US.UTF-8');
+      expect(switchedToEn.geo.resolvedBrowserLang).toBe('en-US');
+
+      // Switching back en_US -> zh_CN resets cleanly to zh_CN.UTF-8 / zh-CN
+      const switchedBackZh = await service.updateProfile({
+        id: created.id,
+        localeMode: 'zh_CN',
+      });
+      expect(switchedBackZh.geo.localeMode).toBe('zh_CN');
+      expect(switchedBackZh.geo.resolvedLocale).toBe('zh_CN.UTF-8');
+      expect(switchedBackZh.geo.resolvedBrowserLang).toBe('zh-CN');
+    } finally {
+      await service.shutdown();
+      if (prevHostLang === undefined) {
+        delete process.env.LANG;
+      } else {
+        process.env.LANG = prevHostLang;
+      }
+      if (prevHostSecret === undefined) {
+        delete process.env.ANTHROPIC_API_KEY;
+      } else {
+        process.env.ANTHROPIC_API_KEY = prevHostSecret;
+      }
+    }
+  });
 });

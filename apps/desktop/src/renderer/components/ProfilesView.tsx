@@ -31,6 +31,7 @@ import type {
   ResetIdentityMode,
   RuntimeMode,
 } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
 export interface ProfilesViewProps {
@@ -117,6 +118,7 @@ export function ProfilesView({
   onOpenIsolatedWindow,
   onProfilesImported,
 }: ProfilesViewProps) {
+  const { isEn, t } = useUiLanguage();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<ProfileStatusFilter>('all');
@@ -335,11 +337,16 @@ export function ProfilesView({
 
   const handleGenerateBackup = async () => {
     if (activeSelectedIds.length === 0) {
-      setExportError('请至少选择一个隔离环境 (Select at least one profile).');
+      setExportError(t('请至少选择一个隔离环境。', 'Select at least one profile.'));
       return;
     }
     if (exportPassphrase.length < 8) {
-      setExportError('加密密码长度至少为 8 位 (Passphrase must be at least 8 characters).');
+      setExportError(
+        t(
+          '加密密码长度至少为 8 位 (Passphrase must be at least 8 characters).',
+          'Passphrase must be at least 8 characters.',
+        ),
+      );
       return;
     }
     if (!api.exportProfilesBackup) {
@@ -370,7 +377,10 @@ export function ProfilesView({
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
       setCopiedPayload(false);
       setExportError(
-        '剪贴板写入不可用，请手动复制下方 .cdeck 载荷 (Clipboard API unavailable; please copy manually).',
+        t(
+          '剪贴板写入不可用，请手动复制下方 .cdeck 载荷 (Clipboard API unavailable; please copy manually).',
+          'Clipboard API unavailable; please copy the .cdeck payload below manually.',
+        ),
       );
       return;
     }
@@ -380,7 +390,10 @@ export function ProfilesView({
     } catch (err) {
       setCopiedPayload(false);
       setExportError(
-        `复制到剪贴板失败，请手动复制下方 .cdeck 载荷 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+        t(
+          `复制到剪贴板失败，请手动复制下方 .cdeck 载荷 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
+          `Clipboard copy failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       );
     }
   };
@@ -404,11 +417,21 @@ export function ProfilesView({
 
   const handleImportBackupSubmit = async () => {
     if (importPassphrase.length < 8) {
-      setImportError('解密密码长度至少为 8 位 (Passphrase must be at least 8 characters).');
+      setImportError(
+        t(
+          '解密密码长度至少为 8 位 (Passphrase must be at least 8 characters).',
+          'Passphrase must be at least 8 characters.',
+        ),
+      );
       return;
     }
     if (!importPayload.trim()) {
-      setImportError('请粘贴加密的 .cdeck JSON 备份内容 (Paste encrypted .cdeck payload).');
+      setImportError(
+        t(
+          '请粘贴加密的 .cdeck JSON 备份内容 (Paste encrypted .cdeck payload).',
+          'Please paste the encrypted .cdeck JSON backup payload.',
+        ),
+      );
       return;
     }
     if (!api.importProfilesBackup) {
@@ -427,7 +450,10 @@ export function ProfilesView({
       });
       onProfilesImported(imported);
       setImportSuccess(
-        `成功导入 ${imported.length} 个隔离环境${regenerateFingerprints ? '（已全部重新生成防关联硬件指纹）' : ''}。`,
+        t(
+          `成功导入 ${imported.length} 个隔离环境${regenerateFingerprints ? '（已全部重新生成防关联硬件指纹）' : ''}。`,
+          `Imported ${imported.length} profile(s)${regenerateFingerprints ? ' with regenerated hardware fingerprints' : ''}.`,
+        ),
       );
       setImportPassphrase('');
       setImportPayload('');
@@ -463,13 +489,19 @@ export function ProfilesView({
       await onRefresh?.();
       setLocalBatchNotice({
         tone: res.failedCount > 0 ? 'warn' : 'ok',
-        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+        message: t(
+          `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+          `Batch egress verification complete: ${res.verifiedCount} verified / ${res.failedCount} failed / ${res.skippedCount} skipped`,
+        ),
       });
     } catch (err) {
       await onRefresh?.();
       setLocalBatchNotice({
         tone: 'error',
-        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       localBatchVerifyingRef.current = false;
@@ -482,10 +514,19 @@ export function ProfilesView({
       <header className="page-header">
         <div>
           <h1 id="profiles-heading" className="page-title">
-            隔离环境<span className="sr-only"> · Isolated Browser &amp; Claude Profiles</span>
+            {isEn ? (
+              'Isolated Profiles'
+            ) : (
+              <>
+                隔离环境<span className="sr-only"> · Isolated Browser &amp; Claude Profiles</span>
+              </>
+            )}
           </h1>
           <p className="page-subtitle">
-            每个环境拥有独立硬件指纹、代理端口、出口时区与 en_US.UTF-8 锁定
+            {t(
+              '每个环境拥有独立硬件指纹、代理端口、出口时区与独立语言隔离',
+              'Dedicated hardware fingerprint, isolated proxy port, exit timezone alignment, and guest locale per profile',
+            )}
           </p>
         </div>
         <div className="toolbar-group">
@@ -498,7 +539,9 @@ export function ProfilesView({
             >
               <Sparkles size={14} aria-hidden="true" />
               {seedingDemo ? (
-                '注入中...'
+                t('注入中...', 'Seeding...')
+              ) : isEn ? (
+                'Seed Demo'
               ) : (
                 <>
                   注入示例
@@ -514,17 +557,31 @@ export function ProfilesView({
             onClick={() => void handleVerifyAllEgressClick()}
           >
             <Activity size={14} aria-hidden="true" />
-            {isBatchVerifying ? '批量验证中...' : '批量验证出口'}
+            {isBatchVerifying
+              ? t('批量验证中...', 'Verifying...')
+              : t('批量验证出口', 'Verify All Egress')}
           </button>
           <button type="button" className="btn" onClick={openImportBackupModal}>
             <Upload size={14} aria-hidden="true" />
-            导入<span className="sr-only"> .cdeck </span>备份
-            <span className="sr-only"> (Import Backup)</span>
+            {isEn ? (
+              'Import .cdeck'
+            ) : (
+              <>
+                导入<span className="sr-only"> .cdeck </span>备份
+                <span className="sr-only"> (Import Backup)</span>
+              </>
+            )}
           </button>
           <button type="button" className="btn btn--primary" onClick={onOpenCreateModal}>
             <Plus size={15} aria-hidden="true" />
-            <span className="sr-only">+ </span>新建隔离环境
-            <span className="sr-only"> (New Profile)</span>
+            {isEn ? (
+              'New Profile'
+            ) : (
+              <>
+                <span className="sr-only">+ </span>新建隔离环境
+                <span className="sr-only"> (New Profile)</span>
+              </>
+            )}
           </button>
         </div>
       </header>
@@ -566,7 +623,10 @@ export function ProfilesView({
               type="search"
               className="input input--search"
               aria-label="Search isolated profiles"
-              placeholder="搜索环境、主机名或出口 IP..."
+              placeholder={t(
+                '搜索环境、主机名或出口 IP...',
+                'Search profiles, hostname, or exit IP...',
+              )}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -581,7 +641,7 @@ export function ProfilesView({
               aria-pressed={statusFilter === 'all'}
               onClick={() => setStatusFilter('all')}
             >
-              全部 ({statusCounts.all})
+              {t(`全部 (${statusCounts.all})`, `All (${statusCounts.all})`)}
             </button>
             <button
               type="button"
@@ -589,7 +649,7 @@ export function ProfilesView({
               aria-pressed={statusFilter === 'running'}
               onClick={() => setStatusFilter('running')}
             >
-              运行中 ({statusCounts.running})
+              {t(`运行中 (${statusCounts.running})`, `Running (${statusCounts.running})`)}
             </button>
             <button
               type="button"
@@ -597,7 +657,7 @@ export function ProfilesView({
               aria-pressed={statusFilter === 'verified'}
               onClick={() => setStatusFilter('verified')}
             >
-              已验证 ({statusCounts.verified})
+              {t(`已验证 (${statusCounts.verified})`, `Verified (${statusCounts.verified})`)}
             </button>
             <button
               type="button"
@@ -605,7 +665,7 @@ export function ProfilesView({
               aria-pressed={statusFilter === 'pending'}
               onClick={() => setStatusFilter('pending')}
             >
-              待处理 ({statusCounts.pending})
+              {t(`待处理 (${statusCounts.pending})`, `Pending (${statusCounts.pending})`)}
             </button>
           </div>
           {groups.length > 0 ? (
@@ -616,7 +676,13 @@ export function ProfilesView({
                 aria-pressed={selectedGroup === 'ALL'}
                 onClick={() => setSelectedGroup('ALL')}
               >
-                全部分组<span className="sr-only"> (All · {profiles.length})</span>
+                {isEn ? (
+                  'All Groups'
+                ) : (
+                  <>
+                    全部分组<span className="sr-only"> (All · {profiles.length})</span>
+                  </>
+                )}
               </button>
               {groups.map((grp) => (
                 <button
@@ -638,12 +704,14 @@ export function ProfilesView({
               className={statusCounts.running > 0 ? 'status-dot status-dot--ok' : 'status-dot'}
               aria-hidden="true"
             />
-            <span>运行中 {statusCounts.running}</span>
+            <span>{t(`运行中 ${statusCounts.running}`, `${statusCounts.running} Running`)}</span>
           </span>
           <span className="toolbar-meta__sep" aria-hidden="true">
             ·
           </span>
-          <span className="status-meta">共 {profiles.length} 个</span>
+          <span className="status-meta">
+            {t(`共 ${profiles.length} 个`, `${profiles.length} Total`)}
+          </span>
           <span className="sr-only">Total Profiles: {profiles.length}</span>
         </div>
       </div>
@@ -657,21 +725,36 @@ export function ProfilesView({
         >
           <div className="badge-row">
             <span className="badge badge--cyan">
-              已选 {activeSelectedIds.length} 个环境
-              <span className="sr-only"> ({activeSelectedIds.length} Selected)</span>
+              {isEn ? (
+                `${activeSelectedIds.length} Selected`
+              ) : (
+                <>
+                  已选 {activeSelectedIds.length} 个环境
+                  <span className="sr-only"> ({activeSelectedIds.length} Selected)</span>
+                </>
+              )}
             </span>
             {hiddenSelectedCount > 0 ? (
               <>
                 <span className="badge badge--warn">
-                  含 {hiddenSelectedCount} 个被筛选隐藏
-                  <span className="sr-only"> ({hiddenSelectedCount} Hidden by Filter)</span>
+                  {isEn ? (
+                    `${hiddenSelectedCount} Hidden by Filter`
+                  ) : (
+                    <>
+                      含 {hiddenSelectedCount} 个被筛选隐藏
+                      <span className="sr-only"> ({hiddenSelectedCount} Hidden by Filter)</span>
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
                   className="btn btn--sm"
                   onClick={() => setSelectedIds(new Set(visibleSelectedIds))}
                 >
-                  仅保留可见 ({visibleSelectedIds.length})
+                  {t(
+                    `仅保留可见 (${visibleSelectedIds.length})`,
+                    `Keep Visible (${visibleSelectedIds.length})`,
+                  )}
                 </button>
               </>
             ) : null}
@@ -680,7 +763,13 @@ export function ProfilesView({
               className="btn btn--sm"
               onClick={() => setSelectedIds(new Set())}
             >
-              清空选择<span className="sr-only"> (Clear)</span>
+              {isEn ? (
+                'Clear'
+              ) : (
+                <>
+                  清空选择<span className="sr-only"> (Clear)</span>
+                </>
+              )}
             </button>
           </div>
 
@@ -692,7 +781,13 @@ export function ProfilesView({
               onClick={() => onBatchVerifyEgress(activeSelectedIds)}
             >
               <Activity size={13} aria-hidden="true" />
-              批量核验出口<span className="sr-only"> (Batch Verify Egress &amp; TZ)</span>
+              {isEn ? (
+                'Verify Egress'
+              ) : (
+                <>
+                  批量核验出口<span className="sr-only"> (Batch Verify Egress &amp; TZ)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -701,7 +796,13 @@ export function ProfilesView({
               onClick={() => onBatchLaunchProfiles(activeSelectedIds)}
             >
               <Play size={13} aria-hidden="true" />
-              批量启动<span className="sr-only"> (Batch Launch)</span>
+              {isEn ? (
+                'Batch Launch'
+              ) : (
+                <>
+                  批量启动<span className="sr-only"> (Batch Launch)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -710,7 +811,13 @@ export function ProfilesView({
               onClick={() => onBatchStopProfiles(activeSelectedIds)}
             >
               <Square size={12} aria-hidden="true" />
-              批量停止<span className="sr-only"> (Batch Stop)</span>
+              {isEn ? (
+                'Batch Stop'
+              ) : (
+                <>
+                  批量停止<span className="sr-only"> (Batch Stop)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -728,7 +835,13 @@ export function ProfilesView({
               }}
             >
               <Columns2 size={13} aria-hidden="true" />
-              并排双开窗口<span className="sr-only"> (Tile 2 Selected Side-by-Side)</span>
+              {isEn ? (
+                'Tile 2 Windows'
+              ) : (
+                <>
+                  并排双开窗口<span className="sr-only"> (Tile 2 Selected Side-by-Side)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -736,7 +849,13 @@ export function ProfilesView({
               onClick={openExportBackupModal}
             >
               <Download size={13} aria-hidden="true" />
-              导出加密备份<span className="sr-only"> .cdeck (Export Encrypted Backup)</span>
+              {isEn ? (
+                'Export .cdeck'
+              ) : (
+                <>
+                  导出加密备份<span className="sr-only"> .cdeck (Export Encrypted Backup)</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -748,16 +867,31 @@ export function ProfilesView({
             <Shield size={26} />
           </div>
           <h2 className="empty-state__title">
-            尚未创建隔离环境<span className="sr-only"> (No Isolated Profiles Yet)</span>
+            {isEn ? (
+              'No Isolated Profiles Yet'
+            ) : (
+              <>
+                尚未创建隔离环境<span className="sr-only"> (No Isolated Profiles Yet)</span>
+              </>
+            )}
           </h2>
           <p className="empty-state__desc">
-            为每个 Claude 账号配置独立硬件指纹、代理端口与出口时区。默认强制开启 MATCH,REJECT 防泄漏与 en_US.UTF-8 锁定。
+            {t(
+              '为每个 Claude 账号配置独立硬件指纹、代理端口与出口时区。默认强制开启 MATCH,REJECT 防泄漏与独立语言隔离。',
+              'Configure isolated hardware fingerprints, dedicated proxy ports, and exit-aligned timezones for each Claude account with MATCH,REJECT leak protection.',
+            )}
           </p>
           <div className="toolbar-group">
             <button type="button" className="btn btn--primary" onClick={onOpenCreateModal}>
               <Plus size={15} aria-hidden="true" />
-              <span className="sr-only">+ </span>新建隔离环境
-              <span className="sr-only"> (New Profile)</span>
+              {isEn ? (
+                'New Profile'
+              ) : (
+                <>
+                  <span className="sr-only">+ </span>新建隔离环境
+                  <span className="sr-only"> (New Profile)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -767,7 +901,9 @@ export function ProfilesView({
             >
               <Sparkles size={14} aria-hidden="true" />
               {seedingDemo ? (
-                '创建中...'
+                t('创建中...', 'Creating...')
+              ) : isEn ? (
+                'Create Demo Setup'
               ) : (
                 <>
                   快速创建示例环境
@@ -799,21 +935,51 @@ export function ProfilesView({
                       onChange={toggleSelectAllVisible}
                     />
                     <span>
-                      环境<span className="sr-only"> (Profile)</span>
+                      {isEn ? (
+                        'Profile'
+                      ) : (
+                        <>
+                          环境<span className="sr-only"> (Profile)</span>
+                        </>
+                      )}
                     </span>
                   </label>
                 </th>
                 <th scope="col">
-                  设备指纹<span className="sr-only"> (Fingerprint)</span>
+                  {isEn ? (
+                    'Fingerprint'
+                  ) : (
+                    <>
+                      设备指纹<span className="sr-only"> (Fingerprint)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  出口与时区<span className="sr-only"> (Egress &amp; TZ/Locale)</span>
+                  {isEn ? (
+                    'Egress & Locale'
+                  ) : (
+                    <>
+                      出口与时区<span className="sr-only"> (Egress &amp; TZ/Locale)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  项目挂载<span className="sr-only"> (Jailed Mounts)</span>
+                  {isEn ? (
+                    'Jailed Mounts'
+                  ) : (
+                    <>
+                      项目挂载<span className="sr-only"> (Jailed Mounts)</span>
+                    </>
+                  )}
                 </th>
                 <th scope="col">
-                  状态与操作<span className="sr-only"> (Actions)</span>
+                  {isEn ? (
+                    'Status & Actions'
+                  ) : (
+                    <>
+                      状态与操作<span className="sr-only"> (Actions)</span>
+                    </>
+                  )}
                 </th>
               </tr>
             </thead>
@@ -823,11 +989,17 @@ export function ProfilesView({
                   <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
                     <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
                       <span role="status">
-                        当前筛选条件下无匹配的隔离环境
-                        <span className="sr-only">
-                          {' '}
-                          (No profiles match the current search or group filter).
-                        </span>
+                        {isEn ? (
+                          'No profiles match the current search or group filter.'
+                        ) : (
+                          <>
+                            当前筛选条件下无匹配的隔离环境
+                            <span className="sr-only">
+                              {' '}
+                              (No profiles match the current search or group filter).
+                            </span>
+                          </>
+                        )}
                       </span>
                       <button
                         type="button"
@@ -838,7 +1010,13 @@ export function ProfilesView({
                           setStatusFilter('all');
                         }}
                       >
-                        重置筛选<span className="sr-only"> (Reset Filters)</span>
+                        {isEn ? (
+                          'Reset Filters'
+                        ) : (
+                          <>
+                            重置筛选<span className="sr-only"> (Reset Filters)</span>
+                          </>
+                        )}
                       </button>
                     </div>
                   </td>
@@ -1027,7 +1205,13 @@ export function ProfilesView({
                                 onClick={() => onOpenWorkbench(profile.id)}
                               >
                                 <MonitorPlay size={13} aria-hidden="true" />
-                                进入工作台<span className="sr-only"> (Workbench)</span>
+                                {isEn ? (
+                                  'Workbench'
+                                ) : (
+                                  <>
+                                    进入工作台<span className="sr-only"> (Workbench)</span>
+                                  </>
+                                )}
                               </button>
                               <button
                                 type="button"
@@ -1036,7 +1220,13 @@ export function ProfilesView({
                                 onClick={() => onStopProfile(profile.id)}
                               >
                                 <Square size={12} aria-hidden="true" />
-                                停止<span className="sr-only"> (Stop)</span>
+                                {isEn ? (
+                                  'Stop'
+                                ) : (
+                                  <>
+                                    停止<span className="sr-only"> (Stop)</span>
+                                  </>
+                                )}
                               </button>
                             </>
                           ) : (
@@ -1047,7 +1237,13 @@ export function ProfilesView({
                               onClick={() => onLaunchProfile(profile.id)}
                             >
                               <Play size={13} aria-hidden="true" />
-                              启动<span className="sr-only"> (Launch)</span>
+                              {isEn ? (
+                                'Launch'
+                              ) : (
+                                <>
+                                  启动<span className="sr-only"> (Launch)</span>
+                                </>
+                              )}
                             </button>
                           )}
 
@@ -1058,7 +1254,13 @@ export function ProfilesView({
                             onClick={() => onVerifyEgress(profile.id)}
                           >
                             <Activity size={13} aria-hidden="true" />
-                            测出口<span className="sr-only"> (Verify IP &amp; TZ)</span>
+                            {isEn ? (
+                              'Verify IP'
+                            ) : (
+                              <>
+                                测出口<span className="sr-only"> (Verify IP &amp; TZ)</span>
+                              </>
+                            )}
                           </button>
 
                           <button
@@ -1069,7 +1271,13 @@ export function ProfilesView({
                             onClick={() => onOpenIsolatedWindow(profile.id, 'claude-web')}
                           >
                             <AppWindow size={12} aria-hidden="true" />
-                            独立窗口<span className="sr-only"> (Isolated Window)</span>
+                            {isEn ? (
+                              'Isolated Window'
+                            ) : (
+                              <>
+                                独立窗口<span className="sr-only"> (Isolated Window)</span>
+                              </>
+                            )}
                           </button>
 
                           <button
@@ -1080,7 +1288,13 @@ export function ProfilesView({
                             onClick={() => onOpenIsolatedWindow(profile.id, 'self-test')}
                           >
                             <ShieldCheck size={12} aria-hidden="true" />
-                            自检页<span className="sr-only"> (Self-Test)</span>
+                            {isEn ? (
+                              'Self-Test'
+                            ) : (
+                              <>
+                                自检页<span className="sr-only"> (Self-Test)</span>
+                              </>
+                            )}
                           </button>
                         </div>
 
@@ -1092,7 +1306,13 @@ export function ProfilesView({
                             onClick={() => onCloneProfile(profile.id)}
                           >
                             <Copy size={12} aria-hidden="true" />
-                            克隆<span className="sr-only"> (Clone)</span>
+                            {isEn ? (
+                              'Clone'
+                            ) : (
+                              <>
+                                克隆<span className="sr-only"> (Clone)</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1102,7 +1322,13 @@ export function ProfilesView({
                             onClick={() => onResetIdentity(profile.id, 'quick')}
                           >
                             <RotateCcw size={12} aria-hidden="true" />
-                            一键换机<span className="sr-only"> (Quick)</span>
+                            {isEn ? (
+                              'Quick Reset'
+                            ) : (
+                              <>
+                                一键换机<span className="sr-only"> (Quick)</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1111,7 +1337,13 @@ export function ProfilesView({
                             title="Full clean-room identity reset including fresh Linux users"
                             onClick={() => onResetIdentity(profile.id, 'full')}
                           >
-                            净室重置<span className="sr-only"> (Full Reset)</span>
+                            {isEn ? (
+                              'Full Reset'
+                            ) : (
+                              <>
+                                净室重置<span className="sr-only"> (Full Reset)</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1120,7 +1352,13 @@ export function ProfilesView({
                             onClick={() => onOpenEditModal(profile)}
                           >
                             <Edit3 size={12} aria-hidden="true" />
-                            编辑<span className="sr-only"> (Edit)</span>
+                            {isEn ? (
+                              'Edit'
+                            ) : (
+                              <>
+                                编辑<span className="sr-only"> (Edit)</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1129,7 +1367,13 @@ export function ProfilesView({
                             onClick={() => onDeleteProfile(profile.id)}
                           >
                             <Trash2 size={12} aria-hidden="true" />
-                            删除<span className="sr-only"> (Delete)</span>
+                            {isEn ? (
+                              'Delete'
+                            ) : (
+                              <>
+                                删除<span className="sr-only"> (Delete)</span>
+                              </>
+                            )}
                           </button>
                         </div>
                       </div>
@@ -1147,8 +1391,11 @@ export function ProfilesView({
       <ModalDialog
         open={exportModalOpen}
         disableClose={exportBusy}
-        title="导出加密备份 .cdeck"
-        subtitle="使用 scrypt + AES-256-GCM 加密打包所选环境配置，支持跨设备安全迁移"
+        title={t('导出加密备份 .cdeck', 'Export Encrypted .cdeck Backup')}
+        subtitle={t(
+          '使用 scrypt + AES-256-GCM 加密打包所选环境配置，支持跨设备安全迁移',
+          'Encrypt selected profiles with scrypt + AES-256-GCM for safe cross-device migration',
+        )}
         onClose={closeExportBackupModal}
         footer={
           <>
@@ -1158,7 +1405,13 @@ export function ProfilesView({
               disabled={exportBusy}
               onClick={closeExportBackupModal}
             >
-              关闭<span className="sr-only"> (Close)</span>
+              {isEn ? (
+                'Close'
+              ) : (
+                <>
+                  关闭<span className="sr-only"> (Close)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1168,7 +1421,9 @@ export function ProfilesView({
             >
               <Download size={13} aria-hidden="true" />
               {exportBusy ? (
-                '加密生成中...'
+                t('加密生成中...', 'Encrypting...')
+              ) : isEn ? (
+                'Generate .cdeck Backup'
               ) : (
                 <>
                   生成加密 .cdeck 备份<span className="sr-only"> (Generate Backup)</span>
@@ -1181,13 +1436,19 @@ export function ProfilesView({
         <div className="alert alert--info">
           <ShieldCheck size={16} aria-hidden="true" />
           <span>
-            安全剥离说明：所有宿主机项目挂载路径 (Host Mount Paths) 与本地 SecretVault 凭据引用 (Local Secrets / Remote VPS Tokens) 已自动剥离，绝不会写入 .cdeck 导出载荷。
+            {t(
+              '安全剥离说明：所有宿主机项目挂载路径与本地 SecretVault 凭据引用已自动剥离，绝不会写入 .cdeck 导出载荷。',
+              'Security notice: Host project mount paths and local SecretVault secret references are automatically stripped from the exported .cdeck payload.',
+            )}
           </span>
         </div>
 
         <div className="badge-row">
           <span className="badge badge--cyan">
-            即将导出 {activeSelectedIds.length} 个环境 ({activeSelectedIds.length} Selected)
+            {t(
+              `即将导出 ${activeSelectedIds.length} 个环境`,
+              `Exporting ${activeSelectedIds.length} Profile(s)`,
+            )}
           </span>
           <span className="badge">Cipher: scrypt + AES-256-GCM</span>
         </div>
@@ -1201,14 +1462,14 @@ export function ProfilesView({
 
         <div className="field">
           <label htmlFor={exportPassId} className="field__label">
-            备份加密口令 (Passphrase · 至少 8 位 / Min 8 chars)
+            {t('备份加密口令（至少 8 位）', 'Backup Passphrase (min 8 chars)')}
           </label>
           <input
             id={exportPassId}
             type="password"
             autoComplete="new-password"
             className="input input--mono"
-            placeholder="请输入至少 8 位高强度密码..."
+            placeholder={t('请输入至少 8 位高强度密码...', 'Enter a strong passphrase (min 8 chars)...')}
             value={exportPassphrase}
             onChange={(e) => setExportPassphrase(e.target.value)}
             data-autofocus="true"
@@ -1220,12 +1481,15 @@ export function ProfilesView({
             <div className="alert alert--ok">
               <CheckCircle2 size={16} aria-hidden="true" />
               <span>
-                已成功加密打包 {exportedCount} 个环境（宿主机挂载路径与本地密钥已剥离）。请妥善保管口令与下方 .cdeck 载荷。
+                {t(
+                  `已成功加密打包 ${exportedCount} 个环境（宿主机挂载路径与本地密钥已剥离）。请妥善保管口令与下方 .cdeck 载荷。`,
+                  `Encrypted ${exportedCount} profile(s) with host mounts and local secrets stripped. Store your passphrase and .cdeck payload safely.`,
+                )}
               </span>
             </div>
             <div className="card__header">
               <label htmlFor={exportPayloadId} className="field__label">
-                加密 .cdeck JSON 载荷 (Encrypted Payload)
+                {t('加密 .cdeck JSON 载荷', 'Encrypted .cdeck JSON Payload')}
               </label>
               <button
                 type="button"
@@ -1235,13 +1499,25 @@ export function ProfilesView({
                 {copiedPayload ? (
                   <>
                     <Check size={12} aria-hidden="true" />
-                    <span aria-hidden="true">已复制</span>
-                    <span className="sr-only">已复制 (Copied)</span>
+                    {isEn ? (
+                      'Copied'
+                    ) : (
+                      <>
+                        <span aria-hidden="true">已复制</span>
+                        <span className="sr-only">已复制 (Copied)</span>
+                      </>
+                    )}
                   </>
                 ) : (
                   <>
                     <Copy size={12} aria-hidden="true" />
-                    一键复制 .cdeck<span className="sr-only"> (Copy Payload)</span>
+                    {isEn ? (
+                      'Copy .cdeck'
+                    ) : (
+                      <>
+                        一键复制 .cdeck<span className="sr-only"> (Copy Payload)</span>
+                      </>
+                    )}
                   </>
                 )}
               </button>
@@ -1260,8 +1536,11 @@ export function ProfilesView({
       <ModalDialog
         open={importModalOpen}
         disableClose={importBusy}
-        title="导入加密 .cdeck 备份"
-        subtitle="解密导入环境配置并自动分配不冲突的独立代理端口；可选强制重新生成全部防关联硬件指纹"
+        title={t('导入加密 .cdeck 备份', 'Import Encrypted .cdeck Backup')}
+        subtitle={t(
+          '解密导入环境配置并自动分配不冲突的独立代理端口；可选重新生成全部防关联硬件指纹',
+          'Decrypt profiles and allocate conflict-free proxy ports; optionally regenerate hardware fingerprints',
+        )}
         onClose={closeImportBackupModal}
         footer={
           <>
@@ -1271,7 +1550,13 @@ export function ProfilesView({
               disabled={importBusy}
               onClick={closeImportBackupModal}
             >
-              关闭<span className="sr-only"> (Close)</span>
+              {isEn ? (
+                'Close'
+              ) : (
+                <>
+                  关闭<span className="sr-only"> (Close)</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -1281,7 +1566,9 @@ export function ProfilesView({
             >
               <Upload size={13} aria-hidden="true" />
               {importBusy ? (
-                '解密导入中...'
+                t('解密导入中...', 'Decrypting...')
+              ) : isEn ? (
+                'Decrypt & Import'
               ) : (
                 <>
                   确认解密导入<span className="sr-only"> (Import .cdeck)</span>
@@ -1307,14 +1594,14 @@ export function ProfilesView({
 
         <div className="field">
           <label htmlFor={importPassId} className="field__label">
-            备份解密口令 (Backup Passphrase)
+            {t('备份解密口令', 'Backup Passphrase')}
           </label>
           <input
             id={importPassId}
             type="password"
             autoComplete="off"
             className="input input--mono"
-            placeholder="输入导出时设置的加密口令 (至少 8 位)..."
+            placeholder={t('输入导出时设置的加密口令（至少 8 位）...', 'Enter backup passphrase (min 8 chars)...')}
             value={importPassphrase}
             onChange={(e) => setImportPassphrase(e.target.value)}
             data-autofocus="true"
@@ -1323,12 +1610,12 @@ export function ProfilesView({
 
         <div className="field">
           <label htmlFor={importPayloadId} className="field__label">
-            粘贴 .cdeck 加密 JSON 载荷 (Encrypted .cdeck JSON Payload)
+            {t('粘贴 .cdeck 加密 JSON 载荷', 'Encrypted .cdeck JSON Payload')}
           </label>
           <textarea
             id={importPayloadId}
             className="textarea textarea--mono"
-            placeholder='{"format":"claudedeck-backup","version":1,"kdf":"scrypt",...}'
+            placeholder='{"format":"claudedeck-backup","version":3,"kdf":"scrypt",...}'
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
           />
@@ -1342,7 +1629,13 @@ export function ProfilesView({
             onChange={(e) => setRegenerateFingerprints(e.target.checked)}
           />
           <span>
-            重新生成全部硬件指纹<span className="sr-only"> (Regenerate Fingerprints)</span>
+            {isEn ? (
+              'Regenerate all hardware fingerprints'
+            ) : (
+              <>
+                重新生成全部硬件指纹<span className="sr-only"> (Regenerate Fingerprints)</span>
+              </>
+            )}
           </span>
         </label>
       </ModalDialog>

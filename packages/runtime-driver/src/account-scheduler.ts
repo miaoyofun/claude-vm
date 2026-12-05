@@ -1,13 +1,12 @@
 import {
   AccountDispatchDecisionSchema,
   DispatchAccountInputSchema,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   type AccountDispatchDecision,
   type DispatchAccountInput,
   type Profile,
 } from '@claudedeck/shared';
-
-const ENGLISH_POSIX_LOCALE_REGEX = /^en_[A-Z]{2}\.UTF-8$/;
 
 interface RankedAccountCandidateInternal {
   profileId: string;
@@ -77,9 +76,11 @@ function getSkipReason(
     return 'Invalid IANA timezone';
   }
 
-  // English POSIX locale lock is enforced unconditionally regardless of requireVerifiedEgress
-  if (!ENGLISH_POSIX_LOCALE_REGEX.test(profile.geo.resolvedLocale)) {
-    return 'Locale is not locked to en_XX.UTF-8';
+  // Locale lock is enforced unconditionally regardless of requireVerifiedEgress
+  if (!isAllowedPosixLocaleForMode(profile.geo.resolvedLocale, profile.geo.localeMode)) {
+    return profile.geo.localeMode === 'zh_CN'
+      ? 'Locale is not locked to zh_CN.UTF-8'
+      : 'Locale is not locked to en_XX.UTF-8';
   }
 
   if (expectedCountry) {

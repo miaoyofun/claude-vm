@@ -23,6 +23,7 @@ import {
   Unplug,
 } from 'lucide-react';
 import type { RuntimeMode } from '@claudedeck/shared';
+import { useUiLanguage } from '../i18n/LocaleContext.js';
 import {
   RfbClient,
   encodeKeyEvent,
@@ -199,6 +200,7 @@ export function VncCanvasViewer({
   screenHeight,
   isRunning,
 }: VncCanvasViewerProps) {
+  const { isEn, t } = useUiLanguage();
   const effectiveEndpoint = wsEndpoint ?? endpoint ?? 'ws://127.0.0.1:6080/websockify';
   const hasRuntimeEndpoint = Boolean(wsEndpoint || endpoint);
 
@@ -792,18 +794,30 @@ export function VncCanvasViewer({
   const handleCopyGuestClipboard = async () => {
     if (!guestClipboard) return;
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      announceClipboardFeedback('剪贴板 API 不可用，请手动复制 (Clipboard unavailable)', false);
+      announceClipboardFeedback(
+        t(
+          '剪贴板 API 不可用，请手动复制 (Clipboard unavailable)',
+          'Clipboard API unavailable; please copy manually',
+        ),
+        false,
+      );
       return;
     }
     try {
       await navigator.clipboard.writeText(guestClipboard);
       announceClipboardFeedback(
-        `已复制 Guest 剪贴板 (${guestClipboard.length} 字符)`,
+        t(
+          `已复制 Guest 剪贴板 (${guestClipboard.length} 字符)`,
+          `Copied guest clipboard (${guestClipboard.length} chars)`,
+        ),
         true,
       );
     } catch (err) {
       announceClipboardFeedback(
-        `复制 Guest 剪贴板失败：${err instanceof Error ? err.message : String(err)}`,
+        t(
+          `复制 Guest 剪贴板失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to copy guest clipboard: ${err instanceof Error ? err.message : String(err)}`,
+        ),
         false,
       );
     }
@@ -814,7 +828,13 @@ export function VncCanvasViewer({
     const payload = outgoingClipboard;
     rfbRef.current.sendCutText(payload);
     setOutgoingClipboard('');
-    announceClipboardFeedback(`已发送 ${payload.length} 字符到 Guest 剪贴板`, false);
+    announceClipboardFeedback(
+      t(
+        `已发送 ${payload.length} 字符到 Guest 剪贴板`,
+        `Sent ${payload.length} chars to guest clipboard`,
+      ),
+      false,
+    );
   };
 
   const handleSendCtrlAltDel = () => {
@@ -829,7 +849,7 @@ export function VncCanvasViewer({
     rfb.sendKeyEvent(false, DELETE);
     rfb.sendKeyEvent(false, ALT_L);
     rfb.sendKeyEvent(false, CONTROL_L);
-    announceClipboardFeedback('已发送组合键 Ctrl+Alt+Del', false);
+    announceClipboardFeedback(t('已发送组合键 Ctrl+Alt+Del', 'Sent Ctrl+Alt+Del'), false);
   };
 
   const getCanvasCoords = useCallback(
@@ -1039,7 +1059,13 @@ export function VncCanvasViewer({
               onClick={handleDisconnect}
             >
               <Unplug size={12} aria-hidden="true" />
-              断开 (Disconnect)
+              {isEn ? (
+                'Disconnect'
+              ) : (
+                <>
+                  断开<span className="sr-only"> (Disconnect)</span>
+                </>
+              )}
             </button>
           ) : (
             <button
@@ -1048,7 +1074,13 @@ export function VncCanvasViewer({
               onClick={handleConnect}
             >
               <Plug size={12} aria-hidden="true" />
-              连接 VNC (Connect)
+              {isEn ? (
+                'Connect VNC'
+              ) : (
+                <>
+                  连接 VNC<span className="sr-only"> (Connect)</span>
+                </>
+              )}
             </button>
           )}
         </div>
@@ -1057,7 +1089,7 @@ export function VncCanvasViewer({
       <div className="vnc-viewer__controls">
         <div className="field" style={{ flex: 2, minInlineSize: '220px' }}>
           <label htmlFor={endpointInputId} className="field__label">
-            RFB / WebSocket 端点 (Target Endpoint)
+            {t('RFB / WebSocket 端点', 'RFB / WebSocket Endpoint')}
           </label>
           <input
             id={endpointInputId}
@@ -1071,7 +1103,11 @@ export function VncCanvasViewer({
 
         <div className="field" style={{ flex: 1, minInlineSize: '180px' }}>
           <label htmlFor={tokenInputId} className="field__label">
-            <Lock size={11} aria-hidden="true" /> Bearer Token (Optional Override · In-Memory Only)
+            <Lock size={11} aria-hidden="true" />{' '}
+            {t(
+              'Bearer Token（可选覆盖 · 仅存内存）',
+              'Bearer Token (Optional Override · In-Memory Only)',
+            )}
           </label>
           <input
             id={tokenInputId}
@@ -1081,8 +1117,11 @@ export function VncCanvasViewer({
             className="input input--mono"
             placeholder={
               wsToken
-                ? 'Auto-wired bridge token held in memory (enter to override)'
-                : 'Optional RFB gateway token'
+                ? t(
+                    '已自动挂载桥接令牌（输入可覆盖）',
+                    'Auto-wired bridge token held in memory (enter to override)',
+                  )
+                : t('可选 RFB 网关令牌', 'Optional RFB gateway token')
             }
             value={overrideToken}
             onChange={(e) => setOverrideToken(e.target.value)}
@@ -1092,7 +1131,14 @@ export function VncCanvasViewer({
 
         <div className="field" style={{ flex: 1, minInlineSize: '180px' }}>
           <label htmlFor={vncPasswordInputId} className="field__label">
-            <KeyRound size={11} aria-hidden="true" /> VNC 密码 (VncAuth · Optional)
+            <KeyRound size={11} aria-hidden="true" />{' '}
+            {isEn ? (
+              'VNC Password (VncAuth · Optional)'
+            ) : (
+              <>
+                VNC 密码<span className="sr-only"> (VncAuth · Optional)</span>
+              </>
+            )}
           </label>
           <input
             id={vncPasswordInputId}
@@ -1100,7 +1146,7 @@ export function VncCanvasViewer({
             autoComplete="off"
             spellCheck={false}
             className="input input--mono"
-            placeholder="Optional SecurityType 2 password"
+            placeholder={t('可选 SecurityType 2 密码', 'Optional SecurityType 2 password')}
             value={vncPassword}
             onChange={(e) => setVncPassword(e.target.value)}
             disabled={isActiveSocket}
@@ -1112,20 +1158,25 @@ export function VncCanvasViewer({
         <div
           className="vnc-clipboard"
           role="region"
-          aria-label="远程剪贴板同步 (Clipboard Sync)"
+          aria-label={t('远程剪贴板同步 (Clipboard Sync)', 'Clipboard Sync')}
           data-testid="vnc-clipboard-strip"
         >
           <div className="vnc-clipboard__row">
             <div className="vnc-clipboard__guest">
               <span className="badge badge--cyan">
-                <Clipboard size={11} aria-hidden="true" /> 远程剪贴板同步 (Clipboard Sync)
+                <Clipboard size={11} aria-hidden="true" />{' '}
+                {t('远程剪贴板同步', 'Clipboard Sync')}
               </span>
               <code
                 className="vnc-clipboard__preview mono"
                 data-testid="vnc-guest-clipboard-preview"
                 title={guestClipboard || undefined}
               >
-                {guestClipboard || '等待 Guest 剪贴板 (ServerCutText)...'}
+                {guestClipboard ||
+                  t(
+                    '等待 Guest 剪贴板 (ServerCutText)...',
+                    'Waiting for guest clipboard (ServerCutText)...',
+                  )}
               </code>
               <button
                 type="button"
@@ -1138,20 +1189,23 @@ export function VncCanvasViewer({
                 ) : (
                   <Copy size={12} aria-hidden="true" />
                 )}
-                复制 Guest 剪贴板
+                {t('复制 Guest 剪贴板', 'Copy Guest Clipboard')}
               </button>
             </div>
 
             <div className="vnc-clipboard__actions">
               <label htmlFor={clipboardInputId} className="sr-only">
-                发送到 Guest 剪贴板文本
+                {t('发送到 Guest 剪贴板文本', 'Text to send to guest clipboard')}
               </label>
               <input
                 id={clipboardInputId}
                 type="text"
                 autoComplete="off"
                 className="input input--mono vnc-clipboard__input"
-                placeholder="输入发送到 Guest 的文本 (ClientCutText)..."
+                placeholder={t(
+                  '输入发送到 Guest 的文本 (ClientCutText)...',
+                  'Type text to send to guest (ClientCutText)...',
+                )}
                 value={outgoingClipboard}
                 onChange={(e) => setOutgoingClipboard(e.target.value)}
                 onKeyDown={(e) => {
@@ -1168,7 +1222,7 @@ export function VncCanvasViewer({
                 onClick={handleSendClipboardToGuest}
               >
                 <Send size={12} aria-hidden="true" />
-                发送到 Guest
+                {t('发送到 Guest', 'Send to Guest')}
               </button>
               <button
                 type="button"
@@ -1176,7 +1230,7 @@ export function VncCanvasViewer({
                 onClick={handleSendCtrlAltDel}
               >
                 <Keyboard size={12} aria-hidden="true" />
-                发送 Ctrl+Alt+Del
+                {t('发送 Ctrl+Alt+Del', 'Send Ctrl+Alt+Del')}
               </button>
             </div>
           </div>

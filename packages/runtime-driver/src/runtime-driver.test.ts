@@ -29,6 +29,7 @@ import {
   deriveProfileNetworkAllocation,
   materializeProfileBundle,
   renderFailClosedNftables,
+  runProfilePreflightGate,
 } from './index.js';
 
 const execFileAsync = promisify(execFile);
@@ -1400,5 +1401,106 @@ describe('@claudedeck/runtime-driver', () => {
 
     await manager.stop(remoteProfile.id);
     expect(manager.getTunnelMetrics(remoteProfile.id)).toBeNull();
+  });
+
+  it('supports explicit opt-in localeMode zh_CN across preflight, bundle, diagnostics, while keeping en_US fail-closed against zh_CN', async () => {
+    const zhProfile = createValidTestProfile({
+      name: 'Opt-In zh_CN Profile',
+      runtimeMode: 'local-container',
+      geo: {
+        timezoneMode: 'auto-from-proxy',
+        localeMode: 'zh_CN',
+        resolvedExitIp: null,
+        resolvedCountryCode: null,
+        resolvedCity: null,
+        resolvedAsn: null,
+        resolvedTimezone: null,
+        resolvedLocale: 'zh_CN.UTF-8',
+        resolvedBrowserLang: 'zh-CN',
+        lastVerifiedAt: null,
+      },
+    });
+
+    const zhEgress = createVerifiedEgress({
+      timezone: 'America/Los_Angeles',
+      countryCode: 'US',
+      alignedLocale: 'zh_CN.UTF-8',
+      alignedBrowserLang: 'zh-CN',
+    });
+
+    // 1. Preflight succeeds for explicit zh_CN and emits clean-room zh_CN.UTF-8 env (never host TZ)
+    const preflight = await runProfilePreflightGate(zhProfile, {
+      verifyEgress: async () => zhEgress,
+      hostHomeDir: fakeHomeDir,
+      hostUsername: 'host_real_user',
+    });
+    expect(preflight.alignedGeo).toEqual({
+      tz: 'America/Los_Angeles',
+      posixLocale: 'zh_CN.UTF-8',
+      browserLang: 'zh-CN',
+      acceptLanguage: 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    });
+    expect(preflight.guestEnv.TZ).toBe('America/Los_Angeles');
+    expect(preflight.guestEnv.LANG).toBe('zh_CN.UTF-8');
+    expect(preflight.guestEnv.LC_ALL).toBe('zh_CN.UTF-8');
+    expect(preflight.guestEnv.LANGUAGE).toBe('zh_CN');
+
+    // 2. ProfileRuntimeManager starts & materializes bundle + diagnostics pass all 5 security checks
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      hostUsername: 'host_real_user',
+      verifyEgress: async () => zhEgress,
+    });
+    activeManagers.push(manager);
+
+    const instance = await manager.start(zhProfile);
+    expect(instance.status).toBe('running');
+    expect(instance.appliedEnv.TZ).toBe('America/Los_Angeles');
+    expect(instance.appliedEnv.LANG).toBe('zh_CN.UTF-8');
+    expect(instance.appliedEnv.LC_ALL).toBe('zh_CN.UTF-8');
+    expect(instance.appliedEnv.LANGUAGE).toBe('zh_CN');
+    expect(instance.bundleDir).toBeTruthy();
+
+    const guestEnvDisk = JSON.parse(
+      fs.readFileSync(path.join(instance.bundleDir!, 'guest-env.json'), 'utf8'),
+    ) as Record<string, string>;
+    expect(guestEnvDisk.LANG).toBe('zh_CN.UTF-8');
+    expect(guestEnvDisk.LC_ALL).toBe('zh_CN.UTF-8');
+    expect(guestEnvDisk.LANGUAGE).toBe('zh_CN');
+
+    const bootstrapEnv = fs.readFileSync(
+      path.join(instance.bundleDir!, 'bootstrap.env'),
+      'utf8',
+    );
+    expect(bootstrapEnv).toContain('POSIX_LOCALE=zh_CN.UTF-8');
+    expect(bootstrapEnv).toContain('BROWSER_LANG=zh-CN');
+
+    const chromiumFlags = JSON.parse(
+      fs.readFileSync(path.join(instance.bundleDir!, 'chromium-flags.json'), 'utf8'),
+    ) as { browserLang: string; acceptLanguage: string; args: string[] };
+    expect(chromiumFlags.browserLang).toBe('zh-CN');
+    expect(chromiumFlags.acceptLanguage).toBe('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+    expect(chromiumFlags.args).toContain('--lang=zh-CN');
+
+    const zhDiag = manager.inspectDiagnostics(zhProfile, zhEgress);
+    expect(zhDiag.securityChecks.every((c) => c.passed)).toBe(true);
+    const geoCheck = zhDiag.securityChecks.find((c) => c.id === 'geo-tz-locale');
+    expect(geoCheck?.label).toContain('zh_CN.UTF-8');
+    expect(geoCheck?.detail).toContain('LANG=LC_ALL=zh_CN.UTF-8');
+
+    // 3. Verify en_US profile with leaked zh_CN.UTF-8 still fails closed in diagnostics
+    const leakedEnProfile = createValidTestProfile({
+      name: 'Leaked EN Profile',
+    });
+    leakedEnProfile.geo.resolvedLocale = 'zh_CN.UTF-8';
+    const leakedEnDiag = manager.inspectDiagnostics(leakedEnProfile, {
+      ...createVerifiedEgress(),
+      alignedLocale: 'zh_CN.UTF-8',
+    });
+    const leakedGeoCheck = leakedEnDiag.securityChecks.find((c) => c.id === 'geo-tz-locale');
+    expect(leakedGeoCheck?.passed).toBe(false);
+
+    await manager.stop(zhProfile.id);
   });
 });

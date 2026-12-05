@@ -110,7 +110,7 @@ install_base_packages() {
     locales \
     tzdata
 
-  # Pre-generate supported English UTF-8 locales used by per-profile geo alignment
+  # Pre-generate supported English UTF-8 locales and opt-in zh_CN.UTF-8 used by per-profile geo alignment
   if [[ -f /etc/locale.gen ]]; then
     local supported_locales=(
       "en_US.UTF-8"
@@ -120,6 +120,7 @@ install_base_packages() {
       "en_SG.UTF-8"
       "en_IE.UTF-8"
       "en_NZ.UTF-8"
+      "zh_CN.UTF-8"
     )
     local loc
     for loc in "${supported_locales[@]}"; do

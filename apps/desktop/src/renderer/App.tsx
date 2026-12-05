@@ -21,6 +21,7 @@ import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
 import { ProxyPoolView } from './components/ProxyPoolView.js';
 import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
+import { LocaleProvider, useUiLanguage } from './i18n/LocaleContext.js';
 
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
@@ -88,6 +89,15 @@ const EMPTY_PROXIES_STATE: ProxiesStateSnapshot = {
 };
 
 export function App() {
+  return (
+    <LocaleProvider>
+      <AppContent />
+    </LocaleProvider>
+  );
+}
+
+function AppContent() {
+  const { lang, setLang, isEn, t } = useUiLanguage();
   const api = useMemo(() => getBridgeApi(), []);
   const [activeSection, setActiveSection] = useState<ConsoleSection>('profiles');
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -217,7 +227,10 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'ok',
-        message: '已注入示例代理池与隔离环境配置，可点击「测出口」或「启动」验证完整隔离链路。',
+        message: t(
+          '已注入示例代理池与隔离环境配置，可点击「测出口」或「启动」验证完整隔离链路。',
+          'Demo proxy pool and sample profile created. Click Verify IP or Launch to test the isolated pipeline.',
+        ),
       });
     } catch (err) {
       setNotice({
@@ -238,12 +251,18 @@ export function App() {
       if (res.ok) {
         setNotice({
           tone: 'ok',
-          message: `出口验证通过：Exit IP ${res.exitIp} (${res.countryCode}) · TZ 已锁定为 ${res.timezone} · Locale 锁定为 ${res.alignedLocale}`,
+          message: t(
+            `出口验证通过：Exit IP ${res.exitIp} (${res.countryCode}) · TZ 已锁定为 ${res.timezone} · Locale 锁定为 ${res.alignedLocale}`,
+            `Egress verified: Exit IP ${res.exitIp} (${res.countryCode}) · TZ locked to ${res.timezone} · Locale locked to ${res.alignedLocale}`,
+          ),
         });
       } else {
         setNotice({
           tone: 'error',
-          message: `出口验证拦截 (Fail-Closed)：${res.error ?? 'Unknown proxy error'}`,
+          message: t(
+            `出口验证拦截 (Fail-Closed)：${res.error ?? 'Unknown proxy error'}`,
+            `Egress blocked (Fail-Closed): ${res.error ?? 'Unknown proxy error'}`,
+          ),
         });
       }
     } catch (err) {
@@ -265,13 +284,19 @@ export function App() {
       setActiveSection('workbenches');
       setNotice({
         tone: 'ok',
-        message: '隔离运行环境已通过安全预检并启动，已切换至隔离工作台。',
+        message: t(
+          '隔离运行环境已通过安全预检并启动，已切换至隔离工作台。',
+          'Isolated runtime passed preflight checks and started. Switched to Active Workbenches.',
+        ),
       });
     } catch (err) {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: `启动已被安全门禁阻断：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `启动已被安全门禁阻断：${err instanceof Error ? err.message : String(err)}`,
+          `Launch blocked by preflight gate: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       markBusy(profileId, false);
@@ -285,7 +310,7 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'info',
-        message: '隔离环境实例已安全停止。',
+        message: t('隔离环境实例已安全停止。', 'Isolated runtime stopped cleanly.'),
       });
     } catch (err) {
       setNotice({
@@ -304,7 +329,10 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'ok',
-        message: `已克隆环境 "${cloned.name}" 并重新生成全部反关联硬件指纹 (${cloned.fingerprint.hostname}) 与独立代理端口 (:${cloned.proxy.dedicatedMixedPort})。`,
+        message: t(
+          `已克隆环境 "${cloned.name}" 并重新生成全部反关联硬件指纹 (${cloned.fingerprint.hostname}) 与独立代理端口 (:${cloned.proxy.dedicatedMixedPort})。`,
+          `Cloned "${cloned.name}" with fresh hardware fingerprint (${cloned.fingerprint.hostname}) and dedicated proxy port (:${cloned.proxy.dedicatedMixedPort}).`,
+        ),
       });
     } catch (err) {
       setNotice({
@@ -323,7 +351,10 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'ok',
-        message: `已完成${mode === 'full' ? '全量净室重置 (Full Reset)' : '快速换机旋转 (Quick Reset)'}：新主机名 ${rotated.fingerprint.hostname} · 新 MAC ${rotated.fingerprint.macAddress}`,
+        message: t(
+          `已完成${mode === 'full' ? '全量净室重置 (Full Reset)' : '快速换机旋转 (Quick Reset)'}：新主机名 ${rotated.fingerprint.hostname} · 新 MAC ${rotated.fingerprint.macAddress}`,
+          `Completed ${mode === 'full' ? 'Full Clean-Room Reset' : 'Quick Identity Reset'}: Hostname ${rotated.fingerprint.hostname} · MAC ${rotated.fingerprint.macAddress}`,
+        ),
       });
     } catch (err) {
       setNotice({
@@ -342,7 +373,10 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'info',
-        message: '隔离环境及关联加密凭据已移除。',
+        message: t(
+          '隔离环境及关联加密凭据已移除。',
+          'Profile and associated encrypted credentials removed.',
+        ),
       });
     } catch (err) {
       setNotice({
@@ -381,19 +415,25 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: res.failedCount > 0 ? 'warn' : 'ok',
-        message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+        message: t(
+          `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+          `Batch egress verification complete: ${res.verifiedCount} verified / ${res.failedCount} failed / ${res.skippedCount} skipped`,
+        ),
       });
     } catch (err) {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       batchVerifyingRef.current = false;
       setBatchVerifying(false);
     }
-  }, [api, reloadAll]);
+  }, [api, reloadAll, t]);
 
   const handleBatchVerifyEgress = async (profileIds: string[]) => {
     if (profileIds.length === 0 || batchVerifyingRef.current) return;
@@ -406,7 +446,10 @@ export function App() {
         await reloadAll();
         setNotice({
           tone: res.failedCount > 0 ? 'warn' : 'ok',
-          message: `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+          message: t(
+            `批量出口验证完成：通过 ${res.verifiedCount} / 失败 ${res.failedCount} / 跳过 ${res.skippedCount}`,
+            `Batch egress verification complete: ${res.verifiedCount} verified / ${res.failedCount} failed / ${res.skippedCount} skipped`,
+          ),
         });
       } else {
         let okCount = 0;
@@ -423,14 +466,20 @@ export function App() {
         await reloadAll();
         setNotice({
           tone: failCount > 0 ? 'warn' : 'ok',
-          message: `批量出口验证完成：通过 ${okCount} / 失败 ${failCount} / 跳过 0`,
+          message: t(
+            `批量出口验证完成：通过 ${okCount} / 失败 ${failCount} / 跳过 0`,
+            `Batch egress verification complete: ${okCount} verified / ${failCount} failed / 0 skipped`,
+          ),
         });
       }
     } catch (err) {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
+          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       markManyBusy(profileIds, false);
@@ -458,7 +507,10 @@ export function App() {
     if (toLaunch.length === 0) {
       setNotice({
         tone: 'info',
-        message: `所选 ${skippedRunning} 个隔离环境已在运行中，无需重复启动。`,
+        message: t(
+          `所选 ${skippedRunning} 个隔离环境已在运行中，无需重复启动。`,
+          `All ${skippedRunning} selected profile(s) are already running.`,
+        ),
       });
       return;
     }
@@ -476,10 +528,14 @@ export function App() {
         }
       }
       await reloadAll();
-      const skippedSuffix = skippedRunning > 0 ? `，已跳过 ${skippedRunning} 个运行中环境` : '';
+      const skippedSuffixZh = skippedRunning > 0 ? `，已跳过 ${skippedRunning} 个运行中环境` : '';
+      const skippedSuffixEn = skippedRunning > 0 ? `, skipped ${skippedRunning} already running` : '';
       setNotice({
         tone: failCount > 0 && okCount === 0 ? 'error' : 'ok',
-        message: `批量启动完成：${okCount} 个隔离环境已运行，${failCount} 个被安全门禁拦截${skippedSuffix}。`,
+        message: t(
+          `批量启动完成：${okCount} 个隔离环境已运行，${failCount} 个被安全门禁拦截${skippedSuffixZh}。`,
+          `Batch launch complete: ${okCount} running, ${failCount} blocked by preflight gate${skippedSuffixEn}.`,
+        ),
       });
     } finally {
       markManyBusy(toLaunch, false);
@@ -505,7 +561,10 @@ export function App() {
     if (toStop.length === 0) {
       setNotice({
         tone: 'info',
-        message: `所选 ${skippedStopped} 个隔离环境均已停止，无需重复停止。`,
+        message: t(
+          `所选 ${skippedStopped} 个隔离环境均已停止，无需重复停止。`,
+          `All ${skippedStopped} selected profile(s) are already stopped.`,
+        ),
       });
       return;
     }
@@ -523,11 +582,16 @@ export function App() {
         }
       }
       await reloadAll();
-      const skippedSuffix = skippedStopped > 0 ? `，已跳过 ${skippedStopped} 个已停止环境` : '';
-      const failSuffix = failCount > 0 ? `，${failCount} 个停止失败` : '';
+      const skippedSuffixZh = skippedStopped > 0 ? `，已跳过 ${skippedStopped} 个已停止环境` : '';
+      const failSuffixZh = failCount > 0 ? `，${failCount} 个停止失败` : '';
+      const skippedSuffixEn = skippedStopped > 0 ? `, skipped ${skippedStopped} already stopped` : '';
+      const failSuffixEn = failCount > 0 ? `, ${failCount} failed` : '';
       setNotice({
         tone: failCount > 0 && stoppedCount === 0 ? 'error' : 'info',
-        message: `批量停止完成：已安全停止 ${stoppedCount} 个隔离环境实例${skippedSuffix}${failSuffix}。`,
+        message: t(
+          `批量停止完成：已安全停止 ${stoppedCount} 个隔离环境实例${skippedSuffixZh}${failSuffixZh}。`,
+          `Batch stop complete: stopped ${stoppedCount} profile(s)${skippedSuffixEn}${failSuffixEn}.`,
+        ),
       });
     } finally {
       markManyBusy(toStop, false);
@@ -548,13 +612,19 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'ok',
-        message: `已并排双开 ${windows.length} 个独立反关联隔离窗口（${windows.map((w) => `:${w.proxyPort}`).join(' + ')}）。`,
+        message: t(
+          `已并排双开 ${windows.length} 个独立反关联隔离窗口（${windows.map((w) => `:${w.proxyPort}`).join(' + ')}）。`,
+          `Tiled ${windows.length} isolated anti-detect windows side-by-side (${windows.map((w) => `:${w.proxyPort}`).join(' + ')}).`,
+        ),
       });
     } catch (err) {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: `并排双开窗口失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `并排双开窗口失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to tile windows: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       markManyBusy(profileIds, false);
@@ -578,13 +648,19 @@ export function App() {
       await reloadAll();
       setNotice({
         tone: 'ok',
-        message: `已打开独立反关联窗口 (${info.partition}) · TZ ${info.appliedTz} · Locale ${info.appliedLocale} · 端口 :${info.proxyPort}`,
+        message: t(
+          `已打开独立反关联窗口 (${info.partition}) · TZ ${info.appliedTz} · Locale ${info.appliedLocale} · 端口 :${info.proxyPort}`,
+          `Opened isolated window (${info.partition}) · TZ ${info.appliedTz} · Locale ${info.appliedLocale} · Port :${info.proxyPort}`,
+        ),
       });
     } catch (err) {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: `打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`,
+        message: t(
+          `打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to open isolated window: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       });
     } finally {
       markBusy(profileId, false);
@@ -595,7 +671,10 @@ export function App() {
     await reloadAll();
     setNotice({
       tone: 'ok',
-      message: `已从加密 .cdeck 备份成功导入 ${imported.length} 个隔离环境（宿主机挂载路径与本地凭据引用已剥离）。`,
+      message: t(
+        `已从加密 .cdeck 备份成功导入 ${imported.length} 个隔离环境（宿主机挂载路径与本地凭据引用已剥离）。`,
+        `Imported ${imported.length} profile(s) from encrypted .cdeck backup (host mounts and local secret refs stripped).`,
+      ),
     });
   };
 
@@ -610,9 +689,7 @@ export function App() {
               </span>
               <div>
                 <p className="brand-title">ClaudeDeck</p>
-                <p className="brand-caption">
-                  隔离控制台<span className="sr-only"> · Anti-Detect Console</span>
-                </p>
+                <p className="brand-caption">{t('隔离控制台', 'Isolated Console')}</p>
               </div>
             </div>
           </div>
@@ -627,8 +704,7 @@ export function App() {
               <span className="nav-btn__left">
                 <Layers size={16} aria-hidden="true" />
                 <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">环境管理</span>
-                  <span className="nav-btn__en">Profiles</span>
+                  <span className="nav-btn__zh">{t('环境管理', 'Profiles')}</span>
                 </span>
               </span>
               <span className="badge">{profiles.length}</span>
@@ -643,8 +719,7 @@ export function App() {
               <span className="nav-btn__left">
                 <Users size={16} aria-hidden="true" />
                 <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">账号池与调度</span>
-                  <span className="nav-btn__en">Accounts &amp; Quota</span>
+                  <span className="nav-btn__zh">{t('账号池与调度', 'Accounts')}</span>
                 </span>
               </span>
               <span className={autoDispatchCount > 0 ? 'badge badge--cyan' : 'badge'}>
@@ -661,8 +736,7 @@ export function App() {
               <span className="nav-btn__left">
                 <Network size={16} aria-hidden="true" />
                 <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">代理与链路</span>
-                  <span className="nav-btn__en">Proxy Pool &amp; Chains</span>
+                  <span className="nav-btn__zh">{t('代理与链路', 'Proxies')}</span>
                 </span>
               </span>
               <span className="badge">{proxiesState.nodes.length}</span>
@@ -677,8 +751,7 @@ export function App() {
               <span className="nav-btn__left">
                 <MonitorPlay size={16} aria-hidden="true" />
                 <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">隔离工作台</span>
-                  <span className="nav-btn__en">Active Workbenches</span>
+                  <span className="nav-btn__zh">{t('隔离工作台', 'Workbenches')}</span>
                 </span>
               </span>
               <span className={runningCount > 0 ? 'badge badge--ok' : 'badge'}>
@@ -695,8 +768,7 @@ export function App() {
               <span className="nav-btn__left">
                 <ShieldCheck size={16} aria-hidden="true" />
                 <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">安全基线说明</span>
-                  <span className="nav-btn__en">Security Guardrails</span>
+                  <span className="nav-btn__zh">{t('安全基线说明', 'Guardrails')}</span>
                 </span>
               </span>
             </button>
@@ -704,14 +776,37 @@ export function App() {
         </div>
 
         <div className="rail-footer" aria-label="Security Engine Telemetry">
-          <div className="theme-switcher" role="group" aria-label="外观模式">
+          <div
+            className="theme-switcher theme-switcher--lang"
+            role="group"
+            aria-label={t('界面语言', 'Interface Language')}
+          >
+            <button
+              type="button"
+              className="theme-switcher__btn"
+              aria-pressed={lang === 'zh'}
+              onClick={() => setLang('zh')}
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              className="theme-switcher__btn"
+              aria-pressed={lang === 'en'}
+              onClick={() => setLang('en')}
+            >
+              EN
+            </button>
+          </div>
+
+          <div className="theme-switcher" role="group" aria-label={t('外观模式', 'Appearance')}>
             <button
               type="button"
               className="theme-switcher__btn"
               aria-pressed={colorScheme === 'light'}
               onClick={() => handleSelectColorScheme('light')}
             >
-              浅色
+              {t('浅色', 'Light')}
             </button>
             <button
               type="button"
@@ -719,7 +814,7 @@ export function App() {
               aria-pressed={colorScheme === 'system'}
               onClick={() => handleSelectColorScheme('system')}
             >
-              自动
+              {t('自动', 'Auto')}
             </button>
             <button
               type="button"
@@ -727,26 +822,30 @@ export function App() {
               aria-pressed={colorScheme === 'dark'}
               onClick={() => handleSelectColorScheme('dark')}
             >
-              深色
+              {t('深色', 'Dark')}
             </button>
           </div>
 
           <div className="rail-meta">
             <div className="rail-status-row">
-              <span className="field__hint">路由</span>
+              <span className="field__hint">{t('路由', 'Routing')}</span>
               <span className="rail-status-val mono">
                 <span className="status-dot status-dot--ok" aria-hidden="true" />
                 MATCH,REJECT
               </span>
             </div>
             <div className="rail-status-row">
-              <span className="field__hint">语言</span>
+              <span className="field__hint">{t('语言', 'Locale')}</span>
               <span className="rail-status-val mono">en_US.UTF-8</span>
             </div>
             <div className="rail-status-row">
-              <span className="field__hint">桥接</span>
+              <span className="field__hint">{t('桥接', 'Bridge')}</span>
               <span className="rail-status-val mono">
-                {isMockBridgeActive() ? 'In-Memory Preview' : 'Electron IPC'}
+                {isMockBridgeActive()
+                  ? isEn
+                    ? 'In-Memory Preview'
+                    : '内存预览'
+                  : 'Electron IPC'}
               </span>
             </div>
           </div>
@@ -785,7 +884,7 @@ export function App() {
                 className="btn btn--sm"
                 onClick={() => setNotice(null)}
               >
-                关闭
+                {t('关闭', 'Dismiss')}
               </button>
             </>
           ) : null}

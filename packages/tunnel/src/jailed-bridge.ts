@@ -7,11 +7,14 @@ import {
   MountSecurityError,
   assertZeroHostEnvLeak,
   buildIsolatedHostToolEnv,
+  getDefaultLocaleForMode,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   resolveJailedProjectPath,
   toGuestMountPath,
   validateAuthorizedMount,
   type AuthorizedMount,
+  type LocaleMode,
 } from '@claudedeck/shared';
 
 export const MAX_TUNNEL_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -28,7 +31,6 @@ export const DEFAULT_ALLOWED_EXEC_COMMANDS = [
 ] as const;
 
 const VALID_BARE_COMMAND_NAME = /^[a-zA-Z0-9._-]+$/;
-const VALID_ENGLISH_UTF8_LOCALE = /^en_[A-Z]{2}\.UTF-8$/;
 const PATH_LIKE_TOKEN_REGEX = /^[A-Za-z0-9._@+ -]+(\/[A-Za-z0-9._@+ -]+)*\/?$/;
 
 export interface JailedMountInfo {
@@ -74,6 +76,7 @@ export interface JailedProjectBridgeOptions {
   allowedCommands?: readonly string[];
   alignedTz?: string;
   alignedLocale?: string;
+  localeMode?: LocaleMode;
   hostHomeDir?: string;
 }
 
@@ -232,6 +235,7 @@ export class JailedProjectBridge {
     let allowExec = false;
     let allowedCommands: readonly string[] = DEFAULT_ALLOWED_EXEC_COMMANDS;
     let alignedTz = 'UTC';
+    let localeMode: LocaleMode = 'en_US';
     let alignedLocale = 'en_US.UTF-8';
     let hostHomeDirOverride: string | undefined;
 
@@ -249,9 +253,13 @@ export class JailedProjectBridge {
       if (opts.alignedTz !== undefined) {
         alignedTz = opts.alignedTz;
       }
-      if (opts.alignedLocale !== undefined) {
-        alignedLocale = opts.alignedLocale;
+      if (opts.localeMode !== undefined) {
+        localeMode = opts.localeMode;
       }
+      alignedLocale =
+        opts.alignedLocale !== undefined
+          ? opts.alignedLocale
+          : getDefaultLocaleForMode(localeMode).posixLocale;
       hostHomeDirOverride = opts.hostHomeDir;
     }
 
@@ -298,9 +306,11 @@ export class JailedProjectBridge {
     if (!isValidIanaTimezone(alignedTz)) {
       throw new MountSecurityError(`Invalid alignedTz "${alignedTz}" for JailedProjectBridge.`);
     }
-    if (!VALID_ENGLISH_UTF8_LOCALE.test(alignedLocale)) {
+    if (!isAllowedPosixLocaleForMode(alignedLocale, localeMode)) {
       throw new MountSecurityError(
-        `Invalid alignedLocale "${alignedLocale}" for JailedProjectBridge (must match en_XX.UTF-8).`,
+        localeMode === 'zh_CN'
+          ? `Invalid alignedLocale "${alignedLocale}" for JailedProjectBridge (must be zh_CN.UTF-8 when localeMode is "zh_CN").`
+          : `Invalid alignedLocale "${alignedLocale}" for JailedProjectBridge (must match en_XX.UTF-8).`,
       );
     }
 
@@ -913,11 +923,14 @@ export class JailedProjectBridge {
         }
       }
 
-      // Strictly lock TZ and LANG/LC_ALL to bridge's aligned profile configuration
+      // Strictly lock TZ and LANG/LC_ALL for host tool exec (host sidecar tools remain English UTF-8)
+      const hostToolLocale = isAllowedPosixLocaleForMode(this.alignedLocale, 'en_US')
+        ? this.alignedLocale
+        : 'en_US.UTF-8';
       const isolatedEnv = buildIsolatedHostToolEnv({
         scratchHomeDir: this.scratchHomeDir,
         tz: this.alignedTz,
-        posixLocale: this.alignedLocale,
+        posixLocale: hostToolLocale,
         extraPathDirs: [scratchBin],
       });
 
