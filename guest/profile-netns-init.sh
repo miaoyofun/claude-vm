@@ -336,12 +336,17 @@ fi
 
 # 1. Create isolated Linux users and lossless per-profile persistent homes under ${PROFILE_STATE_DIR}/homes
 #    Never run recursive ownership changes as root inside user-writable home directories.
+#    Disable subordinate UID/GID auto-allocation (-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0) because
+#    Lima's host-mapped user occupies 524288:1073741824 in /etc/subuid, which otherwise exhausts
+#    SUB_UID_MIN..524288 after 6 guest users (3 profiles) and causes useradd to fail.
 if ! id -u "${WORKSPACE_USER}" >/dev/null 2>&1; then
-  useradd --no-create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group "${WORKSPACE_USER}"
+  useradd --no-create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group \
+    -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "${WORKSPACE_USER}"
 fi
 
 if ! id -u "${BROWSER_USER}" >/dev/null 2>&1; then
-  useradd --no-create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group "${BROWSER_USER}"
+  useradd --no-create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group \
+    -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "${BROWSER_USER}"
 fi
 
 # 2. Prepare synthetic /etc identity, per-profile homes, root-owned helper bin dir, and geo-aligned time/DNS files
@@ -619,6 +624,12 @@ fi
 mount -t tmpfs -o mode=1777,size=512m tmpfs /tmp
 mkdir -p -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
 
+# Mount neutral per-session auth & staging tmpfs at /run/desktop-session BEFORE /etc and /workspace/projects
+# so overlayfs upperdir, bindfs /proc/*/cmdline, Xauthority, and vncpasswd files stay private and neutral
+SESSION_RUN_DIR="/run/desktop-session"
+mkdir -p "${SESSION_RUN_DIR}"
+mount -t tmpfs -o mode=0711,size=32m,uid=0,gid=0 tmpfs "${SESSION_RUN_DIR}"
+
 # Never follow symlinks when bind-mounting /etc files (prevents clobbering /usr/share/zoneinfo/Etc/UTC)
 safe_bind_etc() {
   local src_file="$1"
@@ -630,16 +641,41 @@ safe_bind_etc() {
   fi
 }
 
-safe_bind_etc "${ETC_OVERLAY_DIR}/passwd" /etc/passwd
-safe_bind_etc "${ETC_OVERLAY_DIR}/group" /etc/group
-safe_bind_etc "${ETC_OVERLAY_DIR}/subuid" /etc/subuid
-safe_bind_etc "${ETC_OVERLAY_DIR}/subgid" /etc/subgid
-safe_bind_etc "${ETC_OVERLAY_DIR}/machine-id" /etc/machine-id
-safe_bind_etc "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
-safe_bind_etc "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
-safe_bind_etc "${ETC_OVERLAY_DIR}/hosts" /etc/hosts
-safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
-safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
+# Prefer a private tmpfs-backed overlayfs over /etc so Debian symlinks (/etc/localtime -> host TZ,
+# /etc/resolv.conf -> systemd stub) are cleanly isolated per profile without modifying the base VM /etc.
+# Keep the backing parent 0700 while giving upperdir 0755 so merged /etc stays world-readable (0755) for non-root users.
+mkdir -p -m 0700 "${SESSION_RUN_DIR}/etc-ovl"
+mkdir -p -m 0755 "${SESSION_RUN_DIR}/etc-ovl/upper"
+mkdir -p -m 0700 "${SESSION_RUN_DIR}/etc-ovl/work"
+if mount -t overlay overlay -o "lowerdir=/etc,upperdir=${SESSION_RUN_DIR}/etc-ovl/upper,workdir=${SESSION_RUN_DIR}/etc-ovl/work" /etc 2>/dev/null; then
+  chmod 0755 /etc
+  for etc_name in passwd group subuid subgid machine-id hostname timezone hosts resolv.conf; do
+    if [[ -f "${ETC_OVERLAY_DIR}/${etc_name}" ]]; then
+      rm -f "/etc/${etc_name}"
+      cp -f "${ETC_OVERLAY_DIR}/${etc_name}" "/etc/${etc_name}"
+      chmod 0644 "/etc/${etc_name}"
+    fi
+  done
+  if [[ -f "/usr/share/zoneinfo/${TZ_IANA}" ]]; then
+    rm -f /etc/localtime
+    ln -s "/usr/share/zoneinfo/${TZ_IANA}" /etc/localtime
+  elif [[ -f "${ETC_OVERLAY_DIR}/localtime" ]]; then
+    rm -f /etc/localtime
+    cp -f "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
+    chmod 0644 /etc/localtime
+  fi
+else
+  safe_bind_etc "${ETC_OVERLAY_DIR}/passwd" /etc/passwd
+  safe_bind_etc "${ETC_OVERLAY_DIR}/group" /etc/group
+  safe_bind_etc "${ETC_OVERLAY_DIR}/subuid" /etc/subuid
+  safe_bind_etc "${ETC_OVERLAY_DIR}/subgid" /etc/subgid
+  safe_bind_etc "${ETC_OVERLAY_DIR}/machine-id" /etc/machine-id
+  safe_bind_etc "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
+  safe_bind_etc "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
+  safe_bind_etc "${ETC_OVERLAY_DIR}/hosts" /etc/hosts
+  safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
+  safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
+fi
 
 hostname "${GUEST_HOSTNAME}"
 
@@ -658,12 +694,6 @@ if [[ "${BROWSER_HOME}" != "/home/${BROWSER_USER}" ]]; then
   install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BROWSER_HOME}"
   mount --bind "${PROFILE_STATE_DIR}/homes/br" "${BROWSER_HOME}"
 fi
-
-# Mount neutral per-session auth & staging tmpfs at /run/desktop-session BEFORE /workspace/projects
-# so bindfs /proc/*/cmdline, Xauthority, and vncpasswd files never reference /var/lib/claudedeck or PROFILE_ID
-SESSION_RUN_DIR="/run/desktop-session"
-mkdir -p "${SESSION_RUN_DIR}"
-mount -t tmpfs -o mode=0711,size=16m,uid=0,gid=0 tmpfs "${SESSION_RUN_DIR}"
 
 # Unconditionally mount private tmpfs on /workspace/projects and bind ONLY authorized mounts from mounts.manifest
 # Uses bindfs when available so guest workspaceUser owns the mounted project cleanly with zero host UID/username leak

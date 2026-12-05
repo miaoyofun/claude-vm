@@ -2990,5 +2990,190 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       expect(http502Body).not.toContain('127.0.0.1');
       await redactSidecar.stop();
     });
+
+    it('fails over cleanly across multiple GeoIP endpoints on HTTP 502/429 and reconciles fallback bridges incrementally without dropping unchanged profile listeners', async () => {
+      // 1. Multi-provider GeoIP failover (502 -> 429 -> 200 geojs payload)
+      const geoServer = http.createServer((req, res) => {
+        if (req.url === '/fail-502') {
+          res.writeHead(502, { 'Content-Type': 'text/plain' });
+          res.end('Bad Gateway');
+          return;
+        }
+        if (req.url === '/fail-429') {
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: true, reason: 'RateLimited' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ip: '198.51.100.89',
+            country: 'United States',
+            country_code: 'US',
+            organization: 'AS5650 Example ISP',
+            timezone: 'America/New_York',
+          }),
+        );
+      });
+      serversToClose.push(geoServer);
+      const geoPort = await listenOnRandomLocalPort(geoServer);
+
+      const upstreamHttpProxy = http.createServer((req, res) => {
+        const targetUrl = new URL(req.url ?? `http://127.0.0.1:${geoPort}/ok`);
+        const upstreamReq = http.request(targetUrl, { method: req.method }, (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          upstreamRes.pipe(res);
+        });
+        upstreamReq.on('error', () => {
+          res.writeHead(502);
+          res.end('upstream error');
+        });
+        req.pipe(upstreamReq);
+      });
+      upstreamHttpProxy.on('connect', (req, clientSock, head) => {
+        const [host, portStr] = (req.url ?? '').split(':');
+        const targetSock = net.connect(Number(portStr), host, () => {
+          clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head.length > 0) targetSock.write(head);
+          targetSock.pipe(clientSock);
+          clientSock.pipe(targetSock);
+        });
+        targetSock.on('error', () => clientSock.destroy());
+        clientSock.on('error', () => targetSock.destroy());
+      });
+      serversToClose.push(upstreamHttpProxy);
+      const upstreamPort = await listenOnRandomLocalPort(upstreamHttpProxy);
+
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-incremental-bridge-'));
+      tempDirs.push(workDir);
+      const sidecar = new MihomoSidecarManager({
+        workDir,
+        binaryPath: path.join(workDir, 'nonexistent-mihomo'),
+      });
+      sidecarsToStop.push(sidecar);
+
+      const nodeA = createManualProxyNode('manual', {
+        name: 'Node-A',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: upstreamPort,
+        tls: false,
+      });
+      const nodeB = createManualProxyNode('manual', {
+        name: 'Node-B',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: upstreamPort,
+        tls: false,
+      });
+
+      const mixedA = await getUnusedHighPort();
+      const dnsA = await getUnusedHighPort();
+      const mixedB = await getUnusedHighPort();
+      const dnsB = await getUnusedHighPort();
+
+      await sidecar.applyConfig({
+        nodes: [nodeA, nodeB],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '11111111-1111-4111-8111-111111111111',
+            binding: {
+              mode: 'node',
+              targetId: nodeA.id,
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: mixedA,
+              dedicatedDnsPort: dnsA,
+            },
+          },
+        ],
+      });
+
+      // Open a persistent CONNECT tunnel on mixedA BEFORE adding profile B
+      const holdServer = net.createServer((sock) => {
+        sock.on('data', (chunk) => sock.write(chunk));
+      });
+      serversToClose.push(holdServer);
+      const holdPort = await listenOnRandomLocalPort(holdServer);
+
+      const liveTunnelSock = await new Promise<net.Socket>((resolve, reject) => {
+        const sock = net.connect(mixedA, '127.0.0.1', () => {
+          sock.write(`CONNECT 127.0.0.1:${holdPort} HTTP/1.1\r\nHost: 127.0.0.1:${holdPort}\r\n\r\n`);
+        });
+        let headerBuf = '';
+        const onData = (chunk: Buffer) => {
+          headerBuf += chunk.toString('utf8');
+          if (headerBuf.includes('\r\n\r\n')) {
+            sock.off('data', onData);
+            if (headerBuf.startsWith('HTTP/1.1 200')) resolve(sock);
+            else reject(new Error(`Unexpected CONNECT response: ${headerBuf}`));
+          }
+        };
+        sock.on('data', onData);
+        sock.once('error', reject);
+      });
+
+      try {
+        let tunnelDropped = false;
+        liveTunnelSock.once('close', () => {
+          tunnelDropped = true;
+        });
+
+        // Add profile B -> must NOT tear down or disrupt mixedA's live tunnel!
+        await sidecar.applyConfig({
+          nodes: [nodeA, nodeB],
+          chains: [],
+          profileBindings: [
+            {
+              profileId: '11111111-1111-4111-8111-111111111111',
+              binding: {
+                mode: 'node',
+                targetId: nodeA.id,
+                expectedCountryCode: 'US',
+                dedicatedMixedPort: mixedA,
+                dedicatedDnsPort: dnsA,
+              },
+            },
+            {
+              profileId: '22222222-2222-4222-8222-222222222222',
+              binding: {
+                mode: 'node',
+                targetId: nodeB.id,
+                expectedCountryCode: 'US',
+                dedicatedMixedPort: mixedB,
+                dedicatedDnsPort: dnsB,
+              },
+            },
+          ],
+        });
+
+        expect(tunnelDropped).toBe(false);
+        const echoReply = await new Promise<string>((resolve, reject) => {
+          liveTunnelSock.once('data', (chunk) => resolve(chunk.toString('utf8')));
+          liveTunnelSock.once('error', reject);
+          liveTunnelSock.write('PING_STILL_ALIVE');
+        });
+        expect(echoReply).toBe('PING_STILL_ALIVE');
+
+        // Verify multi-endpoint GeoIP failover on mixedB (502 -> 429 -> 200)
+        const egress = await verifyExitThroughProxy({
+          mixedPort: mixedB,
+          expectedCountryCode: 'US',
+          endpointUrls: [
+            `http://127.0.0.1:${geoPort}/fail-502`,
+            `http://127.0.0.1:${geoPort}/fail-429`,
+            `http://127.0.0.1:${geoPort}/ok`,
+          ],
+        });
+        expect(egress.ok).toBe(true);
+        expect(egress.exitIp).toBe('198.51.100.89');
+        expect(egress.countryCode).toBe('US');
+        expect(egress.timezone).toBe('America/New_York');
+        expect(egress.asn).toBe('AS5650 Example ISP');
+      } finally {
+        liveTunnelSock.destroy();
+        await sidecar.stop();
+      }
+    });
   });
 });

@@ -42,8 +42,39 @@ export interface ApplyMihomoResult {
 
 interface ActiveLocalBridge {
   port: number;
+  key: string;
+  fingerprint: string;
   isListening: () => boolean;
   close: () => Promise<void>;
+}
+
+function computeFallbackBridgeFingerprint(
+  kind: 'mixed' | 'dns',
+  listenAddress: string,
+  port: number,
+  upstreamHops: readonly ProxyNode[] | null,
+  dnsTarget?: { host: string; port: number },
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        kind,
+        listenAddress,
+        port,
+        dnsTarget: dnsTarget ?? null,
+        upstreamHops:
+          upstreamHops?.map((h) => ({
+            protocol: h.protocol,
+            server: h.server,
+            port: h.port,
+            tls: h.tls,
+            sni: h.sni ?? null,
+            skipCertVerify: h.skipCertVerify,
+            outboundConfig: h.outboundConfig,
+          })) ?? null,
+      }),
+    )
+    .digest('hex');
 }
 
 function isExecutableFileSync(
@@ -1427,6 +1458,13 @@ function startLocalMixedBridge(
       });
       resolve({
         port: dedicatedPort,
+        key: `${bindHost}:${dedicatedPort}`,
+        fingerprint: computeFallbackBridgeFingerprint(
+          'mixed',
+          bindHost,
+          dedicatedPort,
+          upstreamHops,
+        ),
         isListening: () => !closed && netServer.listening,
         close: () => {
           if (closed) {
@@ -1592,6 +1630,14 @@ function startLocalDnsBridge(
 
         resolve({
           port: dedicatedDnsPort,
+          key: `${bindHost}:${dedicatedDnsPort}`,
+          fingerprint: computeFallbackBridgeFingerprint(
+            'dns',
+            bindHost,
+            dedicatedDnsPort,
+            upstreamHops,
+            dnsTarget,
+          ),
           isListening: () => !closed && tcpServer.listening && udpBound,
           close: () => {
             if (closed) {
@@ -1910,21 +1956,21 @@ export class MihomoSidecarManager {
       };
     }
 
-    await this.stopUnlocked();
-
-    // Probe all newly requested dedicatedMixedPort & dedicatedDnsPort endpoints to fail fast
-    // if a foreign host process is already occupying any target TCP port.
-    const allRequestedEndpoints: Array<{ host: string; port: number }> = [];
-    for (const pb of params.profileBindings) {
-      const effectiveHost = pb.listenAddress?.trim() || defaultListenHost;
-      allRequestedEndpoints.push(
-        { host: effectiveHost, port: pb.binding.dedicatedMixedPort },
-        { host: effectiveHost, port: pb.binding.dedicatedDnsPort },
-      );
-    }
-    await assertNoForeignListeners(allRequestedEndpoints);
-
     if (binaryPath !== null) {
+      await this.stopUnlocked();
+
+      // Probe all newly requested dedicatedMixedPort & dedicatedDnsPort endpoints to fail fast
+      // if a foreign host process is already occupying any target TCP port.
+      const allRequestedEndpoints: Array<{ host: string; port: number }> = [];
+      for (const pb of params.profileBindings) {
+        const effectiveHost = pb.listenAddress?.trim() || defaultListenHost;
+        allRequestedEndpoints.push(
+          { host: effectiveHost, port: pb.binding.dedicatedMixedPort },
+          { host: effectiveHost, port: pb.binding.dedicatedDnsPort },
+        );
+      }
+      await assertNoForeignListeners(allRequestedEndpoints);
+
       const runtimeParentDir = path.dirname(this.volatileRuntimeDir);
       await ensureSecurePrivateDir(runtimeParentDir);
       await ensureSecurePrivateDir(this.volatileRuntimeDir);
@@ -2045,6 +2091,11 @@ export class MihomoSidecarManager {
     }
 
     // Fallback mode when Mihomo binary is absent:
+    // Reconcile per-port JS bridges incrementally so adding/updating one profile NEVER drops
+    // active TCP/HTTP/DNS sockets on unrelated running profiles.
+    if (this.childProcess || this.activeBinaryPath !== null) {
+      await this.stopUnlocked();
+    }
     // Never write plaintext credentials to mihomo.yaml on disk (and clean up any stale files).
     await sweepDirectoryYamlFiles(this.workDir);
     await sweepDirectoryYamlFiles(this.volatileRuntimeDir);
@@ -2058,53 +2109,152 @@ export class MihomoSidecarManager {
       chainById.set(c.id, c);
     }
 
-    const boundMixedEndpoints = new Set<string>();
-    const boundDnsEndpoints = new Set<string>();
-    const fallbackBridgePorts: number[] = [];
+    const desiredMixedSpecs = new Map<
+      string,
+      { listenAddress: string; port: number; upstreamHops: ProxyNode[]; fingerprint: string }
+    >();
+    const desiredDnsSpecs = new Map<
+      string,
+      { listenAddress: string; port: number; upstreamHops: ProxyNode[] | null; fingerprint: string }
+    >();
+
+    for (const { binding, listenAddress } of params.profileBindings) {
+      const effectiveListenAddress =
+        stripHostBrackets(listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
+      const upstreamHops = resolveFallbackUpstreamHops(binding, nodeById, chainById);
+
+      const mixedKey = `${effectiveListenAddress}:${binding.dedicatedMixedPort}`;
+      if (upstreamHops !== null && !desiredMixedSpecs.has(mixedKey)) {
+        desiredMixedSpecs.set(mixedKey, {
+          listenAddress: effectiveListenAddress,
+          port: binding.dedicatedMixedPort,
+          upstreamHops,
+          fingerprint: computeFallbackBridgeFingerprint(
+            'mixed',
+            effectiveListenAddress,
+            binding.dedicatedMixedPort,
+            upstreamHops,
+          ),
+        });
+      }
+
+      const dnsKey = `${effectiveListenAddress}:${binding.dedicatedDnsPort}`;
+      if (!desiredDnsSpecs.has(dnsKey)) {
+        desiredDnsSpecs.set(dnsKey, {
+          listenAddress: effectiveListenAddress,
+          port: binding.dedicatedDnsPort,
+          upstreamHops,
+          fingerprint: computeFallbackBridgeFingerprint(
+            'dns',
+            effectiveListenAddress,
+            binding.dedicatedDnsPort,
+            upstreamHops,
+            this.fallbackDnsTarget,
+          ),
+        });
+      }
+    }
+
+    const retainedMixedBridges = new Map<string, ActiveLocalBridge>();
+    const bridgesToClose: ActiveLocalBridge[] = [];
+    for (const existing of this.fallbackBridges) {
+      const desired = desiredMixedSpecs.get(existing.key);
+      if (desired && desired.fingerprint === existing.fingerprint && existing.isListening()) {
+        retainedMixedBridges.set(existing.key, existing);
+      } else {
+        bridgesToClose.push(existing);
+      }
+    }
+
+    const retainedDnsBridges = new Map<string, ActiveLocalBridge>();
+    for (const existing of this.fallbackDnsBridges) {
+      const desired = desiredDnsSpecs.get(existing.key);
+      if (desired && desired.fingerprint === existing.fingerprint && existing.isListening()) {
+        retainedDnsBridges.set(existing.key, existing);
+      } else {
+        bridgesToClose.push(existing);
+      }
+    }
+
+    if (bridgesToClose.length > 0) {
+      await Promise.allSettled(bridgesToClose.map((b) => b.close()));
+    }
+
+    // Probe ONLY endpoints that are NOT already held by our own retained healthy bridges
+    const endpointsToProbe: Array<{ host: string; port: number }> = [];
+    for (const pb of params.profileBindings) {
+      const effectiveHost =
+        stripHostBrackets(pb.listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
+      const mixedKey = `${effectiveHost}:${pb.binding.dedicatedMixedPort}`;
+      if (!retainedMixedBridges.has(mixedKey)) {
+        endpointsToProbe.push({ host: effectiveHost, port: pb.binding.dedicatedMixedPort });
+      }
+      const dnsKey = `${effectiveHost}:${pb.binding.dedicatedDnsPort}`;
+      if (!retainedDnsBridges.has(dnsKey)) {
+        endpointsToProbe.push({ host: effectiveHost, port: pb.binding.dedicatedDnsPort });
+      }
+    }
+    try {
+      await assertNoForeignListeners(endpointsToProbe);
+    } catch (err) {
+      this.fallbackBridges = Array.from(retainedMixedBridges.values());
+      this.fallbackDnsBridges = Array.from(retainedDnsBridges.values());
+      this.lastAppliedHash = null;
+      this.activeBinaryPath = null;
+      throw err;
+    }
+
     const newlyStartedMixedBridges: ActiveLocalBridge[] = [];
     const newlyStartedDnsBridges: ActiveLocalBridge[] = [];
+    const finalMixedBridges: ActiveLocalBridge[] = [];
+    const finalDnsBridges: ActiveLocalBridge[] = [];
+    const fallbackBridgePorts: number[] = [];
 
     try {
-      for (const { binding, listenAddress } of params.profileBindings) {
-        const effectiveListenAddress =
-          stripHostBrackets(listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
-        const upstreamHops = resolveFallbackUpstreamHops(binding, nodeById, chainById);
-
-        const mixedKey = `${effectiveListenAddress}:${binding.dedicatedMixedPort}`;
-        if (upstreamHops !== null && !boundMixedEndpoints.has(mixedKey)) {
+      for (const [key, spec] of desiredMixedSpecs.entries()) {
+        const retained = retainedMixedBridges.get(key);
+        if (retained) {
+          finalMixedBridges.push(retained);
+          fallbackBridgePorts.push(retained.port);
+        } else {
           const mixedBridge = await startLocalMixedBridge(
-            binding.dedicatedMixedPort,
-            effectiveListenAddress,
-            upstreamHops,
+            spec.port,
+            spec.listenAddress,
+            spec.upstreamHops,
             this.bridgeHandshakeTimeoutMs,
           );
-          boundMixedEndpoints.add(mixedKey);
           newlyStartedMixedBridges.push(mixedBridge);
-          fallbackBridgePorts.push(binding.dedicatedMixedPort);
+          finalMixedBridges.push(mixedBridge);
+          fallbackBridgePorts.push(spec.port);
         }
+      }
 
-        const dnsKey = `${effectiveListenAddress}:${binding.dedicatedDnsPort}`;
-        if (!boundDnsEndpoints.has(dnsKey)) {
+      for (const [key, spec] of desiredDnsSpecs.entries()) {
+        const retained = retainedDnsBridges.get(key);
+        if (retained) {
+          finalDnsBridges.push(retained);
+        } else {
           const dnsBridge = await startLocalDnsBridge(
-            binding.dedicatedDnsPort,
-            effectiveListenAddress,
-            upstreamHops,
+            spec.port,
+            spec.listenAddress,
+            spec.upstreamHops,
             this.fallbackDnsTarget,
             this.bridgeHandshakeTimeoutMs,
           );
-          boundDnsEndpoints.add(dnsKey);
           newlyStartedDnsBridges.push(dnsBridge);
+          finalDnsBridges.push(dnsBridge);
         }
       }
-      this.fallbackBridges = newlyStartedMixedBridges;
-      this.fallbackDnsBridges = newlyStartedDnsBridges;
+
+      this.fallbackBridges = finalMixedBridges;
+      this.fallbackDnsBridges = finalDnsBridges;
     } catch (err) {
       await Promise.allSettled([
         ...newlyStartedMixedBridges.map((b) => b.close()),
         ...newlyStartedDnsBridges.map((b) => b.close()),
       ]);
-      this.fallbackBridges = [];
-      this.fallbackDnsBridges = [];
+      this.fallbackBridges = Array.from(retainedMixedBridges.values());
+      this.fallbackDnsBridges = Array.from(retainedDnsBridges.values());
       this.lastAppliedHash = null;
       this.activeBinaryPath = null;
       throw err;

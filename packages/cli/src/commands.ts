@@ -48,7 +48,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export const CLI_VERSION = '0.1.0';
+export const CLI_VERSION = '0.1.1';
 export const DEFAULT_VERIFY_CONCURRENCY = 3;
 export const MIN_VERIFY_CONCURRENCY = 1;
 export const MAX_VERIFY_CONCURRENCY = 6;

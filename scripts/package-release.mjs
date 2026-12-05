@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { builtinModules, createRequire } from 'node:module';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,7 +157,9 @@ function ensureElectronRuntimeZip(target, checksums) {
 }
 
 async function stageSelfContainedAppPayload(stageRoot) {
-  const { build } = requireFromDesktop('vite');
+  const vitePkgPath = requireFromDesktop.resolve('vite/package.json');
+  const requireFromVite = createRequire(vitePkgPath);
+  const esbuild = requireFromVite('esbuild');
   const stageAppDir = path.join(stageRoot, 'app');
   const stageGuestDir = path.join(stageRoot, 'guest');
 
@@ -171,33 +173,49 @@ async function stageSelfContainedAppPayload(stageRoot) {
     }
   }
 
-  process.stdout.write('[package] Bundling self-contained Electron main process payload...\n');
-  await build({
-    configFile: false,
-    root: desktopDir,
-    logLevel: 'warn',
-    build: {
-      outDir: path.join(stageAppDir, 'dist-electron', 'main'),
-      emptyOutDir: true,
-      target: 'node22',
-      minify: false,
-      sourcemap: false,
-      lib: {
-        entry: path.join(desktopDir, 'src', 'main', 'index.ts'),
-        formats: ['cjs'],
-        fileName: () => 'index.cjs',
-      },
-      rollupOptions: {
-        external: [
-          'electron',
-          'bufferutil',
-          'utf-8-validate',
-          /^node:/,
-          ...builtinModules,
-        ],
-      },
+  const outMainDir = path.join(stageAppDir, 'dist-electron', 'main');
+  const outMainFile = path.join(outMainDir, 'index.cjs');
+  fs.mkdirSync(outMainDir, { recursive: true });
+
+  process.stdout.write('[package] Bundling self-contained Electron main process payload (Node.js target)...\n');
+  await esbuild.build({
+    absWorkingDir: repoRoot,
+    entryPoints: [path.join(desktopDir, 'src', 'main', 'index.ts')],
+    outfile: outMainFile,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'cjs',
+    mainFields: ['main', 'module'],
+    conditions: ['node'],
+    sourcemap: false,
+    minify: false,
+    legalComments: 'none',
+    external: ['electron', 'bufferutil', 'utf-8-validate'],
+    banner: {
+      js: 'const __claudeVmImportMetaUrl = require("node:url").pathToFileURL(__filename).href;',
     },
+    define: {
+      'import.meta.url': '__claudeVmImportMetaUrl',
+    },
+    logLevel: 'warning',
   });
+
+  const bundledMainText = fs.readFileSync(outMainFile, 'utf8');
+  if (
+    bundledMainText.includes('ws does not work in the browser') ||
+    bundledMainText.includes('browserExports.WebSocketServer')
+  ) {
+    throw new Error(
+      'Packager self-check failed: browser stub for `ws` was bundled instead of Node.js `WebSocketServer`.',
+    );
+  }
+  if (!bundledMainText.includes('WebSocketServer') || !bundledMainText.includes('websocket-server.js')) {
+    throw new Error(
+      'Packager self-check failed: Node.js `ws/lib/websocket-server.js` (`WebSocketServer`) is missing from main bundle.',
+    );
+  }
+  execFileSync(process.execPath, ['--check', outMainFile], { stdio: 'inherit' });
 
   const stagePreloadDir = path.join(stageAppDir, 'dist-electron', 'preload');
   fs.mkdirSync(stagePreloadDir, { recursive: true });

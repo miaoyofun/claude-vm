@@ -915,5 +915,16 @@ esac
     expect(netnsInit).toContain('if [[ "${manifest_mode}" != "rw" ]]; then');
     expect(netnsInit).toContain('manifest_mode="ro"');
     expect(netnsInit).toContain('mount_project_alias "$(basename "${mount_src}")" "ro"');
+
+    // 8. Private tmpfs-backed overlayfs over /etc isolates symlinked /etc/localtime & /etc/resolv.conf
+    //    with 0755 merged /etc permissions and valid TZ_IANA variable (never undefined GUEST_TZ)
+    expect(netnsInit).toContain('mount -t overlay overlay');
+    expect(netnsInit).toContain('mkdir -p -m 0755 "${SESSION_RUN_DIR}/etc-ovl/upper"');
+    expect(netnsInit).toContain('ln -s "/usr/share/zoneinfo/${TZ_IANA}" /etc/localtime');
+    expect(netnsInit).not.toContain('GUEST_TZ');
+
+    // 9. useradd disables subordinate UID/GID ranges so 3+ profiles (7+ guest users) never exhaust Lima's /etc/subuid
+    const subUidDisables = netnsInit.match(/-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0/g) ?? [];
+    expect(subUidDisables.length).toBeGreaterThanOrEqual(2);
   });
 });

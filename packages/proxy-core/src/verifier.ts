@@ -33,6 +33,8 @@ export interface VerifyExitOptions {
 
 const DEFAULT_EGRESS_ENDPOINTS: readonly string[] = [
   'https://ipwho.is/',
+  'https://ipinfo.io/json',
+  'https://get.geojs.io/v1/ip/geo.json',
   'https://ipapi.co/json/',
 ];
 
@@ -136,7 +138,10 @@ function extractGeoPayload(rawJson: string): ParsedGeoPayload {
     }
   }
   if (!asn) {
-    asn = nonEmptyString(parsed.as) ?? nonEmptyString(parsed.org);
+    asn =
+      nonEmptyString(parsed.as) ??
+      nonEmptyString(parsed.org) ??
+      nonEmptyString(parsed.organization);
   }
 
   return {
@@ -463,7 +468,7 @@ export async function verifyExitThroughProxy(
   const mixedPort = options.mixedPort;
   const proxyProtocol = options.proxyProtocol ?? 'http';
   const localeMode = options.localeMode ?? 'en_US';
-  const timeoutMs = options.timeoutMs ?? 8000;
+  const timeoutMs = options.timeoutMs ?? 14_000;
   const endpoints =
     options.endpointUrls && options.endpointUrls.length > 0
       ? options.endpointUrls
@@ -491,18 +496,24 @@ export async function verifyExitThroughProxy(
   const deadlineMs = Date.now() + timeoutMs;
 
   for (const endpointUrl of endpoints) {
-    if (deadlineMs - Date.now() <= 0) {
+    const remainingTotalMs = deadlineMs - Date.now();
+    if (remainingTotalMs <= 0) {
       lastErrorMsg = `Proxy egress verification timed out after ${timeoutMs}ms`;
       break;
     }
+    const perAttemptBudgetMs =
+      endpoints.length > 1
+        ? Math.min(remainingTotalMs, Math.max(4500, Math.floor(timeoutMs / 2)))
+        : remainingTotalMs;
+    const attemptDeadlineMs = Date.now() + perAttemptBudgetMs;
     try {
       const { body, latencyMs } = await fetchJsonViaProxyOnly(
         endpointUrl,
         proxyHost,
         mixedPort,
         proxyProtocol,
-        deadlineMs,
-        timeoutMs,
+        attemptDeadlineMs,
+        perAttemptBudgetMs,
       );
       const geo = extractGeoPayload(body);
 
