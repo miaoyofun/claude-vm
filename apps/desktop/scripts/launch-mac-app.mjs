@@ -47,6 +47,8 @@ function ensureMacAppBundle(srcElectronBin) {
   const desiredStamp = JSON.stringify({
     appName: 'Claude-VM',
     bundleId: 'com.claudedeck.claude-vm',
+    dockStandaloneV2: true,
+    desktopDir,
     electronSize: srcStat.size,
     electronMtimeMs: Math.trunc(srcStat.mtimeMs),
     iconSize: iconStat ? iconStat.size : 0,
@@ -79,13 +81,23 @@ function ensureMacAppBundle(srcElectronBin) {
     if (iconStat) {
       plist = replacePlistString(plist, 'CFBundleIconFile', 'icon.icns');
     }
+    plist = plist.replace(
+      /<key>LSEnvironment<\/key>\s*<dict>/m,
+      `<key>LSEnvironment</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>`,
+    );
     fs.writeFileSync(infoPlistPath, plist, 'utf8');
 
+    const resourcesDir = path.join(targetAppDir, 'Contents', 'Resources');
     if (iconStat) {
-      const resourcesDir = path.join(targetAppDir, 'Contents', 'Resources');
       fs.copyFileSync(iconIcnsSrc, path.join(resourcesDir, 'icon.icns'));
       fs.copyFileSync(iconIcnsSrc, path.join(resourcesDir, 'electron.icns'));
     }
+
+    // Symlink Contents/Resources/app -> desktopDir so pinning Claude-VM.app in macOS Dock
+    // or double-clicking it in Finder launches Claude-VM directly without needing a terminal.
+    const bundledAppLink = path.join(resourcesDir, 'app');
+    fs.rmSync(bundledAppLink, { recursive: true, force: true });
+    fs.symlinkSync(desktopDir, bundledAppLink, 'dir');
 
     const lsregisterBin =
       '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
