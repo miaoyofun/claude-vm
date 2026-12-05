@@ -246,6 +246,10 @@ export interface DeckServiceOptions {
   tunnelResilience?: RemoteTunnelResilienceOptions;
   /** Test/smoke-only GeoIP endpoint override; never set in normal desktop runtime. */
   egressEndpointUrls?: readonly string[];
+  /** Override whether host loopback TCP ports are probed on profile allocation. */
+  probeHostPorts?: boolean;
+  /** Optional custom loopback port availability probe (used in deterministic unit tests). */
+  portFreeProbe?: (port: number) => Promise<boolean>;
 }
 
 export interface ImportProfilesBackupRemapOptions {
@@ -277,14 +281,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly discoveredLocalClients = new Map<string, LocalProxyClientDiscovery>();
   private readonly proxyRefreshLocks = new Map<string, Promise<void>>();
   private proxyPoolMutationLock: Promise<void> = Promise.resolve();
+  private profileAllocationLock: Promise<void> = Promise.resolve();
+  private readonly inFlightRuntimeStarts = new Set<string>();
+  private readonly pendingProfileDeletions = new Set<string>();
   private readonly managedSessionCounts = new Map<string, number>();
   private readonly historicalProxyNodesById = new Map<string, BackupProxyNodeDescriptor>();
   private readonly historicalProxyChainsById = new Map<string, ProxyChain>();
   private readonly probeHostPortsOnAllocate: boolean;
+  private readonly portFreeProbe: (port: number) => Promise<boolean>;
 
   constructor(options: DeckServiceOptions) {
     this.dataDir = path.resolve(options.dataDir);
-    this.probeHostPortsOnAllocate = options.mihomoManager === undefined;
+    this.probeHostPortsOnAllocate = options.probeHostPorts ?? options.mihomoManager === undefined;
+    this.portFreeProbe = options.portFreeProbe ?? ((port) => this.isLoopbackPortFree(port));
     this.homeDir = options.homeDir ? path.resolve(options.homeDir) : undefined;
     this.vault = new SecretVault({
       dataDir: this.dataDir,
@@ -357,7 +366,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     const mapped = profiles.map((p) => {
       const live = this.runtimeManager.getStatus(p.id);
-      const effectiveStatus = live && live.status !== p.status ? live.status : p.status;
+      const effectiveStatus = this.inFlightRuntimeStarts.has(p.id)
+        ? 'provisioning'
+        : live && live.status !== p.status
+          ? live.status
+          : p.status;
       const liveSessionCount =
         (effectiveStatus === 'running' ? 1 : 0) + (openWindowProfileIds.has(p.id) ? 1 : 0);
 
@@ -415,7 +428,6 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   public async createProfile(rawInput: CreateProfileInput): Promise<Profile> {
     const input = CreateProfileInputSchema.parse(rawInput);
-    const current = this.store.getState();
 
     // Validate all authorized mounts upfront (blocks /, $HOME, ~/.ssh, ~/.claude, symlinks, overlaps)
     const validatedMounts: AuthorizedMount[] = [];
@@ -424,12 +436,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       validatedMounts.push(checked);
     }
 
-    // Validate proxy target exists if specified
-    if (input.proxyTargetId !== null) {
-      this.assertValidProxyTarget(current, input.proxyMode, input.proxyTargetId);
-    }
-
-    // Pre-validate remote VPS and full Profile schema BEFORE writing any SecretVault entry.
+    // Pre-validate remote VPS schema BEFORE acquiring allocation lock or writing any SecretVault entry.
     let plannedRemoteVpsSecretId: string | null = null;
     let remoteVps: RemoteVpsConfig | null = null;
     if (input.remoteVps) {
@@ -441,71 +448,82 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
     }
 
-    const existingFingerprints = current.profiles.map((p) => p.fingerprint);
-    const ports = await this.allocateHostAvailablePorts(current.profiles);
-    this.assertUniqueProfilePortsAndSubnetSlot(current.profiles, ports);
-    const fingerprint = generateFingerprint(input.fingerprintOverrides, existingFingerprints);
-    const defaultLocale = getDefaultLocaleForMode(input.localeMode);
-    const nowIso = new Date().toISOString();
+    const profile = await this.runExclusiveProfileAllocation(async () => {
+      const current = this.store.getState();
 
-    const profile = ProfileSchema.parse({
-      id: crypto.randomUUID(),
-      name: input.name.trim(),
-      group: input.group.trim() || 'Default',
-      tags: input.tags.map((t) => t.trim()).filter(Boolean),
-      notes: input.notes,
-      accentColor: input.accentColor,
-      runtimeMode: input.runtimeMode,
-      fingerprint,
-      geo: {
-        timezoneMode: 'auto-from-proxy',
-        localeMode: input.localeMode,
-        resolvedExitIp: null,
-        resolvedCountryCode: null,
-        resolvedCity: null,
-        resolvedAsn: null,
-        resolvedTimezone: null,
-        resolvedLocale: defaultLocale.posixLocale,
-        resolvedBrowserLang: defaultLocale.browserLang,
-        lastVerifiedAt: null,
-      },
-      proxy: {
-        mode: input.proxyMode,
-        targetId: input.proxyTargetId,
-        expectedCountryCode: input.expectedCountryCode,
-        dedicatedMixedPort: ports.dedicatedMixedPort,
-        dedicatedDnsPort: ports.dedicatedDnsPort,
-      },
-      authorizedMounts: validatedMounts,
-      remoteVps,
-      claudeAccount: {
-        email: null,
-        plan: null,
-        desktopAuthorized: false,
-        codeAuthorized: false,
-        autoDispatch: false,
-      },
-      status: 'stopped',
-      lastError: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    });
-
-    if (input.remoteVps && plannedRemoteVpsSecretId) {
-      this.vault.putSecret(input.remoteVps.credentialToken, plannedRemoteVpsSecretId);
-    }
-
-    try {
-      this.store.mutate((draft) => {
-        this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, profile.proxy);
-        draft.profiles.push(profile);
-      });
-    } catch (err) {
-      if (plannedRemoteVpsSecretId) {
-        this.vault.deleteSecret(plannedRemoteVpsSecretId);
+      // Validate proxy target exists if specified
+      if (input.proxyTargetId !== null) {
+        this.assertValidProxyTarget(current, input.proxyMode, input.proxyTargetId);
       }
-      throw err;
-    }
+
+      const existingFingerprints = current.profiles.map((p) => p.fingerprint);
+      const ports = await this.allocateHostAvailablePorts(current.profiles);
+      this.assertUniqueProfilePortsAndSubnetSlot(current.profiles, ports);
+      const fingerprint = generateFingerprint(input.fingerprintOverrides, existingFingerprints);
+      const defaultLocale = getDefaultLocaleForMode(input.localeMode);
+      const nowIso = new Date().toISOString();
+
+      const candidate = ProfileSchema.parse({
+        id: crypto.randomUUID(),
+        name: input.name.trim(),
+        group: input.group.trim() || 'Default',
+        tags: input.tags.map((t) => t.trim()).filter(Boolean),
+        notes: input.notes,
+        accentColor: input.accentColor,
+        runtimeMode: input.runtimeMode,
+        fingerprint,
+        geo: {
+          timezoneMode: 'auto-from-proxy',
+          localeMode: input.localeMode,
+          resolvedExitIp: null,
+          resolvedCountryCode: null,
+          resolvedCity: null,
+          resolvedAsn: null,
+          resolvedTimezone: null,
+          resolvedLocale: defaultLocale.posixLocale,
+          resolvedBrowserLang: defaultLocale.browserLang,
+          lastVerifiedAt: null,
+        },
+        proxy: {
+          mode: input.proxyMode,
+          targetId: input.proxyTargetId,
+          expectedCountryCode: input.expectedCountryCode,
+          dedicatedMixedPort: ports.dedicatedMixedPort,
+          dedicatedDnsPort: ports.dedicatedDnsPort,
+        },
+        authorizedMounts: validatedMounts,
+        remoteVps,
+        claudeAccount: {
+          email: null,
+          plan: null,
+          desktopAuthorized: false,
+          codeAuthorized: false,
+          autoDispatch: false,
+        },
+        status: 'stopped',
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      if (input.remoteVps && plannedRemoteVpsSecretId) {
+        this.vault.putSecret(input.remoteVps.credentialToken, plannedRemoteVpsSecretId);
+      }
+
+      try {
+        this.store.mutate((draft) => {
+          this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, candidate.proxy);
+          draft.profiles.push(candidate);
+        });
+      } catch (err) {
+        if (plannedRemoteVpsSecretId) {
+          this.vault.deleteSecret(plannedRemoteVpsSecretId);
+        }
+        throw err;
+      }
+
+      return candidate;
+    });
 
     if (profile.proxy.targetId) {
       await this.syncMihomoSidecarSafe();
@@ -568,8 +586,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.isolatedWindowManager?.listOpen().some((w) => w.profileId === existing.id) ?? false;
 
     if (
-      (this.runtimeManager.getStatus(existing.id)?.status === 'running' ||
-        hasOpenIsolatedWindow) &&
+      (this.isProfileRuntimeBusy(existing.id) || hasOpenIsolatedWindow) &&
       securityFieldChanging
     ) {
       throw new Error(
@@ -705,82 +722,90 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error(`Profile "${profileId}" not found.`);
     }
 
-    this.safeCloseVncPopout(profileId);
-    const live = this.runtimeManager.getStatus(profileId);
-    if (live && live.status === 'running') {
+    this.pendingProfileDeletions.add(profileId);
+    try {
+      this.safeCloseVncPopout(profileId);
       await this.runtimeManager.stop(profileId).catch(() => undefined);
-    }
-    await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
-    this.managedSessionCounts.delete(profileId);
+      await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
+      this.managedSessionCounts.delete(profileId);
 
-    const secretIdsToRemove: string[] = [];
-    this.store.mutate((draft) => {
-      const target = draft.profiles.find((p) => p.id === profileId);
-      if (!target) {
-        throw new Error(`Profile "${profileId}" not found.`);
+      const secretIdsToRemove: string[] = [];
+      this.store.mutate((draft) => {
+        const target = draft.profiles.find((p) => p.id === profileId);
+        if (!target) {
+          throw new Error(`Profile "${profileId}" not found.`);
+        }
+        if (target.remoteVps?.credentialSecretId) {
+          secretIdsToRemove.push(target.remoteVps.credentialSecretId);
+        }
+        draft.profiles = draft.profiles.filter((p) => p.id !== profileId);
+      });
+
+      for (const secretId of secretIdsToRemove) {
+        this.vault.deleteSecret(secretId);
       }
-      if (target.remoteVps?.credentialSecretId) {
-        secretIdsToRemove.push(target.remoteVps.credentialSecretId);
-      }
-      draft.profiles = draft.profiles.filter((p) => p.id !== profileId);
-    });
 
-    for (const secretId of secretIdsToRemove) {
-      this.vault.deleteSecret(secretId);
+      await this.cleanupProfileRuntimeArtifacts(profileId);
+      this.lastEgressByProfile.delete(profileId);
+      await this.syncMihomoSidecarSafe();
+    } finally {
+      this.pendingProfileDeletions.delete(profileId);
     }
-
-    await this.cleanupProfileRuntimeArtifacts(profileId);
-    this.lastEgressByProfile.delete(profileId);
-    await this.syncMihomoSidecarSafe();
   }
 
   public async cloneProfile(profileId: string, newName?: string): Promise<Profile> {
-    const snapshot = this.store.getState();
-    if (!snapshot.profiles.some((p) => p.id === profileId)) {
-      throw new Error(`Profile "${profileId}" not found.`);
-    }
-    const preAllocatedPorts = await this.allocateHostAvailablePorts(snapshot.profiles);
-
-    const cloned = this.store.mutate((draft) => {
-      const source = draft.profiles.find((p) => p.id === profileId);
-      if (!source) {
+    const cloned = await this.runExclusiveProfileAllocation(async () => {
+      const snapshot = this.store.getState();
+      const sourceSnapshot = snapshot.profiles.find((p) => p.id === profileId);
+      if (!sourceSnapshot) {
         throw new Error(`Profile "${profileId}" not found.`);
       }
 
-      const ports = this.hasPortOrSlotConflict(draft.profiles, preAllocatedPorts)
-        ? allocateDedicatedPorts(draft.profiles.map((p) => p.proxy))
-        : preAllocatedPorts;
-      this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, ports);
-      const existingFingerprints = draft.profiles.map((p) => p.fingerprint);
-      const freshFp = cloneFingerprintIdentity(source.fingerprint, undefined, existingFingerprints);
-      const nowIso = new Date().toISOString();
+      // Re-validate authorized mounts through MountGuard so stale/symlinked paths cannot bypass isolation
+      const validatedMounts: AuthorizedMount[] = [];
+      for (const m of sourceSnapshot.authorizedMounts) {
+        const checked = validateAuthorizedMount(
+          { hostPath: m.hostPath, guestAlias: m.guestAlias, readOnly: m.readOnly },
+          validatedMounts,
+          { homeDir: this.homeDir },
+        );
+        validatedMounts.push(checked);
+      }
 
-      const clonedMounts = source.authorizedMounts.map((m) => ({
-        ...m,
-        id: crypto.randomUUID(),
-      }));
+      const ports = await this.allocateHostAvailablePorts(snapshot.profiles);
+      this.assertUniqueProfilePortsAndSubnetSlot(snapshot.profiles, ports);
 
+      let existingRemoteToken: string | null = null;
+      let plannedRemoteVpsSecretId: string | null = null;
       let clonedRemoteVps: RemoteVpsConfig | null = null;
-      if (source.remoteVps) {
-        const existingToken = this.vault.getSecret(source.remoteVps.credentialSecretId);
-        if (existingToken) {
-          const newSecretId = this.vault.putSecret(existingToken);
-          clonedRemoteVps = {
-            ...source.remoteVps,
-            credentialSecretId: newSecretId,
-          };
+      if (sourceSnapshot.remoteVps) {
+        existingRemoteToken = this.vault.getSecret(sourceSnapshot.remoteVps.credentialSecretId);
+        if (existingRemoteToken) {
+          plannedRemoteVpsSecretId = `sec_${crypto.randomUUID()}`;
+          clonedRemoteVps = RemoteVpsConfigSchema.parse({
+            ...sourceSnapshot.remoteVps,
+            credentialSecretId: plannedRemoteVpsSecretId,
+          });
         }
       }
 
-      const sourceDefaultLocale = getDefaultLocaleForMode(source.geo.localeMode);
+      const existingFingerprints = snapshot.profiles.map((p) => p.fingerprint);
+      const freshFp = cloneFingerprintIdentity(
+        sourceSnapshot.fingerprint,
+        undefined,
+        existingFingerprints,
+      );
+      const nowIso = new Date().toISOString();
+      const sourceDefaultLocale = getDefaultLocaleForMode(sourceSnapshot.geo.localeMode);
+
       const candidate = ProfileSchema.parse({
-        ...source,
+        ...sourceSnapshot,
         id: crypto.randomUUID(),
-        name: (newName?.trim() || `${source.name} (Clone)`).slice(0, 80),
+        name: (newName?.trim() || `${sourceSnapshot.name} (Clone)`).slice(0, 80),
         fingerprint: freshFp,
         geo: {
           timezoneMode: 'auto-from-proxy',
-          localeMode: source.geo.localeMode,
+          localeMode: sourceSnapshot.geo.localeMode,
           resolvedExitIp: null,
           resolvedCountryCode: null,
           resolvedCity: null,
@@ -791,19 +816,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
           lastVerifiedAt: null,
         },
         proxy: {
-          ...source.proxy,
+          ...sourceSnapshot.proxy,
           dedicatedMixedPort: ports.dedicatedMixedPort,
           dedicatedDnsPort: ports.dedicatedDnsPort,
         },
-        authorizedMounts: clonedMounts,
+        authorizedMounts: validatedMounts,
         remoteVps: clonedRemoteVps,
         claudeAccount: {
           email: null,
-          plan: source.claudeAccount.plan,
+          plan: sourceSnapshot.claudeAccount.plan,
           desktopAuthorized: false,
           codeAuthorized: false,
           autoDispatch: false,
-          priority: source.claudeAccount.priority,
+          priority: sourceSnapshot.claudeAccount.priority,
           fiveHourUsagePercent: 0,
           sevenDayUsagePercent: 0,
           quotaResetAt: null,
@@ -815,7 +840,25 @@ export class DeckService implements ClaudeDeckBridgeApi {
         updatedAt: nowIso,
       });
 
-      draft.profiles.push(candidate);
+      if (existingRemoteToken && plannedRemoteVpsSecretId) {
+        this.vault.putSecret(existingRemoteToken, plannedRemoteVpsSecretId);
+      }
+
+      try {
+        this.store.mutate((draft) => {
+          if (!draft.profiles.some((p) => p.id === profileId)) {
+            throw new Error(`Profile "${profileId}" not found.`);
+          }
+          this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, candidate.proxy);
+          draft.profiles.push(candidate);
+        });
+      } catch (err) {
+        if (plannedRemoteVpsSecretId) {
+          this.vault.deleteSecret(plannedRemoteVpsSecretId);
+        }
+        throw err;
+      }
+
       return candidate;
     });
 
@@ -838,8 +881,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     this.safeCloseVncPopout(profileId);
-    const live = this.runtimeManager.getStatus(profileId);
-    if (live && live.status === 'running') {
+    if (this.isProfileRuntimeBusy(profileId)) {
       await this.runtimeManager.stop(profileId);
     }
     if (mode === 'full') {
@@ -907,7 +949,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (idx === -1) {
         throw new Error(`Profile "${profileId}" not found.`);
       }
-      if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+      if (this.isProfileRuntimeBusy(profileId)) {
         throw new Error(
           'Cannot modify authorized project mounts while profile runtime is running. Stop the profile first.',
         );
@@ -935,7 +977,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (idx === -1) {
         throw new Error(`Profile "${profileId}" not found.`);
       }
-      if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+      if (this.isProfileRuntimeBusy(profileId)) {
         throw new Error(
           'Cannot modify authorized project mounts while profile runtime is running. Stop the profile first.',
         );
@@ -1285,7 +1327,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           const affectedToStop = liveState.profiles.filter(
             (profile) =>
               (isProfileRemoved(profile, broken) || isProfileChanged(profile, changed)) &&
-              (this.runtimeManager.getStatus(profile.id)?.status === 'running' ||
+              (this.isProfileRuntimeBusy(profile.id) ||
                 openWindowProfileIds.has(profile.id)),
           );
           if (affectedToStop.length === 0) {
@@ -1293,7 +1335,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           }
           for (const profile of affectedToStop) {
             this.safeCloseVncPopout(profile.id);
-            if (this.runtimeManager.getStatus(profile.id)?.status === 'running') {
+            if (this.isProfileRuntimeBusy(profile.id)) {
               await this.stopProfileRuntime(profile.id);
             }
             if (openWindowProfileIds.has(profile.id)) {
@@ -1612,8 +1654,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     // Refuse replacing the Mihomo binary while any profile runtime is active or any isolated window is open.
     const currentState = this.store.getState();
-    const hasRunningRuntime = currentState.profiles.some(
-      (p) => this.runtimeManager.getStatus(p.id)?.status === 'running',
+    const hasRunningRuntime = currentState.profiles.some((p) =>
+      this.isProfileRuntimeBusy(p.id),
     );
     const hasOpenIsolatedWindow = (this.isolatedWindowManager?.listOpen().length ?? 0) > 0;
     if (hasRunningRuntime || hasOpenIsolatedWindow) {
@@ -1818,7 +1860,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             previewRemovedChainIds.has(p.proxy.targetId));
         if (boundToAffected) {
           this.safeCloseVncPopout(p.id);
-          if (this.runtimeManager.getStatus(p.id)?.status === 'running') {
+          if (this.isProfileRuntimeBusy(p.id)) {
             await this.stopProfileRuntime(p.id);
           } else {
             await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
@@ -1931,7 +1973,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (hopsChanged) {
       for (const profileId of affectedProfileIds) {
         this.safeCloseVncPopout(profileId);
-        if (this.runtimeManager.getStatus(profileId)?.status === 'running') {
+        if (this.isProfileRuntimeBusy(profileId)) {
           await this.stopProfileRuntime(profileId);
         } else {
           await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
@@ -1998,7 +2040,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     for (const p of initialState.profiles) {
       if (p.proxy.mode === 'chain' && p.proxy.targetId === chainId) {
         this.safeCloseVncPopout(p.id);
-        if (this.runtimeManager.getStatus(p.id)?.status === 'running') {
+        if (this.isProfileRuntimeBusy(p.id)) {
           await this.stopProfileRuntime(p.id);
         } else {
           await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
@@ -2373,6 +2415,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
       if (mustFailClosed) {
         target.status = 'stopped';
+      } else if (this.inFlightRuntimeStarts.has(profileId)) {
+        target.status = 'provisioning';
       } else if (liveRuntimeAfter) {
         target.status = liveRuntimeAfter.status;
       }
@@ -2401,10 +2445,21 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error(`Profile "${profileId}" not found.`);
     }
 
+    this.inFlightRuntimeStarts.add(profileId);
     try {
       if (profile.proxy.targetId) {
         this.assertBoundProxyNodesRehydratableStrict(state, profile);
       }
+
+      this.store.mutate((draft) => {
+        const target = draft.profiles.find((p) => p.id === profileId);
+        if (target && target.status !== 'running') {
+          target.status = 'provisioning';
+          target.lastError = null;
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+
       const allConfiguredMounts = state.profiles
         .filter((p) => p.runtimeMode === 'local-vm' || p.runtimeMode === 'local-container')
         .flatMap((p) => p.authorizedMounts.map((m) => ({ ...m, profileId: p.id })));
@@ -2415,6 +2470,20 @@ export class DeckService implements ClaudeDeckBridgeApi {
         (secretId) => this.vault.getSecret(secretId),
         { allConfiguredMounts },
       );
+
+      this.inFlightRuntimeStarts.delete(profileId);
+
+      // Fail-closed if deleteProfile is in progress or removed the profile while runtimeManager.start was in flight
+      if (
+        this.pendingProfileDeletions.has(profileId) ||
+        !this.store.getState().profiles.some((p) => p.id === profileId)
+      ) {
+        await this.runtimeManager.stop(profileId).catch(() => undefined);
+        if (!this.pendingProfileDeletions.has(profileId)) {
+          await this.cleanupProfileRuntimeArtifacts(profileId).catch(() => undefined);
+        }
+        throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
+      }
 
       const liveSessionCount = this.getLiveSessionCount(profileId);
       const effectiveCount =
@@ -2445,25 +2514,30 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
       return instance;
     } catch (err) {
-      const liveSessionCount = this.getLiveSessionCount(profileId);
-      this.managedSessionCounts.set(profileId, liveSessionCount);
-      const message = err instanceof Error ? err.message : String(err);
-      this.store.mutate((draft) => {
-        const target = draft.profiles.find((p) => p.id === profileId);
-        if (target) {
-          target.status = 'error';
-          target.claudeAccount = {
-            ...target.claudeAccount,
-            activeSessionCount: liveSessionCount,
-          };
-          target.lastError = this.redactErrorForState(
-            message,
-            target.authorizedMounts.map((m) => m.hostPath),
-          );
-          target.updatedAt = new Date().toISOString();
-        }
-      });
+      this.inFlightRuntimeStarts.delete(profileId);
+      if (!this.pendingProfileDeletions.has(profileId)) {
+        const liveSessionCount = this.getLiveSessionCount(profileId);
+        this.managedSessionCounts.set(profileId, liveSessionCount);
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.mutate((draft) => {
+          const target = draft.profiles.find((p) => p.id === profileId);
+          if (target) {
+            target.status = 'error';
+            target.claudeAccount = {
+              ...target.claudeAccount,
+              activeSessionCount: liveSessionCount,
+            };
+            target.lastError = this.redactErrorForState(
+              message,
+              target.authorizedMounts.map((m) => m.hostPath),
+            );
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+      }
       throw err;
+    } finally {
+      this.inFlightRuntimeStarts.delete(profileId);
     }
   }
 
@@ -2937,15 +3011,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
       parsed.passphrase,
     );
 
-    const imported = this.store.mutate((draft) => {
-      const validNodeIds = new Set(draft.proxyNodes.map((n) => n.id));
-      const validChainIds = new Set(draft.proxyChains.map((c) => c.id));
+    const imported = await this.runExclusiveProfileAllocation(async () => {
+      const snapshot = this.store.getState();
+      const validNodeIds = new Set(snapshot.proxyNodes.map((n) => n.id));
+      const validChainIds = new Set(snapshot.proxyChains.map((c) => c.id));
 
       const mergedSourceNodes = new Map<string, BackupProxyNodeDescriptor>();
       for (const desc of this.historicalProxyNodesById.values()) {
         mergedSourceNodes.set(desc.id, desc);
       }
-      for (const node of draft.proxyNodes) {
+      for (const node of snapshot.proxyNodes) {
         mergedSourceNodes.set(node.id, {
           id: node.id,
           dedupKey: this.buildNodeDedupKey(node),
@@ -2965,14 +3040,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
       for (const ch of this.historicalProxyChainsById.values()) {
         mergedSourceChains.set(ch.id, ch);
       }
-      for (const ch of draft.proxyChains) {
+      for (const ch of snapshot.proxyChains) {
         mergedSourceChains.set(ch.id, ch);
       }
       for (const extCh of remapOptions?.sourceProxyChains ?? []) {
         mergedSourceChains.set(extCh.id, extCh);
       }
 
-      const targetDescriptors: BackupProxyNodeDescriptor[] = draft.proxyNodes.map((node) => ({
+      const targetDescriptors: BackupProxyNodeDescriptor[] = snapshot.proxyNodes.map((node) => ({
         id: node.id,
         dedupKey: this.buildNodeDedupKey(node),
         protocol: node.protocol,
@@ -2983,8 +3058,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
         outboundConfig: extractNodeCredentialsForStorage(node.outboundConfig).sanitizedOutbound,
       }));
 
-      const nextProfiles = prepareImportedProfiles(decryptedProfiles, {
-        existingProfiles: draft.profiles,
+      const rawPrepared = prepareImportedProfiles(decryptedProfiles, {
+        existingProfiles: snapshot.profiles,
         regenerateFingerprints: parsed.regenerateFingerprints,
         validNodeIds,
         validChainIds,
@@ -2993,13 +3068,47 @@ export class DeckService implements ClaudeDeckBridgeApi {
         sourceProxyNodes: Array.from(mergedSourceNodes.values()),
         targetProxyNodes: targetDescriptors,
         sourceProxyChains: Array.from(mergedSourceChains.values()),
-        targetProxyChains: draft.proxyChains,
-      }).map((profile) => {
-        const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-        return ProfileSchema.parse({
-          ...profile,
+        targetProxyChains: snapshot.proxyChains,
+      });
+
+      const accumulatedProfiles: Profile[] = [...snapshot.profiles];
+      const nextProfiles: Profile[] = [];
+      for (const preparedProfile of rawPrepared) {
+        let resolvedBinding = {
+          dedicatedMixedPort: preparedProfile.proxy.dedicatedMixedPort,
+          dedicatedDnsPort: preparedProfile.proxy.dedicatedDnsPort,
+        };
+        if (this.probeHostPortsOnAllocate) {
+          const slot = computeProfileSubnetSlot(resolvedBinding.dedicatedMixedPort);
+          const workspaceVncPort = 5900 + slot * 2;
+          const browserVncPort = 5900 + slot * 2 + 1;
+          const [mixedFree, dnsFree, wsVncFree, brVncFree] = await Promise.all([
+            this.portFreeProbe(resolvedBinding.dedicatedMixedPort),
+            this.portFreeProbe(resolvedBinding.dedicatedDnsPort),
+            this.portFreeProbe(workspaceVncPort),
+            this.portFreeProbe(browserVncPort),
+          ]);
+          if (
+            !mixedFree ||
+            !dnsFree ||
+            !wsVncFree ||
+            !brVncFree ||
+            this.hasPortOrSlotConflict(accumulatedProfiles, resolvedBinding)
+          ) {
+            resolvedBinding = await this.allocateHostAvailablePorts(accumulatedProfiles);
+          }
+        }
+
+        const defaultLocale = getDefaultLocaleForMode(preparedProfile.geo.localeMode);
+        const validated = ProfileSchema.parse({
+          ...preparedProfile,
+          proxy: {
+            ...preparedProfile.proxy,
+            dedicatedMixedPort: resolvedBinding.dedicatedMixedPort,
+            dedicatedDnsPort: resolvedBinding.dedicatedDnsPort,
+          },
           geo: {
-            ...profile.geo,
+            ...preparedProfile.geo,
             timezoneMode: 'auto-from-proxy',
             resolvedExitIp: null,
             resolvedCountryCode: null,
@@ -3011,18 +3120,23 @@ export class DeckService implements ClaudeDeckBridgeApi {
             lastVerifiedAt: null,
           },
           claudeAccount: {
-            ...profile.claudeAccount,
+            ...preparedProfile.claudeAccount,
             activeSessionCount: 0,
           },
         });
-      });
-
-      for (const nextProfile of nextProfiles) {
-        this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, nextProfile.proxy);
-        draft.profiles.push(nextProfile);
-        this.managedSessionCounts.delete(nextProfile.id);
+        this.assertUniqueProfilePortsAndSubnetSlot(accumulatedProfiles, validated.proxy);
+        accumulatedProfiles.push(validated);
+        nextProfiles.push(validated);
       }
-      return nextProfiles;
+
+      return this.store.mutate((draft) => {
+        for (const nextProfile of nextProfiles) {
+          this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, nextProfile.proxy);
+          draft.profiles.push(nextProfile);
+          this.managedSessionCounts.delete(nextProfile.id);
+        }
+        return nextProfiles;
+      });
     });
 
     await this.syncMihomoSidecarSafe();
@@ -3034,8 +3148,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     const state = this.store.getState();
     for (const profile of state.profiles) {
       this.safeCloseVncPopout(profile.id);
-      const live = this.runtimeManager.getStatus(profile.id);
-      if (live && live.status === 'running') {
+      if (this.isProfileRuntimeBusy(profile.id)) {
         await this.runtimeManager.stop(profile.id).catch(() => undefined);
       }
     }
@@ -3183,6 +3296,25 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
+  private runExclusiveProfileAllocation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.profileAllocationLock.then(fn, fn);
+    this.profileAllocationLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private isProfileRuntimeBusy(profileId: string): boolean {
+    const status = this.runtimeManager.getStatus(profileId)?.status;
+    return (
+      this.inFlightRuntimeStarts.has(profileId) ||
+      status === 'running' ||
+      status === 'provisioning' ||
+      status === 'verifying_egress'
+    );
+  }
+
   private isLoopbackPortFree(port: number): Promise<boolean> {
     return new Promise((resolve) => {
       const probe = net.createServer();
@@ -3208,21 +3340,76 @@ export class DeckService implements ClaudeDeckBridgeApi {
       return allocateDedicatedPorts(busyBindings);
     }
 
-    for (let attempt = 0; attempt < 250; attempt += 1) {
-      const candidate = allocateDedicatedPorts(busyBindings);
-      const slot = computeProfileSubnetSlot(candidate.dedicatedMixedPort);
-      const vncPort = 5901 + slot;
-      const [mixedFree, dnsFree, vncFree] = await Promise.all([
-        this.isLoopbackPortFree(candidate.dedicatedMixedPort),
-        this.isLoopbackPortFree(candidate.dedicatedDnsPort),
-        this.isLoopbackPortFree(vncPort),
-      ]);
-      if (mixedFree && dnsFree && vncFree) {
-        return candidate;
-      }
-      busyBindings.push(candidate);
+    const usedPorts = new Set<number>();
+    const usedSlots = new Set<number>();
+    for (const b of busyBindings) {
+      usedPorts.add(b.dedicatedMixedPort);
+      usedPorts.add(b.dedicatedDnsPort);
+      usedSlots.add(computeProfileSubnetSlot(b.dedicatedMixedPort));
     }
-    return allocateDedicatedPorts(busyBindings);
+    if (usedSlots.size >= 250) {
+      throw new Error('Exhausted isolated /30 subnet slots (max 250 concurrent profiles)');
+    }
+
+    let selectedMixedPort = -1;
+    for (let slot = 1; slot <= 250; slot += 1) {
+      if (usedSlots.has(slot)) {
+        continue;
+      }
+      const workspaceVncPort = 5900 + slot * 2;
+      const browserVncPort = 5900 + slot * 2 + 1;
+      if (usedPorts.has(workspaceVncPort) || usedPorts.has(browserVncPort)) {
+        continue;
+      }
+      const [wsVncFree, brVncFree] = await Promise.all([
+        this.portFreeProbe(workspaceVncPort),
+        this.portFreeProbe(browserVncPort),
+      ]);
+      if (!wsVncFree || !brVncFree) {
+        continue;
+      }
+
+      for (let mixedPort = 24100 + (slot - 1); mixedPort <= 28999; mixedPort += 250) {
+        if (usedPorts.has(mixedPort)) {
+          continue;
+        }
+        if (await this.portFreeProbe(mixedPort)) {
+          selectedMixedPort = mixedPort;
+          break;
+        }
+      }
+      if (selectedMixedPort !== -1) {
+        break;
+      }
+    }
+
+    if (selectedMixedPort === -1) {
+      throw new Error(
+        'No host-available loopback port bundle found across remaining /30 profile subnet slots.',
+      );
+    }
+
+    let selectedDnsPort = -1;
+    for (let dnsPort = 34100; dnsPort <= 38999; dnsPort += 1) {
+      if (usedPorts.has(dnsPort) || dnsPort === selectedMixedPort) {
+        continue;
+      }
+      if (await this.portFreeProbe(dnsPort)) {
+        selectedDnsPort = dnsPort;
+        break;
+      }
+    }
+
+    if (selectedDnsPort === -1) {
+      throw new Error(
+        'No host-available loopback DNS port found in dedicated range (34100..38999).',
+      );
+    }
+
+    return {
+      dedicatedMixedPort: selectedMixedPort,
+      dedicatedDnsPort: selectedDnsPort,
+    };
   }
 
   private assertUniqueProfilePortsAndSubnetSlot(

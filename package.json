@@ -2,6 +2,7 @@
   "name": "claudedeck",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Claude-VM — Anti-detect multi-profile isolation workbench for Claude Desktop, Claude Code, and Browser with fail-closed proxy & project-only tunnel",
   "packageManager": "pnpm@10.33.0",
   "engines": {

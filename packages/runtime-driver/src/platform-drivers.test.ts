@@ -910,5 +910,10 @@ esac
     expect(filteredSubuid).not.toContain('hostuser');
     expect(filteredSubuid).not.toContain('lima');
     expect(filteredSubuid).not.toContain('dev_other');
+
+    // 7. Fail-closed read-only fallback when mounts.manifest has unknown mode or is absent
+    expect(netnsInit).toContain('if [[ "${manifest_mode}" != "rw" ]]; then');
+    expect(netnsInit).toContain('manifest_mode="ro"');
+    expect(netnsInit).toContain('mount_project_alias "$(basename "${mount_src}")" "ro"');
   });
 });

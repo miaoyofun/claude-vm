@@ -125,7 +125,14 @@ export function isAllowedPopoutNavigationUrl(
     if (allowedDevOrigin) {
       return parsed.origin === allowedDevOrigin;
     }
-    return parsed.protocol === 'file:' && parsed.pathname === allowedIndexFilePathname;
+    if (parsed.protocol !== 'file:') {
+      return false;
+    }
+    const normalizePathname = (pathname: string): string =>
+      process.platform === 'win32'
+        ? pathname.replace(/^\/([A-Z]):/, (_m, drive: string) => `/${drive.toLowerCase()}:`)
+        : pathname;
+    return normalizePathname(parsed.pathname) === normalizePathname(allowedIndexFilePathname);
   } catch {
     return false;
   }

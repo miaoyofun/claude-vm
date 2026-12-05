@@ -18,7 +18,7 @@
    - **原生桌面级交互体验**：内置零外部依赖纯 TypeScript RFC 6143 `RfbClient`（支持 `VncAuth` DES 鉴权、RFB **Extended Clipboard** 双向 UTF-8 中文/Emoji 剪贴板同步、跨环境剪贴板防静默接力、2x Retina HiDPI 渲染、`1360×880` 独立放大窗口与全屏模式、macOS 原生拼音输入法直通及 Guest 内置 `fcitx5-pinyin`、持久化自动解锁 `GNOME Keyring` 免重登）。
 
 3. **全协议 Mihomo 代理核心 + 智能行识别 + Fail-Closed 防泄露**
-   - 支持一键智能识别 `ip:port:user:pass`（如 Webshare 住宅代理列表）、Clash/Mihomo YAML、Base64 订阅、Surge `.conf` 及 12 种代理分享协议（`vless` Reality、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`anytls`、`socks5`、`http`、`ssh`），支持 2–5 跳 `dialer-proxy` 链式代理。
+   - 支持一键智能识别 `ip:port:user:pass`（住宅代理列表）、Clash/Mihomo YAML、Base64 订阅、Surge `.conf` 及 10 种代理协议（支持 12+ 种分享链接前缀：`vless` Reality、`vmess`、`trojan`、`ss`/`shadowsocks`、`hysteria2`/`hy2`、`tuic`、`anytls`、`socks5`/`socks5h`、`http`/`https`、`ssh`），支持 2–5 跳 `dialer-proxy` 链式代理。
    - 默认路由强制为 `MATCH,REJECT`（零 `DIRECT` 回退）；代理密码、UUID 与私钥全部经系统钥匙串 `safeStorage` 加密存储于 `SecretVault`（`fsync` + `.bak` 容灾），运行时配置落于按 UID 隔离的 `0700` 易失目录。
 
 4. **仅限授权项目目录挂载 + Electron 45（Chromium 156）全上下文反检测独立窗口**

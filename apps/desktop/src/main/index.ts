@@ -40,6 +40,7 @@ import {
 import {
   buildMainConsoleCsp,
   evaluateHostClipboardReadGuard,
+  extractAllowedRemoteWssOrigins,
   hashClipboardTextSha256,
   isAllowedMainConsoleRequestUrl,
   isAllowedPopoutNavigationUrl,
@@ -57,7 +58,9 @@ const APP_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
 // so macOS Keychain `safeStorage` continues resolving "claudedeck-desktop Safe Storage" across
 // the Claude-VM rebrand without invalidating previously encrypted proxy credentials.
 app.setName('claudedeck-desktop');
-const isSmokeTest = !app.isPackaged && process.env.CLAUDEDECK_SMOKE_TEST === '1';
+const isPackagedBuild =
+  app.isPackaged || (Boolean(process.versions.electron) && !process.defaultApp);
+const isSmokeTest = !isPackagedBuild && process.env.CLAUDEDECK_SMOKE_TEST === '1';
 
 interface SmokeLocalProxyConfig {
   proxyPort: number;
@@ -91,7 +94,7 @@ function resolveSmokeLocalProxyConfig(): SmokeLocalProxyConfig | null {
   return { proxyPort, geoIpUrl: parsedUrl.href };
 }
 
-const rawEnvDataDir = !app.isPackaged
+const rawEnvDataDir = !isPackagedBuild
   ? process.env.CLAUDEDECK_DATA_DIR?.trim() || undefined
   : undefined;
 
@@ -114,11 +117,32 @@ if (isSmokeTest) {
 const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
 
 let mainWindow: BrowserWindow | null = null;
+let mainWindowAllowedWssOrigins = new Set<string>();
 const vncPopoutWindows = new Map<string, BrowserWindow>();
 let deckService: DeckService | null = null;
 let shuttingDown = false;
 
+function scheduleMainWindowMetaCspRefreshIfNeeded(): void {
+  if (isSmokeTest || resolveTrustedDevRendererUrl() || !deckService) {
+    return;
+  }
+  const latestOrigins = extractAllowedRemoteWssOrigins(deckService.store.getState().profiles);
+  const addedNewRemoteOrigin = Array.from(latestOrigins).some(
+    (origin) => !mainWindowAllowedWssOrigins.has(origin),
+  );
+  if (!addedNewRemoteOrigin) {
+    return;
+  }
+  mainWindowAllowedWssOrigins = latestOrigins;
+  setImmediate(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.reload();
+    }
+  });
+}
+
 function broadcastStateChanged(reason: string): void {
+  scheduleMainWindowMetaCspRefreshIfNeeded();
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
     mainWindow.webContents.send(STATE_CHANGED_EVENT_CHANNEL, { reason });
   }
@@ -238,7 +262,7 @@ if (!isSmokeTest) {
 }
 
 function resolveTrustedDevRendererUrl(): { href: string; origin: string } | null {
-  if (app.isPackaged || isSmokeTest) {
+  if (isPackagedBuild || isSmokeTest) {
     return null;
   }
   const rawDevUrl = process.env.CLAUDEDECK_RENDERER_URL?.trim();
@@ -293,18 +317,27 @@ function registerIpcHandlers(service: DeckService): void {
     }
     throw new Error(`Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.PROFILES_LIST}".`);
   });
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_CREATE, (_e, input: CreateProfileInput) =>
-    service.createProfile(input),
-  );
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_UPDATE, (_e, input: UpdateProfileInput) =>
-    service.updateProfile(input),
-  );
+  handleTrustedIpc(IPC_CHANNELS.PROFILES_CREATE, async (_e, input: CreateProfileInput) => {
+    const created = await service.createProfile(input);
+    scheduleMainWindowMetaCspRefreshIfNeeded();
+    return created;
+  });
+  handleTrustedIpc(IPC_CHANNELS.PROFILES_UPDATE, async (_e, input: UpdateProfileInput) => {
+    const updated = await service.updateProfile(input);
+    scheduleMainWindowMetaCspRefreshIfNeeded();
+    return updated;
+  });
   handleTrustedIpc(IPC_CHANNELS.PROFILES_DELETE, async (_e, profileId: string) => {
     closeVncPopoutWindowForProfile(profileId);
     return service.deleteProfile(profileId);
   });
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_CLONE, (_e, profileId: string, newName?: string) =>
-    service.cloneProfile(profileId, newName),
+  handleTrustedIpc(
+    IPC_CHANNELS.PROFILES_CLONE,
+    async (_e, profileId: string, newName?: string) => {
+      const cloned = await service.cloneProfile(profileId, newName);
+      scheduleMainWindowMetaCspRefreshIfNeeded();
+      return cloned;
+    },
   );
   handleTrustedIpc(
     IPC_CHANNELS.PROFILES_RESET_IDENTITY,
@@ -445,8 +478,13 @@ function registerIpcHandlers(service: DeckService): void {
   handleTrustedIpc(IPC_CHANNELS.PROFILES_EXPORT_BACKUP, (_e, input: ExportProfilesBackupInput) =>
     service.exportProfilesBackup(input),
   );
-  handleTrustedIpc(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, (_e, input: ImportProfilesBackupInput) =>
-    service.importProfilesBackup(input),
+  handleTrustedIpc(
+    IPC_CHANNELS.PROFILES_IMPORT_BACKUP,
+    async (_e, input: ImportProfilesBackupInput) => {
+      const imported = await service.importProfilesBackup(input);
+      scheduleMainWindowMetaCspRefreshIfNeeded();
+      return imported;
+    },
   );
 
   const MAX_HOST_CLIPBOARD_CHARS = 2 * 1024 * 1024;
@@ -560,7 +598,7 @@ async function runLiveIsolatedWindowSmokeProof(
   isolatedWindowManager: IsolatedWindowManager,
   smokeConfig: SmokeLocalProxyConfig,
 ): Promise<IsolatedWindowProofReport> {
-  if (app.isPackaged) {
+  if (isPackagedBuild) {
     throw new Error('Live isolated window smoke proof is strictly disabled in packaged builds.');
   }
   // 1. Add manual HTTP proxy node pointing to 127.0.0.1:<smokeProxyPort>
@@ -853,7 +891,7 @@ function attachSmokeTestHarness(
   isolatedWindowManager: IsolatedWindowManager,
   smokeLocalProxy: SmokeLocalProxyConfig | null,
 ): void {
-  if (app.isPackaged) {
+  if (isPackagedBuild) {
     throw new Error('Smoke test harness is strictly disabled in packaged builds.');
   }
   let settled = false;
@@ -1218,8 +1256,14 @@ function createMainWindow(options?: {
         if (new URL(targetUrl).origin === allowedDevOrigin) {
           return;
         }
-      } else if (targetUrl === allowedIndexFileHref) {
-        return;
+      } else {
+        const normalizeHref = (href: string): string =>
+          process.platform === 'win32'
+            ? href.replace(/^file:\/\/\/([A-Z]):/, (_m, d: string) => `file:///${d.toLowerCase()}:`)
+            : href;
+        if (normalizeHref(targetUrl) === normalizeHref(allowedIndexFileHref)) {
+          return;
+        }
       }
     } catch {
       // Malformed targetUrl -> block below
@@ -1358,40 +1402,93 @@ async function openVncPopoutWindowForProfile(
 function registerDefaultSessionNetworkGuards(
   trustedDev: { href: string; origin: string } | null,
 ): void {
-  // Enforce strict dynamic Content-Security-Policy on non-dev renderer responses
+  // Enforce strict dynamic Content-Security-Policy and dist-renderer jail on non-dev file:// responses
   if (!trustedDev) {
-    const indexHtmlPath = path.resolve(__dirname, '..', '..', 'dist-renderer', 'index.html');
+    const distRendererDir = path.resolve(__dirname, '..', '..', 'dist-renderer');
+    const indexHtmlPath = path.join(distRendererDir, 'index.html');
+    const normalizeFsPath = (fsPath: string): string =>
+      process.platform === 'win32' ? fsPath.toLowerCase() : fsPath;
+    const distRendererRealDir = fs.realpathSync(distRendererDir);
+    const indexHtmlRealPath = fs.realpathSync(indexHtmlPath);
+    const normalizedIndexRealPath = normalizeFsPath(indexHtmlRealPath);
+    const cspMetaRegex = /<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*"\s*\/?>/i;
+
+    const isInsideDistRenderer = (candidateRealPath: string): boolean => {
+      const rel = path.relative(
+        normalizeFsPath(distRendererRealDir),
+        normalizeFsPath(candidateRealPath),
+      );
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
+
     session.defaultSession.protocol.handle('file', async (request) => {
+      let parsed: URL;
+      let resolvedFilePath: string;
       try {
-        const parsed = new URL(request.url);
-        const resolvedFilePath = path.resolve(fileURLToPath(parsed));
-        if (resolvedFilePath === indexHtmlPath) {
-          const rawHtml = await fs.promises.readFile(indexHtmlPath, 'utf8');
-          const allProfiles = deckService ? deckService.store.getState().profiles : [];
-          const requestedView = parsed.searchParams.get('view');
-          const requestedProfileId = parsed.searchParams.get('profileId');
-          const scopedProfiles =
-            requestedView === 'vnc-popout' && requestedProfileId
-              ? allProfiles.filter((p) => p.id === requestedProfileId)
-              : allProfiles;
-          const metaSafeCsp = buildMainConsoleCsp(scopedProfiles)
-            .replace(/;\s*frame-ancestors\s+'none'/gi, '')
-            .replace(/"/g, '&quot;');
-          const rewrittenHtml = rawHtml.replace(
-            /<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*"\s*\/?>/i,
-            `<meta http-equiv="Content-Security-Policy" content="${metaSafeCsp}" />`,
-          );
-          return new Response(rewrittenHtml, {
-            status: 200,
-            headers: {
-              'Content-Type': 'text/html; charset=utf-8',
-            },
+        parsed = new URL(request.url);
+        resolvedFilePath = path.resolve(fileURLToPath(parsed));
+      } catch {
+        return new Response('Bad Request', {
+          status: 400,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+
+      let realFilePath: string;
+      try {
+        realFilePath = await fs.promises.realpath(resolvedFilePath);
+      } catch {
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+
+      if (!isInsideDistRenderer(realFilePath)) {
+        return new Response('Forbidden', {
+          status: 403,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+
+      if (normalizeFsPath(realFilePath) === normalizedIndexRealPath) {
+        const rawHtml = await fs.promises.readFile(indexHtmlRealPath, 'utf8');
+        if (!cspMetaRegex.test(rawHtml)) {
+          return new Response('Missing Content-Security-Policy meta tag in renderer bundle', {
+            status: 500,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
           });
         }
-      } catch {
-        // Fall through to native file fetch
+        const allProfiles = deckService ? deckService.store.getState().profiles : [];
+        const requestedView = parsed.searchParams.get('view')?.trim() ?? '';
+        const requestedProfileId = parsed.searchParams.get('profileId')?.trim() ?? '';
+        const scopedProfiles =
+          requestedView === 'vnc-popout'
+            ? allProfiles.filter((p) => p.id === requestedProfileId)
+            : allProfiles;
+        if (requestedView !== 'vnc-popout') {
+          mainWindowAllowedWssOrigins = extractAllowedRemoteWssOrigins(scopedProfiles);
+        }
+        const fullCsp = buildMainConsoleCsp(scopedProfiles);
+        const metaSafeCsp = fullCsp
+          .replace(/;\s*frame-ancestors\s+'none'/gi, '')
+          .replace(/"/g, '&quot;');
+        const rewrittenHtml = rawHtml.replace(
+          cspMetaRegex,
+          `<meta http-equiv="Content-Security-Policy" content="${metaSafeCsp}" />`,
+        );
+        return new Response(rewrittenHtml, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Security-Policy': fullCsp,
+          },
+        });
       }
-      return electronNet.fetch(request, { bypassCustomProtocolHandlers: true });
+
+      return electronNet.fetch(pathToFileURL(realFilePath).href, {
+        bypassCustomProtocolHandlers: true,
+      });
     });
 
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
@@ -1458,7 +1555,7 @@ if (hasSingleInstanceLock) {
       }
 
       const dataDir =
-        !app.isPackaged && rawEnvDataDir
+        !isPackagedBuild && rawEnvDataDir
           ? path.resolve(rawEnvDataDir)
           : path.join(app.getPath('userData'), 'claudedeck-data');
 
@@ -1472,7 +1569,14 @@ if (hasSingleInstanceLock) {
         },
       });
 
-      const guestScriptsDir = path.resolve(__dirname, '..', '..', '..', '..', 'guest');
+      const guestScriptsCandidates = [
+        path.join(process.resourcesPath, 'guest'),
+        path.resolve(__dirname, '..', '..', '..', '..', 'guest'),
+      ];
+      const guestScriptsDir =
+        guestScriptsCandidates.find((candidate) =>
+          fs.existsSync(path.join(candidate, 'profile-netns-init.sh')),
+        ) ?? guestScriptsCandidates[1]!;
 
       type ExtendedDeckServiceInit = ConstructorParameters<typeof DeckService>[0] & {
         vncPopoutCloser?: (profileId: string) => void;

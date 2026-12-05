@@ -717,15 +717,15 @@ if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
       if [[ -z "${manifest_alias}" || "${manifest_alias}" =~ ^[[:space:]]*# ]]; then
         continue
       fi
-      if [[ "${manifest_mode}" != "ro" ]]; then
-        manifest_mode="rw"
+      if [[ "${manifest_mode}" != "rw" ]]; then
+        manifest_mode="ro"
       fi
       mount_project_alias "${manifest_alias}" "${manifest_mode}"
     done < "${MOUNTS_MANIFEST_PATH}"
   else
     for mount_src in "${SESSION_RUN_DIR}/mnt-src"/*; do
       if [[ -d "${mount_src}" && ! -L "${mount_src}" ]]; then
-        mount_project_alias "$(basename "${mount_src}")" "rw"
+        mount_project_alias "$(basename "${mount_src}")" "ro"
       fi
     done
   fi

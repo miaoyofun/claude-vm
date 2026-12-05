@@ -3153,7 +3153,10 @@ export class IsolatedWindowManager {
     timeoutMs = 5000,
   ): Promise<IsolatedWindowSmokeInspection> {
     const electron = await this.getElectron();
-    if (electron?.app?.isPackaged) {
+    const isBundledBuild =
+      Boolean(electron?.app?.isPackaged) ||
+      (Boolean(process.versions.electron) && !process.defaultApp);
+    if (isBundledBuild) {
       throw new Error('inspectWindowForSmoke is strictly disabled in packaged builds.');
     }
 

@@ -1241,11 +1241,11 @@ function startLocalMixedBridge(
           upstreamReq.destroy();
         });
         upstreamReq.once('close', () => clearTimeout(upstreamHandshakeTimer));
-        upstreamReq.on('error', (err) => {
+        upstreamReq.on('error', () => {
           clearTimeout(upstreamHandshakeTimer);
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'text/plain' });
-            res.end(`Bad Gateway via upstream HTTP proxy: ${err.message}`);
+            res.end('Bad Gateway: upstream proxy connection failed');
           } else {
             res.destroy();
           }
@@ -1325,12 +1325,12 @@ function startLocalMixedBridge(
           destroySocksAgent();
         });
         upstreamReq.once('close', () => clearTimeout(upstreamHandshakeTimer));
-        upstreamReq.on('error', (err) => {
+        upstreamReq.on('error', () => {
           clearTimeout(upstreamHandshakeTimer);
           destroySocksAgent();
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'text/plain' });
-            res.end(`Bad Gateway via upstream SOCKS5 proxy: ${err.message}`);
+            res.end('Bad Gateway: upstream proxy connection failed');
           } else {
             res.destroy();
           }
@@ -1368,12 +1368,11 @@ function startLocalMixedBridge(
           }
           pipeBidirectional(sock, upstreamSocket, activeSockets);
         })
-        .catch((err: unknown) => {
+        .catch(() => {
           clearTimeout(connectHandshakeTimer);
           if (!sock.destroyed) {
-            const msg = err instanceof Error ? err.message : 'Upstream connection failed';
             sock.write(
-              `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${msg}`,
+              'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBad Gateway: upstream proxy connection failed',
             );
             sock.destroy();
           }

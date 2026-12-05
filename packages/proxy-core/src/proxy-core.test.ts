@@ -2925,6 +2925,70 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
           profileBindings: [],
         }),
       ).rejects.toThrow(/Insecure runtime directory/i);
+
+      // Verify fallback HTTP/CONNECT 502 error bodies never leak upstream proxy server/port
+      const deadUpstreamPort = await getUnusedHighPort();
+      const redactMixedPort = await getUnusedHighPort();
+      const redactDnsPort = await getUnusedHighPort();
+      const redactWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-redact-502-'));
+      tempDirs.push(redactWorkDir);
+      const redactSidecar = new MihomoSidecarManager({
+        workDir: redactWorkDir,
+        binaryPath: path.join(redactWorkDir, 'missing-mihomo-bin'),
+      });
+      sidecarsToStop.push(redactSidecar);
+
+      const deadHttpNode = createManualProxyNode('manual', {
+        name: 'Secret-Upstream-Proxy',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: deadUpstreamPort,
+        tls: false,
+      });
+      await redactSidecar.applyConfig({
+        nodes: [deadHttpNode],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'd4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4',
+            binding: {
+              mode: 'node',
+              targetId: deadHttpNode.id,
+              expectedCountryCode: null,
+              dedicatedMixedPort: redactMixedPort,
+              dedicatedDnsPort: redactDnsPort,
+            },
+          },
+        ],
+      });
+
+      const http502Body = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: redactMixedPort,
+            method: 'GET',
+            path: 'http://example.com/test',
+          },
+          (res) => {
+            let chunks = '';
+            res.setEncoding('utf8');
+            res.on('data', (c: string) => {
+              chunks += c;
+            });
+            res.on('end', () => {
+              expect(res.statusCode).toBe(502);
+              resolve(chunks);
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(http502Body).toBe('Bad Gateway: upstream proxy connection failed');
+      expect(http502Body).not.toContain(String(deadUpstreamPort));
+      expect(http502Body).not.toContain('127.0.0.1');
+      await redactSidecar.stop();
     });
   });
 });

@@ -239,6 +239,7 @@ async function main() {
 
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
+    delete env.ELECTRON_FORCE_IS_PACKAGED;
     delete env.CLAUDEDECK_RENDERER_URL;
     env.CLAUDEDECK_SMOKE_TEST = '1';
     env.CLAUDEDECK_DATA_DIR = tempDataDir;

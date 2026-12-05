@@ -11,7 +11,9 @@ import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
+  type Profile,
   type ProxyNode,
+  type RuntimeInstanceInfo,
 } from '@claudedeck/shared';
 import {
   DeckService,
@@ -5358,6 +5360,218 @@ describe('DeckStateStore & DeckService', () => {
       expect(afterCrash.lastError).toMatch(/Mihomo proxy sidecar exited unexpectedly/i);
       expect(await service.listIsolatedWindows()).toHaveLength(0);
     } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('probes exact 2x VNC ports per slot, preserves /30 slots on DNS-only conflicts, and serializes concurrent profile allocations', async () => {
+    const tempDir = makeWorkspaceTemp('port-alloc-');
+
+    // Occupy:
+    // - slot 1 DNS port 34100 (should NOT waste slot 1; should allocate 24100 + 34101)
+    // - slot 2 workspaceVncPort 5904 (should skip slot 2 -> move to slot 3)
+    // - slot 3 primary mixedPort 24102 (should stay on slot 3 using 24102 + 250 = 24352!)
+    const busyPorts = new Set<number>([34100, 5904, 24102]);
+    const probedPorts: number[] = [];
+
+    const service = new DeckService({
+      dataDir: tempDir,
+      mihomoManager: createStubMihomo(),
+      probeHostPorts: true,
+      portFreeProbe: async (port) => {
+        probedPorts.push(port);
+        await new Promise((r) => setTimeout(r, 2));
+        return !busyPorts.has(port);
+      },
+    });
+
+    try {
+      const [first, second, third] = await Promise.all([
+        service.createProfile({
+          name: 'Slot-One-Dns-Shifted',
+          group: 'Ports',
+          tags: [],
+          notes: '',
+          accentColor: '#0ea5e9',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: null,
+          initialMounts: [],
+        }),
+        service.createProfile({
+          name: 'Slot-Three-Vnc5904-Skipped',
+          group: 'Ports',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: null,
+          initialMounts: [],
+        }),
+        service.createProfile({
+          name: 'Slot-Four-Clean',
+          group: 'Ports',
+          tags: [],
+          notes: '',
+          accentColor: '#10b981',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: null,
+          initialMounts: [],
+        }),
+      ]);
+
+      // Slot 1 preserved despite 34100 being busy
+      expect(first.proxy.dedicatedMixedPort).toBe(24100);
+      expect(first.proxy.dedicatedDnsPort).toBe(34101);
+      expect(probedPorts).toContain(5902);
+      expect(probedPorts).toContain(5903);
+
+      // Slot 2 skipped because 5904 (workspaceVncPort for slot 2) is busy;
+      // Slot 3 used with fallback mixedPort 24352 because 24102 is busy while 5906 & 5907 are free!
+      expect(second.proxy.dedicatedMixedPort).toBe(24352);
+      expect(second.proxy.dedicatedDnsPort).toBe(34102);
+      expect(probedPorts).toContain(5904);
+      expect(probedPorts).toContain(5905);
+      expect(probedPorts).toContain(5906);
+      expect(probedPorts).toContain(5907);
+
+      // Slot 4 allocated cleanly
+      expect(third.proxy.dedicatedMixedPort).toBe(24103);
+      expect(third.proxy.dedicatedDnsPort).toBe(34103);
+
+      const cloned = await service.cloneProfile(first.id, 'Slot-Five-Cloned');
+      expect(cloned.proxy.dedicatedMixedPort).toBe(24104);
+      expect(cloned.proxy.dedicatedDnsPort).toBe(34104);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('guards in-flight runtime provisioning against concurrent config mutations and tears down deleted profiles cleanly', async () => {
+    const tempDir = makeWorkspaceTemp('inflight-boot-');
+
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    let startEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      startEntered = resolve;
+    });
+
+    const stopCalls: string[] = [];
+    let liveStatus: RuntimeInstanceInfo | null = null;
+
+    const slowRuntimeManager = {
+      async start(profile: Profile): Promise<RuntimeInstanceInfo> {
+        startEntered();
+        await startGate;
+        liveStatus = {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: 'code-boot',
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        return liveStatus;
+      },
+      async stop(profileId: string): Promise<RuntimeInstanceInfo> {
+        stopCalls.push(profileId);
+        await startGate;
+        liveStatus = null;
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      getStatus(): RuntimeInstanceInfo | null {
+        return liveStatus;
+      },
+      async openSurface(): Promise<RuntimeInstanceInfo> {
+        throw new Error('not used');
+      },
+      async inspectDiagnostics(): Promise<Record<string, unknown>> {
+        return {};
+      },
+      async removeProfileArtifacts(): Promise<void> {
+        // noop
+      },
+    };
+
+    const service = new DeckService({
+      dataDir: tempDir,
+      mihomoManager: createStubMihomo(),
+      runtimeManager: slowRuntimeManager,
+    });
+
+    try {
+      const profile = await service.createProfile({
+        name: 'Boot-Race-Guard',
+        group: 'Race',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+
+      const bootPromise = service.startProfileRuntime(profile.id);
+      await enteredPromise;
+
+      // Status must be provisioning while runtimeManager.getStatus() is still null
+      const listedDuringBoot = await service.listProfiles();
+      expect(listedDuringBoot.find((p) => p.id === profile.id)?.status).toBe('provisioning');
+
+      // Security-sensitive mutation must be rejected mid-provisioning
+      await expect(
+        service.updateProfile({
+          id: profile.id,
+          localeMode: 'zh_CN',
+        }),
+      ).rejects.toThrow(/Cannot modify proxy, locale, or runtime target/i);
+
+      // Deleting the profile mid-provisioning must queue stop() and tear down the booted runtime cleanly
+      const deletePromise = service.deleteProfile(profile.id);
+      releaseStart();
+
+      await deletePromise;
+      await expect(bootPromise).rejects.toThrow(/deleted during runtime provisioning/i);
+      expect(stopCalls).toContain(profile.id);
+      expect(liveStatus).toBeNull();
+      expect(await service.listProfiles()).toHaveLength(0);
+    } finally {
+      releaseStart();
       await service.shutdown();
     }
   });

@@ -21,7 +21,7 @@
    - Proxy passwords, UUIDs, SSH PEM keys, and nested `plugin-opts`/`headers` secrets are encrypted in `SecretVault` and stripped from `state.json` and renderer IPC. Encrypted `.cdeck` backups (`packages/shared/src/backup-crypto.ts`) use v3 `scrypt` (`N=131072`) + `AES-256-GCM` with canonical header AAD (legacy v1/v2 `N=16384` decrypt support), strip stale `geo`/mounts/remote VPS secrets, and NEVER accept raw `--passphrase` CLI arguments.
 
 ## Monorepo Map
-- `packages/shared`: Zod schemas, 41 IPC contracts, `geo-locale.ts`, `mount-guard.ts`, `env-sanitizer.ts`, `network-guard.ts`, `fleet-audit.ts`, `backup-crypto.ts`.
+- `packages/shared`: Zod schemas, 44 IPC contracts, `geo-locale.ts`, `mount-guard.ts`, `env-sanitizer.ts`, `network-guard.ts`, `proxy-line-parser.ts`, `fleet-audit.ts`, `backup-crypto.ts`.
 - `packages/fingerprint`: CSPRNG rejection-sampled device identity engine (68 PC/motherboard models, 12 USB audio interfaces).
 - `packages/proxy-core`: Clash/Mihomo YAML, 12 share URI schemes, Surge `.conf`, local client read-only discovery, Mihomo config compiler, local bridge, and SHA-256 binary installer.
 - `packages/tunnel`: Resilient auto-reconnecting pre-upgrade SHA-256 pinned WSS tunnel, `JailedProjectBridge`, and `WsVncBridge`.

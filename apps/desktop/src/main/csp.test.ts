@@ -185,6 +185,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('removeListener');
 
     expect(indexSource).toContain("protocol.handle('file'");
+    expect(indexSource).toContain('isPackagedBuild');
+    expect(indexSource).toContain('!process.defaultApp');
+    expect(indexSource).toContain('isInsideDistRenderer');
+    expect(indexSource).toContain("status: 403");
+    expect(indexSource).toContain('scheduleMainWindowMetaCspRefreshIfNeeded');
 
     const htmlSource = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8');
     expect(htmlSource).toContain(

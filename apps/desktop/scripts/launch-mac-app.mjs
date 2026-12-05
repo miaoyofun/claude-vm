@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(desktopDir, '..', '..');
+const guestSrcDir = path.join(repoRoot, 'guest');
 const requireFromDesktop = createRequire(path.join(desktopDir, 'package.json'));
 
 function resolveElectronBinary() {
@@ -44,18 +46,34 @@ function ensureMacAppBundle(srcElectronBin) {
 
   const srcStat = fs.statSync(srcElectronBin);
   const iconStat = fs.existsSync(iconIcnsSrc) ? fs.statSync(iconIcnsSrc) : null;
+  const hasGuestScripts = fs.existsSync(path.join(guestSrcDir, 'profile-netns-init.sh'));
   const desiredStamp = JSON.stringify({
     appName: 'Claude-VM',
     bundleId: 'com.claudedeck.claude-vm',
-    dockStandaloneV2: true,
+    dockStandaloneV3: true,
     desktopDir,
+    guestSrcDir: hasGuestScripts ? guestSrcDir : null,
     electronSize: srcStat.size,
     electronMtimeMs: Math.trunc(srcStat.mtimeMs),
     iconSize: iconStat ? iconStat.size : 0,
+    iconMtimeMs: iconStat ? Math.trunc(iconStat.mtimeMs) : 0,
   });
 
+  const bundledAppPkg = path.join(targetAppDir, 'Contents', 'Resources', 'app', 'package.json');
+  const bundledGuestInit = path.join(
+    targetAppDir,
+    'Contents',
+    'Resources',
+    'guest',
+    'profile-netns-init.sh',
+  );
   let upToDate = false;
-  if (fs.existsSync(targetBin) && fs.existsSync(stampPath)) {
+  if (
+    fs.existsSync(targetBin) &&
+    fs.existsSync(stampPath) &&
+    fs.existsSync(bundledAppPkg) &&
+    (!hasGuestScripts || fs.existsSync(bundledGuestInit))
+  ) {
     try {
       upToDate = fs.readFileSync(stampPath, 'utf8') === desiredStamp;
     } catch {
@@ -83,7 +101,7 @@ function ensureMacAppBundle(srcElectronBin) {
     }
     plist = plist.replace(
       /<key>LSEnvironment<\/key>\s*<dict>/m,
-      `<key>LSEnvironment</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>`,
+      `<key>LSEnvironment</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n\t\t<key>ELECTRON_FORCE_IS_PACKAGED</key>\n\t\t<string>1</string>`,
     );
     fs.writeFileSync(infoPlistPath, plist, 'utf8');
 
@@ -93,11 +111,18 @@ function ensureMacAppBundle(srcElectronBin) {
       fs.copyFileSync(iconIcnsSrc, path.join(resourcesDir, 'electron.icns'));
     }
 
-    // Symlink Contents/Resources/app -> desktopDir so pinning Claude-VM.app in macOS Dock
-    // or double-clicking it in Finder launches Claude-VM directly without needing a terminal.
+    // Symlink Contents/Resources/app -> desktopDir (and Contents/Resources/guest -> guestSrcDir)
+    // so pinning Claude-VM.app in macOS Dock or double-clicking in Finder runs standalone with
+    // packaged security guards active and guest provisioning scripts available.
     const bundledAppLink = path.join(resourcesDir, 'app');
     fs.rmSync(bundledAppLink, { recursive: true, force: true });
     fs.symlinkSync(desktopDir, bundledAppLink, 'dir');
+
+    const bundledGuestLink = path.join(resourcesDir, 'guest');
+    fs.rmSync(bundledGuestLink, { recursive: true, force: true });
+    if (hasGuestScripts) {
+      fs.symlinkSync(guestSrcDir, bundledGuestLink, 'dir');
+    }
 
     const lsregisterBin =
       '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
@@ -129,10 +154,34 @@ if (prepareOnly) {
 }
 
 const mainEntry = path.join(desktopDir, 'dist-electron', 'main', 'index.js');
+if (!fs.existsSync(mainEntry)) {
+  process.stderr.write('Missing dist-electron/main/index.js — run `pnpm run build` first.\n');
+  process.exit(1);
+}
+
+const hasExplicitDevOrSmokeEnv = Boolean(
+  process.env.CLAUDEDECK_RENDERER_URL?.trim() ||
+    process.env.CLAUDEDECK_DATA_DIR?.trim() ||
+    process.env.CLAUDEDECK_SMOKE_TEST === '1',
+);
+
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 
-const child = spawn(launchBin, [mainEntry, ...forwardArgs], {
+const useBundledMacLaunch = process.platform === 'darwin' && !hasExplicitDevOrSmokeEnv;
+if (useBundledMacLaunch) {
+  delete env.CLAUDEDECK_RENDERER_URL;
+  delete env.CLAUDEDECK_DATA_DIR;
+  delete env.CLAUDEDECK_SMOKE_TEST;
+  env.ELECTRON_FORCE_IS_PACKAGED = '1';
+} else {
+  delete env.ELECTRON_FORCE_IS_PACKAGED;
+}
+
+const effectiveBin = useBundledMacLaunch ? launchBin : srcElectronBin;
+const effectiveArgs = useBundledMacLaunch ? forwardArgs : [mainEntry, ...forwardArgs];
+
+const child = spawn(effectiveBin, effectiveArgs, {
   cwd: desktopDir,
   env,
   stdio: 'inherit',
