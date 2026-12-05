@@ -414,7 +414,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     `Claude-VM CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
     '',
     'Usage:',
-    '  claudedeck <command> [options]',
+    '  claude-vm <command> [options]',
     '',
     'Commands:',
     '  list [--json]                              List all profiles with proxy, exit IP, TZ, locale, account quota, and status',
@@ -436,7 +436,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --version                                  Print CLI version',
     '',
     'Global Options:',
-    '  --data-dir <path>                          Override Claude-VM data directory (default: $CLAUDEDECK_DATA_DIR or platform app data dir)',
+    '  --data-dir <path>                          Override Claude-VM data directory (default: $CLAUDE_VM_DATA_DIR or platform app data dir)',
     '  --json                                     Emit machine-readable JSON to stdout',
     '  -h, --help                                 Show help',
     '  -v, --version                              Show version',
@@ -467,7 +467,7 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --allow-unverified-egress                  Allow profiles without verified exit IP/TZ (still enforces proxy binding, en_XX.UTF-8 locale, and valid TZ/country when present)',
     '',
     'Environment:',
-    '  CLAUDEDECK_DATA_DIR                        Path containing state.json (overrides platform default)',
+    '  CLAUDE_VM_DATA_DIR / CLAUDEDECK_DATA_DIR   Path containing state.json (overrides platform default)',
     '',
   ].join('\n');
 }
@@ -3403,7 +3403,7 @@ export async function runCliCommand(
     return {
       exitCode: 2,
       stdout: '',
-      stderr: `${parsed.errors.join('\n')}\nRun "claudedeck --help" for usage.\n`,
+      stderr: `${parsed.errors.join('\n')}\nRun "claude-vm --help" for usage.\n`,
     };
   }
 
@@ -3411,13 +3411,13 @@ export async function runCliCommand(
     if (parsed.json) {
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify({ name: 'claudedeck', version })}\n`,
+        stdout: `${JSON.stringify({ name: 'claude-vm', version })}\n`,
         stderr: '',
       };
     }
     return {
       exitCode: 0,
-      stdout: `claudedeck v${version}\n`,
+      stdout: `claude-vm v${version}\n`,
       stderr: '',
     };
   }
@@ -3443,7 +3443,7 @@ export async function runCliCommand(
     return {
       exitCode: 2,
       stdout: '',
-      stderr: `Unknown command "${parsed.command}". Run "claudedeck --help" for available commands.\n`,
+      stderr: `Unknown command "${parsed.command}". Run "claude-vm --help" for available commands.\n`,
     };
   }
 

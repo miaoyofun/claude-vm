@@ -139,6 +139,7 @@ describe('@claudedeck/server', () => {
       expect(rawBody).not.toContain(os.homedir());
       expect(rawBody).not.toContain(process.cwd());
       expect(rawBody).not.toContain('claudedeck-server');
+      expect(rawBody).not.toContain('claude-vm-server');
       expect(rawBody).not.toContain('BEGIN ');
 
       const parsed = JSON.parse(rawBody) as {

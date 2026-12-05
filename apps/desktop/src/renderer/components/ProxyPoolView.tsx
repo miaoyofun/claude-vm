@@ -2119,8 +2119,8 @@ export function ProxyPoolView({
         disableClose={importing}
         title={t('导入代理池配置', 'Import Proxy Pool Config')}
         subtitle={t(
-          '凭据与订阅链接将在落盘时通过 SecretVault (safeStorage / AES-256-GCM) 自动加密',
-          'Credentials and subscription URLs are encrypted at rest via SecretVault (safeStorage / AES-256-GCM)',
+          '凭据与订阅链接将在落盘时通过 SecretVault (AES-256-GCM / OS DPAPI) 自动加密',
+          'Credentials and subscription URLs are encrypted at rest via SecretVault (AES-256-GCM / OS DPAPI)',
         )}
         onClose={() => {
           setImportModalError(null);

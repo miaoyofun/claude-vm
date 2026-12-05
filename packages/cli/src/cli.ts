@@ -18,6 +18,6 @@ main().catch((err: unknown) => {
   const home = os.homedir().replace(/[\\/]+$/, '');
   const safeMessage =
     home.length > 1 ? rawMessage.split(home).join('<redacted-home>') : rawMessage;
-  process.stderr.write(`claudedeck error: ${safeMessage}\n`);
+  process.stderr.write(`claude-vm error: ${safeMessage}\n`);
   process.exitCode = 1;
 });

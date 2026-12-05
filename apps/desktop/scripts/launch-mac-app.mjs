@@ -32,9 +32,8 @@ function replacePlistString(plistXml, key, nextValue) {
 
 /**
  * Creates/updates a zero-copy APFS `Claude-VM.app` bundle on macOS with `CFBundleDisplayName`
- * and `CFBundleName` set to `Claude-VM` plus `icon.icns`, while keeping the Mach-O executable
- * signature untouched so macOS Dock, Cmd+Tab, and Menu Bar display `Claude-VM` and Keychain
- * `safeStorage` ("claudedeck-desktop Safe Storage") continues decrypting existing secrets seamlessly.
+ * and `CFBundleName` set to `Claude-VM` plus `icon.icns`, so macOS Dock, Cmd+Tab, and Menu Bar
+ * display `Claude-VM` natively with zero Keychain password prompts.
  */
 function ensureMacAppBundle(srcElectronBin) {
   const srcAppDir = path.resolve(srcElectronBin, '..', '..', '..');
@@ -49,8 +48,8 @@ function ensureMacAppBundle(srcElectronBin) {
   const hasGuestScripts = fs.existsSync(path.join(guestSrcDir, 'profile-netns-init.sh'));
   const desiredStamp = JSON.stringify({
     appName: 'Claude-VM',
-    bundleId: 'com.claudedeck.claude-vm',
-    dockStandaloneV3: true,
+    bundleId: 'com.claudevm.desktop',
+    dockStandaloneV4: true,
     desktopDir,
     guestSrcDir: hasGuestScripts ? guestSrcDir : null,
     electronSize: srcStat.size,
@@ -95,7 +94,7 @@ function ensureMacAppBundle(srcElectronBin) {
     let plist = fs.readFileSync(infoPlistPath, 'utf8');
     plist = replacePlistString(plist, 'CFBundleDisplayName', 'Claude-VM');
     plist = replacePlistString(plist, 'CFBundleName', 'Claude-VM');
-    plist = replacePlistString(plist, 'CFBundleIdentifier', 'com.claudedeck.claude-vm');
+    plist = replacePlistString(plist, 'CFBundleIdentifier', 'com.claudevm.desktop');
     if (iconStat) {
       plist = replacePlistString(plist, 'CFBundleIconFile', 'icon.icns');
     }

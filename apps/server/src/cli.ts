@@ -8,7 +8,7 @@ import {
 
 function printUsage(): void {
   const text = [
-    'Usage: claudedeck-server [options]',
+    'Usage: claude-vm-server [options]',
     '',
     'Options:',
     '  --host <addr>         Listen address (default: 0.0.0.0)',
@@ -84,7 +84,7 @@ async function main(): Promise<void> {
   const handleSignal = (signal: string) => {
     void shutdown(signal).catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`claudedeck-server shutdown error: ${message}\n`);
+      process.stderr.write(`claude-vm-server shutdown error: ${message}\n`);
       process.exit(1);
     });
   };
@@ -95,6 +95,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`claudedeck-server error: ${message}\n`);
+  process.stderr.write(`claude-vm-server error: ${message}\n`);
   process.exit(1);
 });

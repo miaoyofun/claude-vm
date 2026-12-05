@@ -75,8 +75,28 @@ export interface BoundProxySummary {
   label: string;
 }
 
-const APP_DIR_NAME = 'claudedeck-desktop';
-const DATA_SUBDIR_NAME = 'claudedeck-data';
+const APP_DIR_NAME = 'Claude-VM';
+const DATA_SUBDIR_NAME = 'claude-vm-data';
+const LEGACY_APP_DIR_NAME = 'claudedeck-desktop';
+const LEGACY_DATA_SUBDIR_NAME = 'claudedeck-data';
+
+function resolvePlatformDataPath(
+  appDirName: string,
+  dataSubdirName: string,
+  platform: NodeJS.Platform,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  if (platform === 'darwin') {
+    return path.join(homeDir, 'Library', 'Application Support', appDirName, dataSubdirName);
+  }
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim() || path.join(homeDir, 'AppData', 'Roaming');
+    return path.join(appData, appDirName, dataSubdirName);
+  }
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || path.join(homeDir, '.config');
+  return path.join(xdgConfig, appDirName, dataSubdirName);
+}
 
 export function resolveDataDir(options: ResolveDataDirOptions = {}): string {
   const explicit = options.dataDir?.trim();
@@ -85,7 +105,7 @@ export function resolveDataDir(options: ResolveDataDirOptions = {}): string {
   }
 
   const env = options.env ?? process.env;
-  const envDir = env.CLAUDEDECK_DATA_DIR?.trim();
+  const envDir = env.CLAUDE_VM_DATA_DIR?.trim() || env.CLAUDEDECK_DATA_DIR?.trim();
   if (envDir) {
     return path.resolve(envDir);
   }
@@ -93,17 +113,26 @@ export function resolveDataDir(options: ResolveDataDirOptions = {}): string {
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
 
-  if (platform === 'darwin') {
-    return path.join(homeDir, 'Library', 'Application Support', APP_DIR_NAME, DATA_SUBDIR_NAME);
+  const primaryPath = resolvePlatformDataPath(
+    APP_DIR_NAME,
+    DATA_SUBDIR_NAME,
+    platform,
+    homeDir,
+    env,
+  );
+  if (!fs.existsSync(primaryPath)) {
+    const legacyPath = resolvePlatformDataPath(
+      LEGACY_APP_DIR_NAME,
+      LEGACY_DATA_SUBDIR_NAME,
+      platform,
+      homeDir,
+      env,
+    );
+    if (fs.existsSync(path.join(legacyPath, 'state.json'))) {
+      return legacyPath;
+    }
   }
-
-  if (platform === 'win32') {
-    const appData = env.APPDATA?.trim() || path.join(homeDir, 'AppData', 'Roaming');
-    return path.join(appData, APP_DIR_NAME, DATA_SUBDIR_NAME);
-  }
-
-  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || path.join(homeDir, '.config');
-  return path.join(xdgConfig, APP_DIR_NAME, DATA_SUBDIR_NAME);
+  return primaryPath;
 }
 
 function sanitizeProxyNode(node: ProxyNode): SanitizedProxyNode {

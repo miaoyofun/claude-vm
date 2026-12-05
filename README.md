@@ -33,7 +33,7 @@
 
 3. **全协议 Mihomo 代理核心 + 智能行识别 + Fail-Closed 防泄露**
    - 支持一键智能识别 `ip:port:user:pass`（住宅代理列表）、Clash/Mihomo YAML、Base64 订阅、Surge `.conf` 及 10 种代理协议（支持 12+ 种分享链接前缀：`vless` Reality、`vmess`、`trojan`、`ss`/`shadowsocks`、`hysteria2`/`hy2`、`tuic`、`anytls`、`socks5`/`socks5h`、`http`/`https`、`ssh`），支持 2–5 跳 `dialer-proxy` 链式代理。
-   - 默认路由强制为 `MATCH,REJECT`（零 `DIRECT` 回退）；代理密码、UUID 与私钥全部经系统钥匙串 `safeStorage` 加密存储于 `SecretVault`（`fsync` + `.bak` 容灾），运行时配置落于按 UID 隔离的 `0700` 易失目录。
+   - 默认路由强制为 `MATCH,REJECT`（零 `DIRECT` 回退）；代理密码、UUID 与私钥全部经 `SecretVault` 加密存储（macOS 采用本地 `0600` AAD 绑定 `AES-256-GCM` 免钥匙串密码弹窗，Windows 采用系统静默 DPAPI，`fsync` + `.bak` 容灾），运行时配置落于按 UID 隔离的 `0700` 易失目录。
 
 4. **仅限授权项目目录挂载 + Electron 45（Chromium 156）全上下文反检测独立窗口**
    - **`MountGuard` 严格边界校验**：严禁挂载 `/`、`$HOME`、`$HOME/Library` 及任何隐藏敏感目录（`~/.ssh`、`~/.claude`、`~/.aws` 等），在环境内通过 `bindfs` / 受限隧道统一映射为中立路径 `/workspace/projects/<alias>`（严格执行 `readOnly` 只读挂载）。

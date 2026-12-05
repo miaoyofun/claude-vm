@@ -157,7 +157,9 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(Object.keys(IPC_CHANNELS)).toHaveLength(44);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
-    expect(indexSource).toContain("app.setName('claudedeck-desktop')");
+    expect(indexSource).toContain("app.setName('Claude-VM')");
+    expect(indexSource).toContain("process.platform === 'darwin' ? null : safeStorage");
+    expect(indexSource).toContain("'claude-vm-data'");
     expect(indexSource).toContain('buildMainConsoleCsp');
     expect(indexSource).toContain('isAllowedMainConsoleRequestUrl');
     expect(indexSource).toContain('onBeforeRequest');

@@ -1,10 +1,10 @@
 services:
-  claudedeck-server:
+  claude-vm-server:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: claudedeck/server:latest
-    container_name: claudedeck-server
+    image: claude-vm/server:latest
+    container_name: claude-vm-server
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
@@ -31,7 +31,7 @@ services:
       - --key
       - /data/server.key.pem
     volumes:
-      - ${CLAUDEDECK_DATA_DIR:-claudedeck-data}:/data:ro
+      - ${CLAUDEDECK_DATA_DIR:-claude-vm-data}:/data:ro
     ports:
       - "${CLAUDEDECK_PORT:-8787}:8787"
     healthcheck:
@@ -49,4 +49,4 @@ services:
       start_period: 10s
 
 volumes:
-  claudedeck-data:
+  claude-vm-data:

@@ -57,12 +57,12 @@ const WIN_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.ico');
 const PNG_ICON_PATH = path.resolve(__dirname, '..', '..', 'assets', 'icon.png');
 const APP_ICON_PATH =
   process.platform === 'win32' && fs.existsSync(WIN_ICON_PATH) ? WIN_ICON_PATH : PNG_ICON_PATH;
-// Keep Electron's internal app name pinned to `claudedeck-desktop` alongside `canonicalUserData`
-// so macOS Keychain `safeStorage` continues resolving "claudedeck-desktop Safe Storage" across
-// the Claude-VM rebrand without invalidating previously encrypted proxy credentials.
-app.setName('claudedeck-desktop');
+// Pin Electron's internal app name & userData directory cleanly to `Claude-VM`.
+// On macOS, SecretVault uses local `0o600` AES-256-GCM encryption instead of macOS Keychain
+// `safeStorage` so distributed ad-hoc signed `.dmg` builds never trigger Keychain password prompts.
+app.setName('Claude-VM');
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.claudedeck.claude-vm');
+  app.setAppUserModelId('com.claudevm.desktop');
 }
 const isPackagedBuild =
   app.isPackaged || (Boolean(process.versions.electron) && !process.defaultApp);
@@ -101,7 +101,7 @@ function resolveSmokeLocalProxyConfig(): SmokeLocalProxyConfig | null {
 }
 
 const rawEnvDataDir = !isPackagedBuild
-  ? process.env.CLAUDEDECK_DATA_DIR?.trim() || undefined
+  ? process.env.CLAUDE_VM_DATA_DIR?.trim() || process.env.CLAUDEDECK_DATA_DIR?.trim() || undefined
   : undefined;
 
 if (isSmokeTest) {
@@ -114,9 +114,42 @@ if (isSmokeTest) {
   }
   app.setPath('userData', path.join(path.resolve(rawEnvDataDir), 'electron-user-data'));
 } else {
-  const canonicalUserData = path.join(app.getPath('appData'), 'claudedeck-desktop');
+  const canonicalUserData = path.join(app.getPath('appData'), 'Claude-VM');
   if (app.getPath('userData') !== canonicalUserData) {
     app.setPath('userData', canonicalUserData);
+  }
+}
+
+function migrateLegacyDesktopDataIfNeeded(targetDataDir: string): void {
+  const targetStatePath = path.join(targetDataDir, 'state.json');
+  if (fs.existsSync(targetStatePath)) {
+    return;
+  }
+  const legacyDataDir = path.join(app.getPath('appData'), 'claudedeck-desktop', 'claudedeck-data');
+  const legacyStatePath = path.join(legacyDataDir, 'state.json');
+  if (!fs.existsSync(legacyStatePath)) {
+    return;
+  }
+  try {
+    fs.mkdirSync(targetDataDir, { recursive: true, mode: 0o700 });
+    for (const fileName of ['state.json', 'state.json.bak', '.vault.key', 'secrets.enc.json']) {
+      const src = path.join(legacyDataDir, fileName);
+      const dst = path.join(targetDataDir, fileName);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        const stat = fs.lstatSync(src);
+        if (stat.isFile()) {
+          fs.copyFileSync(src, dst);
+          fs.chmodSync(dst, 0o600);
+        }
+      }
+    }
+    const legacyMihomoDir = path.join(legacyDataDir, 'mihomo');
+    const targetMihomoDir = path.join(targetDataDir, 'mihomo');
+    if (fs.existsSync(legacyMihomoDir) && !fs.existsSync(targetMihomoDir)) {
+      fs.cpSync(legacyMihomoDir, targetMihomoDir, { recursive: true });
+    }
+  } catch {
+    // Best-effort non-fatal migration from legacy claudedeck-desktop directory
   }
 }
 
@@ -1563,7 +1596,11 @@ if (hasSingleInstanceLock) {
       const dataDir =
         !isPackagedBuild && rawEnvDataDir
           ? path.resolve(rawEnvDataDir)
-          : path.join(app.getPath('userData'), 'claudedeck-data');
+          : path.join(app.getPath('userData'), 'claude-vm-data');
+
+      if (!isSmokeTest && !rawEnvDataDir) {
+        migrateLegacyDesktopDataIfNeeded(dataDir);
+      }
 
       const smokeLocalProxy = resolveSmokeLocalProxyConfig();
 
@@ -1590,7 +1627,9 @@ if (hasSingleInstanceLock) {
       };
       const deckServiceOptions: ExtendedDeckServiceInit = {
         dataDir,
-        safeStorage: isSmokeTest ? null : safeStorage,
+        // Avoid macOS Keychain prompts on ad-hoc signed distributed .dmg builds by using
+        // SecretVault's local 0600 AES-256-GCM (AAD-bound v2) store on darwin; keep silent OS DPAPI on Windows.
+        safeStorage: isSmokeTest || process.platform === 'darwin' ? null : safeStorage,
         isolatedWindowManager,
         autoExecLima: !isSmokeTest,
         guestScriptsDir,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ClaudeDeck Remote VPS One-Command Setup Script
+# Claude-VM Remote VPS One-Command Setup Script
 #
-# Generates a 256-bit Bearer token file at /opt/claudedeck/data/tunnel.token (root:10001 0640
+# Generates a 256-bit Bearer token file at /opt/claude-vm/data/tunnel.token (root:10001 0640
 # when run as root; 0600 when run non-root), creates a persistent ECDSA P-256 self-signed TLS
 # certificate with Subject Alternative Names (SAN) for the VPS public IP/domain + loopback,
 # starts the hardened Docker Compose stack, and prints the Endpoint URL, Pinned SHA-256
@@ -11,8 +11,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
-DATA_DIR="/opt/claudedeck/data"
-ENV_FILE="/opt/claudedeck/.env"
+DATA_DIR="/opt/claude-vm/data"
+ENV_FILE="/opt/claude-vm/.env"
 PUBLIC_HOST=""
 PORT="8787"
 CERT_DAYS="365"
@@ -35,7 +35,7 @@ Usage: install-vps.sh [options]
 
 Options:
   --public-host <ip-or-dns>  Public IP address or domain name for TLS SAN & wss:// URL
-  --data-dir <path>          Persistent secret/TLS directory (default: /opt/claudedeck/data)
+  --data-dir <path>          Persistent secret/TLS directory (default: /opt/claude-vm/data)
   --port <port>              Published TLS tunnel port (default: 8787)
   --days <days>              Self-signed TLS certificate validity in days (default: 365)
   --rotate-token             Regenerate tunnel.token even if it already exists
@@ -130,7 +130,7 @@ if [[ "${NO_START}" -eq 0 ]]; then
     exit 1
   fi
   if ! command -v docker >/dev/null 2>&1; then
-    echo "Error: docker is required to start the ClaudeDeck VPS stack." >&2
+    echo "Error: docker is required to start the Claude-VM VPS stack." >&2
     exit 1
   fi
   if ! docker compose version >/dev/null 2>&1; then
@@ -274,12 +274,12 @@ reject_if_symlink "${DATA_DIR}"
 chmod 0700 "${DATA_DIR}"
 
 if [[ "${ROTATE_TOKEN}" -eq 1 || ! -f "${TOKEN_FILE}" ]]; then
-  echo "[claudedeck-vps] Generating 256-bit Bearer token at ${TOKEN_FILE}..."
+  echo "[claude-vm-vps] Generating 256-bit Bearer token at ${TOKEN_FILE}..."
   reject_if_symlink "${TOKEN_FILE}"
   openssl rand -hex 32 > "${TOKEN_FILE}"
   chmod 0600 "${TOKEN_FILE}"
 else
-  echo "[claudedeck-vps] Preserving existing Bearer token at ${TOKEN_FILE}."
+  echo "[claude-vm-vps] Preserving existing Bearer token at ${TOKEN_FILE}."
   reject_if_symlink "${TOKEN_FILE}"
   chmod 0600 "${TOKEN_FILE}"
 fi
@@ -319,7 +319,7 @@ generate_persistent_tls_cert() {
     fi
   } > "${cnf_file}"
 
-  echo "[claudedeck-vps] Generating persistent ECDSA P-256 TLS certificate (SAN: ${PUBLIC_HOST})..."
+  echo "[claude-vm-vps] Generating persistent ECDSA P-256 TLS certificate (SAN: ${PUBLIC_HOST})..."
   local openssl_err=""
   if ! openssl_err="$(
     openssl req -x509 \
@@ -349,7 +349,7 @@ generate_persistent_tls_cert() {
 if [[ "${ROTATE_CERT}" -eq 1 || ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
   generate_persistent_tls_cert
 else
-  echo "[claudedeck-vps] Preserving existing TLS certificate at ${CERT_FILE}."
+  echo "[claude-vm-vps] Preserving existing TLS certificate at ${CERT_FILE}."
   chmod 0600 "${KEY_FILE}"
   chmod 0644 "${CERT_FILE}"
 fi
@@ -378,7 +378,7 @@ EOF
 chmod 0600 "${ENV_FILE}"
 
 if [[ "${NO_START}" -eq 0 ]]; then
-  echo "[claudedeck-vps] Starting ClaudeDeck Remote Server via Docker Compose..."
+  echo "[claude-vm-vps] Starting Claude-VM Remote Server via Docker Compose..."
   docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" up -d --build
 fi
 
@@ -390,7 +390,7 @@ ENDPOINT_URL="wss://${ADVERTISED_HOST}:${PORT}/tunnel"
 
 cat <<EOF
 ========================================================================
- ClaudeDeck Remote VPS Stack Configured
+ Claude-VM Remote VPS Stack Configured
 ========================================================================
  Endpoint URL   : ${ENDPOINT_URL}
  Pinned SHA-256 : ${PINNED_SHA256}

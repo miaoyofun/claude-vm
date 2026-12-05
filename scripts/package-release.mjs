@@ -18,7 +18,7 @@ const electronPkg = JSON.parse(
 );
 
 const APP_NAME = 'Claude-VM';
-const BUNDLE_ID = 'com.claudedeck.claude-vm';
+const BUNDLE_ID = 'com.claudevm.desktop';
 const APP_VERSION = rootPkg.version || '0.1.0';
 const ELECTRON_VERSION = electronPkg.version;
 const OUTPUT_DIR = path.join(repoRoot, 'release-artifacts');

@@ -175,7 +175,7 @@ export async function startRemoteServer(
         ? ['localhost', strippedPublicSan]
         : ['localhost'];
     const generated = await generateSelfSignedTlsCert({
-      commonName: 'claudedeck-vps',
+      commonName: 'claude-vm-vps',
       sanDns,
       sanIps,
     });
@@ -187,7 +187,7 @@ export async function startRemoteServer(
     host,
     port,
     token,
-    serviceName: 'claudedeck-server',
+    serviceName: 'claude-vm-server',
     certPem,
     keyPem,
   });

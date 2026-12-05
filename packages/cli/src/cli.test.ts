@@ -261,6 +261,14 @@ describe('@claudedeck/cli', () => {
     it('resolves platform default dataDirs and respects CLAUDEDECK_DATA_DIR override', () => {
       expect(
         resolveDataDir({
+          env: { CLAUDE_VM_DATA_DIR: '/custom/claude-vm-data' },
+          platform: 'darwin',
+          homeDir: '/Users/alice',
+        }),
+      ).toBe(path.resolve('/custom/claude-vm-data'));
+
+      expect(
+        resolveDataDir({
           env: { CLAUDEDECK_DATA_DIR: '/custom/claudedeck-data' },
           platform: 'darwin',
           homeDir: '/Users/alice',
@@ -273,7 +281,7 @@ describe('@claudedeck/cli', () => {
           platform: 'darwin',
           homeDir: '/Users/alice',
         }),
-      ).toBe('/Users/alice/Library/Application Support/claudedeck-desktop/claudedeck-data');
+      ).toBe('/Users/alice/Library/Application Support/Claude-VM/claude-vm-data');
 
       expect(
         resolveDataDir({
@@ -281,7 +289,7 @@ describe('@claudedeck/cli', () => {
           platform: 'win32',
           homeDir: '/win',
         }),
-      ).toBe(path.join('/win/AppData/Roaming', 'claudedeck-desktop', 'claudedeck-data'));
+      ).toBe(path.join('/win/AppData/Roaming', 'Claude-VM', 'claude-vm-data'));
 
       expect(
         resolveDataDir({
@@ -289,7 +297,7 @@ describe('@claudedeck/cli', () => {
           platform: 'linux',
           homeDir: '/home/alice',
         }),
-      ).toBe('/home/alice/.xdg/claudedeck-desktop/claudedeck-data');
+      ).toBe('/home/alice/.xdg/Claude-VM/claude-vm-data');
 
       expect(
         resolveDataDir({
@@ -297,7 +305,7 @@ describe('@claudedeck/cli', () => {
           platform: 'linux',
           homeDir: '/home/alice',
         }),
-      ).toBe('/home/alice/.config/claudedeck-desktop/claudedeck-data');
+      ).toBe('/home/alice/.config/Claude-VM/claude-vm-data');
     });
 
     it('supports help, --help, --version, and rejects unknown commands with exitCode 2', async () => {
@@ -316,7 +324,7 @@ describe('@claudedeck/cli', () => {
 
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
-      expect(verRes.stdout).toMatch(/claudedeck v\d+\.\d+\.\d+/);
+      expect(verRes.stdout).toMatch(/claude-vm v\d+\.\d+\.\d+/);
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);

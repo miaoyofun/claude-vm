@@ -52,8 +52,8 @@ RUN apt-get update \
       curl \
       openssl \
  && rm -rf /var/lib/apt/lists/* \
- && groupadd --gid 10001 --system claudedeck \
- && useradd --uid 10001 --gid 10001 --system --create-home --home-dir /home/claudedeck --shell /usr/sbin/nologin claudedeck \
+ && groupadd --gid 10001 --system claudevm \
+ && useradd --uid 10001 --gid 10001 --system --create-home --home-dir /home/claudevm --shell /usr/sbin/nologin claudevm \
  && install -d -m 0750 -o 0 -g 10001 /data
 
 COPY --from=builder --chown=0:0 /app/package.json /app/pnpm-workspace.yaml ./
