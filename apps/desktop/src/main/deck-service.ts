@@ -54,6 +54,7 @@ import {
   VerifyAllProfilesEgressInputSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
+  buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
@@ -141,6 +142,21 @@ function buildNodeRefreshIdentityKey(
   node: Pick<ProxyNode, 'protocol' | 'server' | 'port' | 'name'>,
 ): string {
   return `${node.protocol}|${node.server.toLowerCase()}|${node.port}|${node.name}`;
+}
+
+function extractNodeCredentialsForStorage(outboundConfig: Record<string, unknown>): {
+  sanitizedOutbound: Record<string, unknown>;
+  secretPayload: Record<string, unknown>;
+} {
+  const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(outboundConfig);
+  if (Object.prototype.hasOwnProperty.call(sanitizedOutbound, 'username')) {
+    const rawUsername = sanitizedOutbound.username;
+    delete sanitizedOutbound.username;
+    if (typeof rawUsername === 'string' && rawUsername.length > 0) {
+      secretPayload.username = rawUsername;
+    }
+  }
+  return { sanitizedOutbound, secretPayload };
 }
 
 function canonicalizeJsonValue(value: unknown): unknown {
@@ -803,7 +819,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       sources: state.proxySources,
       nodes: state.proxyNodes.map((n) => ({
         ...n,
-        outboundConfig: extractAndStripNodeSecrets(n.outboundConfig).sanitizedOutbound,
+        outboundConfig: extractNodeCredentialsForStorage(n.outboundConfig).sanitizedOutbound,
       })),
       chains: state.proxyChains,
       mihomoRunning: this.mihomo.isRunning(),
@@ -827,6 +843,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       sourceId,
       sourceName: input.sourceName.trim(),
       content: rawContent,
+      ...(input.defaultProtocol ? { defaultProtocol: input.defaultProtocol } : {}),
     });
 
     if (parsed.nodes.length === 0) {
@@ -837,17 +854,40 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error(`No supported proxy nodes found in imported content.${warningSuffix}`);
     }
 
+    let nodesToImport = parsed.nodes;
+    if (input.deduplicate === true) {
+      const existingNodes = this.store.getState().proxyNodes;
+      const seenKeys = new Set<string>(existingNodes.map((n) => this.buildNodeDedupKey(n)));
+      const uniqueNodes: ProxyNode[] = [];
+      for (const node of parsed.nodes) {
+        const key = this.buildNodeDedupKey(node);
+        if (seenKeys.has(key)) {
+          continue;
+        }
+        seenKeys.add(key);
+        uniqueNodes.push(node);
+      }
+      nodesToImport = uniqueNodes;
+
+      if (nodesToImport.length === 0) {
+        if (sourceSecretId) {
+          this.vault.deleteSecret(sourceSecretId);
+        }
+        return this.getProxiesState();
+      }
+    }
+
     const nowIso = new Date().toISOString();
     const sourceRecord: ProxySource = ProxySourceSchema.parse({
       id: sourceId,
       name: input.sourceName.trim(),
       kind: input.kind,
-      nodeCount: parsed.nodes.length,
+      nodeCount: nodesToImport.length,
       secretRefId: sourceSecretId,
       updatedAt: nowIso,
     });
 
-    const sanitizedNodes = this.sanitizeImportedNodes(parsed.nodes);
+    const sanitizedNodes = this.sanitizeImportedNodes(nodesToImport);
     const importedChains = this.collectValidatedImportedChains(parsed.chains, sanitizedNodes);
 
     this.store.mutate((draft) => {
@@ -952,7 +992,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     for (const parsedNode of parsed.nodes) {
       const key = buildNodeRefreshIdentityKey(parsedNode);
       const bucket = existingByKey.get(key);
-      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(
+      const { sanitizedOutbound, secretPayload } = extractNodeCredentialsForStorage(
         parsedNode.outboundConfig,
       );
       const hasNewSecrets = Object.keys(secretPayload).length > 0;
@@ -961,7 +1001,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         const existing = bucket.shift()!;
         usedNodeIds.add(existing.id);
 
-        const existingSanitized = extractAndStripNodeSecrets(
+        const existingSanitized = extractNodeCredentialsForStorage(
           existing.outboundConfig,
         ).sanitizedOutbound;
         const existingSecrets = parseExistingSecretRecord(existing.secretRefId);
@@ -1530,7 +1570,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
 
       const createdNode = createManualProxyNode(manualSource.id, input);
-      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(
+      const { sanitizedOutbound, secretPayload } = extractNodeCredentialsForStorage(
         createdNode.outboundConfig,
       );
       if (input.privateKeyPem && secretPayload['private-key'] === undefined) {
@@ -2618,9 +2658,29 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
+  private buildNodeDedupKey(node: ProxyNode): string {
+    const rehydrated = node.secretRefId
+      ? rehydrateProxyNode(node, (secretId) => this.vault.getSecret(secretId))
+      : node;
+    const username =
+      typeof rehydrated.outboundConfig.username === 'string' &&
+      rehydrated.outboundConfig.username.length > 0
+        ? rehydrated.outboundConfig.username
+        : undefined;
+    return buildAutoProxyDedupKey({
+      protocol: node.protocol,
+      tls: node.tls,
+      server: node.server,
+      port: node.port,
+      username,
+    });
+  }
+
   private sanitizeImportedNodes(nodes: readonly ProxyNode[]): ProxyNode[] {
     return nodes.map((node) => {
-      const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(node.outboundConfig);
+      const { sanitizedOutbound, secretPayload } = extractNodeCredentialsForStorage(
+        node.outboundConfig,
+      );
       const secretRefId =
         Object.keys(secretPayload).length > 0
           ? this.vault.putSecret(JSON.stringify(secretPayload), node.secretRefId ?? undefined)
@@ -2794,7 +2854,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private migratePlaintextNodeSecretsIfNeeded(): void {
     const current = this.store.getState();
     const hasPlaintextSecrets = current.proxyNodes.some(
-      (n) => Object.keys(extractAndStripNodeSecrets(n.outboundConfig).secretPayload).length > 0,
+      (n) => Object.keys(extractNodeCredentialsForStorage(n.outboundConfig).secretPayload).length > 0,
     );
     if (!hasPlaintextSecrets) {
       return;
@@ -2802,7 +2862,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     this.store.mutate((draft) => {
       draft.proxyNodes = draft.proxyNodes.map((node) => {
-        const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(
+        const { sanitizedOutbound, secretPayload } = extractNodeCredentialsForStorage(
           node.outboundConfig,
         );
         if (Object.keys(secretPayload).length === 0) {

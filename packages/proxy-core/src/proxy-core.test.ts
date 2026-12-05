@@ -479,6 +479,140 @@ proxies:
       expect(byName.has('Hy2-ReversedRange')).toBe(false);
       expect(byName.has('VLESS-BadMultiPort')).toBe(false);
     });
+
+    it('parses Webshare plain ip:port:user:pass lists with defaultProtocol (socks5/https), {remark}, [refreshUrl], and bracketed IPv6', () => {
+      const webshareLines = [
+        '198.51.100.10:6224:wsuser1:wspass1',
+        '198.51.100.11:6225:wsuser2:wspass2',
+        '198.51.100.12:6226:wsuser3:pass:with:colons',
+        '198.51.100.13:6227:wsuser4:wspass4',
+        '198.51.100.14:6228:wsuser5:wspass5',
+      ].join('\n');
+
+      // 1. Default protocol = socks5
+      const socksRes = parseProxyContent({
+        sourceId: 'src-webshare-socks5',
+        sourceName: 'Webshare SOCKS5',
+        content: webshareLines,
+        defaultProtocol: 'socks5',
+      });
+      expect(socksRes.warnings).toEqual([]);
+      expect(socksRes.nodes).toHaveLength(5);
+      expect(socksRes.nodes[0]).toMatchObject({
+        name: '198.51.100.10:6224',
+        protocol: 'socks5',
+        tls: false,
+        server: '198.51.100.10',
+        port: 6224,
+        outboundConfig: {
+          username: 'wsuser1',
+          password: 'wspass1',
+          udp: true,
+        },
+      });
+      expect(socksRes.nodes[2]?.outboundConfig).toEqual({
+        username: 'wsuser3',
+        password: 'pass:with:colons',
+        udp: true,
+      });
+
+      // 2. Default protocol = https -> protocol: 'http', tls: true
+      const httpsRes = parseProxyContent({
+        sourceId: 'src-webshare-https',
+        sourceName: 'Webshare HTTPS',
+        content: webshareLines,
+        defaultProtocol: 'https',
+      });
+      expect(httpsRes.warnings).toEqual([]);
+      expect(httpsRes.nodes).toHaveLength(5);
+      for (const node of httpsRes.nodes) {
+        expect(node.protocol).toBe('http');
+        expect(node.tls).toBe(true);
+        expect(node.outboundConfig.udp).toBeUndefined();
+      }
+      expect(httpsRes.nodes[4]).toMatchObject({
+        name: '198.51.100.14:6228',
+        server: '198.51.100.14',
+        port: 6228,
+        outboundConfig: {
+          username: 'wsuser5',
+          password: 'wspass5',
+        },
+      });
+
+      // 3. Extended formats: {备注}, [刷新URL], IPv6, user:pass@ip:port, https://, ssh://, and loopback rejection
+      const mixedLines = [
+        '198.51.100.20:8000:u1:p1{美国-静态}',
+        'socks5://198.51.100.21:8000[https://refresh.example/1]{自动刷新-SOCKS5}',
+        'http://u2:p2@198.51.100.22:8080[https://refresh.example/2]{香港-HTTP}',
+        'https://u3:p3@198.51.100.23:8443{日本-HTTPS}',
+        'ssh://ops:sshpw@198.51.100.24:22[https://refresh.example/3]{德国-SSH}',
+        '[2001:db8::1]:8000:u6:p6',
+        'u7:p7@203.0.113.10:9000{At-Syntax}',
+        '127.0.0.1:7890:loop:back',
+      ].join('\n');
+
+      const mixedRes = parseProxyContent({
+        sourceId: 'src-mixed-auto',
+        sourceName: 'Mixed Auto',
+        content: mixedLines,
+        defaultProtocol: 'socks5',
+      });
+
+      expect(mixedRes.nodes).toHaveLength(7);
+      expect(mixedRes.warnings).toHaveLength(1);
+      expect(mixedRes.warnings[0]).toContain('127.0.0.1:7890');
+
+      const mixedByName = new Map(mixedRes.nodes.map((n) => [n.name, n]));
+      expect(mixedByName.get('美国-静态')).toMatchObject({
+        protocol: 'socks5',
+        tls: false,
+        server: '198.51.100.20',
+        port: 8000,
+        outboundConfig: { username: 'u1', password: 'p1', udp: true },
+      });
+      expect(mixedByName.get('自动刷新-SOCKS5')).toMatchObject({
+        protocol: 'socks5',
+        tls: false,
+        server: '198.51.100.21',
+        port: 8000,
+      });
+      expect(mixedByName.get('香港-HTTP')).toMatchObject({
+        protocol: 'http',
+        tls: false,
+        server: '198.51.100.22',
+        port: 8080,
+        outboundConfig: { username: 'u2', password: 'p2' },
+      });
+      expect(mixedByName.get('日本-HTTPS')).toMatchObject({
+        protocol: 'http',
+        tls: true,
+        server: '198.51.100.23',
+        port: 8443,
+        outboundConfig: { username: 'u3', password: 'p3' },
+      });
+      expect(mixedByName.get('德国-SSH')).toMatchObject({
+        protocol: 'ssh',
+        tls: false,
+        server: '198.51.100.24',
+        port: 22,
+        outboundConfig: { username: 'ops', password: 'sshpw' },
+      });
+      expect(mixedByName.get('2001:db8::1:8000')).toMatchObject({
+        protocol: 'socks5',
+        tls: false,
+        server: '2001:db8::1',
+        port: 8000,
+        outboundConfig: { username: 'u6', password: 'p6', udp: true },
+      });
+      expect(mixedByName.get('At-Syntax')).toMatchObject({
+        protocol: 'socks5',
+        tls: false,
+        server: '203.0.113.10',
+        port: 9000,
+        outboundConfig: { username: 'u7', password: 'p7', udp: true },
+      });
+    });
   });
 
   describe('allocateDedicatedPorts & compileMihomoConfig fail-closed guarantees', () => {

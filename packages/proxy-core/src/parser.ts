@@ -4,7 +4,10 @@ import {
   AddManualProxyInputSchema,
   ProxyNodeSchema,
   isSelfReferentialProxyLoopback,
+  parseAutoProxyLine,
   type AddManualProxyInput,
+  type DefaultProxyProtocol,
+  type ParsedAutoProxyLine,
   type ProxyChain,
   type ProxyNode,
   type ProxyProtocol,
@@ -1062,10 +1065,150 @@ function parseSingleShareUri(
   });
 }
 
+const SIMPLE_AUTO_SCHEMES = new Set<string>([
+  'socks5',
+  'socks5h',
+  'socks',
+  'http',
+  'https',
+  'ssh',
+]);
+
+const TRAILING_AUTO_PROXY_SUFFIX_RE =
+  /(?:\{[^{}]{1,120}\}|\[https?:\/\/[^[\]\s]{4,512}\])$/i;
+
+function buildProxyNodeFromAutoLine(
+  parsed: ParsedAutoProxyLine,
+  sourceId: string,
+  index: number,
+  warnings: string[],
+): ProxyNode | null {
+  if (
+    parsed.status !== 'valid' ||
+    !parsed.protocol ||
+    !parsed.server ||
+    parsed.port === undefined
+  ) {
+    return null;
+  }
+
+  // Advanced URI protocols (vless/vmess/trojan/ss/hysteria2/tuic/anytls) must be parsed
+  // by the full share-URI parser so protocol-specific outboundConfig fields & validations apply.
+  if (
+    parsed.protocol !== 'socks5' &&
+    parsed.protocol !== 'http' &&
+    parsed.protocol !== 'ssh'
+  ) {
+    return parsed.normalizedUri
+      ? parseSingleShareUri(parsed.normalizedUri, sourceId, index, warnings)
+      : null;
+  }
+
+  const name = parsed.remark || `${parsed.server}:${parsed.port}`;
+  if (isSelfReferentialLoopback(parsed.server, parsed.port)) {
+    warnings.push(
+      `Skipped self-referential loopback proxy ${parsed.server}:${parsed.port} ("${name}") to prevent routing loops.`,
+    );
+    return null;
+  }
+
+  const outboundConfig: Record<string, unknown> = {};
+  if (parsed.username !== undefined && parsed.username.length > 0) {
+    outboundConfig.username = parsed.username;
+  }
+  if (parsed.password !== undefined && parsed.password.length > 0) {
+    outboundConfig.password = parsed.password;
+  }
+  if (parsed.protocol === 'socks5') {
+    outboundConfig.udp = true;
+  }
+
+  return ProxyNodeSchema.parse({
+    id: buildDeterministicNodeId(sourceId, index, parsed.protocol, parsed.server, parsed.port, name),
+    name,
+    sourceId,
+    protocol: parsed.protocol,
+    server: parsed.server,
+    port: parsed.port,
+    tls: Boolean(parsed.tls),
+    skipCertVerify: false,
+    transport: 'tcp',
+    outboundConfig,
+    secretRefId: null,
+    latencyMs: null,
+    lastError: null,
+  });
+}
+
+function parseAutoOrShareLine(
+  rawLine: string,
+  sourceId: string,
+  index: number,
+  defaultProtocol: DefaultProxyProtocol,
+  warnings: string[],
+): ProxyNode | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith(';')) {
+    return null;
+  }
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+
+  // Scheme-less plain lines (Webshare `ip:port:user:pass`, `ip:port`, `user:pass@ip:port`, `[ipv6]:port:user:pass`)
+  if (!schemeMatch) {
+    const autoParsed = parseAutoProxyLine(trimmed, defaultProtocol, index + 1);
+    if (autoParsed.status === 'valid') {
+      return buildProxyNodeFromAutoLine(autoParsed, sourceId, index, warnings);
+    }
+    warnings.push(
+      `Malformed proxy line at line ${index + 1}: ${autoParsed.reason ?? 'unrecognized format'}.`,
+    );
+    return null;
+  }
+
+  const schemeLower = schemeMatch[1]!.toLowerCase();
+
+  // Simple URI schemes with trailing `{remark}` or `[refreshUrl]` suffix (no `#` fragment)
+  if (
+    SIMPLE_AUTO_SCHEMES.has(schemeLower) &&
+    !trimmed.includes('#') &&
+    TRAILING_AUTO_PROXY_SUFFIX_RE.test(trimmed)
+  ) {
+    const autoParsed = parseAutoProxyLine(trimmed, defaultProtocol, index + 1);
+    if (autoParsed.status === 'valid') {
+      return buildProxyNodeFromAutoLine(autoParsed, sourceId, index, warnings);
+    }
+  }
+
+  // Standard 12-scheme URI parser (preserves VLESS/VMess/Trojan/SS/Hy2/TUIC/AnyTLS, query params, base64 creds, etc.)
+  const uriWarnings: string[] = [];
+  const uriNode = parseSingleShareUri(trimmed, sourceId, index, uriWarnings);
+  if (uriNode) {
+    warnings.push(...uriWarnings);
+    return uriNode;
+  }
+
+  // Fallback to auto-line parser for simple-scheme extended variants (e.g. `socks5://host:port:user:pass`)
+  if (SIMPLE_AUTO_SCHEMES.has(schemeLower)) {
+    const autoParsed = parseAutoProxyLine(trimmed, defaultProtocol, index + 1);
+    if (autoParsed.status === 'valid') {
+      return buildProxyNodeFromAutoLine(autoParsed, sourceId, index, warnings);
+    }
+    if (autoParsed.reason) {
+      warnings.push(`Malformed proxy URI at line ${index + 1}: ${autoParsed.reason}.`);
+      return null;
+    }
+  }
+
+  warnings.push(...uriWarnings);
+  return null;
+}
+
 function parseYamlProxyEntries(
   entries: readonly unknown[],
   sourceId: string,
   sourceName: string,
+  defaultProtocol: DefaultProxyProtocol,
   warnings: string[],
 ): ProxyNode[] {
   const nodes: ProxyNode[] = [];
@@ -1073,7 +1216,7 @@ function parseYamlProxyEntries(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     if (typeof entry === 'string') {
-      const parsed = parseSingleShareUri(entry, sourceId, i, warnings);
+      const parsed = parseAutoOrShareLine(entry, sourceId, i, defaultProtocol, warnings);
       if (parsed) nodes.push(parsed);
       continue;
     }
@@ -1192,6 +1335,7 @@ function tryParseAsClashYaml(
   text: string,
   sourceId: string,
   sourceName: string,
+  defaultProtocol: DefaultProxyProtocol,
   warnings: string[],
 ): ProxyNode[] | null {
   const looksLikeYaml = /(?:^|\n)\s*(?:proxies|payload)\s*:/m.test(text);
@@ -1213,7 +1357,7 @@ function tryParseAsClashYaml(
       warnings.push('YAML content does not contain a "proxies" or "payload" array.');
       return [];
     }
-    return parseYamlProxyEntries(entries, sourceId, sourceName, warnings);
+    return parseYamlProxyEntries(entries, sourceId, sourceName, defaultProtocol, warnings);
   } catch {
     warnings.push('YAML parse error: invalid YAML syntax.');
     return [];
@@ -1226,8 +1370,10 @@ export function parseProxyContent(input: {
   content: string;
   baseDir?: string;
   entryFilePath?: string;
+  defaultProtocol?: DefaultProxyProtocol;
 }): ParseProxyResult {
   const warnings: string[] = [];
+  const defaultProtocol: DefaultProxyProtocol = input.defaultProtocol ?? 'socks5';
   const raw = input.content.replace(/^\uFEFF/, '').trim();
 
   if (!raw) {
@@ -1236,7 +1382,13 @@ export function parseProxyContent(input: {
   }
 
   // 1. Direct Clash / Mihomo YAML
-  const yamlNodes = tryParseAsClashYaml(raw, input.sourceId, input.sourceName, warnings);
+  const yamlNodes = tryParseAsClashYaml(
+    raw,
+    input.sourceId,
+    input.sourceName,
+    defaultProtocol,
+    warnings,
+  );
   if (yamlNodes !== null) {
     return { nodes: yamlNodes, warnings };
   }
@@ -1269,6 +1421,7 @@ export function parseProxyContent(input: {
         decodedTrimmed,
         input.sourceId,
         input.sourceName,
+        defaultProtocol,
         warnings,
       );
       if (decodedYamlNodes !== null) {
@@ -1291,13 +1444,13 @@ export function parseProxyContent(input: {
     }
   }
 
-  // 4. Line-separated share URIs
+  // 4. Line-separated share URIs & universal plain-line proxies
   const lines = textToParseAsUris.split(/\r?\n/);
   const nodes: ProxyNode[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]?.trim();
-    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
-    const node = parseSingleShareUri(line, input.sourceId, i, warnings);
+    if (!line || line.startsWith('#') || line.startsWith('//') || line.startsWith(';')) continue;
+    const node = parseAutoOrShareLine(line, input.sourceId, i, defaultProtocol, warnings);
     if (node) {
       nodes.push(node);
     }

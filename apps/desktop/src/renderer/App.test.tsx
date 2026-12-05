@@ -3237,4 +3237,146 @@ describe('ClaudeDeck Desktop Console UI', () => {
       document.head.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content,
     ).toBe('dark');
   });
+
+  it('auto-recognizes Webshare proxy lists & .txt uploads in minimalist ProxyPoolView, masks passwords, switches default protocol live, and collapses advanced panels by default', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const importSpy = vi.spyOn(baseApi, 'importProxyContent');
+    window.claudedeck = baseApi;
+
+    render(<App />);
+
+    // Navigate to Proxy Pool view
+    fireEvent.click(screen.getByRole('button', { name: /代理与链路/i }));
+    const nodesRegion = await screen.findByRole('region', { name: 'Proxy Pool Nodes' });
+    expect(nodesRegion).toBeTruthy();
+
+    // Verify 4-box Engine Status Banner is removed and all 3 advanced <details> panels start collapsed
+    expect(screen.queryByText('Fail-Closed Routing Policy')).toBeNull();
+    const detailsElements = Array.from(document.querySelectorAll('details.deck-disclosure'));
+    expect(detailsElements).toHaveLength(3);
+    for (const detailsEl of detailsElements) {
+      expect((detailsEl as HTMLDetailsElement).open).toBe(false);
+    }
+
+    // 1. Paste 5 Webshare-format lines (including IPv6 & {remark}) + 1 duplicate + 1 invalid line
+    const pasteInput = screen.getByLabelText('批量粘贴代理 IP') as HTMLTextAreaElement;
+    const websharePayload = [
+      '198.51.100.10:6224:u1:SecretPass1',
+      '198.51.100.11:6225:u2:SecretPass2{US-Node-2}',
+      '198.51.100.12:6226:u3:SecretPass3',
+      '203.0.113.20:8080:u4:SecretPass4',
+      '[2001:db8::1]:1080:u5:SecretPass5',
+      '198.51.100.10:6224:u1:SecretPass1',
+      'not-a-valid-proxy-line',
+    ].join('\n');
+
+    fireEvent.change(pasteInput, { target: { value: websharePayload } });
+
+    // Live recognition counts
+    expect(screen.getByText('已识别 5 条')).toBeTruthy();
+    expect(screen.getByText('重复 1 条')).toBeTruthy();
+    expect(screen.getByText('无效 1 条')).toBeTruthy();
+
+    // Live preview table masks all passwords as •••••• and NEVER echoes plaintext passwords
+    const previewRegion = screen.getByRole('region', { name: '自动识别代理预览' });
+    expect(previewRegion.querySelectorAll('tbody tr')).toHaveLength(7);
+    expect(within(previewRegion).getAllByText('••••••')).toHaveLength(6); // 5 valid + 1 duplicate
+    expect(within(previewRegion).getAllByText('SOCKS5')).toHaveLength(6);
+    expect(within(previewRegion).getByText('US-Node-2')).toBeTruthy();
+    expect(within(previewRegion).getAllByText('有效')).toHaveLength(5);
+    expect(within(previewRegion).getAllByText('重复')).toHaveLength(1);
+    expect(within(previewRegion).getAllByText('无效')).toHaveLength(1);
+
+    const getDomTextExcludingTextarea = (): string => {
+      const clone = document.body.cloneNode(true) as HTMLElement;
+      for (const ta of clone.querySelectorAll('textarea')) {
+        ta.remove();
+      }
+      return clone.textContent ?? '';
+    };
+
+    for (const secret of ['SecretPass1', 'SecretPass2', 'SecretPass3', 'SecretPass4', 'SecretPass5']) {
+      expect(previewRegion.textContent).not.toContain(secret);
+      expect(previewRegion.innerHTML).not.toContain(secret);
+      expect(getDomTextExcludingTextarea()).not.toContain(secret);
+    }
+
+    // 2. Switching 默认协议 from SOCKS5 -> HTTPS updates live preview protocol immediately
+    const defaultProtoSelect = screen.getByLabelText('默认代理协议') as HTMLSelectElement;
+    expect(defaultProtoSelect.value).toBe('socks5');
+    fireEvent.change(defaultProtoSelect, { target: { value: 'https' } });
+    expect(within(previewRegion).getAllByText('HTTPS')).toHaveLength(6);
+    expect(within(previewRegion).queryByText('SOCKS5')).toBeNull();
+
+    // 3. Click "添加到代理池 (5)" -> calls importProxyContent with normalized URIs + defaultProtocol + deduplicate: true
+    const addBtn = screen.getByRole('button', { name: '添加到代理池 (5)' });
+    fireEvent.click(addBtn);
+
+    await waitFor(() => {
+      expect(importSpy).toHaveBeenCalledTimes(1);
+      expect(pasteInput.value).toBe('');
+      expect(screen.getByTestId('proxy-pool-status').textContent).toContain('已添加 5 条代理');
+    });
+
+    const firstCallArg = importSpy.mock.calls[0]![0];
+    expect(firstCallArg.sourceName).toBe('代理池');
+    expect(firstCallArg.kind).toBe('uri-list');
+    expect(firstCallArg.defaultProtocol).toBe('https');
+    expect(firstCallArg.deduplicate).toBe(true);
+    expect(firstCallArg.contentOrUrl).toContain('https://u1:SecretPass1@198.51.100.10:6224');
+    expect(firstCallArg.contentOrUrl).toContain('#US-Node-2');
+    expect(firstCallArg.contentOrUrl).toContain('[2001:db8::1]:1080');
+
+    // Verify Proxy Pool Nodes table populated with 5 nodes and ZERO plaintext password exposure anywhere in DOM
+    const populatedRows = nodesRegion.querySelectorAll('tbody tr');
+    expect(populatedRows).toHaveLength(5);
+    expect(within(nodesRegion).getByRole('rowheader', { name: '198.51.100.10:6224' })).toBeTruthy();
+    expect(within(nodesRegion).getByRole('rowheader', { name: 'US-Node-2' })).toBeTruthy();
+    expect(within(nodesRegion).getByRole('rowheader', { name: '2001:db8::1:1080' })).toBeTruthy();
+    expect(nodesRegion.textContent).not.toContain('SecretPass1');
+    expect(document.body.textContent).not.toContain('SecretPass1');
+    expect(document.body.innerHTML).not.toContain('SecretPass1');
+
+    const storedState = await baseApi.getProxiesState();
+    expect(storedState.nodes).toHaveLength(5);
+    for (const node of storedState.nodes) {
+      expect(node.secretRefId).toBeTruthy();
+      expect(JSON.stringify(node)).not.toContain('SecretPass');
+    }
+
+    // 4. Uploading a .txt file via <input type="file"> auto-populates, sanitizes source name, & recognizes lines
+    const fileInput = screen.getByLabelText(/选择代理文件/i) as HTMLInputElement;
+    const txtContent = [
+      '203.0.113.30:8000:u6:FilePass6',
+      '203.0.113.31:8001:u7:FilePass7{EU-Edge}',
+    ].join('\n');
+    const txtFile = new File([txtContent], 'webshare-us-list.txt', { type: 'text/plain' });
+
+    fireEvent.change(fileInput, { target: { files: [txtFile] } });
+
+    await waitFor(() => {
+      expect(pasteInput.value).toBe(txtContent);
+      expect(screen.getByText('已识别 2 条')).toBeTruthy();
+    });
+
+    const sourceNameInput = screen.getByLabelText('代理来源名称') as HTMLInputElement;
+    expect(sourceNameInput.value).toBe('webshare-us-list');
+    expect(getDomTextExcludingTextarea()).not.toContain('FilePass6');
+    expect(getDomTextExcludingTextarea()).not.toContain('FilePass7');
+
+    fireEvent.click(screen.getByRole('button', { name: '添加到代理池 (2)' }));
+
+    await waitFor(() => {
+      expect(nodesRegion.querySelectorAll('tbody tr')).toHaveLength(7);
+      expect(within(nodesRegion).getByText('EU-Edge')).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('FilePass6');
+    expect(document.body.textContent).not.toContain('FilePass7');
+
+    // 5. Strict 2 MiB file size guard rejects oversized file cleanly
+    const oversizedFile = new File(['x'], 'too-big.txt', { type: 'text/plain' });
+    Object.defineProperty(oversizedFile, 'size', { value: 2 * 1024 * 1024 + 1 });
+    fireEvent.change(fileInput, { target: { files: [oversizedFile] } });
+    expect((await screen.findByRole('alert')).textContent).toMatch(/2 MiB/);
+  });
 });

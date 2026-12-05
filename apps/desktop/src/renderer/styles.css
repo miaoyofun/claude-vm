@@ -2211,6 +2211,243 @@ dialog::backdrop {
 }
 
 /* =========================================================================
+   Smart Auto-Recognize Proxy Quick Import (Apple Minimalist 2-Column)
+   ========================================================================= */
+.quick-import-card {
+  gap: 14px;
+}
+
+.quick-import-grid {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+.quick-import-guide {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-inset);
+  min-inline-size: 0;
+}
+
+.quick-import-guide__title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text-primary);
+}
+
+.quick-import-guide__examples {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.quick-import-example {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-drop-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 12px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  text-align: center;
+}
+
+.file-drop-zone--active {
+  border-color: var(--accent-cyan);
+  background: var(--accent-cyan-bg);
+  box-shadow: 0 0 0 3px var(--accent-cyan-bg);
+}
+
+.file-drop-zone__icon {
+  color: var(--accent-cyan);
+  flex-shrink: 0;
+}
+
+.file-drop-zone__hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.quick-import-file-pill {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-import-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.quick-import-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.quick-import-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quick-import-control-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.select--compact,
+.input--compact {
+  padding: 5px 9px;
+  font-size: 12.5px;
+  inline-size: auto;
+}
+
+.select--compact {
+  min-inline-size: 104px;
+}
+
+.input--compact {
+  inline-size: 156px;
+}
+
+.quick-import-dedup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  margin-inline-start: auto;
+}
+
+.quick-import-textarea {
+  min-block-size: 120px;
+  line-height: 1.55;
+}
+
+.quick-import-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.quick-import-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.quick-import-preview {
+  max-block-size: 220px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: auto;
+}
+
+.quick-import-preview__table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+
+.quick-import-preview__table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.quick-import-preview__table thead th {
+  padding: 7px 10px;
+  background: var(--bg-elevated);
+  border-block-end: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.quick-import-preview__table tbody td {
+  padding: 7px 10px;
+  border-block-end: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.quick-import-preview__table tbody tr:last-child td {
+  border-block-end: none;
+}
+
+.quick-import-preview__table tbody tr:hover td {
+  background: var(--bg-row-hover);
+}
+
+.password-mask {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  letter-spacing: 0.08em;
+}
+
+.proxy-pool-section {
+  min-inline-size: 0;
+}
+
+@media (width < 880px) {
+  .quick-import-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .quick-import-dedup {
+    margin-inline-start: 0;
+  }
+}
+
+/* =========================================================================
    Proxy Sources, Search/Sort & Filter Toolbar
    ========================================================================= */
 .proxy-sources-list {
@@ -2277,6 +2514,10 @@ dialog::backdrop {
 }
 
 @media (hover: hover) {
+  .file-drop-zone:hover {
+    border-color: var(--border-strong);
+  }
+
   .proxy-search-clear:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
@@ -2324,7 +2565,8 @@ dialog::backdrop {
   .breadcrumb-btn,
   .input,
   .select,
-  .textarea {
+  .textarea,
+  .file-drop-zone {
     transition:
       background-color 140ms ease,
       border-color 140ms ease,
@@ -2372,7 +2614,8 @@ dialog::backdrop {
 
   .input:focus,
   .select:focus,
-  .textarea:focus {
+  .textarea:focus,
+  .file-drop-zone--active {
     outline: 2px solid Highlight;
     box-shadow: none;
   }
@@ -2398,6 +2641,7 @@ dialog::backdrop {
   .table-wrapper,
   .deck-dialog__body,
   .file-explorer__list,
+  .quick-import-preview,
   .vnc-viewer__stage--native {
     scrollbar-width: auto;
   }
@@ -2408,6 +2652,7 @@ dialog::backdrop {
   .table-wrapper::-webkit-scrollbar,
   .deck-dialog__body::-webkit-scrollbar,
   .file-explorer__list::-webkit-scrollbar,
+  .quick-import-preview::-webkit-scrollbar,
   .vnc-viewer__stage--native::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -2419,6 +2664,7 @@ dialog::backdrop {
   .table-wrapper::-webkit-scrollbar-thumb,
   .deck-dialog__body::-webkit-scrollbar-thumb,
   .file-explorer__list::-webkit-scrollbar-thumb,
+  .quick-import-preview::-webkit-scrollbar-thumb,
   .vnc-viewer__stage--native::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
     border-radius: 999px;
@@ -2432,6 +2678,7 @@ dialog::backdrop {
   .table-wrapper::-webkit-scrollbar-track,
   .deck-dialog__body::-webkit-scrollbar-track,
   .file-explorer__list::-webkit-scrollbar-track,
+  .quick-import-preview::-webkit-scrollbar-track,
   .vnc-viewer__stage--native::-webkit-scrollbar-track {
     background: var(--scrollbar-track);
   }

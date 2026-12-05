@@ -1,44 +1,46 @@
-import type {
-  AccountDispatchDecision,
-  AddManualProxyInput,
-  AuthorizedMount,
-  BatchProfileEgressEntry,
-  ClaudeDeckBridgeApi,
-  CreateProfileInput,
-  DispatchAccountInput,
-  EgressCheckResult,
-  ExportProfilesBackupInput,
-  FingerprintIdentity,
-  FleetAuditFinding,
-  FleetAuditReport,
-  HostRuntimeCapabilities,
-  ImportProfilesBackupInput,
-  ImportProxyContentInput,
-  InstallMihomoInput,
-  IsolatedWindowInfo,
-  JailedMountDirEntry,
-  JailedMountFilePreview,
-  ListJailedMountDirInput,
-  LocalProxyClientDiscovery,
-  MihomoInstallInfo,
-  MihomoInstallResult,
-  OpenIsolatedWindowInput,
-  Profile,
-  ProfileDiagnosticsReport,
-  ProxiesStateSnapshot,
-  ProxyChain,
-  ProxyNode,
-  ProxySource,
-  ReadJailedMountFileInput,
-  RefreshProxySourceResult,
-  ResetIdentityMode,
-  RuntimeInstanceInfo,
-  SaveProxyChainInput,
-  UpdateClaudeAccountMetaInput,
-  UpdateProfileInput,
-  VerifyAllProfilesEgressInput,
-  VerifyAllProfilesEgressResult,
-  WorkbenchSurface,
+import {
+  buildAutoProxyDedupKey,
+  parseAutoProxyInput,
+  type AccountDispatchDecision,
+  type AddManualProxyInput,
+  type AuthorizedMount,
+  type BatchProfileEgressEntry,
+  type ClaudeDeckBridgeApi,
+  type CreateProfileInput,
+  type DispatchAccountInput,
+  type EgressCheckResult,
+  type ExportProfilesBackupInput,
+  type FingerprintIdentity,
+  type FleetAuditFinding,
+  type FleetAuditReport,
+  type HostRuntimeCapabilities,
+  type ImportProfilesBackupInput,
+  type ImportProxyContentInput,
+  type InstallMihomoInput,
+  type IsolatedWindowInfo,
+  type JailedMountDirEntry,
+  type JailedMountFilePreview,
+  type ListJailedMountDirInput,
+  type LocalProxyClientDiscovery,
+  type MihomoInstallInfo,
+  type MihomoInstallResult,
+  type OpenIsolatedWindowInput,
+  type Profile,
+  type ProfileDiagnosticsReport,
+  type ProxiesStateSnapshot,
+  type ProxyChain,
+  type ProxyNode,
+  type ProxySource,
+  type ReadJailedMountFileInput,
+  type RefreshProxySourceResult,
+  type ResetIdentityMode,
+  type RuntimeInstanceInfo,
+  type SaveProxyChainInput,
+  type UpdateClaudeAccountMetaInput,
+  type UpdateProfileInput,
+  type VerifyAllProfilesEgressInput,
+  type VerifyAllProfilesEgressResult,
+  type WorkbenchSurface,
 } from '@claudedeck/shared';
 
 const FORBIDDEN_MOUNT_EXACT = new Set([
@@ -983,52 +985,63 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
 
     async importProxyContent(input: ImportProxyContentInput) {
       const srcId = `src_${randomHex(8)}`;
-      const lines = input.contentOrUrl
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-
       const parsedNodes: ProxyNode[] = [];
-      for (const line of lines) {
-        if (input.kind === 'surge-import') {
-          const surgeMatch = /^([^=#[]+?)\s*=\s*(socks5|http|https|trojan|ss|vmess|vless|snell)\s*,\s*([^,\s]+)\s*,\s*(\d+)/i.exec(
-            line,
-          );
-          if (surgeMatch) {
-            const name = surgeMatch[1]!.trim();
-            const rawProto = surgeMatch[2]!.toLowerCase();
-            const protocol = (
-              rawProto === 'https' ? 'http' : rawProto === 'snell' ? 'socks5' : rawProto
-            ) as ProxyNode['protocol'];
-            const server = surgeMatch[3]!.trim();
-            const port = Number.parseInt(surgeMatch[4]!, 10);
-            parsedNodes.push({
-              id: `node_${randomHex(8)}`,
-              name,
-              sourceId: srcId,
-              protocol,
-              server,
-              port,
-              tls: rawProto === 'https' || rawProto === 'trojan' || line.includes('tls=true'),
-              transport: 'tcp',
-              skipCertVerify: false,
-              outboundConfig: { type: protocol, server, port },
-              secretRefId: `sec_${randomHex(8)}`,
-              latencyMs: 34 + ((parsedNodes.length * 13) % 70),
-              lastError: null,
-            });
+
+      if (input.kind === 'uri-list') {
+        const shouldDeduplicate = input.deduplicate ?? true;
+        const existingDedupKeys = shouldDeduplicate
+          ? new Set<string>(
+              nodes.map((n) => {
+                const rawUser = n.outboundConfig?.username;
+                const username =
+                  typeof rawUser === 'string' && rawUser.length > 0 ? rawUser : undefined;
+                return buildAutoProxyDedupKey({
+                  protocol: n.protocol,
+                  tls: n.tls,
+                  server: n.server,
+                  port: n.port,
+                  username,
+                });
+              }),
+            )
+          : undefined;
+
+        const summary = parseAutoProxyInput(input.contentOrUrl, {
+          defaultProtocol: input.defaultProtocol ?? 'socks5',
+          deduplicate: shouldDeduplicate,
+          existingDedupKeys,
+        });
+
+        for (const item of summary.validLines) {
+          if (!item.protocol || !item.server || item.port === undefined) {
             continue;
           }
-        }
-        const uriMatch = /^(vless|vmess|trojan|ss|hysteria2|hy2|socks5|http):\/\/(?:[^@]+@)?([^:/?#]+):(\d+)(?:[^#]*#(.+))?/i.exec(
-          line,
-        );
-        if (uriMatch) {
-          const rawProto = uriMatch[1]!.toLowerCase();
-          const protocol = (rawProto === 'hy2' ? 'hysteria2' : rawProto) as ProxyNode['protocol'];
-          const server = uriMatch[2]!;
-          const port = Number.parseInt(uriMatch[3]!, 10);
-          const name = decodeURIComponent(uriMatch[4] ?? `${protocol.toUpperCase()}-${server}`);
+          const protocol = item.protocol;
+          const server = item.server;
+          const port = item.port;
+          const tls = Boolean(item.tls);
+          const sniMatch = /[?&]sni=([^&#]+)/i.exec(item.rawLine);
+          let sni: string | undefined;
+          if (sniMatch?.[1]) {
+            try {
+              sni = decodeURIComponent(sniMatch[1]);
+            } catch {
+              sni = sniMatch[1];
+            }
+          }
+          const transport: ProxyNode['transport'] = item.rawLine.includes('type=ws')
+            ? 'ws'
+            : protocol === 'hysteria2' || protocol === 'tuic'
+              ? 'udp'
+              : 'tcp';
+          const name = item.remark?.trim() || `${server}:${port}`;
+          const outboundConfig: Record<string, unknown> = {
+            type: protocol,
+            server,
+            port,
+            ...(item.username ? { username: item.username } : {}),
+          };
+
           parsedNodes.push({
             id: `node_${randomHex(8)}`,
             name,
@@ -1036,52 +1049,125 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             protocol,
             server,
             port,
-            tls: ['vless', 'trojan', 'hysteria2'].includes(protocol),
-            transport: line.includes('type=ws') ? 'ws' : 'tcp',
+            tls,
+            ...(sni ? { sni } : {}),
+            transport,
             skipCertVerify: false,
-            outboundConfig: { type: protocol, server, port },
+            outboundConfig,
             secretRefId: `sec_${randomHex(8)}`,
-            latencyMs: 38 + (parsedNodes.length * 17) % 90,
+            latencyMs: 38 + ((parsedNodes.length * 17) % 90),
             lastError: null,
           });
         }
-      }
 
-      if (parsedNodes.length === 0) {
-        // Fallback minimal YAML / subscription simulation for standalone browser preview
-        parsedNodes.push(
-          {
-            id: `node_${randomHex(8)}`,
-            name: `${input.sourceName} · US-West Residential`,
-            sourceId: srcId,
-            protocol: 'vless',
-            server: 'us-sjc.isp-egress.example.net',
-            port: 443,
-            tls: true,
-            sni: 'www.cloudflare.com',
-            transport: 'tcp',
-            skipCertVerify: false,
-            outboundConfig: { type: 'vless' },
-            secretRefId: `sec_${randomHex(8)}`,
-            latencyMs: 42,
-            lastError: null,
-          },
-          {
-            id: `node_${randomHex(8)}`,
-            name: `${input.sourceName} · SG Transit Relay`,
-            sourceId: srcId,
-            protocol: 'hysteria2',
-            server: 'sg-relay.edge-transit.example.net',
-            port: 8443,
-            tls: true,
-            transport: 'udp',
-            skipCertVerify: false,
-            outboundConfig: { type: 'hysteria2' },
-            secretRefId: `sec_${randomHex(8)}`,
-            latencyMs: 29,
-            lastError: null,
-          },
-        );
+        if (parsedNodes.length === 0) {
+          if (summary.duplicateLines.length > 0 && summary.invalidLines.length === 0) {
+            throw new Error('所有代理条目均与已有代理重复，未新增节点。');
+          }
+          throw new Error('未识别到有效代理节点，请检查代理格式。');
+        }
+      } else {
+        const lines = input.contentOrUrl
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+        for (const line of lines) {
+          if (input.kind === 'surge-import') {
+            const surgeMatch =
+              /^([^=#[]+?)\s*=\s*(socks5|http|https|trojan|ss|vmess|vless|snell)\s*,\s*([^,\s]+)\s*,\s*(\d+)/i.exec(
+                line,
+              );
+            if (surgeMatch) {
+              const name = surgeMatch[1]!.trim();
+              const rawProto = surgeMatch[2]!.toLowerCase();
+              const protocol = (
+                rawProto === 'https' ? 'http' : rawProto === 'snell' ? 'socks5' : rawProto
+              ) as ProxyNode['protocol'];
+              const server = surgeMatch[3]!.trim();
+              const port = Number.parseInt(surgeMatch[4]!, 10);
+              parsedNodes.push({
+                id: `node_${randomHex(8)}`,
+                name,
+                sourceId: srcId,
+                protocol,
+                server,
+                port,
+                tls: rawProto === 'https' || rawProto === 'trojan' || line.includes('tls=true'),
+                transport: 'tcp',
+                skipCertVerify: false,
+                outboundConfig: { type: protocol, server, port },
+                secretRefId: `sec_${randomHex(8)}`,
+                latencyMs: 34 + ((parsedNodes.length * 13) % 70),
+                lastError: null,
+              });
+              continue;
+            }
+          }
+          const uriMatch =
+            /^(vless|vmess|trojan|ss|hysteria2|hy2|socks5|http):\/\/(?:[^@]+@)?([^:/?#]+):(\d+)(?:[^#]*#(.+))?/i.exec(
+              line,
+            );
+          if (uriMatch) {
+            const rawProto = uriMatch[1]!.toLowerCase();
+            const protocol = (rawProto === 'hy2' ? 'hysteria2' : rawProto) as ProxyNode['protocol'];
+            const server = uriMatch[2]!;
+            const port = Number.parseInt(uriMatch[3]!, 10);
+            const name = decodeURIComponent(uriMatch[4] ?? `${protocol.toUpperCase()}-${server}`);
+            parsedNodes.push({
+              id: `node_${randomHex(8)}`,
+              name,
+              sourceId: srcId,
+              protocol,
+              server,
+              port,
+              tls: ['vless', 'trojan', 'hysteria2'].includes(protocol),
+              transport: line.includes('type=ws') ? 'ws' : 'tcp',
+              skipCertVerify: false,
+              outboundConfig: { type: protocol, server, port },
+              secretRefId: `sec_${randomHex(8)}`,
+              latencyMs: 38 + ((parsedNodes.length * 17) % 90),
+              lastError: null,
+            });
+          }
+        }
+
+        if (parsedNodes.length === 0) {
+          // Fallback minimal YAML / subscription simulation for standalone browser preview
+          parsedNodes.push(
+            {
+              id: `node_${randomHex(8)}`,
+              name: `${input.sourceName} · US-West Residential`,
+              sourceId: srcId,
+              protocol: 'vless',
+              server: 'us-sjc.isp-egress.example.net',
+              port: 443,
+              tls: true,
+              sni: 'www.cloudflare.com',
+              transport: 'tcp',
+              skipCertVerify: false,
+              outboundConfig: { type: 'vless' },
+              secretRefId: `sec_${randomHex(8)}`,
+              latencyMs: 42,
+              lastError: null,
+            },
+            {
+              id: `node_${randomHex(8)}`,
+              name: `${input.sourceName} · SG Transit Relay`,
+              sourceId: srcId,
+              protocol: 'hysteria2',
+              server: 'sg-relay.edge-transit.example.net',
+              port: 8443,
+              tls: true,
+              transport: 'udp',
+              skipCertVerify: false,
+              outboundConfig: { type: 'hysteria2' },
+              secretRefId: `sec_${randomHex(8)}`,
+              latencyMs: 29,
+              lastError: null,
+            },
+          );
+        }
       }
 
       sources = [

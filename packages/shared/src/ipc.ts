@@ -144,6 +144,8 @@ export const ImportProxyContentInputSchema = z.object({
   sourceName: z.string().min(1).max(80),
   kind: z.enum(['yaml-import', 'uri-list', 'subscription-url', 'surge-import']),
   contentOrUrl: z.string().min(1).max(8 * 1024 * 1024),
+  defaultProtocol: z.enum(['socks5', 'http', 'https', 'ssh']).optional(),
+  deduplicate: z.boolean().optional(),
 });
 export type ImportProxyContentInput = z.infer<typeof ImportProxyContentInputSchema>;
 

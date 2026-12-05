@@ -3927,4 +3927,143 @@ describe('DeckStateStore & DeckService', () => {
 
     await service.shutdown();
   });
+
+  it('imports Webshare ip:port:user:pass list with defaultProtocol & deduplicate, strips username/password into SecretVault, and skips duplicates cleanly', async () => {
+    const dataDir = makeWorkspaceTemp('svc-webshare-auto-');
+    let lastMihomoNodes: Array<{ name: string; outboundConfig: Record<string, unknown> }> = [];
+
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => lastMihomoNodes.length > 0,
+      async applyConfig(params) {
+        lastMihomoNodes = params.nodes.map((n) => ({
+          name: n.name,
+          outboundConfig: structuredClone(n.outboundConfig),
+        }));
+        return {
+          running: params.nodes.length > 0,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        lastMihomoNodes = [];
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+    });
+
+    const webshareBatch = [
+      '198.51.100.10:6224:fakeuser1:fakepass1',
+      '198.51.100.11:6225:fakeuser2:fakepass2',
+      '198.51.100.12:6226:fakeuser3:fakepass3:extra',
+      '198.51.100.13:6227:fakeuser4:fakepass4',
+      '198.51.100.14:6228:fakeuser5:fakepass5',
+    ].join('\n');
+
+    // 1. Initial import with defaultProtocol='socks5' and deduplicate=true
+    const afterFirst = await service.importProxyContent({
+      sourceName: 'Webshare Batch 1',
+      kind: 'uri-list',
+      contentOrUrl: webshareBatch,
+      defaultProtocol: 'socks5',
+      deduplicate: true,
+    });
+
+    expect(afterFirst.sources).toHaveLength(1);
+    expect(afterFirst.sources[0]?.nodeCount).toBe(5);
+    expect(afterFirst.nodes).toHaveLength(5);
+
+    // Hard Invariant #4: ALL username & password values stripped from IPC snapshot and state.json into SecretVault
+    for (const node of afterFirst.nodes) {
+      expect(node.protocol).toBe('socks5');
+      expect(node.tls).toBe(false);
+      expect(node.outboundConfig).not.toHaveProperty('username');
+      expect(node.outboundConfig).not.toHaveProperty('password');
+      expect(node.secretRefId).toBeTruthy();
+      expect(service.vault.hasSecret(node.secretRefId!)).toBe(true);
+    }
+
+    const stateJsonRaw = fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8');
+    for (let i = 1; i <= 5; i += 1) {
+      expect(stateJsonRaw).not.toContain(`fakeuser${i}`);
+      expect(stateJsonRaw).not.toContain(`fakepass${i}`);
+    }
+
+    // Rehydration into Mihomo in-memory restores both username and password when bound to a profile
+    const thirdNode = afterFirst.nodes.find((n) => n.server === '198.51.100.12')!;
+    await service.createProfile({
+      name: 'Webshare-Bound-Profile',
+      group: 'Default',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'preview-sandbox',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: thirdNode.id,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    expect(lastMihomoNodes).toHaveLength(1);
+    expect(lastMihomoNodes[0]?.outboundConfig).toMatchObject({
+      username: 'fakeuser3',
+      password: 'fakepass3:extra',
+      udp: true,
+    });
+
+    // 2. Re-importing the exact same 5-line list with deduplicate=true adds 0 duplicates and creates no empty source
+    const afterReimport = await service.importProxyContent({
+      sourceName: 'Webshare Batch 1 Duplicate',
+      kind: 'uri-list',
+      contentOrUrl: webshareBatch,
+      defaultProtocol: 'socks5',
+      deduplicate: true,
+    });
+    expect(afterReimport.sources).toHaveLength(1);
+    expect(afterReimport.nodes).toHaveLength(5);
+
+    // 3. Partial overlap + intra-batch duplicate imports only the 1 genuinely new node
+    const afterPartial = await service.importProxyContent({
+      sourceName: 'Webshare Batch 2',
+      kind: 'uri-list',
+      contentOrUrl: [
+        '198.51.100.10:6224:fakeuser1:fakepass1', // existing duplicate
+        '203.0.113.50:8000:fakeuser6:fakepass6{US-New}', // new node
+        '203.0.113.50:8000:fakeuser6:fakepass6{IntraBatchDup}', // intra-batch duplicate
+      ].join('\n'),
+      defaultProtocol: 'socks5',
+      deduplicate: true,
+    });
+    expect(afterPartial.sources).toHaveLength(2);
+    expect(afterPartial.sources[1]?.nodeCount).toBe(1);
+    expect(afterPartial.nodes).toHaveLength(6);
+    expect(afterPartial.nodes.some((n) => n.name === 'US-New')).toBe(true);
+
+    // 4. Same host:port imported with defaultProtocol='https' has distinct protocol/tls key and imports cleanly
+    const afterHttps = await service.importProxyContent({
+      sourceName: 'Webshare HTTPS',
+      kind: 'uri-list',
+      contentOrUrl: '198.51.100.10:6224:fakeuser1:fakepass1{TLS-Node}',
+      defaultProtocol: 'https',
+      deduplicate: true,
+    });
+    expect(afterHttps.sources).toHaveLength(3);
+    expect(afterHttps.nodes).toHaveLength(7);
+    const httpsNode = afterHttps.nodes.find((n) => n.name === 'TLS-Node');
+    expect(httpsNode).toMatchObject({
+      protocol: 'http',
+      tls: true,
+      server: '198.51.100.10',
+      port: 6224,
+    });
+    expect(httpsNode?.outboundConfig).not.toHaveProperty('username');
+    expect(httpsNode?.outboundConfig).not.toHaveProperty('password');
+
+    await service.shutdown();
+  });
 });

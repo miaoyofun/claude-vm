@@ -6,3 +6,4 @@ export * from './network-guard.js';
 export * from './ipc.js';
 export * from './fleet-audit.js';
 export * from './backup-crypto.js';
+export * from './proxy-line-parser.js';

@@ -11,6 +11,7 @@ import {
   GeoAlignmentError,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
+  MAX_AUTO_PROXY_LINES,
   MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
   ProfileSchema,
@@ -18,6 +19,7 @@ import {
   SCRYPT_N_V3,
   SmbiosIdentitySchema,
   assertZeroHostEnvLeak,
+  buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
   computeProfileSubnetSlot,
@@ -28,6 +30,8 @@ import {
   isPrivateOrLocalHostname,
   isSelfReferentialProxyLoopback,
   isValidIanaTimezone,
+  parseAutoProxyInput,
+  parseAutoProxyLine,
   resolveAlignedGeoLocale,
   resolveJailedProjectPath,
   runFleetIsolationAudit,
@@ -1333,6 +1337,176 @@ describe('@claudedeck/shared security invariants', () => {
       expect(decryptedV2.profiles).toHaveLength(1);
       expect(({} as Record<string, unknown>).polluted).toBeUndefined();
       expect(({} as Record<string, unknown>).envelopePolluted).toBeUndefined();
+    });
+  });
+
+  describe('Auto-proxy line & batch parser (parseAutoProxyLine / parseAutoProxyInput)', () => {
+    it('parses Webshare ip:port:user:pass, colon-in-password, {remark}, user:pass@ip:port, bracketed IPv6, and [refreshUrl]', () => {
+      const webshare = parseAutoProxyLine('198.51.100.10:6224:u1:p1');
+      expect(webshare.status).toBe('valid');
+      expect(webshare.protocol).toBe('socks5');
+      expect(webshare.tls).toBe(false);
+      expect(webshare.server).toBe('198.51.100.10');
+      expect(webshare.port).toBe(6224);
+      expect(webshare.username).toBe('u1');
+      expect(webshare.password).toBe('p1');
+      expect(webshare.normalizedUri).toBe('socks5://u1:p1@198.51.100.10:6224#198.51.100.10%3A6224');
+
+      const colonPass = parseAutoProxyLine('198.51.100.10:6224:u1:p:a:s:s');
+      expect(colonPass.status).toBe('valid');
+      expect(colonPass.username).toBe('u1');
+      expect(colonPass.password).toBe('p:a:s:s');
+      expect(colonPass.normalizedUri).toBe(
+        'socks5://u1:p%3Aa%3As%3As@198.51.100.10:6224#198.51.100.10%3A6224',
+      );
+
+      const withRemark = parseAutoProxyLine('198.51.100.10:8000{US-Note}');
+      expect(withRemark.status).toBe('valid');
+      expect(withRemark.server).toBe('198.51.100.10');
+      expect(withRemark.port).toBe(8000);
+      expect(withRemark.remark).toBe('US-Note');
+      expect(withRemark.username).toBeUndefined();
+      expect(withRemark.normalizedUri).toBe('socks5://198.51.100.10:8000#US-Note');
+
+      const atSyntax = parseAutoProxyLine('user:pass@198.51.100.10:8000');
+      expect(atSyntax.status).toBe('valid');
+      expect(atSyntax.server).toBe('198.51.100.10');
+      expect(atSyntax.port).toBe(8000);
+      expect(atSyntax.username).toBe('user');
+      expect(atSyntax.password).toBe('pass');
+
+      const ipv6Line = parseAutoProxyLine('[2001:db8::1]:8000:u:p');
+      expect(ipv6Line.status).toBe('valid');
+      expect(ipv6Line.server).toBe('2001:db8::1');
+      expect(ipv6Line.port).toBe(8000);
+      expect(ipv6Line.username).toBe('u');
+      expect(ipv6Line.password).toBe('p');
+      expect(ipv6Line.normalizedUri).toBe('socks5://u:p@[2001:db8::1]:8000#2001%3Adb8%3A%3A1%3A8000');
+
+      const withRefreshAndNote = parseAutoProxyLine(
+        'socks5://198.51.100.10:8000[https://refresh.example/1]{Note}',
+      );
+      expect(withRefreshAndNote.status).toBe('valid');
+      expect(withRefreshAndNote.protocol).toBe('socks5');
+      expect(withRefreshAndNote.tls).toBe(false);
+      expect(withRefreshAndNote.server).toBe('198.51.100.10');
+      expect(withRefreshAndNote.port).toBe(8000);
+      expect(withRefreshAndNote.refreshUrl).toBe('https://refresh.example/1');
+      expect(withRefreshAndNote.remark).toBe('Note');
+      expect(withRefreshAndNote.normalizedUri).toBe('socks5://198.51.100.10:8000#Note');
+    });
+
+    it('applies defaultProtocol across socks5, http, https (tls=true), and ssh, and distinguishes https proxy vs subscription URL', () => {
+      const asSocks5 = parseAutoProxyLine('203.0.113.10:8080:u1:p1', 'socks5');
+      expect(asSocks5).toMatchObject({ status: 'valid', protocol: 'socks5', tls: false });
+
+      const asHttp = parseAutoProxyLine('203.0.113.10:8080:u1:p1', 'http');
+      expect(asHttp).toMatchObject({ status: 'valid', protocol: 'http', tls: false });
+      expect(asHttp.normalizedUri).toMatch(/^http:\/\//);
+
+      const asHttps = parseAutoProxyLine('203.0.113.10:8443:u1:p1', 'https');
+      expect(asHttps).toMatchObject({ status: 'valid', protocol: 'http', tls: true });
+      expect(asHttps.normalizedUri).toMatch(/^https:\/\//);
+
+      const asSsh = parseAutoProxyLine('203.0.113.10:22:ops:pw', 'ssh');
+      expect(asSsh).toMatchObject({ status: 'valid', protocol: 'ssh', tls: false });
+      expect(asSsh.normalizedUri).toMatch(/^ssh:\/\//);
+
+      // Explicit https:// proxy line (host:port, no path) vs https:// subscription URL (has path)
+      const explicitHttpsProxy = parseAutoProxyInput('https://u1:p1@203.0.113.20:8443');
+      expect(explicitHttpsProxy.detectedKind).toBe('proxy-lines');
+      expect(explicitHttpsProxy.recommendedImportKind).toBe('uri-list');
+      expect(explicitHttpsProxy.validLines).toHaveLength(1);
+      expect(explicitHttpsProxy.validLines[0]).toMatchObject({
+        protocol: 'http',
+        tls: true,
+        server: '203.0.113.20',
+        port: 8443,
+        username: 'u1',
+        password: 'p1',
+      });
+
+      const bareHttpsProxy = parseAutoProxyInput('https://203.0.113.21:8443');
+      expect(bareHttpsProxy.detectedKind).toBe('proxy-lines');
+      expect(bareHttpsProxy.validLines).toHaveLength(1);
+      expect(bareHttpsProxy.validLines[0]).toMatchObject({ protocol: 'http', tls: true });
+
+      const subUrl = parseAutoProxyInput('https://sub.example.com/api/sub');
+      expect(subUrl.detectedKind).toBe('subscription-url');
+      expect(subUrl.recommendedImportKind).toBe('subscription-url');
+      expect(subUrl.normalizedContent).toBe('https://sub.example.com/api/sub');
+
+      const subLineRejected = parseAutoProxyLine('https://sub.example.com/api/sub');
+      expect(subLineRejected.status).toBe('invalid');
+    });
+
+    it('detects Clash YAML, Surge .conf, empty/comment-only input, rejects loopback/invalid lines, deduplicates, and truncates at 500 lines', () => {
+      const yamlSummary = parseAutoProxyInput('proxies:\n  - name: Node1\n    type: socks5\n    server: 198.51.100.1\n    port: 1080');
+      expect(yamlSummary.detectedKind).toBe('clash-yaml');
+      expect(yamlSummary.recommendedImportKind).toBe('yaml-import');
+
+      const surgeSummary = parseAutoProxyInput('[General]\nloglevel = notify\n[Proxy]\nUS = socks5, 198.51.100.1, 1080');
+      expect(surgeSummary.detectedKind).toBe('surge-conf');
+      expect(surgeSummary.recommendedImportKind).toBe('surge-import');
+
+      expect(parseAutoProxyInput('   \n# comment\n// comment\n; comment\n').detectedKind).toBe(
+        'empty',
+      );
+
+      // Loopback rejection
+      expect(parseAutoProxyLine('127.0.0.1:7890:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('[::1]:24100:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('socks5://localhost:34100').status).toBe('invalid');
+      expect(parseAutoProxyLine('198.51.100.10:8000:onlyuser').status).toBe('invalid');
+      expect(parseAutoProxyLine('198.51.100.10:70000:u:p').status).toBe('invalid');
+
+      // Deduplication (both existingDedupKeys and intra-batch)
+      const existingKey = buildAutoProxyDedupKey({
+        protocol: 'socks5',
+        tls: false,
+        server: '198.51.100.10',
+        port: 6224,
+        username: 'u1',
+      });
+      const dedupRes = parseAutoProxyInput(
+        [
+          '198.51.100.10:6224:u1:p1', // matches existingDedupKeys
+          '198.51.100.11:6224:u2:p2', // new valid
+          '198.51.100.11:6224:u2:p2{DifferentRemark}', // intra-batch duplicate
+          '198.51.100.11:6224:u3:p3', // same host:port, different username -> valid
+          '127.0.0.1:7890:u:p', // invalid loopback
+        ].join('\n'),
+        {
+          defaultProtocol: 'socks5',
+          deduplicate: true,
+          existingDedupKeys: new Set([existingKey]),
+        },
+      );
+      expect(dedupRes.detectedKind).toBe('proxy-lines');
+      expect(dedupRes.validLines).toHaveLength(2);
+      expect(dedupRes.duplicateLines).toHaveLength(2);
+      expect(dedupRes.invalidLines).toHaveLength(1);
+      expect(dedupRes.allLines).toHaveLength(5);
+
+      // When deduplicate is false, duplicates are kept as valid
+      const noDedup = parseAutoProxyInput(
+        ['198.51.100.10:6224:u1:p1', '198.51.100.10:6224:u1:p1'].join('\n'),
+        { deduplicate: false },
+      );
+      expect(noDedup.validLines).toHaveLength(2);
+      expect(noDedup.duplicateLines).toHaveLength(0);
+
+      // 500-line truncation enforcement (MAX_AUTO_PROXY_LINES)
+      const totalLines = MAX_AUTO_PROXY_LINES + 25;
+      const bulkLines = Array.from({ length: totalLines }, (_, idx) => {
+        const port = 10000 + idx;
+        return `198.51.100.${(idx % 200) + 1}:${port}:u${idx}:p${idx}`;
+      }).join('\n');
+      const truncated = parseAutoProxyInput(bulkLines, { defaultProtocol: 'socks5' });
+      expect(truncated.detectedKind).toBe('proxy-lines');
+      expect(truncated.totalNonEmptyLines).toBe(totalLines);
+      expect(truncated.validLines).toHaveLength(MAX_AUTO_PROXY_LINES);
+      expect(truncated.truncatedCount).toBe(25);
     });
   });
 });

@@ -1,4 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+} from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,6 +16,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  FileText,
   Link2,
   Lock,
   Plus,
@@ -17,16 +26,21 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import type {
-  ClaudeDeckBridgeApi,
-  ImportProxyContentInput,
-  LocalProxyClientDiscovery,
-  MihomoInstallInfo,
-  ProxiesStateSnapshot,
-  ProxyProtocol,
-  ProxySource,
+import {
+  buildAutoProxyDedupKey,
+  parseAutoProxyInput,
+  type ClaudeDeckBridgeApi,
+  type DefaultProxyProtocol,
+  type ImportProxyContentInput,
+  type LocalProxyClientDiscovery,
+  type MihomoInstallInfo,
+  type ParsedAutoProxyLine,
+  type ProxiesStateSnapshot,
+  type ProxyProtocol,
+  type ProxySource,
 } from '@claudedeck/shared';
 import { ModalDialog } from './ModalDialog.js';
 
@@ -35,6 +49,15 @@ export interface ProxyPoolViewProps {
   api: ClaudeDeckBridgeApi;
   onProxiesUpdated: (next: ProxiesStateSnapshot) => void;
 }
+
+const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB strict client-side guard
+
+const AUTO_FORMAT_EXAMPLES = [
+  '198.51.100.1:8000:账号:密码',
+  '198.51.100.1:8000{备注}',
+  'socks5://账号:密码@198.51.100.1:8000',
+  'vless:// · Clash YAML · Surge · HTTPS 订阅',
+] as const;
 
 const SAMPLE_URI_TEMPLATE = [
   'vless://3b219a01-9f30-4e82-9a11-77a9e0011223@sg-relay.edge-transit.example.net:443?security=tls&sni=cdn.example.net&type=ws#SG-Transit-Relay',
@@ -73,6 +96,48 @@ const PROTOCOL_ORDER: readonly ProxyProtocol[] = [
   'ssh',
 ];
 
+function stripControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function sanitizeImportFileName(rawName: string): {
+  displayName: string;
+  sourceStem: string;
+} {
+  // Strictly strip any host directory prefix so zero directory paths ever appear in UI
+  const baseSegment = rawName.split(/[\\/]/).pop() ?? '';
+  const cleaned = stripControlChars(baseSegment).trim();
+  const displayName = cleaned.slice(0, 120) || 'proxies.txt';
+  const withoutExt = displayName.replace(/\.[^.]+$/, '').trim();
+  const sourceStem = (withoutExt || displayName).slice(0, 80) || '代理池';
+  return { displayName, sourceStem };
+}
+
+function readFileTextSafely(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('读取文件内容失败，请重试。'));
+    reader.readAsText(file);
+  });
+}
+
+function formatPreviewProtocol(line: ParsedAutoProxyLine): string {
+  if (!line.protocol) return '—';
+  if (line.protocol === 'http' && line.tls) return 'HTTPS';
+  return PROTOCOL_DISPLAY_LABELS[line.protocol];
+}
+
 export function ProxyPoolView({
   proxiesState,
   api,
@@ -85,6 +150,17 @@ export function ProxyPoolView({
   const [viewInfo, setViewInfo] = useState<string | null>(null);
   const [importModalError, setImportModalError] = useState<string | null>(null);
   const [manualModalError, setManualModalError] = useState<string | null>(null);
+
+  // Smart Auto-Recognize Quick Import state
+  const [quickInputText, setQuickInputText] = useState('');
+  const [quickDefaultProtocol, setQuickDefaultProtocol] =
+    useState<DefaultProxyProtocol>('socks5');
+  const [quickSourceName, setQuickSourceName] = useState('代理池');
+  const [quickDedup, setQuickDedup] = useState(true);
+  const [quickImporting, setQuickImporting] = useState(false);
+  const [quickFileError, setQuickFileError] = useState<string | null>(null);
+  const [quickLoadedFileName, setQuickLoadedFileName] = useState<string | null>(null);
+  const [isDragActive, setIsDragActive] = useState(false);
 
   // Mihomo Install Guide & Verified SHA-256 Installer state
   const [mihomoInfo, setMihomoInfo] = useState<MihomoInstallInfo | null>(null);
@@ -134,6 +210,7 @@ export function ProxyPoolView({
   const [sortAnnouncement, setSortAnnouncement] = useState('');
 
   // Duplicate-submit in-flight guards
+  const quickImportingRef = useRef(false);
   const probingRef = useRef(false);
   const scanningLocalRef = useRef(false);
   const importingClientIdsRef = useRef<Set<string>>(new Set());
@@ -145,7 +222,13 @@ export function ProxyPoolView({
   const deletingSourceIdsRef = useRef<Set<string>>(new Set());
   const refreshingSourceIdRef = useRef<string | null>(null);
   const proxySearchInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const quickProtoId = useId();
+  const quickSourceId = useId();
+  const quickDedupId = useId();
+  const quickTextareaId = useId();
+  const quickFileInputId = useId();
   const mihomoUrlInputId = useId();
   const mihomoShaInputId = useId();
   const proxySearchInputId = useId();
@@ -181,6 +264,125 @@ export function ProxyPoolView({
       return changed ? next : prev;
     });
   }, [proxiesState.nodes]);
+
+  const existingDedupKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const node of proxiesState.nodes) {
+      const rawUsername = node.outboundConfig?.username;
+      const username =
+        typeof rawUsername === 'string' && rawUsername.length > 0 ? rawUsername : undefined;
+      keys.add(
+        buildAutoProxyDedupKey({
+          protocol: node.protocol,
+          tls: node.tls,
+          server: node.server,
+          port: node.port,
+          username,
+        }),
+      );
+    }
+    return keys;
+  }, [proxiesState.nodes]);
+
+  const quickSummary = useMemo(
+    () =>
+      parseAutoProxyInput(quickInputText, {
+        defaultProtocol: quickDefaultProtocol,
+        deduplicate: quickDedup,
+        existingDedupKeys: quickDedup ? existingDedupKeys : undefined,
+      }),
+    [quickInputText, quickDefaultProtocol, quickDedup, existingDedupKeys],
+  );
+
+  const canQuickImport =
+    !quickImporting &&
+    (quickSummary.detectedKind === 'clash-yaml' ||
+      quickSummary.detectedKind === 'surge-conf' ||
+      quickSummary.detectedKind === 'subscription-url' ||
+      (quickSummary.detectedKind === 'proxy-lines' && quickSummary.validLines.length > 0));
+
+  const handleLoadImportFile = async (file: File) => {
+    setQuickFileError(null);
+    setViewError(null);
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      setQuickFileError('所选文件超过 2 MiB 上限，请拆分后再导入。');
+      return;
+    }
+    try {
+      const text = await readFileTextSafely(file);
+      const { displayName, sourceStem } = sanitizeImportFileName(file.name);
+      setQuickInputText(text);
+      setQuickLoadedFileName(displayName);
+      setQuickSourceName(sourceStem);
+    } catch (err) {
+      setQuickFileError(err instanceof Error ? err.message : '读取文件失败，请重试。');
+    }
+  };
+
+  const handleFileInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await handleLoadImportFile(file);
+  };
+
+  const handleDropZoneDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDragActive) setIsDragActive(true);
+  };
+
+  const handleDropZoneDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDragActive(false);
+    }
+  };
+
+  const handleDropZoneDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragActive(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    void handleLoadImportFile(file);
+  };
+
+  const handleQuickImportSubmit = async () => {
+    if (quickImportingRef.current || !canQuickImport) return;
+    const targetSourceName = quickSourceName.trim() || '代理池';
+    const expectedAdded = quickSummary.validLines.length;
+    const detectedKind = quickSummary.detectedKind;
+
+    quickImportingRef.current = true;
+    setQuickImporting(true);
+    setQuickFileError(null);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const next = await api.importProxyContent({
+        sourceName: targetSourceName,
+        kind: quickSummary.recommendedImportKind,
+        contentOrUrl: quickSummary.normalizedContent,
+        defaultProtocol: quickDefaultProtocol,
+        deduplicate: quickDedup,
+      });
+      onProxiesUpdated(next);
+      setQuickInputText('');
+      setQuickLoadedFileName(null);
+      setViewInfo(
+        detectedKind === 'proxy-lines'
+          ? `已添加 ${expectedAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`
+          : `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+      );
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      quickImportingRef.current = false;
+      setQuickImporting(false);
+    }
+  };
 
   const handleCopyBrew = async (cmd: string) => {
     setViewError(null);
@@ -576,14 +778,14 @@ export function ProxyPoolView({
     proxiesState.nodes.find((n) => n.id === id)?.name ?? id;
 
   return (
-    <section aria-labelledby="proxies-heading" className="cell-stack" style={{ gap: '1rem' }}>
+    <section aria-labelledby="proxies-heading" className="cell-stack" style={{ gap: '1.125rem' }}>
       <header className="page-header">
         <div>
           <h1 id="proxies-heading" className="page-title">
             代理与链路<span className="sr-only"> · Mihomo Proxy Pool &amp; Multi-Hop Chain Studio</span>
           </h1>
           <p className="page-subtitle">
-            管理 Clash/Surge 节点、HTTPS 订阅与多跳住宅落地链路
+            粘贴或拖入代理 IP 列表自动识别，支持 Webshare、SOCKS5 / HTTP / HTTPS / SSH、VLESS 与 Clash / Surge
           </p>
         </div>
         <div className="toolbar-group">
@@ -615,14 +817,14 @@ export function ProxyPoolView({
           </button>
           <button
             type="button"
-            className="btn btn--primary"
+            className="btn"
             onClick={() => {
               setImportModalError(null);
               setImportModalOpen(true);
             }}
           >
             <Download size={14} aria-hidden="true" />
-            导入代理<span className="sr-only"> · 导入订阅 / YAML / Surge / URI</span>
+            订阅导入<span className="sr-only">导入代理 · 导入订阅 / YAML / Surge / URI</span>
           </button>
         </div>
       </header>
@@ -649,693 +851,957 @@ export function ProxyPoolView({
         ) : null}
       </div>
 
-      {/* Engine Status Banner */}
-      <div className="grid-4">
-        <div className="kv-item">
-          <span className="kv-item__key">Mihomo Sidecar / Bridge</span>
-          <span className="kv-item__val">
-            {proxiesState.mihomoRunning ? 'ACTIVE · Listening' : 'STANDBY · On-Demand'}
-          </span>
-        </div>
-        <div className="kv-item">
-          <span className="kv-item__key">Fail-Closed Routing Policy</span>
-          <span className="kv-item__val">rules: [MATCH,REJECT] (Zero Direct)</span>
-        </div>
-        <div className="kv-item">
-          <span className="kv-item__key">Imported Sources / Nodes</span>
-          <span className="kv-item__val">
-            {proxiesState.sources.length} Sources · {proxiesState.nodes.length} Nodes
-          </span>
-        </div>
-        <div className="kv-item">
-          <span className="kv-item__key">Mihomo Binary Path</span>
-          <span className="kv-item__val">
-            {mihomoInfo?.binaryPath ??
-              proxiesState.mihomoBinaryPath ??
-              'Pure-Node HTTP/SOCKS5 Fallback Ready'}
-          </span>
-        </div>
-      </div>
-
-      {/* Mihomo Core Status & Installation Guide Bar */}
-      <div className="card card--inset" aria-label="Mihomo Core Status and Install Guide">
-        <div className="card__header">
-          <div className="badge-row">
-            <Terminal size={15} aria-hidden="true" />
-            <h2 className="card__title">
-              Mihomo 核心与回退引擎
-              <span className="sr-only"> (Mihomo Core &amp; Fallback Engine)</span>
-            </h2>
-            {mihomoInfo ? (
-              mihomoInfo.installed ? (
-                <span className="badge badge--ok">Mihomo Core Installed</span>
-              ) : (
-                <>
-                  <span className="badge badge--warn">
-                    Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)
-                  </span>
-                  <span className="badge badge--cyan">
-                    Pure-Node HTTP/SOCKS5 Bridge Fallback Active
-                  </span>
-                </>
-              )
-            ) : null}
-          </div>
-          {mihomoInfo ? (
-            <span className="badge mono">
-              {mihomoInfo.platform}/{mihomoInfo.arch}
-            </span>
-          ) : null}
-        </div>
-
-        {mihomoInfo ? (
-          mihomoInfo.installed && mihomoInfo.binaryPath ? (
-            <div className="badge-row">
-              <span className="field__hint">Binary Path:</span>
-              <code className="badge badge--ok mono">{mihomoInfo.binaryPath}</code>
-            </div>
-          ) : (
+      {/* Hero Section #1 — Smart Auto-Recognize Quick Import Card */}
+      <div className="card quick-import-card" aria-label="自动识别批量导入代理">
+        <div className="quick-import-grid">
+          {/* Left column: Compact Format Guide + File Drop Zone */}
+          <div className="quick-import-guide">
             <div className="cell-stack" style={{ gap: '0.5rem' }}>
-              <div className="badge-row">
-                {mihomoInfo.brewCommand ? (
-                  <>
-                    <span className="field__hint">Homebrew 推荐安装命令:</span>
-                    <code className="badge badge--cyan mono">{mihomoInfo.brewCommand}</code>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => void handleCopyBrew(mihomoInfo.brewCommand!)}
-                    >
-                      {copiedBrew ? (
-                        <>
-                          <Check size={11} aria-hidden="true" /> 已复制
-                        </>
-                      ) : (
-                        <>
-                          <Copy size={11} aria-hidden="true" /> 复制命令
-                        </>
-                      )}
-                    </button>
-                  </>
-                ) : null}
-                <span className="field__hint">Release Asset:</span>
-                <code className="badge mono">{mihomoInfo.recommendedAssetName}</code>
-                <span className="field__hint">Target Path:</span>
-                <code className="badge mono">{mihomoInfo.targetInstallPath}</code>
-              </div>
-              {mihomoInfo.recommendedReleaseUrl ? (
-                <div className="badge-row">
-                  <span className="field__hint">Official Releases URL:</span>
-                  <code className="badge mono">{mihomoInfo.recommendedReleaseUrl}</code>
-                </div>
-              ) : null}
-              <span className="field__hint">
-                未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。
-              </span>
-              {typeof api.installMihomoBinary === 'function' ? (
-                <div
-                  className="cell-stack"
-                  style={{ gap: '0.5rem', marginBlockStart: '0.25rem' }}
-                  aria-label="SHA-256 Verified Mihomo Installer"
-                >
-                  {mihomoInstallError ? (
-                    <div role="alert" className="alert alert--error">
-                      <AlertTriangle size={14} aria-hidden="true" />
-                      <span>{mihomoInstallError}</span>
-                    </div>
-                  ) : null}
-                  <div className="grid-2">
-                    <div className="field">
-                      <label htmlFor={mihomoShaInputId} className="field__label">
-                        SHA-256 校验摘要 (Required 64-Hex SHA-256 Digest)
-                      </label>
-                      <input
-                        id={mihomoShaInputId}
-                        className="input input--mono"
-                        placeholder="64-hex SHA-256 digest from official MetaCubeX/mihomo release"
-                        value={mihomoExpectedSha256}
-                        onChange={(e) => {
-                          setMihomoExpectedSha256(e.target.value);
-                          if (mihomoInstallError) setMihomoInstallError(null);
-                        }}
-                        disabled={installingMihomo}
-                        maxLength={64}
-                        spellCheck={false}
-                      />
-                      <span className="field__hint">
-                        安全策略强制要求 64 位十六进制 SHA-256 摘要，安装前执行常量时间完整性校验。
-                      </span>
-                    </div>
-                    <div className="field">
-                      <label htmlFor={mihomoUrlInputId} className="field__label">
-                        Mihomo Release 下载链接 (Optional HTTPS GitHub URL)
-                      </label>
-                      <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
-                        <input
-                          id={mihomoUrlInputId}
-                          className="input input--mono"
-                          placeholder={`https://github.com/MetaCubeX/mihomo/releases/download/.../${mihomoInfo.recommendedAssetName}`}
-                          value={mihomoDownloadUrl}
-                          onChange={(e) => {
-                            setMihomoDownloadUrl(e.target.value);
-                            if (mihomoInstallError) setMihomoInstallError(null);
-                          }}
-                          disabled={installingMihomo}
-                          spellCheck={false}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--primary"
-                          disabled={installingMihomo}
-                          onClick={() => void handleInstallMihomo()}
-                        >
-                          <Download size={12} aria-hidden="true" />
-                          {installingMihomo ? '校验安装中...' : '校验并安装 Mihomo'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+              <h2 className="quick-import-guide__title">支持格式（自动识别）</h2>
+              <ul className="quick-import-guide__examples">
+                {AUTO_FORMAT_EXAMPLES.map((example) => (
+                  <li key={example} className="quick-import-example mono">
+                    {example}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div
+              className={`file-drop-zone${isDragActive ? ' file-drop-zone--active' : ''}`}
+              onDragEnter={handleDropZoneDragOver}
+              onDragOver={handleDropZoneDragOver}
+              onDragLeave={handleDropZoneDragLeave}
+              onDrop={handleDropZoneDrop}
+            >
+              <Upload size={16} className="file-drop-zone__icon" aria-hidden="true" />
+              <p className="file-drop-zone__hint">拖入文本或配置文件自动识别</p>
+              <input
+                ref={fileInputRef}
+                id={quickFileInputId}
+                type="file"
+                accept=".txt,.conf,.yaml,.yml,.list"
+                className="sr-only"
+                aria-label="选择代理文件 (.txt / .yaml / .conf)"
+                disabled={quickImporting}
+                onChange={(e) => void handleFileInputChange(e)}
+              />
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={quickImporting}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <FileText size={12} aria-hidden="true" />
+                选择文件 (.txt / .yaml / .conf)
+              </button>
+              {quickLoadedFileName ? (
+                <span className="badge mono quick-import-file-pill" title={quickLoadedFileName}>
+                  {quickLoadedFileName}
+                </span>
               ) : null}
             </div>
-          )
-        ) : (
-          <span className="field__hint">
-            正在检测本机 Mihomo 二进制状态与 Pure-Node HTTP/SOCKS5 回退引擎...
-          </span>
-        )}
-      </div>
-
-      {/* Auto-Discover Local Proxy Clients (Native <details> Disclosure) */}
-      <details className="card deck-disclosure" open>
-        <summary className="deck-disclosure__summary">
-          <span className="deck-disclosure__label">
-            <Radar size={15} aria-hidden="true" />
-            <span>
-              本机代理软件只读发现<span className="sr-only"> (Auto-Discover Local Clients)</span>
-            </span>
-          </span>
-          <span className="badge">
-            Clash Verge Rev · Mihomo Party · ClashX · Surge · FlClash
-          </span>
-        </summary>
-
-        <div className="deck-disclosure__body">
-          <div className="toolbar">
-            <span className="field__hint">
-              仅以只读模式扫描常见本地代理客户端配置文件，绝不修改原客户端配置或篡改系统代理设置。
-            </span>
-            <button
-              type="button"
-              className="btn btn--sm btn--primary"
-              disabled={scanningLocal}
-              onClick={() => void handleScanLocalClients()}
-            >
-              <Radar size={13} aria-hidden="true" />
-              {scanningLocal ? (
-                '扫描中...'
-              ) : (
-                <>
-                  扫描本机配置<span className="sr-only"> (Scan Local Clients)</span>
-                </>
-              )}
-            </button>
           </div>
 
-          {hasScannedLocal ? (
-            discoveredClients.length === 0 ? (
-              <div role="status" className="alert alert--info">
-                <span>未在默认目录发现已知代理客户端配置文件，可直接使用上方「导入订阅 / YAML / Surge / URI」。</span>
-              </div>
-            ) : (
-              <div className="cell-stack">
-                {discoveredClients.map((client) => (
-                  <div key={client.id} className="check-row">
-                    <div className="cell-stack">
-                      <div className="badge-row">
-                        <strong>{client.clientName}</strong>
-                        <span className="badge badge--cyan">{client.profileName}</span>
-                        <span className="badge mono">{client.format}</span>
-                        {client.importable ? (
-                          <span className="badge badge--ok">
-                            ~{client.estimatedNodeCount} Nodes
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className="field__hint mono">{client.configPath}</span>
-                      {client.reason ? (
-                        <span className="field__hint">{client.reason}</span>
-                      ) : null}
-                    </div>
-
-                    <div className="toolbar-group">
-                      {client.importable ? (
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--primary"
-                          disabled={importingClientId === client.id}
-                          onClick={() => void handleImportLocalClient(client)}
-                        >
-                          <Download size={12} aria-hidden="true" />
-                          {importingClientId === client.id ? (
-                            '导入中...'
-                          ) : (
-                            <>
-                              导入<span className="sr-only"> (Import)</span>
-                            </>
-                          )}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn--sm"
-                          disabled
-                          title={
-                            client.reason ??
-                            (client.format === 'encrypted-unsupported'
-                              ? 'Encrypted configuration cannot be read directly'
-                              : 'Configuration cannot be imported')
-                          }
-                        >
-                          {client.format === 'encrypted-unsupported' ? (
-                            <>
-                              <Lock size={12} aria-hidden="true" />
-                              加密配置 · 不支持直读
-                            </>
-                          ) : (
-                            <>
-                              <AlertTriangle size={12} aria-hidden="true" />
-                              {client.reason ?? '不可导入'}
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : (
-            <span className="field__hint">
-              点击「扫描本机配置 (Scan Local Clients)」立即发现本机 Clash Verge Rev、Mihomo Party、ClashX、Surge 与 FlClash 配置文件。
-            </span>
-          )}
-        </div>
-      </details>
-
-      {/* Multi-Hop Chain Studio */}
-      <div className="card">
-        <div className="card__header">
-          <div>
-            <h2 className="card__title">
-              <Link2 size={15} aria-hidden="true" /> 链式代理工坊
-              <span className="sr-only"> (Multi-Hop dialer-proxy Chain Studio)</span>
-            </h2>
-            <span className="field__hint">
-              按顺序选择 2 至 5 个节点（中转 Relay → 落地 Exit），自动编译 Mihomo dialer-proxy 链路
-            </span>
-          </div>
-          <div className="toolbar-group">
-            <button
-              type="button"
-              className="btn btn--sm"
-              disabled={hopIds.length >= 5}
-              onClick={handleAddHopSlot}
-            >
-              <Plus size={12} aria-hidden="true" />
-              添加跳点 ({hopIds.length}/5)<span className="sr-only"> (+ Add Hop)</span>
-            </button>
-            <span className="badge badge--cyan">{proxiesState.chains.length} Active Chains</span>
-          </div>
-        </div>
-
-        <div className="grid-3">
-          <div className="field">
-            <label htmlFor="chain-name" className="field__label">
-              链路名称<span className="sr-only"> (Chain Name)</span>
-            </label>
-            <input
-              id="chain-name"
-              className="input"
-              placeholder="e.g. SG-Relay -> US-Residential-Exit"
-              value={chainName}
-              onChange={(e) => setChainName(e.target.value)}
-            />
-          </div>
-
-          {hopIds.map((hopVal, idx) => {
-            const isFirst = idx === 0;
-            const isLast = idx === hopIds.length - 1;
-            const hopLabel = isFirst
-              ? '第 1 跳：中转入口 (Hop 1 · Relay Node)'
-              : isLast
-                ? `第 ${idx + 1} 跳：落地出口 (Hop ${idx + 1} · Exit Node)`
-                : `第 ${idx + 1} 跳：中间中转 (Hop ${idx + 1} · Transit Relay)`;
-            const placeholderText = isFirst
-              ? '-- 选择中转节点 (Select Relay) --'
-              : isLast
-                ? '-- 选择落地节点 (Select Exit) --'
-                : `-- 选择第 ${idx + 1} 跳中转节点 --`;
-
-            return (
-              <div key={`hop-slot-${idx}`} className="field">
-                <label htmlFor={`chain-hop-${idx}`} className="field__label">
-                  {hopLabel}
+          {/* Right column: Controls + Auto-Recognize Textarea + Action Row */}
+          <div className="quick-import-workspace">
+            <div className="quick-import-controls">
+              <div className="quick-import-control">
+                <label htmlFor={quickProtoId} className="quick-import-control-label">
+                  默认协议
                 </label>
-                <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
-                  <select
-                    id={`chain-hop-${idx}`}
-                    className="select"
-                    value={hopVal}
-                    onChange={(e) => {
-                      const next = [...hopIds];
-                      next[idx] = e.target.value;
-                      setHopIds(next);
+                <select
+                  id={quickProtoId}
+                  aria-label="默认代理协议"
+                  className="select select--compact"
+                  value={quickDefaultProtocol}
+                  disabled={quickImporting}
+                  onChange={(e) =>
+                    setQuickDefaultProtocol(e.target.value as DefaultProxyProtocol)
+                  }
+                >
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="ssh">SSH</option>
+                </select>
+              </div>
+
+              <div className="quick-import-control">
+                <label htmlFor={quickSourceId} className="quick-import-control-label">
+                  分组名称
+                </label>
+                <input
+                  id={quickSourceId}
+                  aria-label="代理来源名称"
+                  className="input input--compact"
+                  placeholder="代理池"
+                  maxLength={80}
+                  value={quickSourceName}
+                  disabled={quickImporting}
+                  onChange={(e) => setQuickSourceName(e.target.value)}
+                />
+              </div>
+
+              <label htmlFor={quickDedupId} className="quick-import-dedup">
+                <input
+                  id={quickDedupId}
+                  type="checkbox"
+                  className="deck-checkbox"
+                  checked={quickDedup}
+                  disabled={quickImporting}
+                  onChange={(e) => setQuickDedup(e.target.checked)}
+                />
+                <span>校验重复项</span>
+              </label>
+            </div>
+
+            <textarea
+              id={quickTextareaId}
+              aria-label="批量粘贴代理 IP"
+              className="textarea textarea--mono quick-import-textarea"
+              rows={5}
+              spellCheck={false}
+              disabled={quickImporting}
+              placeholder={[
+                '粘贴 Webshare (ip:port:账号:密码)、ip:port{备注}、socks5://、vless://、Clash YAML 或 HTTPS 订阅：',
+                '198.51.100.10:8000:user01:pass01',
+                '203.0.113.20:1080{US-Static}',
+                'socks5://user01:pass01@198.51.100.11:8000#US-Residential',
+              ].join('\n')}
+              value={quickInputText}
+              onChange={(e) => {
+                setQuickInputText(e.target.value);
+                if (quickFileError) setQuickFileError(null);
+              }}
+            />
+
+            {quickFileError ? (
+              <div role="alert" className="alert alert--error">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{quickFileError}</span>
+              </div>
+            ) : null}
+
+            <div className="quick-import-footer">
+              <div className="quick-import-summary" aria-live="polite">
+                {quickSummary.detectedKind === 'empty' ? (
+                  <span className="field__hint">粘贴或拖入文件后立即自动识别，密码仅加密落盘</span>
+                ) : quickSummary.detectedKind === 'proxy-lines' ? (
+                  <>
+                    <span
+                      className={
+                        quickSummary.validLines.length > 0 ? 'badge badge--ok' : 'badge'
+                      }
+                    >
+                      已识别 {quickSummary.validLines.length} 条
+                    </span>
+                    {quickSummary.duplicateLines.length > 0 ? (
+                      <span className="badge badge--warn">
+                        重复 {quickSummary.duplicateLines.length} 条
+                      </span>
+                    ) : null}
+                    {quickSummary.invalidLines.length > 0 ? (
+                      <span className="badge badge--err">
+                        无效 {quickSummary.invalidLines.length} 条
+                      </span>
+                    ) : null}
+                    {quickSummary.truncatedCount > 0 ? (
+                      <span className="badge badge--warn">
+                        超出上限已截断 {quickSummary.truncatedCount} 条
+                      </span>
+                    ) : null}
+                  </>
+                ) : quickSummary.detectedKind === 'clash-yaml' ? (
+                  <span className="badge badge--cyan">已自动识别为 Clash YAML</span>
+                ) : quickSummary.detectedKind === 'surge-conf' ? (
+                  <span className="badge badge--cyan">已自动识别为 Surge 配置</span>
+                ) : (
+                  <span className="badge badge--cyan">已自动识别为 HTTPS 订阅链接</span>
+                )}
+              </div>
+
+              <div className="toolbar-group">
+                {quickInputText.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={quickImporting}
+                    onClick={() => {
+                      setQuickInputText('');
+                      setQuickLoadedFileName(null);
+                      setQuickFileError(null);
                     }}
                   >
-                    <option value="">{placeholderText}</option>
-                    {proxiesState.nodes.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        [{n.protocol.toUpperCase()}] {n.name}
-                      </option>
-                    ))}
-                  </select>
-                  {hopIds.length > 2 ? (
-                    <button
-                      type="button"
-                      className="btn btn--sm btn--danger"
-                      aria-label={`Remove hop ${idx + 1}`}
-                      onClick={() => handleRemoveHopSlot(idx)}
-                    >
-                      <Trash2 size={12} aria-hidden="true" />
-                    </button>
-                  ) : null}
-                  {isLast ? (
-                    <button
-                      type="button"
-                      className="btn btn--primary"
-                      disabled={savingChain}
-                      onClick={() => void handleSaveChain()}
-                    >
-                      {savingChain ? (
-                        '保存中...'
-                      ) : (
-                        <>
-                          合成链路<span className="sr-only"> (Save Chain)</span>
-                        </>
-                      )}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {proxiesState.chains.length > 0 ? (
-          <div className="cell-stack">
-            {proxiesState.chains.map((chain) => (
-              <div key={chain.id} className="check-row">
-                <div className="cell-stack">
-                  <div className="badge-row">
-                    <strong>{chain.name}</strong>
-                    <span className="badge badge--cyan">{chain.hopNodeIds.length} Hops</span>
-                  </div>
-                  <div className="badge-row">
-                    {chain.hopNodeIds.map((hopId, idx) => (
-                      <span key={hopId} className="badge-row">
-                        <span className="badge mono">
-                          {idx === 0
-                            ? 'Relay: '
-                            : idx === chain.hopNodeIds.length - 1
-                              ? 'Exit: '
-                              : `Hop ${idx + 1}: `}
-                          {resolveNodeName(hopId)}
-                        </span>
-                        {idx < chain.hopNodeIds.length - 1 ? (
-                          <ArrowRight size={12} aria-hidden="true" />
-                        ) : null}
-                      </span>
-                    ))}
-                  </div>
-                </div>
+                    清空
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  className="btn btn--sm btn--danger"
-                  disabled={deletingChainIds.has(chain.id)}
-                  onClick={() => void handleDeleteChain(chain.id)}
+                  className="btn btn--primary"
+                  disabled={!canQuickImport}
+                  onClick={() => void handleQuickImportSubmit()}
                 >
-                  <Trash2 size={12} aria-hidden="true" />
-                  删除链路
+                  {quickImporting
+                    ? '导入中...'
+                    : quickSummary.detectedKind === 'proxy-lines' &&
+                        quickSummary.validLines.length > 0
+                      ? `添加到代理池 (${quickSummary.validLines.length})`
+                      : '添加到代理池'}
                 </button>
               </div>
-            ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Live Auto-Recognition Preview Table (passwords strictly masked as ••••••) */}
+        {quickSummary.allLines.length > 0 ? (
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="自动识别代理预览"
+            className="quick-import-preview"
+          >
+            <table className="quick-import-preview__table">
+              <thead>
+                <tr>
+                  <th scope="col">代理类型</th>
+                  <th scope="col">代理主机</th>
+                  <th scope="col">代理端口</th>
+                  <th scope="col">代理账号</th>
+                  <th scope="col">代理密码</th>
+                  <th scope="col">备注</th>
+                  <th scope="col">状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {quickSummary.allLines.map((line) => (
+                  <tr key={`preview-line-${line.lineNumber}`}>
+                    <td>
+                      {line.protocol ? (
+                        <span className="badge badge--cyan">{formatPreviewProtocol(line)}</span>
+                      ) : (
+                        <span className="field__hint">—</span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {line.server ?? (
+                        <span className="field__hint">第 {line.lineNumber} 行</span>
+                      )}
+                    </td>
+                    <td className="mono">
+                      {line.port !== undefined ? String(line.port) : '—'}
+                    </td>
+                    <td className="mono">{line.username ? line.username : '—'}</td>
+                    <td>
+                      {line.password ? (
+                        <span className="password-mask" aria-label="已隐藏密码">
+                          ••••••
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td>{line.remark ?? '—'}</td>
+                    <td>
+                      {line.status === 'valid' ? (
+                        <span className="badge badge--ok">有效</span>
+                      ) : line.status === 'duplicate' ? (
+                        <span className="badge badge--warn" title={line.reason}>
+                          重复
+                        </span>
+                      ) : (
+                        <span className="badge badge--err" title={line.reason}>
+                          无效
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : null}
       </div>
 
-      {/* Sources Strip */}
-      {proxiesState.sources.length > 0 ? (
-        <div className="card">
-          <div className="card__header">
+      {/* Section #2 — Clean Proxy List Table (已添加代理) */}
+      <div className="cell-stack proxy-pool-section" style={{ gap: '0.75rem' }}>
+        <div className="toolbar">
+          <div className="toolbar-group">
             <h2 className="card__title">
-              订阅与导入源<span className="sr-only"> (Proxy Sources)</span>
+              已添加代理<span className="sr-only"> (Proxy Pool List)</span>
             </h2>
+            <span className="badge">{proxiesState.nodes.length}</span>
           </div>
-          <div className="proxy-sources-list">
-            {proxiesState.sources.map((src) => {
-              const isSubscription = src.kind === 'subscription-url' && Boolean(src.secretRefId);
-              const isRefreshing = refreshingSourceId === src.id;
-              const isDeleting = deletingSourceIds.has(src.id);
-              return (
-                <div key={src.id} className="proxy-source-card">
-                  <div className="badge-row">
-                    <Server size={12} aria-hidden="true" />
-                    <span className="proxy-source-card__name">{src.name}</span>
-                    <span className="badge mono">
-                      {src.kind} · {src.nodeCount} nodes
-                    </span>
+
+          {proxiesState.sources.length > 0 ? (
+            <div className="proxy-sources-list" aria-label="代理来源分组">
+              {proxiesState.sources.map((src) => {
+                const isSubscription = src.kind === 'subscription-url' && Boolean(src.secretRefId);
+                const isRefreshing = refreshingSourceId === src.id;
+                const isDeleting = deletingSourceIds.has(src.id);
+                return (
+                  <div key={src.id} className="proxy-source-card">
+                    <div className="badge-row">
+                      <Server size={12} aria-hidden="true" />
+                      <span className="proxy-source-card__name">{src.name}</span>
+                      <span className="badge mono">{src.nodeCount}</span>
+                    </div>
+                    <div className="toolbar-group">
+                      {isSubscription ? (
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          disabled={refreshingSourceId !== null || isDeleting}
+                          onClick={() => void handleRefreshSource(src)}
+                        >
+                          <RefreshCw size={11} aria-hidden="true" />
+                          {isRefreshing ? '刷新中...' : '刷新订阅'}
+                          <span className="sr-only"> {src.name}</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--danger"
+                        aria-label={`Delete proxy source ${src.name}`}
+                        disabled={isDeleting || isRefreshing}
+                        onClick={() => void handleDeleteSource(src.id)}
+                      >
+                        <Trash2 size={11} aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="toolbar-group">
-                    {isSubscription ? (
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Proxy Node Search, Protocol Filter Pills & Latency Sort Toolbar */}
+        {proxiesState.nodes.length > 0 ? (
+          <div className="proxy-filter-bar">
+            <div className="toolbar-group">
+              <div className="search-field search-field--clearable">
+                <label htmlFor={proxySearchInputId} className="sr-only">
+                  搜索代理节点 (Search proxy nodes)
+                </label>
+                <input
+                  ref={proxySearchInputRef}
+                  id={proxySearchInputId}
+                  type="search"
+                  className="input input--search"
+                  placeholder="搜索节点名称 / 服务器 / 协议 / 端口..."
+                  value={nodeSearchQuery}
+                  onChange={(e) => setNodeSearchQuery(e.target.value)}
+                />
+                {nodeSearchQuery.length > 0 ? (
+                  <button
+                    type="button"
+                    className="proxy-search-clear"
+                    aria-label="清除搜索 (Clear proxy search)"
+                    onClick={() => {
+                      setNodeSearchQuery('');
+                      proxySearchInputRef.current?.focus();
+                    }}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+
+              <div
+                className="segmented-control"
+                role="group"
+                aria-label="按协议筛选代理节点 (Filter proxy nodes by protocol)"
+              >
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={selectedProtocol === 'ALL'}
+                  onClick={() => setSelectedProtocol('ALL')}
+                >
+                  全部 ({proxiesState.nodes.length})
+                </button>
+                {protocolCounts.map(({ protocol, count }) => (
+                  <button
+                    key={protocol}
+                    type="button"
+                    className="pill-btn"
+                    aria-pressed={selectedProtocol === protocol}
+                    onClick={() => setSelectedProtocol(protocol)}
+                  >
+                    {PROTOCOL_DISPLAY_LABELS[protocol]} ({count})
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="toolbar-group">
+              <button
+                type="button"
+                className="pill-btn proxy-sort-btn"
+                aria-pressed={sortByLatency}
+                onClick={handleToggleSortByLatency}
+              >
+                <ArrowUpDown size={12} aria-hidden="true" />
+                按延迟排序
+              </button>
+              <span className="badge">
+                显示 {displayedNodes.length} / {proxiesState.nodes.length}
+              </span>
+            </div>
+            <p role="status" aria-live="polite" className="sr-only">
+              {sortAnnouncement}
+            </p>
+          </div>
+        ) : null}
+
+        {/* Proxy Nodes Table */}
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="Proxy Pool Nodes"
+          className="table-wrapper"
+        >
+          <table className="deck-table deck-table--proxies">
+            <thead>
+              <tr>
+                <th scope="col">
+                  节点名称<span className="sr-only"> (Node Name)</span>
+                </th>
+                <th scope="col">
+                  协议<span className="sr-only"> (Protocol)</span>
+                </th>
+                <th scope="col">
+                  服务器与端口<span className="sr-only"> (Endpoint)</span>
+                </th>
+                <th scope="col">
+                  传输与 TLS<span className="sr-only"> (Transport)</span>
+                </th>
+                <th scope="col" aria-sort={sortByLatency ? 'ascending' : undefined}>
+                  TCP 延迟<span className="sr-only"> (Latency)</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {proxiesState.nodes.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: '2.25rem 1.5rem' }}>
+                    <div className="cell-stack" style={{ alignItems: 'center', gap: '0.625rem' }}>
+                      <div className="empty-state__icon" aria-hidden="true">
+                        <Server size={22} />
+                      </div>
+                      <strong className="empty-state__title">暂无代理节点</strong>
+                      <span className="empty-state__desc">
+                        在上方粘贴代理 IP 列表或拖入文件自动识别，也可使用右上角「手动节点」或「订阅导入」。
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ) : displayedNodes.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
+                    <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
+                      <span role="status" aria-live="polite">
+                        没有匹配的代理节点
+                        <span className="sr-only">
+                          {' '}
+                          (No proxy nodes match the current search or protocol filter).
+                        </span>
+                      </span>
                       <button
                         type="button"
                         className="btn btn--sm"
-                        disabled={refreshingSourceId !== null || isDeleting}
-                        onClick={() => void handleRefreshSource(src)}
+                        onClick={() => {
+                          setNodeSearchQuery('');
+                          setSelectedProtocol('ALL');
+                        }}
                       >
-                        <RefreshCw size={11} aria-hidden="true" />
-                        {isRefreshing ? '刷新中...' : '刷新订阅'}
-                        <span className="sr-only"> {src.name}</span>
+                        重置筛选
                       </button>
-                    ) : null}
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                displayedNodes.map((node) => (
+                  <tr key={node.id}>
+                    <th scope="row">{node.name}</th>
+                    <td data-label="协议 Protocol">
+                      <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
+                    </td>
+                    <td data-label="服务器与端口 Endpoint">
+                      <span className="mono">
+                        {node.server}:{node.port}
+                      </span>
+                    </td>
+                    <td data-label="传输与 TLS Transport">
+                      <div className="badge-row">
+                        <span className="badge">{node.transport.toUpperCase()}</span>
+                        {node.tls ? (
+                          <span className="badge badge--ok">
+                            <ShieldCheck size={11} aria-hidden="true" /> TLS
+                            {node.sni ? ` · ${node.sni}` : ''}
+                          </span>
+                        ) : (
+                          <span className="badge">Plain</span>
+                        )}
+                      </div>
+                    </td>
+                    <td data-label="TCP 延迟 Latency">
+                      {node.latencyMs !== null ? (
+                        <span
+                          className={
+                            node.latencyMs < 150 ? 'badge badge--ok' : 'badge badge--warn'
+                          }
+                        >
+                          {node.latencyMs} ms
+                        </span>
+                      ) : node.lastError ? (
+                        <span className="badge badge--err">Timeout</span>
+                      ) : (
+                        <span className="badge">Unprobed</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Section #3 — Collapsed-by-Default Advanced Disclosures */}
+      <div className="cell-stack" style={{ gap: '0.75rem' }}>
+        {/* 1. Multi-Hop Chain Studio */}
+        <details className="card deck-disclosure">
+          <summary className="deck-disclosure__summary">
+            <span className="deck-disclosure__label">
+              <Link2 size={15} aria-hidden="true" />
+              <span>
+                多跳链式代理（进阶）
+                <span className="sr-only"> · 链式代理工坊 (Multi-Hop dialer-proxy Chain Studio)</span>
+              </span>
+            </span>
+            <span className="badge badge--cyan">{proxiesState.chains.length} Active Chains</span>
+          </summary>
+
+          <div className="deck-disclosure__body">
+            <div className="toolbar">
+              <span className="field__hint">
+                按顺序选择 2 至 5 个节点（中转 Relay → 落地 Exit），自动编译 Mihomo dialer-proxy 链路
+              </span>
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={hopIds.length >= 5}
+                onClick={handleAddHopSlot}
+              >
+                <Plus size={12} aria-hidden="true" />
+                添加跳点 ({hopIds.length}/5)<span className="sr-only"> (+ Add Hop)</span>
+              </button>
+            </div>
+
+            <div className="grid-3">
+              <div className="field">
+                <label htmlFor="chain-name" className="field__label">
+                  链路名称<span className="sr-only"> (Chain Name)</span>
+                </label>
+                <input
+                  id="chain-name"
+                  className="input"
+                  placeholder="e.g. SG-Relay -> US-Residential-Exit"
+                  value={chainName}
+                  onChange={(e) => setChainName(e.target.value)}
+                />
+              </div>
+
+              {hopIds.map((hopVal, idx) => {
+                const isFirst = idx === 0;
+                const isLast = idx === hopIds.length - 1;
+                const hopLabel = isFirst
+                  ? '第 1 跳：中转入口 (Hop 1 · Relay Node)'
+                  : isLast
+                    ? `第 ${idx + 1} 跳：落地出口 (Hop ${idx + 1} · Exit Node)`
+                    : `第 ${idx + 1} 跳：中间中转 (Hop ${idx + 1} · Transit Relay)`;
+                const placeholderText = isFirst
+                  ? '-- 选择中转节点 (Select Relay) --'
+                  : isLast
+                    ? '-- 选择落地节点 (Select Exit) --'
+                    : `-- 选择第 ${idx + 1} 跳中转节点 --`;
+
+                return (
+                  <div key={`hop-slot-${idx}`} className="field">
+                    <label htmlFor={`chain-hop-${idx}`} className="field__label">
+                      {hopLabel}
+                    </label>
+                    <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
+                      <select
+                        id={`chain-hop-${idx}`}
+                        className="select"
+                        value={hopVal}
+                        onChange={(e) => {
+                          const next = [...hopIds];
+                          next[idx] = e.target.value;
+                          setHopIds(next);
+                        }}
+                      >
+                        <option value="">{placeholderText}</option>
+                        {proxiesState.nodes.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            [{n.protocol.toUpperCase()}] {n.name}
+                          </option>
+                        ))}
+                      </select>
+                      {hopIds.length > 2 ? (
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--danger"
+                          aria-label={`Remove hop ${idx + 1}`}
+                          onClick={() => handleRemoveHopSlot(idx)}
+                        >
+                          <Trash2 size={12} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {isLast ? (
+                        <button
+                          type="button"
+                          className="btn btn--primary"
+                          disabled={savingChain}
+                          onClick={() => void handleSaveChain()}
+                        >
+                          {savingChain ? (
+                            '保存中...'
+                          ) : (
+                            <>
+                              合成链路<span className="sr-only"> (Save Chain)</span>
+                            </>
+                          )}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {proxiesState.chains.length > 0 ? (
+              <div className="cell-stack">
+                {proxiesState.chains.map((chain) => (
+                  <div key={chain.id} className="check-row">
+                    <div className="cell-stack">
+                      <div className="badge-row">
+                        <strong>{chain.name}</strong>
+                        <span className="badge badge--cyan">{chain.hopNodeIds.length} Hops</span>
+                      </div>
+                      <div className="badge-row">
+                        {chain.hopNodeIds.map((hopId, idx) => (
+                          <span key={hopId} className="badge-row">
+                            <span className="badge mono">
+                              {idx === 0
+                                ? 'Relay: '
+                                : idx === chain.hopNodeIds.length - 1
+                                  ? 'Exit: '
+                                  : `Hop ${idx + 1}: `}
+                              {resolveNodeName(hopId)}
+                            </span>
+                            {idx < chain.hopNodeIds.length - 1 ? (
+                              <ArrowRight size={12} aria-hidden="true" />
+                            ) : null}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="btn btn--sm btn--danger"
-                      aria-label={`Delete proxy source ${src.name}`}
-                      disabled={isDeleting || isRefreshing}
-                      onClick={() => void handleDeleteSource(src.id)}
+                      disabled={deletingChainIds.has(chain.id)}
+                      onClick={() => void handleDeleteChain(chain.id)}
                     >
-                      <Trash2 size={11} aria-hidden="true" />
+                      <Trash2 size={12} aria-hidden="true" />
+                      删除链路
                     </button>
                   </div>
-                </div>
-              );
-            })}
+                ))}
+              </div>
+            ) : null}
           </div>
-        </div>
-      ) : null}
+        </details>
 
-      {/* Proxy Node Search, Protocol Filter Pills & Latency Sort Toolbar */}
-      {proxiesState.nodes.length > 0 ? (
-        <div className="proxy-filter-bar">
-          <div className="toolbar-group">
-            <div className="search-field search-field--clearable">
-              <label htmlFor={proxySearchInputId} className="sr-only">
-                搜索代理节点 (Search proxy nodes)
-              </label>
-              <input
-                ref={proxySearchInputRef}
-                id={proxySearchInputId}
-                type="search"
-                className="input input--search"
-                placeholder="搜索节点名称 / 服务器 / 协议 / 端口..."
-                value={nodeSearchQuery}
-                onChange={(e) => setNodeSearchQuery(e.target.value)}
-              />
-              {nodeSearchQuery.length > 0 ? (
-                <button
-                  type="button"
-                  className="proxy-search-clear"
-                  aria-label="清除搜索 (Clear proxy search)"
-                  onClick={() => {
-                    setNodeSearchQuery('');
-                    proxySearchInputRef.current?.focus();
-                  }}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
+        {/* 2. Local Proxy Client Discovery */}
+        <details className="card deck-disclosure">
+          <summary className="deck-disclosure__summary">
+            <span className="deck-disclosure__label">
+              <Radar size={15} aria-hidden="true" />
+              <span>
+                本机代理软件只读发现<span className="sr-only"> (Auto-Discover Local Clients)</span>
+              </span>
+            </span>
+            <span className="badge">
+              Clash Verge Rev · Mihomo Party · ClashX · Surge · FlClash
+            </span>
+          </summary>
 
-            <div
-              className="segmented-control"
-              role="group"
-              aria-label="按协议筛选代理节点 (Filter proxy nodes by protocol)"
-            >
+          <div className="deck-disclosure__body">
+            <div className="toolbar">
+              <span className="field__hint">
+                仅以只读模式扫描常见本地代理客户端配置文件，绝不修改原客户端配置或篡改系统代理设置。
+              </span>
               <button
                 type="button"
-                className="pill-btn"
-                aria-pressed={selectedProtocol === 'ALL'}
-                onClick={() => setSelectedProtocol('ALL')}
+                className="btn btn--sm btn--primary"
+                disabled={scanningLocal}
+                onClick={() => void handleScanLocalClients()}
               >
-                全部 ({proxiesState.nodes.length})
+                <Radar size={13} aria-hidden="true" />
+                {scanningLocal ? (
+                  '扫描中...'
+                ) : (
+                  <>
+                    扫描本机配置<span className="sr-only"> (Scan Local Clients)</span>
+                  </>
+                )}
               </button>
-              {protocolCounts.map(({ protocol, count }) => (
-                <button
-                  key={protocol}
-                  type="button"
-                  className="pill-btn"
-                  aria-pressed={selectedProtocol === protocol}
-                  onClick={() => setSelectedProtocol(protocol)}
-                >
-                  {PROTOCOL_DISPLAY_LABELS[protocol]} ({count})
-                </button>
-              ))}
             </div>
-          </div>
 
-          <div className="toolbar-group">
-            <button
-              type="button"
-              className="pill-btn proxy-sort-btn"
-              aria-pressed={sortByLatency}
-              onClick={handleToggleSortByLatency}
-            >
-              <ArrowUpDown size={12} aria-hidden="true" />
-              按延迟排序
-            </button>
-            <span className="badge">
-              显示 {displayedNodes.length} / {proxiesState.nodes.length}
-            </span>
-          </div>
-          <p role="status" aria-live="polite" className="sr-only">
-            {sortAnnouncement}
-          </p>
-        </div>
-      ) : null}
+            {hasScannedLocal ? (
+              discoveredClients.length === 0 ? (
+                <div role="status" className="alert alert--info">
+                  <span>未在默认目录发现已知代理客户端配置文件，可直接使用上方自动识别粘贴区导入。</span>
+                </div>
+              ) : (
+                <div className="cell-stack">
+                  {discoveredClients.map((client) => (
+                    <div key={client.id} className="check-row">
+                      <div className="cell-stack">
+                        <div className="badge-row">
+                          <strong>{client.clientName}</strong>
+                          <span className="badge badge--cyan">{client.profileName}</span>
+                          <span className="badge mono">{client.format}</span>
+                          {client.importable ? (
+                            <span className="badge badge--ok">
+                              ~{client.estimatedNodeCount} Nodes
+                            </span>
+                          ) : null}
+                        </div>
+                        <span className="field__hint mono">{client.configPath}</span>
+                        {client.reason ? (
+                          <span className="field__hint">{client.reason}</span>
+                        ) : null}
+                      </div>
 
-      {/* Proxy Nodes Table */}
-      <div
-        tabIndex={0}
-        role="region"
-        aria-label="Proxy Pool Nodes"
-        className="table-wrapper"
-      >
-        <table className="deck-table deck-table--proxies">
-          <thead>
-            <tr>
-              <th scope="col">
-                节点名称<span className="sr-only"> (Node Name)</span>
-              </th>
-              <th scope="col">
-                协议<span className="sr-only"> (Protocol)</span>
-              </th>
-              <th scope="col">
-                服务器与端口<span className="sr-only"> (Endpoint)</span>
-              </th>
-              <th scope="col">
-                传输与 TLS<span className="sr-only"> (Transport)</span>
-              </th>
-              <th scope="col" aria-sort={sortByLatency ? 'ascending' : undefined}>
-                TCP 延迟<span className="sr-only"> (Latency)</span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {proxiesState.nodes.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ textAlign: 'center', padding: '2.25rem 1.5rem' }}>
-                  <div className="cell-stack" style={{ alignItems: 'center', gap: '0.625rem' }}>
-                    <div className="empty-state__icon" aria-hidden="true">
-                      <Server size={22} />
+                      <div className="toolbar-group">
+                        {client.importable ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm btn--primary"
+                            disabled={importingClientId === client.id}
+                            onClick={() => void handleImportLocalClient(client)}
+                          >
+                            <Download size={12} aria-hidden="true" />
+                            {importingClientId === client.id ? (
+                              '导入中...'
+                            ) : (
+                              <>
+                                导入<span className="sr-only"> (Import)</span>
+                              </>
+                            )}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled
+                            title={
+                              client.reason ??
+                              (client.format === 'encrypted-unsupported'
+                                ? 'Encrypted configuration cannot be read directly'
+                                : 'Configuration cannot be imported')
+                            }
+                          >
+                            {client.format === 'encrypted-unsupported' ? (
+                              <>
+                                <Lock size={12} aria-hidden="true" />
+                                加密配置 · 不支持直读
+                              </>
+                            ) : (
+                              <>
+                                <AlertTriangle size={12} aria-hidden="true" />
+                                {client.reason ?? '不可导入'}
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <strong className="empty-state__title">暂无代理节点</strong>
-                    <span className="empty-state__desc">
-                      点击右上角「导入代理」、「手动节点」或使用上方本机配置扫描添加代理池。
-                    </span>
-                  </div>
-                </td>
-              </tr>
-            ) : displayedNodes.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ textAlign: 'center', padding: '2rem' }}>
-                  <div className="cell-stack" style={{ alignItems: 'center', gap: '0.5rem' }}>
-                    <span role="status" aria-live="polite">
-                      没有匹配的代理节点
-                      <span className="sr-only">
-                        {' '}
-                        (No proxy nodes match the current search or protocol filter).
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => {
-                        setNodeSearchQuery('');
-                        setSelectedProtocol('ALL');
-                      }}
-                    >
-                      重置筛选
-                    </button>
-                  </div>
-                </td>
-              </tr>
+                  ))}
+                </div>
+              )
             ) : (
-              displayedNodes.map((node) => (
-                <tr key={node.id}>
-                  <th scope="row">{node.name}</th>
-                  <td data-label="协议 Protocol">
-                    <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
-                  </td>
-                  <td data-label="服务器与端口 Endpoint">
-                    <span className="mono">
-                      {node.server}:{node.port}
-                    </span>
-                  </td>
-                  <td data-label="传输与 TLS Transport">
-                    <div className="badge-row">
-                      <span className="badge">{node.transport.toUpperCase()}</span>
-                      {node.tls ? (
-                        <span className="badge badge--ok">
-                          <ShieldCheck size={11} aria-hidden="true" /> TLS
-                          {node.sni ? ` · ${node.sni}` : ''}
-                        </span>
-                      ) : (
-                        <span className="badge">Plain</span>
-                      )}
-                    </div>
-                  </td>
-                  <td data-label="TCP 延迟 Latency">
-                    {node.latencyMs !== null ? (
-                      <span
-                        className={
-                          node.latencyMs < 150 ? 'badge badge--ok' : 'badge badge--warn'
-                        }
-                      >
-                        {node.latencyMs} ms
-                      </span>
-                    ) : node.lastError ? (
-                      <span className="badge badge--err">Timeout</span>
-                    ) : (
-                      <span className="badge">Unprobed</span>
-                    )}
-                  </td>
-                </tr>
-              ))
+              <span className="field__hint">
+                点击「扫描本机配置 (Scan Local Clients)」立即发现本机 Clash Verge Rev、Mihomo Party、ClashX、Surge 与 FlClash 配置文件。
+              </span>
             )}
-          </tbody>
-        </table>
+          </div>
+        </details>
+
+        {/* 3. Mihomo Core & Fallback Engine */}
+        <details
+          className="card deck-disclosure"
+          aria-label="Mihomo Core Status and Install Guide"
+        >
+          <summary className="deck-disclosure__summary">
+            <span className="deck-disclosure__label">
+              <Terminal size={15} aria-hidden="true" />
+              <span>
+                Mihomo 代理内核与回退引擎
+                <span className="sr-only"> (Mihomo Core &amp; Fallback Engine)</span>
+              </span>
+            </span>
+            <span className="badge-row">
+              {mihomoInfo ? (
+                mihomoInfo.installed ? (
+                  <span className="badge badge--ok">Mihomo Core Installed</span>
+                ) : (
+                  <span className="badge badge--cyan">Pure-Node HTTP/SOCKS5 已就绪</span>
+                )
+              ) : (
+                <span className="badge">检测中...</span>
+              )}
+              {mihomoInfo ? (
+                <span className="badge mono">
+                  {mihomoInfo.platform}/{mihomoInfo.arch}
+                </span>
+              ) : null}
+            </span>
+          </summary>
+
+          <div className="deck-disclosure__body">
+            {mihomoInfo ? (
+              mihomoInfo.installed && mihomoInfo.binaryPath ? (
+                <div className="badge-row">
+                  <span className="field__hint">Binary Path:</span>
+                  <code className="badge badge--ok mono">{mihomoInfo.binaryPath}</code>
+                </div>
+              ) : (
+                <div className="cell-stack" style={{ gap: '0.5rem' }}>
+                  <div className="badge-row">
+                    <span className="badge badge--warn">
+                      Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)
+                    </span>
+                    <span className="badge badge--cyan">
+                      Pure-Node HTTP/SOCKS5 Bridge Fallback Active
+                    </span>
+                  </div>
+                  <div className="badge-row">
+                    {mihomoInfo.brewCommand ? (
+                      <>
+                        <span className="field__hint">Homebrew 推荐安装命令:</span>
+                        <code className="badge badge--cyan mono">{mihomoInfo.brewCommand}</code>
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          onClick={() => void handleCopyBrew(mihomoInfo.brewCommand!)}
+                        >
+                          {copiedBrew ? (
+                            <>
+                              <Check size={11} aria-hidden="true" /> 已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={11} aria-hidden="true" /> 复制命令
+                            </>
+                          )}
+                        </button>
+                      </>
+                    ) : null}
+                    <span className="field__hint">Release Asset:</span>
+                    <code className="badge mono">{mihomoInfo.recommendedAssetName}</code>
+                    <span className="field__hint">Target Path:</span>
+                    <code className="badge mono">{mihomoInfo.targetInstallPath}</code>
+                  </div>
+                  {mihomoInfo.recommendedReleaseUrl ? (
+                    <div className="badge-row">
+                      <span className="field__hint">Official Releases URL:</span>
+                      <code className="badge mono">{mihomoInfo.recommendedReleaseUrl}</code>
+                    </div>
+                  ) : null}
+                  <span className="field__hint">
+                    未安装 Mihomo 时，HTTP / SOCKS5 节点依然由内置 Pure-Node Fail-Closed Bridge 无缝承载；安装 Mihomo 后可解锁 VLESS / VMess / Trojan / Hysteria2 / 多跳 dialer-proxy。
+                  </span>
+                  {typeof api.installMihomoBinary === 'function' ? (
+                    <div
+                      className="cell-stack"
+                      style={{ gap: '0.5rem', marginBlockStart: '0.25rem' }}
+                      aria-label="SHA-256 Verified Mihomo Installer"
+                    >
+                      {mihomoInstallError ? (
+                        <div role="alert" className="alert alert--error">
+                          <AlertTriangle size={14} aria-hidden="true" />
+                          <span>{mihomoInstallError}</span>
+                        </div>
+                      ) : null}
+                      <div className="grid-2">
+                        <div className="field">
+                          <label htmlFor={mihomoShaInputId} className="field__label">
+                            SHA-256 校验摘要 (Required 64-Hex SHA-256 Digest)
+                          </label>
+                          <input
+                            id={mihomoShaInputId}
+                            className="input input--mono"
+                            placeholder="64-hex SHA-256 digest from official MetaCubeX/mihomo release"
+                            value={mihomoExpectedSha256}
+                            onChange={(e) => {
+                              setMihomoExpectedSha256(e.target.value);
+                              if (mihomoInstallError) setMihomoInstallError(null);
+                            }}
+                            disabled={installingMihomo}
+                            maxLength={64}
+                            spellCheck={false}
+                          />
+                          <span className="field__hint">
+                            安全策略强制要求 64 位十六进制 SHA-256 摘要，安装前执行常量时间完整性校验。
+                          </span>
+                        </div>
+                        <div className="field">
+                          <label htmlFor={mihomoUrlInputId} className="field__label">
+                            Mihomo Release 下载链接 (Optional HTTPS GitHub URL)
+                          </label>
+                          <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
+                            <input
+                              id={mihomoUrlInputId}
+                              className="input input--mono"
+                              placeholder={`https://github.com/MetaCubeX/mihomo/releases/download/.../${mihomoInfo.recommendedAssetName}`}
+                              value={mihomoDownloadUrl}
+                              onChange={(e) => {
+                                setMihomoDownloadUrl(e.target.value);
+                                if (mihomoInstallError) setMihomoInstallError(null);
+                              }}
+                              disabled={installingMihomo}
+                              spellCheck={false}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn--sm btn--primary"
+                              disabled={installingMihomo}
+                              onClick={() => void handleInstallMihomo()}
+                            >
+                              <Download size={12} aria-hidden="true" />
+                              {installingMihomo ? '校验安装中...' : '校验并安装 Mihomo'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )
+            ) : (
+              <span className="field__hint">
+                正在检测本机 Mihomo 二进制状态与 Pure-Node HTTP/SOCKS5 回退引擎...
+              </span>
+            )}
+          </div>
+        </details>
       </div>
 
       {/* Import YAML / Surge / URI / Subscription Modal */}
@@ -1544,7 +2010,7 @@ export function ProxyPoolView({
             <input
               id="man-server"
               className="input input--mono"
-              placeholder="us-sjc.isp.example.net"
+              placeholder="198.51.100.10"
               value={manualServer}
               onChange={(e) => setManualServer(e.target.value)}
             />
