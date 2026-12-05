@@ -157,21 +157,15 @@ export function zlibWrapStored(input: Uint8Array): Uint8Array {
   return out;
 }
 
-/**
- * Inflates an RFC 1950 zlib stream using the standard Web Streams API with a
- * strict output size ceiling to prevent memory exhaustion / zip bombs.
- */
-export async function inflateZlibBounded(
-  compressed: Uint8Array,
+async function runBoundedDecompression(
+  format: 'deflate' | 'deflate-raw',
+  payload: Uint8Array,
   maxOutputBytes: number,
 ): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('DecompressionStream is unavailable in this runtime.');
-  }
-  const ds = new DecompressionStream('deflate');
+  const ds = new DecompressionStream(format);
   const writer = ds.writable.getWriter();
-  const payloadCopy = new Uint8Array(compressed.byteLength);
-  payloadCopy.set(compressed);
+  const payloadCopy = new Uint8Array(payload.byteLength);
+  payloadCopy.set(payload);
   const writePromise = writer
     .write(payloadCopy)
     .then(() => writer.close())
@@ -206,6 +200,70 @@ export async function inflateZlibBounded(
     offset += chunk.byteLength;
   }
   return out;
+}
+
+function hasValidZlibHeaderNoDict(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 2) return false;
+  const cmf = bytes[0]!;
+  const flg = bytes[1]!;
+  return (cmf & 0x0f) === 8 && (flg & 0x20) === 0 && ((cmf << 8) | flg) % 31 === 0;
+}
+
+function endsWithZSyncFlushMarker(bytes: Uint8Array): boolean {
+  const len = bytes.byteLength;
+  return (
+    len >= 6 &&
+    bytes[len - 4] === 0x00 &&
+    bytes[len - 3] === 0x00 &&
+    bytes[len - 2] === 0xff &&
+    bytes[len - 1] === 0xff
+  );
+}
+
+/**
+ * Inflates an RFC 1950 zlib stream (including TigerVNC's `Z_SYNC_FLUSH` Extended
+ * Clipboard streams that end in `00 00 ff ff` without `BFINAL=1` or Adler-32)
+ * using the standard Web Streams API with a strict output size ceiling.
+ */
+export async function inflateZlibBounded(
+  compressed: Uint8Array,
+  maxOutputBytes: number,
+): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is unavailable in this runtime.');
+  }
+
+  const inflateZSyncFlushRaw = async (): Promise<Uint8Array> => {
+    const rawLen = compressed.byteLength - 2;
+    const rawWithFinal = new Uint8Array(rawLen + 5);
+    rawWithFinal.set(compressed.subarray(2), 0);
+    // Append empty final stored DEFLATE block (BFINAL=1, BTYPE=00, LEN=0, NLEN=0xffff)
+    rawWithFinal[rawLen] = 0x01;
+    rawWithFinal[rawLen + 1] = 0x00;
+    rawWithFinal[rawLen + 2] = 0x00;
+    rawWithFinal[rawLen + 3] = 0xff;
+    rawWithFinal[rawLen + 4] = 0xff;
+    return runBoundedDecompression('deflate-raw', rawWithFinal, maxOutputBytes);
+  };
+
+  if (hasValidZlibHeaderNoDict(compressed) && endsWithZSyncFlushMarker(compressed)) {
+    return inflateZSyncFlushRaw();
+  }
+
+  try {
+    return await runBoundedDecompression('deflate', compressed, maxOutputBytes);
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      /exceeded \d+ bytes/i.test(err.message)
+    ) {
+      throw err;
+    }
+    if (hasValidZlibHeaderNoDict(compressed)) {
+      return inflateZSyncFlushRaw();
+    }
+    throw err;
+  }
 }
 
 /**

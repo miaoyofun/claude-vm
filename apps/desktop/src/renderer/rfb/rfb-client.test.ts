@@ -1349,7 +1349,24 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
       expect(receivedCutTexts).toEqual(['来自Linux虚拟机中文复制✨']);
     });
 
-    // 5. Verify decodeExtendedClipboardUtf8Provide enforces bounded maxBytes ceiling
+    // 5. Also verify real TigerVNC 1.15 Z_SYNC_FLUSH (00 00 ff ff without BFINAL/Adler-32) PROVIDE frame!
+    const tigerVncSyncFlushHex =
+      '789c002c00d3ff00000028e4bb8e4c696e7578e8999ae68b9fe69cbae5a48de588b6e4b8ade69687e68890e58a9ff09f8e8900000000ffff';
+    const tigerVncSyncFlushBytes = Uint8Array.from(Buffer.from(tigerVncSyncFlushHex, 'hex'));
+    client.feed(
+      buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+        tigerVncSyncFlushBytes,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(receivedCutTexts).toEqual([
+        '来自Linux虚拟机中文复制✨',
+        '从Linux虚拟机复制中文成功🎉',
+      ]);
+    });
+
+    // 6. Verify decodeExtendedClipboardUtf8Provide enforces bounded maxBytes ceiling
     const bigRaw = new Uint8Array(4 + 256);
     new DataView(bigRaw.buffer).setUint32(0, 256, false);
     const bigZlib = zlibWrapStored(bigRaw);
