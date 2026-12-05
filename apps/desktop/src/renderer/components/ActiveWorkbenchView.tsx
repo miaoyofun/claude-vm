@@ -268,6 +268,9 @@ export function buildRedactedDiagnosticSnapshot(
   if (runtimeInfo?.vncWsToken) {
     sensitiveTokens.push(runtimeInfo.vncWsToken);
   }
+  if (runtimeInfo?.vncAuthPassword) {
+    sensitiveTokens.push(runtimeInfo.vncAuthPassword);
+  }
   if (runtimeInfo?.bundleDir) {
     sensitiveTokens.push(...deriveSensitivePathPrefixes(runtimeInfo.bundleDir));
   }
@@ -1244,6 +1247,7 @@ export function ActiveWorkbenchView({
                 endpoint={activeRuntimeInfo?.vncEndpoint ?? null}
                 wsEndpoint={activeRuntimeInfo?.vncWsEndpoint ?? null}
                 wsToken={activeRuntimeInfo?.vncWsToken ?? null}
+                autoVncPassword={activeRuntimeInfo?.vncAuthPassword ?? null}
                 hostname={activeProfile.fingerprint.hostname}
                 profileName={activeProfile.name}
                 runtimeMode={activeProfile.runtimeMode}
@@ -1358,6 +1362,18 @@ export function ActiveWorkbenchView({
                   Session: {activeRuntimeInfo?.codeSessionId ?? 'Standby'}
                 </span>
               </div>
+
+              {activeRuntimeInfo?.claudeCodeLaunchCmd ? (
+                <div className="cell-stack" style={{ gap: '0.45rem' }}>
+                  <span className="field__hint">
+                    {t(
+                      '在宿主机终端运行下方命令，即可直接进入该环境的独立 netns 与 /workspace/projects 净室 Claude Code CLI：',
+                      'Run the command below in a host terminal to enter this profile isolated netns and /workspace/projects clean-room Claude Code CLI:',
+                    )}
+                  </span>
+                  <pre className="code-pre">{activeRuntimeInfo.claudeCodeLaunchCmd}</pre>
+                </div>
+              ) : null}
 
               {activeRuntimeInfo && Object.keys(activeRuntimeInfo.appliedEnv).length > 0 ? (
                 <div className="kv-list">

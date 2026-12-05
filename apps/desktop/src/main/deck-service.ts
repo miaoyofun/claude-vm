@@ -227,6 +227,10 @@ export interface DeckServiceOptions {
   verifyExitFn?: typeof verifyExitThroughProxy;
   probeLatencyFn?: typeof probeNodeTcpLatency;
   installMihomoFn?: typeof installMihomoBinaryCore;
+  /** Enable live Lima Debian 13 hypervisor execution on macOS when `limactl` is installed. */
+  autoExecLima?: boolean;
+  /** Optional host path containing `profile-netns-init.sh` and `install-claude-guest.sh`. */
+  guestScriptsDir?: string;
   /** Test/smoke-only GeoIP endpoint override; never set in normal desktop runtime. */
   egressEndpointUrls?: readonly string[];
 }
@@ -290,6 +294,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
         buildChromiumArgs: (fp: FingerprintIdentity, geo: { tz: string; browserLang: string }) =>
           buildChromiumFingerprintArgs(fp, geo),
         resolveSecret: (secretId: string) => this.vault.getSecret(secretId),
+        autoExecLima: options.autoExecLima ?? false,
+        guestScriptsDir: options.guestScriptsDir,
       });
 
     this.migratePlaintextNodeSecretsIfNeeded();

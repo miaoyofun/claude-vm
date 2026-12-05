@@ -753,4 +753,57 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       }
     }
   });
+
+  it('auto-authenticates RFC 6143 VncAuth strictly on matching loopback endpoint via autoVncPassword without exposing it in DOM', async () => {
+    const mockWs = installMockWebSocket();
+    try {
+      const secretAutoPass = 'vN9xQ2mK';
+      render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5902"
+          wsEndpoint="ws://127.0.0.1:50555/vnc"
+          wsToken="loopback-session-token"
+          autoVncPassword={secretAutoPass}
+          hostname="X670ESL-JUVH1G"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={800}
+          isRunning={true}
+        />,
+      );
+
+      // Must NEVER render autoVncPassword into DOM input value or textContent
+      const pwInput = screen.getByLabelText(/VNC 密码/i) as HTMLInputElement;
+      expect(pwInput.value).toBe('');
+      expect(document.body.textContent ?? '').not.toContain(secretAutoPass);
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      expect(mockWs.instances).toHaveLength(1);
+      const ws = mockWs.instances[0]!;
+      expect(ws.url).toBe('ws://127.0.0.1:50555/vnc?token=loopback-session-token');
+
+      act(() => {
+        ws.readyState = 1;
+        ws.onopen?.();
+        const challenge = new Uint8Array(16).fill(0x42);
+        const serverMsg = concatBytes(
+          new TextEncoder().encode('RFB 003.008\n'),
+          new Uint8Array([1, 2]), // VncAuth ONLY
+          challenge,
+        );
+        ws.onmessage?.({
+          data: serverMsg.buffer.slice(
+            serverMsg.byteOffset,
+            serverMsg.byteOffset + serverMsg.byteLength,
+          ),
+        });
+      });
+
+      // RfbClient should have answered with RFB version + securityType=2 + 16-byte DES challenge response
+      const sentBytes = ws.send.mock.calls.map(([chunk]) => new Uint8Array(chunk as Uint8Array));
+      expect(sentBytes.some((frame) => frame.length === 16)).toBe(true);
+    } finally {
+      mockWs.restore();
+    }
+  });
 });

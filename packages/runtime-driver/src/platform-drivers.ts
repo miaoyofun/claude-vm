@@ -455,15 +455,20 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   'PROFILE_ID="$1"',
   'NETNS_NAME="$2"',
   'VETH_HOST="$3"',
-  'PID_FILE="/var/lib/claudedeck/${PROFILE_ID}/namespace.pid"',
-  'if [[ -f "${PID_FILE}" ]]; then',
-  '  NS_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
-  '  if [[ "${NS_PID}" =~ ^[0-9]+$ ]]; then',
-  '    pkill -KILL -P "${NS_PID}" 2>/dev/null || true',
-  '    kill -KILL "${NS_PID}" 2>/dev/null || true',
-  '  fi',
-  '  rm -f "${PID_FILE}"',
-  'fi',
+  'for pid_root in "/run/claudedeck/${PROFILE_ID}" "/var/lib/claudedeck/${PROFILE_ID}"; do',
+  '  for pid_name in namespace.pid socat-proxy.pid socat-vnc.pid; do',
+  '    PID_FILE="${pid_root}/${pid_name}"',
+  '    if [[ -f "${PID_FILE}" ]]; then',
+  '      PROC_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
+  '      if [[ "${PROC_PID}" =~ ^[0-9]+$ ]]; then',
+  '        pkill -KILL -P "${PROC_PID}" 2>/dev/null || true',
+  '        kill -KILL "${PROC_PID}" 2>/dev/null || true',
+  '      fi',
+  '      rm -f "${PID_FILE}"',
+  '    fi',
+  '  done',
+  'done',
+  'rm -rf "/run/claudedeck/${PROFILE_ID}"',
   'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
   '  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do',
   '    if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then',
@@ -516,6 +521,40 @@ export function buildStopProfileNamespaceCommand(
       vethHost,
     ],
     description: `Stop isolated profile namespace "${netnsName}" for profile ${safeProfileId} in Lima VM "${safeVm}"`,
+    requiresShell: false,
+  };
+}
+
+/**
+ * Pure command-spec builder to read the root-only `0600` per-session VncAuth password
+ * generated inside the Lima VM for `profileId`.
+ */
+export function buildReadVncAuthSecretCommand(
+  vmName: string,
+  profileId: string,
+  limactlBinary = 'limactl',
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(vmName);
+  const safeProfileId = assertSafeProfileId(profileId);
+  const safeBin = assertSafePathArg(limactlBinary, 'limactlBinary');
+
+  return {
+    binary: safeBin,
+    args: [
+      'shell',
+      '--workdir',
+      '/',
+      safeVm,
+      '--',
+      'sudo',
+      '-n',
+      '/usr/bin/env',
+      '-i',
+      'PATH=/usr/bin:/bin',
+      '/bin/cat',
+      `/var/lib/claudedeck/${safeProfileId}/auth/workspace.vncsecret`,
+    ],
+    description: `Read per-session VncAuth secret for profile ${safeProfileId} from Lima VM "${safeVm}"`,
     requiresShell: false,
   };
 }

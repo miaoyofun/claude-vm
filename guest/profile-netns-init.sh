@@ -26,6 +26,7 @@ Required plain KEY=VALUE lines in bootstrap.env:
   PROXY_GATEWAY_IP     Dedicated Mihomo bridge IP (e.g. 10.200.1.1)
   PROXY_PORT           Dedicated Mihomo mixed SOCKS5/HTTP port
   DNS_PORT             Dedicated Mihomo DNS listener port
+  HOST_PROXY_UPSTREAM  Optional VM-root host gateway IPv4 (e.g. 192.168.5.2 in Lima)
   MAC_ADDRESS          Locally-administered unicast MAC ((octet0 & 0x03) == 0x02)
   GUEST_HOSTNAME       Neutral PC/workstation hostname
   MACHINE_ID           32-hex /etc/machine-id
@@ -97,6 +98,7 @@ GUEST_IP=""
 PROXY_GATEWAY_IP=""
 PROXY_PORT=""
 DNS_PORT=""
+HOST_PROXY_UPSTREAM=""
 MAC_ADDRESS=""
 GUEST_HOSTNAME=""
 MACHINE_ID=""
@@ -136,6 +138,7 @@ while IFS='=' read -r key val || [[ -n "${key}" ]]; do
     PROXY_GATEWAY_IP) PROXY_GATEWAY_IP="${val}" ;;
     PROXY_PORT) PROXY_PORT="${val}" ;;
     DNS_PORT) DNS_PORT="${val}" ;;
+    HOST_PROXY_UPSTREAM) HOST_PROXY_UPSTREAM="${val}" ;;
     MAC_ADDRESS) MAC_ADDRESS="${val}" ;;
     GUEST_HOSTNAME) GUEST_HOSTNAME="${val}" ;;
     MACHINE_ID) MACHINE_ID="${val}" ;;
@@ -250,6 +253,9 @@ if [[ "${GUEST_IP}" == "${PROXY_GATEWAY_IP}" ]]; then
 fi
 assert_regex "PROXY_PORT" "${PROXY_PORT}" '^[0-9]{2,5}$'
 assert_regex "DNS_PORT" "${DNS_PORT}" '^[0-9]{2,5}$'
+if [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
+  assert_regex "HOST_PROXY_UPSTREAM" "${HOST_PROXY_UPSTREAM}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+fi
 assert_regex "MAC_ADDRESS" "${MAC_ADDRESS}" '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
 assert_regex "GUEST_HOSTNAME" "${GUEST_HOSTNAME}" '^[A-Za-z][A-Za-z0-9-]{1,13}[A-Za-z0-9]$'
 assert_regex "MACHINE_ID" "${MACHINE_ID}" '^[0-9a-f]{32}$'
@@ -338,8 +344,9 @@ PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
 PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
 mkdir -p "${ETC_OVERLAY_DIR}" "${RUN_LOG_DIR}" /workspace/projects
 install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
-install -d -m 0755 -o root -g root "${PROFILE_AUTH_DIR}"
-chmod 0755 "${PROFILE_STATE_DIR}" "${ETC_OVERLAY_DIR}" /workspace
+install -d -m 0711 -o root -g root "${PROFILE_AUTH_DIR}"
+chmod 0711 /var/lib/claudedeck "${PROFILE_STATE_DIR}"
+chmod 0755 "${ETC_OVERLAY_DIR}" /workspace
 chown "root:${WORKSPACE_USER}" /workspace/projects
 chmod 0750 /workspace/projects
 chmod 0700 "${RUN_LOG_DIR}"
@@ -358,9 +365,33 @@ chmod 0644 \
   "${ETC_OVERLAY_DIR}/resolv.conf" \
   "${ETC_OVERLAY_DIR}/localtime"
 
-# 3. Create clean network namespace, attach veth directly inside netns (never colliding with root eth0),
-#    disable IPv6, and load fail-closed nftables + DNS :53 DNAT
+# 3. Tear down any previous namespace/forwarder PIDs for this profile cleanly
+#    PIDs are tracked in /run/claudedeck/${PROFILE_ID} so re-staging /var/lib/claudedeck/${PROFILE_ID}
+#    never orphans prior socat forwarders or namespace processes.
+RUNTIME_PID_DIR="/run/claudedeck/${PROFILE_ID}"
+install -d -m 0700 -o root -g root /run/claudedeck "${RUNTIME_PID_DIR}"
+for pid_root in "${RUNTIME_PID_DIR}" "${PROFILE_STATE_DIR}"; do
+  for prev_pid_name in namespace.pid socat-proxy.pid socat-vnc.pid ns-inner.pid; do
+    prev_pid_file="${pid_root}/${prev_pid_name}"
+    if [[ -f "${prev_pid_file}" ]]; then
+      prev_pid="$(cat "${prev_pid_file}" 2>/dev/null || true)"
+      if [[ "${prev_pid}" =~ ^[0-9]+$ ]]; then
+        pkill -KILL -P "${prev_pid}" 2>/dev/null || true
+        kill -KILL "${prev_pid}" 2>/dev/null || true
+      fi
+      rm -f "${prev_pid_file}"
+    fi
+  done
+done
+
+# Create clean network namespace, attach veth directly inside netns (never colliding with root eth0),
+# disable IPv6, and load fail-closed nftables + DNS :53 DNAT
 if ip netns list | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
+  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
+    if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then
+      kill -KILL "${ns_pid}" 2>/dev/null || true
+    fi
+  done
   ip netns del "${NETNS_NAME}"
 fi
 if ip link show "${VETH_HOST}" >/dev/null 2>&1; then
@@ -397,6 +428,17 @@ table ip claudedeck_dns_nat {
 NFT_DNAT_EOF
 fi
 
+# Start fail-closed VM-root socat bridge for dedicated profile proxy (socat-vnc starts once Xvnc is ready)
+if command -v socat >/dev/null 2>&1 && [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
+  nohup socat \
+    "TCP-LISTEN:${PROXY_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
+    "TCP:${HOST_PROXY_UPSTREAM}:${PROXY_PORT}" \
+    > "${RUN_LOG_DIR}/socat-proxy.log" 2>&1 &
+  SOCAT_PROXY_PID=$!
+  echo "${SOCAT_PROXY_PID}" > "${RUNTIME_PID_DIR}/socat-proxy.pid"
+  echo "${SOCAT_PROXY_PID}" > "${PROFILE_STATE_DIR}/socat-proxy.pid"
+fi
+
 # 4. Write inner namespace init payload executed under unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
 INNER_SCRIPT="${PROFILE_STATE_DIR}/ns-inner-boot.sh"
 cat > "${INNER_SCRIPT}" <<'INNER_EOF'
@@ -407,6 +449,10 @@ mount --make-rprivate /
 if ! mountpoint -q /proc 2>/dev/null; then
   mount -t proc proc /proc
 fi
+
+# Give each profile namespace a clean, isolated /tmp (prevents stale X11 locks and cross-profile /tmp leaks)
+mount -t tmpfs -o mode=1777,size=512m tmpfs /tmp
+mkdir -p -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
 
 # Never follow symlinks when bind-mounting /etc files (prevents clobbering /usr/share/zoneinfo/Etc/UTC)
 safe_bind_etc() {
@@ -428,19 +474,75 @@ safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
 
 hostname "${GUEST_HOSTNAME}"
 
+# Bind ONLY this profile's authorized project directories into a private /workspace/projects tmpfs
+# Uses bindfs when available so guest workspaceUser owns the mounted project cleanly with zero host UID/username leak
+PROFILE_MOUNTS_ROOT="/var/lib/claudedeck/mounts/${PROFILE_ID}"
+WS_GID="$(id -g "${WORKSPACE_USER}")"
+mkdir -p /workspace/projects
+if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
+  mount -t tmpfs -o "mode=0750,uid=0,gid=${WS_GID}" tmpfs /workspace/projects
+  for mount_src in "${PROFILE_MOUNTS_ROOT}"/*; do
+    if [[ -d "${mount_src}" && ! -L "${mount_src}" ]]; then
+      alias_name="$(basename "${mount_src}")"
+      mkdir -p "/workspace/projects/${alias_name}"
+      if command -v bindfs >/dev/null 2>&1 && [[ -c /dev/fuse ]]; then
+        if ! bindfs --force-user="${WORKSPACE_USER}" --force-group="${WORKSPACE_USER}" \
+          -o allow_other,default_permissions \
+          "${mount_src}" "/workspace/projects/${alias_name}" 2>/dev/null; then
+          mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
+        fi
+      else
+        mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
+      fi
+    fi
+  done
+fi
+
 PROXY_HTTP_URL="http://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 PROXY_SOCKS_URL="socks5h://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
 
 PROFILE_BIN_DIR="${PROFILE_STATE_DIR}/bin"
 PROFILE_AUTH_DIR="${PROFILE_STATE_DIR}/auth"
+WS_AUTH_DIR="${PROFILE_AUTH_DIR}/ws"
+BR_AUTH_DIR="${PROFILE_AUTH_DIR}/br"
 install -d -m 0755 -o root -g root "${PROFILE_BIN_DIR}"
-install -d -m 0755 -o root -g root "${PROFILE_AUTH_DIR}"
+install -d -m 0711 -o root -g root "${PROFILE_AUTH_DIR}"
+install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_AUTH_DIR}"
+install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_AUTH_DIR}"
 
 # Write clean-room wrapper for Claude Code CLI in root-owned PROFILE_STATE_DIR/bin (never inside WORKSPACE_HOME)
+# When invoked from the Lima VM root namespace via `sudo -n`, enters this profile's mount/UTS/net namespaces first.
 CODE_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-code-shell"
 cat > "${CODE_WRAPPER_PATH}" <<WRAPPER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "\$(id -u)" -eq 0 && -z "\${CLAUDEVM_IN_NS:-}" && -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+  PARENT_PID="\$(cat "${PROFILE_STATE_DIR}/namespace.pid" 2>/dev/null || true)"
+  CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
+  TARGET_PID="\${CHILD_PID:-\${PARENT_PID}}"
+  if [[ "\${TARGET_PID}" =~ ^[0-9]+$ ]] && kill -0 "\${TARGET_PID}" 2>/dev/null; then
+    exec nsenter --target "\${TARGET_PID}" --mount --uts --net -- \
+      env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "${CODE_WRAPPER_PATH}" "\$@"
+  fi
+fi
+if [[ "\$(id -u)" -eq 0 ]]; then
+  exec runuser -u "${WORKSPACE_USER}" -- env -i \
+    HOME="${WORKSPACE_HOME}" \
+    USER="${WORKSPACE_USER}" \
+    LOGNAME="${WORKSPACE_USER}" \
+    SHELL="/bin/bash" \
+    TERM="xterm-256color" \
+    PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    HTTP_PROXY="${PROXY_HTTP_URL}" \
+    HTTPS_PROXY="${PROXY_HTTP_URL}" \
+    ALL_PROXY="${PROXY_SOCKS_URL}" \
+    NO_PROXY="127.0.0.1,localhost" \
+    bash -c 'cd /workspace/projects && exec claude "\$@"' -- "\$@"
+fi
 cd /workspace/projects
 exec env -i \
   HOME="${WORKSPACE_HOME}" \
@@ -461,12 +563,31 @@ WRAPPER_EOF
 chown root:root "${CODE_WRAPPER_PATH}"
 chmod 0755 "${CODE_WRAPPER_PATH}"
 
-WS_XAUTH="${PROFILE_AUTH_DIR}/workspace.Xauthority"
-BR_XAUTH="${PROFILE_AUTH_DIR}/browser.Xauthority"
+# Write proxy-enforced Chromium helper for OAuth login links opened by Claude Desktop
+OAUTH_BROWSER_PATH="${PROFILE_BIN_DIR}/claude-oauth-browser"
+cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/chromium \
+  --no-sandbox \
+  --disable-gpu \
+  --disable-dev-shm-usage \
+  --proxy-server="${PROXY_HTTP_URL}" \
+  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+  --lang="${BROWSER_LANG}" \
+  --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+  --enforce-webrtc-ip-permission-check \
+  "\$@"
+BROWSER_EOF
+chown root:root "${OAUTH_BROWSER_PATH}"
+chmod 0755 "${OAUTH_BROWSER_PATH}"
+
+WS_XAUTH="${WS_AUTH_DIR}/workspace.Xauthority"
+BR_XAUTH="${BR_AUTH_DIR}/browser.Xauthority"
 WS_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 BR_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 
-rm -f "${WS_XAUTH}" "${BR_XAUTH}"
+rm -f "${WS_XAUTH}" "${BR_XAUTH}" "${WS_XAUTH}-c" "${WS_XAUTH}-l" "${BR_XAUTH}-c" "${BR_XAUTH}-l"
 install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_XAUTH}"
 install -m 0600 -o "${BROWSER_USER}" -g "${BROWSER_USER}" /dev/null "${BR_XAUTH}"
 
@@ -476,14 +597,14 @@ if command -v xauth >/dev/null 2>&1; then
     USER="${WORKSPACE_USER}" \
     LOGNAME="${WORKSPACE_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
-    xauth -f "${WS_XAUTH}" add "${VNC_DISPLAY}" . "${WS_COOKIE}" >/dev/null 2>&1 || true
+    xauth -q -f "${WS_XAUTH}" add "${VNC_DISPLAY}" . "${WS_COOKIE}" >/dev/null 2>&1 || true
 
   runuser -u "${BROWSER_USER}" -- env -i \
     HOME="${BROWSER_HOME}" \
     USER="${BROWSER_USER}" \
     LOGNAME="${BROWSER_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
-    xauth -f "${BR_XAUTH}" add "${BROWSER_VNC_DISPLAY}" . "${BR_COOKIE}" >/dev/null 2>&1 || true
+    xauth -q -f "${BR_XAUTH}" add "${BROWSER_VNC_DISPLAY}" . "${BR_COOKIE}" >/dev/null 2>&1 || true
 fi
 
 wait_for_x11_socket() {
@@ -510,20 +631,26 @@ if command -v Xvnc >/dev/null 2>&1; then
     exit 1
   fi
 
-  WS_VNC_PASS="${PROFILE_AUTH_DIR}/workspace.vncpasswd"
-  BR_VNC_PASS="${PROFILE_AUTH_DIR}/browser.vncpasswd"
-  # Generate 48-bit base64url VncAuth secrets (RFC 6143 VncAuth truncates passwords at 8 bytes)
+  WS_VNC_PASS="${WS_AUTH_DIR}/workspace.vncpasswd"
+  BR_VNC_PASS="${BR_AUTH_DIR}/browser.vncpasswd"
+  # Generate 48-bit base64url VncAuth secrets without head/SIGPIPE under pipefail
   generate_vnc_secret() {
+    local raw
     if command -v openssl >/dev/null 2>&1; then
-      openssl rand -base64 9 | tr '+/' '-_' | head -c 8
+      raw="$(openssl rand -base64 9 | tr '+/' '-_' | tr -d '=\n')"
     else
-      head -c 9 /dev/urandom | base64 | tr '+/' '-_' | head -c 8
+      raw="$(head -c 9 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
     fi
+    printf '%s' "${raw:0:8}"
   }
   WS_VNC_SECRET="$(generate_vnc_secret)"
   BR_VNC_SECRET="$(generate_vnc_secret)"
 
-  rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}"
+  WS_VNC_SECRET_FILE="${PROFILE_AUTH_DIR}/workspace.vncsecret"
+  rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}" "${WS_VNC_SECRET_FILE}"
+  install -m 0600 -o root -g root /dev/null "${WS_VNC_SECRET_FILE}"
+  printf '%s\n' "${WS_VNC_SECRET}" > "${WS_VNC_SECRET_FILE}"
+  chmod 0600 "${WS_VNC_SECRET_FILE}"
   install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_VNC_PASS}"
   install -m 0600 -o "${BROWSER_USER}" -g "${BROWSER_USER}" /dev/null "${BR_VNC_PASS}"
   printf '%s\n' "${WS_VNC_SECRET}" | vncpasswd -f > "${WS_VNC_PASS}"
@@ -549,7 +676,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
-      -rfbport "${VNC_PORT}" >/dev/null 2>&1 &
+      -rfbport "${VNC_PORT}" > "${RUN_LOG_DIR}/xvnc-ws.log" 2>&1 &
 
   runuser -u "${BROWSER_USER}" -- env -i \
     HOME="${BROWSER_HOME}" \
@@ -567,7 +694,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${BR_VNC_PASS}" \
-      -rfbport "${BROWSER_VNC_PORT}" >/dev/null 2>&1 &
+      -rfbport "${BROWSER_VNC_PORT}" > "${RUN_LOG_DIR}/xvnc-br.log" 2>&1 &
 
   XVNC_STARTED=1
 fi
@@ -639,26 +766,112 @@ if command -v chromium >/dev/null 2>&1; then
     chromium "${CHROMIUM_ARGS[@]}" >/dev/null 2>&1 &
 fi
 
-# Launch Claude Desktop under isolated workspaceUser after workspace X11 socket is ready
-if command -v claude-desktop >/dev/null 2>&1; then
-  if [[ "${XVNC_STARTED}" -eq 1 ]]; then
-    wait_for_x11_socket "${VNC_DISPLAY}" || true
+# Launch lightweight Openbox WM + D-Bus + official Claude Desktop under isolated workspaceUser
+if [[ "${XVNC_STARTED}" -eq 1 ]]; then
+  wait_for_x11_socket "${VNC_DISPLAY}" || true
+  : > "${PROFILE_AUTH_DIR}/vnc.ready"
+  chmod 0600 "${PROFILE_AUTH_DIR}/vnc.ready"
+
+  # Ensure workspaceUser has a minimal Openbox config that auto-maximizes Claude Desktop cleanly
+  OB_CONF_DIR="${WORKSPACE_HOME}/.config/openbox"
+  OB_RC_FILE="${OB_CONF_DIR}/rc.xml"
+  if [[ ! -f "${OB_RC_FILE}" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      mkdir -p "${OB_CONF_DIR}"
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${OB_RC_FILE}" <<'OB_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application class="com.anthropic.Claude">
+      <maximized>true</maximized>
+      <decor>yes</decor>
+    </application>
+    <application class="Claude">
+      <maximized>true</maximized>
+      <decor>yes</decor>
+    </application>
+  </applications>
+</openbox_config>
+OB_EOF
   fi
-  runuser -u "${WORKSPACE_USER}" -- env -i \
-    HOME="${WORKSPACE_HOME}" \
-    USER="${WORKSPACE_USER}" \
-    LOGNAME="${WORKSPACE_USER}" \
-    DISPLAY="${VNC_DISPLAY}" \
-    XAUTHORITY="${WS_XAUTH}" \
-    PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    HTTP_PROXY="${PROXY_HTTP_URL}" \
-    HTTPS_PROXY="${PROXY_HTTP_URL}" \
-    ALL_PROXY="${PROXY_SOCKS_URL}" \
-    NO_PROXY="127.0.0.1,localhost" \
-    claude-desktop >/dev/null 2>&1 &
+
+  # Start clean dark backdrop + Openbox WM inside workspace Xvnc display
+  if command -v xsetroot >/dev/null 2>&1; then
+    runuser -u "${WORKSPACE_USER}" -- env -i \
+      HOME="${WORKSPACE_HOME}" \
+      USER="${WORKSPACE_USER}" \
+      LOGNAME="${WORKSPACE_USER}" \
+      DISPLAY="${VNC_DISPLAY}" \
+      XAUTHORITY="${WS_XAUTH}" \
+      PATH="/usr/bin:/bin" \
+      xsetroot -solid '#1c1c1e' >/dev/null 2>&1 || true
+  fi
+
+  if command -v openbox >/dev/null 2>&1; then
+    runuser -u "${WORKSPACE_USER}" -- env -i \
+      HOME="${WORKSPACE_HOME}" \
+      USER="${WORKSPACE_USER}" \
+      LOGNAME="${WORKSPACE_USER}" \
+      DISPLAY="${VNC_DISPLAY}" \
+      XAUTHORITY="${WS_XAUTH}" \
+      PATH="${PROFILE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      openbox >/dev/null 2>&1 &
+  fi
+fi
+
+if command -v claude-desktop >/dev/null 2>&1; then
+  # Official Linux claude-desktop rejects --proxy-server/--host-resolver-rules CLI overrides;
+  # proxy routing is enforced via HTTP_PROXY/HTTPS_PROXY/ALL_PROXY + fail-closed nftables policy drop.
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    runuser -u "${WORKSPACE_USER}" -- env -i \
+      HOME="${WORKSPACE_HOME}" \
+      USER="${WORKSPACE_USER}" \
+      LOGNAME="${WORKSPACE_USER}" \
+      DISPLAY="${VNC_DISPLAY}" \
+      XAUTHORITY="${WS_XAUTH}" \
+      BROWSER="${OAUTH_BROWSER_PATH}" \
+      XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
+      PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      HTTP_PROXY="${PROXY_HTTP_URL}" \
+      HTTPS_PROXY="${PROXY_HTTP_URL}" \
+      ALL_PROXY="${PROXY_SOCKS_URL}" \
+      http_proxy="${PROXY_HTTP_URL}" \
+      https_proxy="${PROXY_HTTP_URL}" \
+      all_proxy="${PROXY_SOCKS_URL}" \
+      NO_PROXY="127.0.0.1,localhost" \
+      no_proxy="127.0.0.1,localhost" \
+      bash -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && cd /workspace/projects && exec dbus-run-session -- bash -c "if command -v gnome-keyring-daemon >/dev/null 2>&1; then printf \"\\n\" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true; fi; exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage"' \
+      > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
+  else
+    runuser -u "${WORKSPACE_USER}" -- env -i \
+      HOME="${WORKSPACE_HOME}" \
+      USER="${WORKSPACE_USER}" \
+      LOGNAME="${WORKSPACE_USER}" \
+      DISPLAY="${VNC_DISPLAY}" \
+      XAUTHORITY="${WS_XAUTH}" \
+      BROWSER="${OAUTH_BROWSER_PATH}" \
+      PATH="${PROFILE_BIN_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      HTTP_PROXY="${PROXY_HTTP_URL}" \
+      HTTPS_PROXY="${PROXY_HTTP_URL}" \
+      ALL_PROXY="${PROXY_SOCKS_URL}" \
+      http_proxy="${PROXY_HTTP_URL}" \
+      https_proxy="${PROXY_HTTP_URL}" \
+      all_proxy="${PROXY_SOCKS_URL}" \
+      NO_PROXY="127.0.0.1,localhost" \
+      no_proxy="127.0.0.1,localhost" \
+      claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      > "${RUN_LOG_DIR}/claude-desktop.log" 2>&1 &
+  fi
 fi
 
 # Keep PID 1 of the profile namespace alive until stopped
@@ -667,11 +880,15 @@ INNER_EOF
 
 chmod 0700 "${INNER_SCRIPT}"
 
+rm -f "${PROFILE_AUTH_DIR}/vnc.ready" "${PROFILE_AUTH_DIR}/workspace.vncsecret"
+
 nohup ip netns exec "${NETNS_NAME}" \
   env -i \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    PROFILE_ID="${PROFILE_ID}" \
     PROFILE_STATE_DIR="${PROFILE_STATE_DIR}" \
     ETC_OVERLAY_DIR="${ETC_OVERLAY_DIR}" \
+    RUN_LOG_DIR="${RUN_LOG_DIR}" \
     ZONEINFO_PATH="${ZONEINFO_PATH}" \
     GUEST_HOSTNAME="${GUEST_HOSTNAME}" \
     GUEST_IP="${GUEST_IP}" \
@@ -696,5 +913,33 @@ nohup ip netns exec "${NETNS_NAME}" \
   unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL "${INNER_SCRIPT}" \
   > "${RUN_LOG_DIR}/namespace.log" 2>&1 &
 
-echo $! > "${PROFILE_STATE_DIR}/namespace.pid"
+NS_BG_PID=$!
+echo "${NS_BG_PID}" > "${RUNTIME_PID_DIR}/namespace.pid"
+echo "${NS_BG_PID}" > "${PROFILE_STATE_DIR}/namespace.pid"
+
+# Wait for Xvnc + VncAuth secret inside the isolated namespace before opening loopback VNC forwarder
+if command -v Xvnc >/dev/null 2>&1; then
+  vnc_wait_attempts=100
+  while (( vnc_wait_attempts > 0 )); do
+    if [[ -f "${PROFILE_AUTH_DIR}/vnc.ready" && -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+      break
+    fi
+    sleep 0.1
+    vnc_wait_attempts=$((vnc_wait_attempts - 1))
+  done
+  if [[ ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+    echo "Error: isolated Xvnc did not become ready within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
+    exit 1
+  fi
+  if command -v socat >/dev/null 2>&1; then
+    nohup socat \
+      "TCP-LISTEN:${VNC_PORT},bind=127.0.0.1,reuseaddr,fork" \
+      "TCP:${GUEST_IP}:${VNC_PORT}" \
+      > "${RUN_LOG_DIR}/socat-vnc.log" 2>&1 &
+    SOCAT_VNC_PID=$!
+    echo "${SOCAT_VNC_PID}" > "${RUNTIME_PID_DIR}/socat-vnc.pid"
+    echo "${SOCAT_VNC_PID}" > "${PROFILE_STATE_DIR}/socat-vnc.pid"
+  fi
+fi
+
 echo "Profile ${PROFILE_ID} namespace ${NETNS_NAME} started (PID $(cat "${PROFILE_STATE_DIR}/namespace.pid"))."

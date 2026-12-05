@@ -698,7 +698,8 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('GUEST_IP="${GUEST_IP}"');
     expect(initScriptContent).toContain('-rfbauth "${WS_VNC_PASS}"');
     expect(initScriptContent).toContain('-rfbauth "${BR_VNC_PASS}"');
-    expect(initScriptContent).toContain("openssl rand -base64 9 | tr '+/' '-_' | head -c 8");
+    expect(initScriptContent).toContain("openssl rand -base64 9 | tr '+/' '-_' | tr -d '=\\n'");
+    expect(initScriptContent).toContain('printf \'%s\' "${raw:0:8}"');
     expect(initScriptContent).toContain('--mount-proc --kill-child=SIGKILL');
     expect(initScriptContent).toContain('wait_for_x11_socket');
     expect(initScriptContent).toContain('chown "root:${WORKSPACE_USER}" /workspace/projects');

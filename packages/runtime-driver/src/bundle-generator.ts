@@ -32,6 +32,12 @@ export interface MaterializeBundleOptions {
   baseImageDigest?: string;
   /** Optional custom HTTPS URL or absolute local path for the base Debian 13 qcow2 image. */
   baseImageLocation?: string;
+  /**
+   * Optional IPv4 host-gateway upstream reachable from the Lima VM root netns (e.g. `192.168.5.2`),
+   * emitted as `HOST_PROXY_UPSTREAM` in `bootstrap.env` so `profile-netns-init.sh` bridges
+   * `<proxyGatewayIp>:<proxyPort>` -> `<hostProxyUpstream>:<proxyPort>` strictly inside the VM root netns.
+   */
+  hostProxyUpstream?: string;
 }
 
 export interface ProfileNetworkAllocation {
@@ -574,6 +580,17 @@ export async function materializeProfileBundle(
   };
   const launchManifestPath = path.join(bundleDir, 'launch-manifest.json');
 
+  let normalizedHostProxyUpstream: string | undefined;
+  if (options.hostProxyUpstream !== undefined) {
+    const trimmedUpstream = options.hostProxyUpstream.trim();
+    if (!IPV4_REGEX.test(trimmedUpstream)) {
+      throw new Error(
+        `Invalid hostProxyUpstream "${options.hostProxyUpstream}": expected an IPv4 address (e.g. 192.168.5.2).`,
+      );
+    }
+    normalizedHostProxyUpstream = trimmedUpstream;
+  }
+
   const bootstrapEntries: Array<[string, string]> = [
     ['PROFILE_ID', profile.id],
     ['NETNS_NAME', netnsName],
@@ -585,6 +602,9 @@ export async function materializeProfileBundle(
     ['PROXY_GATEWAY_IP', proxyGatewayIp],
     ['PROXY_PORT', String(profile.proxy.dedicatedMixedPort)],
     ['DNS_PORT', String(profile.proxy.dedicatedDnsPort)],
+    ...(normalizedHostProxyUpstream
+      ? ([['HOST_PROXY_UPSTREAM', normalizedHostProxyUpstream]] as Array<[string, string]>)
+      : []),
     ['MAC_ADDRESS', profile.fingerprint.macAddress],
     ['GUEST_HOSTNAME', profile.fingerprint.hostname],
     ['MACHINE_ID', profile.fingerprint.machineId],

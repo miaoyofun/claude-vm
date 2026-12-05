@@ -38,6 +38,7 @@ export interface VncCanvasViewerProps {
   endpoint: string | null;
   wsEndpoint?: string | null;
   wsToken?: string | null;
+  autoVncPassword?: string | null;
   hostname: string;
   profileName?: string;
   runtimeMode: RuntimeMode;
@@ -193,6 +194,7 @@ export function VncCanvasViewer({
   endpoint,
   wsEndpoint = null,
   wsToken = null,
+  autoVncPassword = null,
   hostname,
   profileName: _profileName,
   runtimeMode,
@@ -235,6 +237,8 @@ export function VncCanvasViewer({
   const rfbRef = useRef<RfbClient | null>(null);
   const autoWsTokenRef = useRef<string | null>(wsToken);
   autoWsTokenRef.current = wsToken;
+  const autoVncPasswordRef = useRef<string | null>(autoVncPassword);
+  autoVncPasswordRef.current = autoVncPassword;
   const activeButtonsMaskRef = useRef(0);
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const pressedKeysRef = useRef<Map<string, number>>(new Map());
@@ -594,8 +598,16 @@ export function VncCanvasViewer({
       wsRef.current = ws;
       let hadError = false;
 
+      const trimmedAutoVncPassword = (autoVncPasswordRef.current ?? '').trim();
+      const effectiveVncPassword =
+        vncPassword.length > 0
+          ? vncPassword
+          : loopback && autoTokenMatchesTarget && trimmedAutoVncPassword
+            ? trimmedAutoVncPassword
+            : undefined;
+
       const rfb = new RfbClient({
-        vncPassword: vncPassword.length > 0 ? vncPassword : undefined,
+        vncPassword: effectiveVncPassword,
         send: (data: Uint8Array) => {
           if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
             return;
@@ -1146,7 +1158,14 @@ export function VncCanvasViewer({
             autoComplete="off"
             spellCheck={false}
             className="input input--mono"
-            placeholder={t('可选 SecurityType 2 密码', 'Optional SecurityType 2 password')}
+            placeholder={
+              autoVncPassword
+                ? t(
+                    '已自动挂载 VncAuth 密钥（直接点击连接）',
+                    'Auto-wired VncAuth password in memory (click Connect)',
+                  )
+                : t('可选 SecurityType 2 密码', 'Optional SecurityType 2 password')
+            }
             value={vncPassword}
             onChange={(e) => setVncPassword(e.target.value)}
             disabled={isActiveSocket}

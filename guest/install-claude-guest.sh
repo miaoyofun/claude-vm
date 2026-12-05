@@ -17,8 +17,8 @@ PREPARE_TEMPLATE=0
 PREPARE_TEMPLATE_ONLY=0
 SKIP_CLAUDE_DESKTOP_APT=0
 
-ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/releases/linux/gpg.asc}"
-ANTHROPIC_APT_REPO_URL="${ANTHROPIC_APT_REPO_URL:-https://downloads.claude.ai/releases/linux/deb}"
+ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/claude-desktop/key.asc}"
+ANTHROPIC_APT_REPO_URL="${ANTHROPIC_APT_REPO_URL:-https://downloads.claude.ai/claude-desktop/apt/stable}"
 ANTHROPIC_KEYRING_PATH="/etc/apt/keyrings/anthropic.gpg"
 ANTHROPIC_SOURCES_PATH="/etc/apt/sources.list.d/anthropic.sources"
 
@@ -94,12 +94,24 @@ install_base_packages() {
   apt-get install -y --no-install-recommends \
     nftables \
     iproute2 \
+    socat \
+    bindfs \
+    fuse3 \
     tigervnc-standalone-server \
+    tigervnc-tools \
     xauth \
+    openbox \
+    xterm \
+    x11-xserver-utils \
+    xdg-utils \
+    fonts-noto-core \
+    fonts-noto-cjk \
+    fonts-dejavu-core \
     chromium \
     pulseaudio \
     pulseaudio-utils \
     dbus-x11 \
+    gnome-keyring \
     ca-certificates \
     curl \
     gnupg \

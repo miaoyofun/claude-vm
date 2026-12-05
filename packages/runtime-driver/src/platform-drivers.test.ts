@@ -14,6 +14,7 @@ import {
   LimaVmOrchestrator,
   WsVncBridge,
   buildEnsureBaseVmCommand,
+  buildReadVncAuthSecretCommand,
   buildStageBundleToLimaCommand,
   buildStartProfileNamespaceCommand,
   buildStopProfileNamespaceCommand,
@@ -295,8 +296,8 @@ describe('platform-drivers & guest provisioning', () => {
     expect(stopSpec.args).toContain('-i');
     expect(stopSpec.args.slice(-3)).toEqual([profileId, 'cd_prof_12345678', 'vh_12345678']);
     const stopScriptArg = stopSpec.args[stopSpec.args.indexOf('-c') + 1] ?? '';
-    expect(stopScriptArg).toContain('pkill -KILL -P "${NS_PID}"');
-    expect(stopScriptArg).toContain('kill -KILL "${NS_PID}"');
+    expect(stopScriptArg).toContain('pkill -KILL -P "${PROC_PID}"');
+    expect(stopScriptArg).toContain('kill -KILL "${PROC_PID}"');
 
     // Guardrails reject flag injection, shell metacharacters, and path traversal
     expect(() => buildEnsureBaseVmCommand('--bad-vm', '/tmp/a.yaml')).toThrow();
@@ -577,7 +578,59 @@ describe('platform-drivers & guest provisioning', () => {
     const netnsInitContent = await fs.promises.readFile(netnsInitPath, 'utf8');
     expect(netnsInitContent).toContain("assert_regex \"POSIX_LOCALE\" \"${POSIX_LOCALE}\" '^(en_[A-Z]{2}|zh_CN)\\.UTF-8$'");
     expect(netnsInitContent).toContain("assert_regex \"BROWSER_LANG\" \"${BROWSER_LANG}\" '^(en-[A-Z]{2}|zh-CN)$'");
+    expect(netnsInitContent).toContain('HOST_PROXY_UPSTREAM');
+    expect(netnsInitContent).toContain('mount -t tmpfs -o mode=1777,size=512m tmpfs /tmp');
+    expect(netnsInitContent).toContain('bindfs --force-user="${WORKSPACE_USER}"');
+    expect(netnsInitContent).toContain('workspace.vncsecret');
+    expect(netnsInitContent).not.toContain('claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --proxy-server=');
     const { stderr: netnsStderr } = await execFileAsync('bash', ['-n', netnsInitPath]);
     expect(netnsStderr).toBe('');
+  });
+
+  it('materializes HOST_PROXY_UPSTREAM in bootstrap.env and validates buildReadVncAuthSecretCommand & /run PID stop cleanup', async () => {
+    const profile = createTestProfile();
+    const fakeHome = path.join(tempRoot, 'fake-home');
+    const workRoot = path.join(tempRoot, 'work-root');
+    const alignedGeo = resolveAlignedGeoLocale({ timezone: 'America/New_York', localeMode: 'en_US' });
+    const bundle = await materializeProfileBundle(
+      workRoot,
+      profile,
+      alignedGeo,
+      {
+        HOME: profile.fingerprint.guestUsers.workspaceHome,
+        USER: profile.fingerprint.guestUsers.workspaceUser,
+        TZ: alignedGeo.tz,
+        LANG: alignedGeo.posixLocale,
+        LC_ALL: alignedGeo.posixLocale,
+      },
+      {
+        hostHomeDir: fakeHome,
+        hostProxyUpstream: '192.168.5.2',
+      },
+    );
+    const bootEnv = await fs.promises.readFile(bundle.bootstrapEnvPath, 'utf8');
+    expect(bootEnv).toContain('HOST_PROXY_UPSTREAM=192.168.5.2\n');
+
+    await expect(
+      materializeProfileBundle(
+        workRoot,
+        profile,
+        alignedGeo,
+        { TZ: alignedGeo.tz, LANG: alignedGeo.posixLocale, LC_ALL: alignedGeo.posixLocale },
+        { hostHomeDir: fakeHome, hostProxyUpstream: 'not-an-ip' },
+      ),
+    ).rejects.toThrow(/hostProxyUpstream/i);
+
+    const readSpec = buildReadVncAuthSecretCommand('claudedeck-base', profile.id, '/opt/homebrew/bin/limactl');
+    expect(readSpec.binary).toBe('/opt/homebrew/bin/limactl');
+    expect(readSpec.requiresShell).toBe(false);
+    expect(readSpec.args).toContain(`/var/lib/claudedeck/${profile.id}/auth/workspace.vncsecret`);
+    expect(() => buildReadVncAuthSecretCommand('claudedeck-base', '../etc/passwd')).toThrow(/Invalid profileId/i);
+
+    const stopSpec = buildStopProfileNamespaceCommand('claudedeck-base', profile.id);
+    const stopScript = stopSpec.args.find((a) => a.includes('STOP') || a.includes('socat-proxy.pid')) ?? '';
+    expect(stopScript).toContain('/run/claudedeck/${PROFILE_ID}');
+    expect(stopScript).toContain('socat-proxy.pid');
+    expect(stopScript).toContain('socat-vnc.pid');
   });
 });

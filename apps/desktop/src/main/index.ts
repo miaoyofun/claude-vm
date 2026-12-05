@@ -1044,10 +1044,14 @@ if (hasSingleInstanceLock) {
         show: !isSmokeTest,
       });
 
+      const guestScriptsDir = path.resolve(__dirname, '..', '..', '..', '..', 'guest');
+
       deckService = new DeckService({
         dataDir,
         safeStorage: isSmokeTest ? null : safeStorage,
         isolatedWindowManager,
+        autoExecLima: !isSmokeTest,
+        guestScriptsDir,
         ...(isSmokeTest && smokeLocalProxy
           ? { egressEndpointUrls: [smokeLocalProxy.geoIpUrl] }
           : {}),
