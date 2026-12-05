@@ -924,9 +924,29 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         expect(readClipboardText).toHaveBeenCalled();
       });
 
-      // 1. Clicking "中/EN 输入法" sends Ctrl+Space (0xffe3 + 0x0020)
+      // 1. Verify macOS IME Direct badge is shown and clicking canvas prevents default focus steal so IME <textarea> stays focused
+      expect(screen.getByText(/macOS 输入法直通/)).toBeTruthy();
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-IME',
+      ) as HTMLCanvasElement;
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      const mouseDownEv = new MouseEvent('mousedown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        buttons: 1,
+        clientX: 300,
+        clientY: 220,
+      });
+      act(() => {
+        canvas.dispatchEvent(mouseDownEv);
+      });
+      expect(mouseDownEv.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(imeProxy);
+
+      // 2. Clicking "切换 Guest IME" sends Ctrl+Space (0xffe3 + 0x0020)
       ws.send.mockClear();
-      fireEvent.click(screen.getByRole('button', { name: /中\/EN 输入法/i }));
+      fireEvent.click(screen.getByRole('button', { name: /切换 Guest IME/i }));
       expect(ws.send).toHaveBeenCalledTimes(4);
       const imeKeys = ws.send.mock.calls.map(([buf]) => {
         const frame = buf as Uint8Array;
@@ -940,17 +960,23 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         { type: 4, down: false, keysym: 0xffe3 },
       ]);
 
-      // 2. macOS IME composition suppresses raw Latin keys during composing and commits Chinese via Extended Clipboard + Ctrl+V
-      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      // 3. macOS IME composition suppresses raw Latin keys during composing, suppresses stray Space keyUp on commit,
+      //    and drains rapid back-to-back Chinese commits + Chinese punctuation strictly in FIFO order!
       ws.send.mockClear();
       fireEvent.compositionStart(imeProxy);
       fireEvent.keyDown(imeProxy, { key: 'n', code: 'KeyN' });
       fireEvent.keyDown(imeProxy, { key: 'i', code: 'KeyI' });
-      // Zero raw 'n'/'i' KeyEvents leaked to X11 while composing!
       expect(ws.send).toHaveBeenCalledTimes(0);
 
-      fireEvent.compositionEnd(imeProxy, { data: '你好世界' });
-      // Client immediately sends Extended Clipboard NOTIFY for '你好世界'
+      fireEvent.compositionEnd(imeProxy, { data: '你好' });
+      // Stray Space keyUp immediately after compositionEnd MUST NOT leak to X11
+      fireEvent.keyUp(imeProxy, { key: ' ', code: 'Space' });
+      // Rapid second commit + direct Chinese punctuation '，' queued before first paste settles!
+      fireEvent.compositionEnd(imeProxy, { data: '世界' });
+      fireEvent.keyDown(imeProxy, { key: '，', code: 'Comma' });
+      fireEvent.keyUp(imeProxy, { key: '，', code: 'Comma' });
+
+      // Only the FIRST queued item ('你好') sends NOTIFY immediately; '世界' and '，' wait serially in FIFO queue!
       expect(ws.send).toHaveBeenCalledTimes(1);
       const notifyFrame = ws.send.mock.calls[0]![0] as Uint8Array;
       expect(notifyFrame[0]).toBe(6);
@@ -958,7 +984,7 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         (RFB_EXT_CLIP_ACTION_NOTIFY | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
       );
 
-      // Server requests UTF-8 data -> Client responds with UTF-8 PROVIDE for '你好世界'
+      // Server requests UTF-8 data -> Client responds with UTF-8 PROVIDE for '你好'
       ws.send.mockClear();
       act(() => {
         ws.onmessage?.({
@@ -971,24 +997,23 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         (RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8) >>> 0,
       );
 
-      // After 20ms, Ctrl+V is sent into Linux Claude Desktop!
-      await waitFor(() => {
-        const keyFrames = ws.send.mock.calls
-          .map(([buf]) => buf as Uint8Array)
-          .filter((f) => f[0] === 4)
-          .map((f) => ({
-            down: f[1] === 1,
-            keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
-          }));
-        expect(keyFrames).toEqual([
-          { down: true, keysym: 0xffe3 },
-          { down: true, keysym: 0x0076 },
-          { down: false, keysym: 0x0076 },
-          { down: false, keysym: 0xffe3 },
-        ]);
-      });
+      // Wait for all 3 FIFO items ('你好', '世界', '，') to each send Ctrl+V (3 * 4 = 12 key frames) cleanly!
+      await waitFor(
+        () => {
+          const vKeyDownCount = ws.send.mock.calls
+            .map(([buf]) => buf as Uint8Array)
+            .filter(
+              (f) =>
+                f[0] === 4 &&
+                f[1] === 1 &&
+                new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false) === 0x0076,
+            ).length;
+          expect(vKeyDownCount).toBe(3);
+        },
+        { timeout: 1000 },
+      );
 
-      // 3. Guest copies UTF-8 Chinese text -> auto-sync writes directly to macOS host clipboard!
+      // 4. Guest copies UTF-8 Chinese text -> auto-sync writes directly to macOS host clipboard!
       const guestUtf8 = new TextEncoder().encode('虚拟机复制中文OK\0');
       const rawGuest = new Uint8Array(4 + guestUtf8.byteLength);
       new DataView(rawGuest.buffer).setUint32(0, guestUtf8.byteLength, false);

@@ -334,6 +334,9 @@ export function VncCanvasViewer({
   const lastHostClipboardRef = useRef<string | null>(null);
   const isComposingRef = useRef(false);
   const recentCompositionCommitRef = useRef<{ text: string; at: number } | null>(null);
+  const pasteQueueRef = useRef<Array<{ text: string; restorePrevious: boolean }>>([]);
+  const pasteDrainingRef = useRef(false);
+  const savedBeforeImeClipboardRef = useRef<string | null | undefined>(undefined);
   const pasteDispatchTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const restoreClipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeButtonsMaskRef = useRef(0);
@@ -480,6 +483,9 @@ export function VncCanvasViewer({
       globalThis.clearTimeout(restoreClipboardTimerRef.current);
       restoreClipboardTimerRef.current = null;
     }
+    pasteQueueRef.current = [];
+    pasteDrainingRef.current = false;
+    savedBeforeImeClipboardRef.current = undefined;
   }, []);
 
   const closeActiveSocket = useCallback(() => {
@@ -1037,6 +1043,60 @@ export function VncCanvasViewer({
     }
   }, []);
 
+  const drainPasteQueue = useCallback(() => {
+    if (pasteDrainingRef.current) return;
+    const rfb = rfbRef.current;
+    if (!rfbReadyRef.current || !rfb) {
+      pasteQueueRef.current = [];
+      savedBeforeImeClipboardRef.current = undefined;
+      return;
+    }
+    const nextItem = pasteQueueRef.current.shift();
+    if (!nextItem) {
+      const saved = savedBeforeImeClipboardRef.current;
+      savedBeforeImeClipboardRef.current = undefined;
+      if (saved !== undefined && saved !== null) {
+        restoreClipboardTimerRef.current = globalThis.setTimeout(() => {
+          restoreClipboardTimerRef.current = null;
+          if (!rfbReadyRef.current || rfbRef.current !== rfb) return;
+          rfb.sendCutText(saved);
+        }, 160);
+      }
+      return;
+    }
+
+    pasteDrainingRef.current = true;
+    if (!nextItem.restorePrevious) {
+      lastHostClipboardRef.current = nextItem.text;
+      savedBeforeImeClipboardRef.current = undefined;
+    } else if (savedBeforeImeClipboardRef.current === undefined) {
+      savedBeforeImeClipboardRef.current = lastHostClipboardRef.current;
+    }
+
+    rfb.sendCutText(nextItem.text);
+
+    const sendPasteTimer = globalThis.setTimeout(() => {
+      pasteDispatchTimersRef.current.delete(sendPasteTimer);
+      if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+        pasteDrainingRef.current = false;
+        pasteQueueRef.current = [];
+        savedBeforeImeClipboardRef.current = undefined;
+        return;
+      }
+      sendCtrlComboToGuest('v');
+
+      // Wait briefly so guest X11 completes SelectionRequest -> ACTION_REQUEST -> PROVIDE
+      // before advancing to the next queued IME commit or restoring prior clipboard.
+      const settleTimer = globalThis.setTimeout(() => {
+        pasteDispatchTimersRef.current.delete(settleTimer);
+        pasteDrainingRef.current = false;
+        drainPasteQueue();
+      }, 45);
+      pasteDispatchTimersRef.current.add(settleTimer);
+    }, 20);
+    pasteDispatchTimersRef.current.add(sendPasteTimer);
+  }, [sendCtrlComboToGuest]);
+
   const pasteTextIntoGuest = useCallback(
     (rawText: string, restorePreviousClipboard: boolean) => {
       const rfb = rfbRef.current;
@@ -1053,27 +1113,13 @@ export function VncCanvasViewer({
         restoreClipboardTimerRef.current = null;
       }
 
-      const previousClipboard = lastHostClipboardRef.current;
-      if (!restorePreviousClipboard) {
-        lastHostClipboardRef.current = normalized;
-      }
-      rfb.sendCutText(normalized);
-
-      const pasteTimer = globalThis.setTimeout(() => {
-        pasteDispatchTimersRef.current.delete(pasteTimer);
-        if (!rfbReadyRef.current || rfbRef.current !== rfb) return;
-        sendCtrlComboToGuest('v');
-        if (restorePreviousClipboard && previousClipboard !== null && previousClipboard !== normalized) {
-          restoreClipboardTimerRef.current = globalThis.setTimeout(() => {
-            restoreClipboardTimerRef.current = null;
-            if (!rfbReadyRef.current || rfbRef.current !== rfb) return;
-            rfb.sendCutText(previousClipboard);
-          }, 180);
-        }
-      }, 20);
-      pasteDispatchTimersRef.current.add(pasteTimer);
+      pasteQueueRef.current.push({
+        text: normalized,
+        restorePrevious: restorePreviousClipboard,
+      });
+      drainPasteQueue();
     },
-    [sendCtrlComboToGuest, sendUnicodeKeysymsToGuest],
+    [drainPasteQueue, sendUnicodeKeysymsToGuest],
   );
 
   const handlePasteFromHostToGuest = useCallback(() => {
@@ -1243,13 +1289,14 @@ export function VncCanvasViewer({
 
   const handleCanvasMouseDown = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!rfbReady) return;
-    // Focus the hidden IME <textarea> positioned at the click point so macOS native Chinese IME
-    // (Pinyin / Sogou / WeChat / Rime) activates seamlessly right at the user's cursor.
+    // CRITICAL for macOS native Chinese IME: prevent <canvas tabIndex={0}> default mousedown focus
+    // from immediately stealing focus back from the hidden IME <textarea>.
+    e.preventDefault();
     const stageEl = stageRef.current;
     if (stageEl) {
       const stageRect = stageEl.getBoundingClientRect();
-      const maxLeft = Math.max(8, stageRect.width - 24);
-      const maxTop = Math.max(8, stageRect.height - 28);
+      const maxLeft = Math.max(8, stageRect.width - 248);
+      const maxTop = Math.max(8, stageRect.height - 32);
       const nextLeft = Math.max(8, Math.min(maxLeft, Math.round(e.clientX - stageRect.left)));
       const nextTop = Math.max(8, Math.min(maxTop, Math.round(e.clientY - stageRect.top)));
       setImeAnchor({ left: nextLeft, top: nextTop });
@@ -1398,6 +1445,25 @@ export function VncCanvasViewer({
       return;
     }
 
+    // Direct non-ASCII single character (e.g. macOS Chinese punctuation ，。？！、；：（）《》
+    // typed outside composition) -> deliver losslessly via Extended Clipboard UTF-8 when active
+    if (
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      e.key.length > 0 &&
+      e.key.length <= 2 &&
+      rfbRef.current?.supportsExtendedClipboard()
+    ) {
+      const cp = e.key.codePointAt(0);
+      const expectedLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+      if (cp !== undefined && cp > 0xff && e.key.length === expectedLen) {
+        e.preventDefault();
+        pasteTextIntoGuest(e.key, true);
+        return;
+      }
+    }
+
     const keysym = mapDomKeyToX11Keysym(e.key);
     if (keysym === null) return;
     e.preventDefault();
@@ -1423,11 +1489,30 @@ export function VncCanvasViewer({
       sendBinaryFrame(encodeKeyEvent(false, trackedKeysym));
       return;
     }
+    // Suppress stray Space/Enter/number keyup immediately after macOS IME commits a Chinese phrase
+    const recentCommit = recentCompositionCommitRef.current;
+    if (recentCommit && Date.now() - recentCommit.at < 120) {
+      return;
+    }
+    // Suppress untracked non-ASCII keyup (handled via Extended Clipboard UTF-8 on keydown)
+    if (e.key.length > 0 && e.key.length <= 2 && rfbRef.current?.supportsExtendedClipboard()) {
+      const cp = e.key.codePointAt(0);
+      if (cp !== undefined && cp > 0xff) {
+        return;
+      }
+    }
     const keysym = mapDomKeyToX11Keysym(e.key);
     if (keysym === null) return;
     e.preventDefault();
     sendBinaryFrame(encodeKeyEvent(false, keysym));
   };
+
+  // Auto-focus macOS IME proxy when dedicated pop-out window finishes RFB handshake
+  useEffect(() => {
+    if (popoutMode && rfbReady) {
+      imeInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [popoutMode, rfbReady]);
 
   const handleConnectRef = useRef(handleConnect);
   handleConnectRef.current = handleConnect;
@@ -1748,17 +1833,27 @@ export function VncCanvasViewer({
                 <Send size={12} aria-hidden="true" />
                 {t('发送到 Guest', 'Send to Guest')}
               </button>
+              <span
+                className="badge badge--ok"
+                title={t(
+                  '点击画布后可直接使用本机 macOS 中文输入法（拼音 / 搜狗 / 微信 / 鼠须管）直接输入中文',
+                  'Click canvas and type Chinese directly using your native macOS IME',
+                )}
+              >
+                <Languages size={11} aria-hidden="true" />{' '}
+                {t('macOS 输入法直通', 'macOS IME Direct')}
+              </span>
               <button
                 type="button"
                 className="btn btn--sm"
                 onClick={handleToggleGuestIme}
                 title={t(
-                  '切换虚拟机内 Fcitx5 中文拼音输入法 (Ctrl+Space)；也可直接用本机 macOS 中文输入法直输',
-                  'Toggle guest Fcitx5 Chinese Pinyin IME (Ctrl+Space), or type directly with macOS IME',
+                  '备用：切换虚拟机内 Fcitx5 中文拼音输入法 (Ctrl+Space)',
+                  'Backup: Toggle guest Fcitx5 Chinese Pinyin IME (Ctrl+Space)',
                 )}
               >
                 <Languages size={12} aria-hidden="true" />
-                {t('中/EN 输入法', 'IME (Ctrl+Space)')}
+                {t('切换 Guest IME', 'Guest IME')}
               </button>
               <button
                 type="button"

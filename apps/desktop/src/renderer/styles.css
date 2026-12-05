@@ -1757,8 +1757,11 @@ dialog::backdrop {
 
 .vnc-viewer__ime-proxy {
   position: absolute;
-  width: 2px;
-  height: 22px;
+  width: 240px;
+  height: 28px;
+  font-size: 16px;
+  line-height: 24px;
+  white-space: nowrap;
   opacity: 0;
   border: 0;
   padding: 0;
