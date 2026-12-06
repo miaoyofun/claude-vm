@@ -39,6 +39,7 @@ import {
   AddManualProxyInputSchema,
   CreateProfileInputSchema,
   DispatchAccountInputSchema,
+  DropVncFilesInputSchema,
   ExportProfilesBackupInputSchema,
   ImportProfilesBackupInputSchema,
   ImportProxyContentInputSchema,
@@ -83,6 +84,8 @@ import {
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type DispatchAccountInput,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
   type FingerprintIdentity,
@@ -310,6 +313,10 @@ export interface RuntimeDriverLike {
     launcherPath: string | null;
     commandPreview: string;
   }>;
+  dropFilesToGuestVnc?(
+    profile: Profile,
+    input: DropVncFilesInput,
+  ): Promise<DropVncFilesResult>;
   removeProfileArtifacts?(profileId: string): Promise<void> | void;
   setOnReconnectExhausted?(handler: (profileId: string, err: Error) => void): void;
   setOnRuntimeUnexpectedExit?(
@@ -5812,6 +5819,18 @@ export class DeckService implements ClaudeDeckBridgeApi {
       deliveredToPopout: false,
       companionOpened: false,
     };
+  }
+
+  public async dropFilesToVnc(rawInput: DropVncFilesInput): Promise<DropVncFilesResult> {
+    const parsed = DropVncFilesInputSchema.parse(rawInput);
+    const profile = this.store.getState().profiles.find((p) => p.id === parsed.profileId);
+    if (!profile) {
+      throw new Error(`Profile "${parsed.profileId}" not found.`);
+    }
+    if (typeof this.runtimeManager.dropFilesToGuestVnc !== 'function') {
+      throw new Error('VNC file drop is not supported by the active runtime driver.');
+    }
+    return this.runtimeManager.dropFilesToGuestVnc(profile, parsed);
   }
 
   private async syncMihomoSidecarSafe(): Promise<void> {

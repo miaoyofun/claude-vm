@@ -8,6 +8,7 @@ import {
   useState,
   type ClipboardEvent,
   type CompositionEvent,
+  type DragEvent,
   type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
@@ -32,10 +33,12 @@ import {
   Shrink,
   SlidersHorizontal,
   Unplug,
+  Upload,
 } from 'lucide-react';
 import {
   resolveEffectiveDisplayScale,
   type ClaudeDeckBridgeApi,
+  type DroppedHostFileItem,
   type RuntimeMode,
   type TranslationStateSnapshot,
   type VncTranslatorControlCommand,
@@ -486,6 +489,11 @@ export function VncCanvasViewer({
   const [extClipboardReady, setExtClipboardReady] = useState(false);
   const [imeAnchor, setImeAnchor] = useState<{ left: number; top: number }>({ left: 24, top: 24 });
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [fileDropNotice, setFileDropNotice] = useState<{
+    tone: 'busy' | 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [showPopoutTools, setShowPopoutTools] = useState(false);
   const [showManualConnectionControls, setShowManualConnectionControls] = useState(false);
   const [cursorStyle, setCursorStyle] = useState<VncCursorStyle>('dot');
@@ -531,6 +539,8 @@ export function VncCanvasViewer({
   const lastCompositionEndAtRef = useRef(-Infinity);
   const lastTranslatedGuestCutRef = useRef<string | null>(null);
   const lastTranslatedGuestCutAtRef = useRef(0);
+  const dragDepthRef = useRef(0);
+  const fileDropNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const autoConnectTriggeredRef = useRef<string | null>(null);
   const popoutOpeningRef = useRef(false);
@@ -2486,18 +2496,219 @@ export function VncCanvasViewer({
     window.addEventListener('mousemove', handleWindowMouseMove);
     window.addEventListener('mouseup', handleWindowMouseUp);
     window.addEventListener('blur', handleWindowBlur);
+    const preventStrayWindowFileDrop = (ev: globalThis.DragEvent) => {
+      const types = ev.dataTransfer?.types ? Array.from(ev.dataTransfer.types) : [];
+      if (types.includes('Files')) {
+        ev.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventStrayWindowFileDrop);
+    window.addEventListener('drop', preventStrayWindowFileDrop);
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
     return () => {
+      if (fileDropNoticeTimerRef.current !== null) {
+        globalThis.clearTimeout(fileDropNoticeTimerRef.current);
+        fileDropNoticeTimerRef.current = null;
+      }
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
       window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('dragover', preventStrayWindowFileDrop);
+      window.removeEventListener('drop', preventStrayWindowFileDrop);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
   }, [getCanvasCoords, releaseAllHeldKeys]);
+
+  const showTransientDropNotice = (tone: 'busy' | 'ok' | 'err', text: string, ttlMs = 3400) => {
+    if (fileDropNoticeTimerRef.current !== null) {
+      globalThis.clearTimeout(fileDropNoticeTimerRef.current);
+      fileDropNoticeTimerRef.current = null;
+    }
+    setFileDropNotice({ tone, text });
+    if (tone !== 'busy') {
+      fileDropNoticeTimerRef.current = globalThis.setTimeout(() => {
+        fileDropNoticeTimerRef.current = null;
+        setFileDropNotice(null);
+      }, ttlMs);
+    }
+  };
+
+  const hasDraggedFiles = (dt: DataTransfer | null | undefined): boolean => {
+    if (!dt) return false;
+    if (dt.files && dt.files.length > 0) return true;
+    const types = dt.types ? Array.from(dt.types) : [];
+    return types.includes('Files');
+  };
+
+  const encodeBlobToBase64 = async (file: File): Promise<string> => {
+    const ab = await file.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    const CHUNK = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return globalThis.btoa(binary);
+  };
+
+  const handleStageDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleStageDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = rfbReady && profileId ? 'copy' : 'none';
+    }
+    if (!isDraggingFiles) {
+      setIsDraggingFiles(true);
+    }
+  };
+
+  const handleStageDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleStageDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+
+    const domFiles = Array.from(e.dataTransfer?.files ?? []).slice(0, 20);
+    if (domFiles.length === 0) {
+      return;
+    }
+    const activeProfileId = profileIdRef.current;
+    const liveApi = resolveLiveApi();
+    if (!rfbReady || !activeProfileId || !liveApi || typeof liveApi.dropFilesToVnc !== 'function') {
+      showTransientDropNotice(
+        'err',
+        t('请先连接远程桌面后再拖入外部文件。', 'Connect to the VNC desktop before dropping files.'),
+      );
+      return;
+    }
+    const dropFilesFn = liveApi.dropFilesToVnc.bind(liveApi);
+
+    const safeClientX = Number.isFinite(e.clientX) ? e.clientX : 0;
+    const safeClientY = Number.isFinite(e.clientY) ? e.clientY : 0;
+    const mapped = getCanvasCoords({ clientX: safeClientX, clientY: safeClientY });
+    const fallbackW = fbSize?.width ?? screenWidth;
+    const fallbackH = fbSize?.height ?? screenHeight;
+    const useFallbackCoords =
+      !Number.isFinite(mapped.x) ||
+      !Number.isFinite(mapped.y) ||
+      (mapped.x === 0 && mapped.y === 0 && safeClientX === 0 && safeClientY === 0);
+    const dropX = useFallbackCoords ? Math.round(fallbackW * 0.5) : Math.round(mapped.x);
+    const dropY = useFallbackCoords ? Math.round(fallbackH * 0.85) : Math.round(mapped.y);
+
+    rfbRef.current?.sendPointerEvent(0, dropX, dropY);
+
+    const summaryLabel =
+      domFiles.length === 1
+        ? truncateWithEllipsis(domFiles[0]!.name || 'file', 36)
+        : `${domFiles.length} ${t('个文件', 'files')}`;
+    showTransientDropNotice(
+      'busy',
+      t(`正在传入 ${summaryLabel}...`, `Sending ${summaryLabel} to VM...`),
+    );
+
+    void (async () => {
+      const buildItems = async (includeBase64Fallback: boolean): Promise<DroppedHostFileItem[]> => {
+        const items: DroppedHostFileItem[] = [];
+        for (const f of domFiles) {
+          const legacyPath = (f as File & { path?: string }).path;
+          const item: DroppedHostFileItem = {
+            name: f.name || 'dropped-file',
+            ...(typeof legacyPath === 'string' && legacyPath.trim().length > 0
+              ? { hostPath: legacyPath.trim() }
+              : {}),
+          };
+          if (
+            includeBase64Fallback &&
+            !item.hostPath &&
+            typeof f.arrayBuffer === 'function' &&
+            f.size <= 24 * 1024 * 1024
+          ) {
+            item.base64Data = await encodeBlobToBase64(f);
+          }
+          items.push(item);
+        }
+        return items;
+      };
+
+      try {
+        const hasElectronPreload =
+          typeof window !== 'undefined' && Boolean(window.claudedeck?.dropFilesToVnc);
+        let items = await buildItems(!hasElectronPreload);
+        let result;
+        try {
+          result = await dropFilesFn(
+            {
+              profileId: activeProfileId,
+              dropX,
+              dropY,
+              files: items,
+            },
+            domFiles,
+          );
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (hasElectronPreload && /本地路径/.test(msg)) {
+            items = await buildItems(true);
+            result = await dropFilesFn(
+              {
+                profileId: activeProfileId,
+                dropX,
+                dropY,
+                files: items,
+              },
+              domFiles,
+            );
+          } else {
+            throw firstErr;
+          }
+        }
+
+        if (result.method === 'clipboard') {
+          showTransientDropNotice(
+            'ok',
+            t(
+              `已传入 ${summaryLabel}（在桌面按 Ctrl+V 粘贴或见 ~/Downloads）`,
+              `Staged ${summaryLabel} (press Ctrl+V in guest or see ~/Downloads)`,
+            ),
+            4500,
+          );
+        } else {
+          showTransientDropNotice(
+            'ok',
+            t(`已拖入 ${summaryLabel}`, `Dropped ${summaryLabel} into desktop`),
+          );
+        }
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const cleanMsg = rawMsg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '');
+        showTransientDropNotice('err', cleanMsg, 5000);
+      }
+    })();
+  };
 
   const handleCanvasMouseMove = (e: MouseEvent<HTMLCanvasElement>) => {
     if (!rfbReady) return;
@@ -3595,11 +3806,17 @@ export function VncCanvasViewer({
 
       <div
         ref={stageRef}
-        className={
-          scaleMode === '1:1'
-            ? 'vnc-viewer__stage vnc-viewer__stage--native'
-            : 'vnc-viewer__stage vnc-viewer__stage--fit'
-        }
+        onDragEnter={handleStageDragEnter}
+        onDragOver={handleStageDragOver}
+        onDragLeave={handleStageDragLeave}
+        onDrop={handleStageDrop}
+        className={[
+          'vnc-viewer__stage',
+          scaleMode === '1:1' ? 'vnc-viewer__stage--native' : 'vnc-viewer__stage--fit',
+          isDraggingFiles ? 'vnc-viewer__stage--dragging-files' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
       >
         <textarea
           ref={imeInputRef}
@@ -3644,6 +3861,39 @@ export function VncCanvasViewer({
             .filter(Boolean)
             .join(' ')}
         />
+
+        {isDraggingFiles ? (
+          <div
+            className="vnc-viewer__drop-overlay"
+            data-testid="vnc-file-drop-overlay"
+            aria-live="polite"
+          >
+            <div className="vnc-viewer__drop-card">
+              <Upload size={22} aria-hidden="true" />
+              <strong>
+                {t('释放鼠标以拖入虚拟机桌面', 'Drop files into VM Desktop')}
+              </strong>
+              <span>
+                {t(
+                  '自动传入当前鼠标指向的 Claude Desktop 对话框（同步保存至虚拟机 ~/Downloads）',
+                  'Delivers directly to Claude Desktop at cursor position (also saved in ~/Downloads)',
+                )}
+              </span>
+            </div>
+          </div>
+        ) : null}
+
+        {fileDropNotice ? (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="vnc-file-drop-toast"
+            className={`vnc-viewer__drop-toast vnc-viewer__drop-toast--${fileDropNotice.tone}`}
+          >
+            {fileDropNotice.tone === 'ok' ? <Check size={13} aria-hidden="true" /> : null}
+            <span>{fileDropNotice.text}</span>
+          </div>
+        ) : null}
 
         {status !== 'Connected' ? (
           <div className="vnc-viewer__overlay" role="status">

@@ -3254,6 +3254,12 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
         stateListeners.add(cb);
         return () => stateListeners.delete(cb);
       },
+      dropFilesToVnc: vi.fn(async (input) => ({
+        ok: true,
+        deliveredCount: input.files.length,
+        guestPaths: input.files.map((f: { name: string }) => `/home/carter00/Downloads/${f.name}`),
+        method: 'xdnd' as const,
+      })),
     } as unknown as ClaudeDeckBridgeApi;
 
     (window as unknown as { claudedeck: unknown }).claudedeck = mockApi;
@@ -3481,6 +3487,58 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
           screen.getByText(/【中文译文】Refactored the hot loop with zero allocations\./),
         ).toBeTruthy();
       });
+
+      // 4. Dragging external file over VNC stage shows dropzone overlay & dropping invokes dropFilesToVnc + toast!
+      const canvasEl = screen.getByLabelText('Isolated desktop canvas for T14G4-VNC-CTRL');
+      const stageEl = canvasEl.parentElement!;
+      const droppedFile = new File(['# Gemini Code Spec\n'], 'gemini-code-179654.md', {
+        type: 'text/markdown',
+      });
+      Object.defineProperty(droppedFile, 'path', {
+        value: '/tmp/mock-finder/gemini-code-179654.md',
+      });
+
+      fireEvent.dragEnter(stageEl, {
+        dataTransfer: {
+          types: ['Files'],
+          files: [droppedFile],
+        },
+      });
+      expect(screen.getByTestId('vnc-file-drop-overlay').textContent).toContain(
+        '释放鼠标以拖入虚拟机桌面',
+      );
+
+      await act(async () => {
+        fireEvent.drop(stageEl, {
+          clientX: 0,
+          clientY: 0,
+          dataTransfer: {
+            types: ['Files'],
+            files: [droppedFile],
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByTestId('vnc-file-drop-overlay')).toBeNull();
+      expect(mockApi.dropFilesToVnc).toHaveBeenCalledWith(
+        {
+          profileId,
+          dropX: 960,
+          dropY: 918,
+          files: [
+            {
+              name: 'gemini-code-179654.md',
+              hostPath: '/tmp/mock-finder/gemini-code-179654.md',
+            },
+          ],
+        },
+        [droppedFile],
+      );
+      expect(screen.getByTestId('vnc-file-drop-toast').textContent).toContain(
+        '已拖入 gemini-code-179654.md',
+      );
     } finally {
       vi.useRealTimers();
       mockWs.restore();

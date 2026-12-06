@@ -597,3 +597,26 @@ export const OpenHostTerminalResultSchema = z.object({
   commandPreview: z.string(),
 });
 export type OpenHostTerminalResult = z.infer<typeof OpenHostTerminalResultSchema>;
+
+export const DroppedHostFileItemSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  hostPath: z.string().trim().max(4096).optional(),
+  base64Data: z.string().max(36 * 1024 * 1024).optional(),
+});
+export type DroppedHostFileItem = z.infer<typeof DroppedHostFileItemSchema>;
+
+export const DropVncFilesInputSchema = z.object({
+  profileId: z.string().uuid(),
+  dropX: z.number().int().min(0).max(16384),
+  dropY: z.number().int().min(0).max(16384),
+  files: z.array(DroppedHostFileItemSchema).min(1).max(20),
+});
+export type DropVncFilesInput = z.infer<typeof DropVncFilesInputSchema>;
+
+export const DropVncFilesResultSchema = z.object({
+  ok: z.boolean(),
+  deliveredCount: z.number().int().nonnegative(),
+  guestPaths: z.array(z.string()),
+  method: z.enum(['xdnd', 'clipboard', 'staged-only']),
+});
+export type DropVncFilesResult = z.infer<typeof DropVncFilesResultSchema>;

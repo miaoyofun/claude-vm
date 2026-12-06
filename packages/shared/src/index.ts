@@ -1,6 +1,9 @@
 export * from './schemas.js';
 export {
   CustomTranslationChannelSchema,
+  DropVncFilesInputSchema,
+  DropVncFilesResultSchema,
+  DroppedHostFileItemSchema,
   OpenHostTerminalResultSchema,
   ProfileTranslationStreamSnapshotSchema,
   TranslateTextInputSchema,
@@ -16,6 +19,9 @@ export {
   VncTranslatorControlResultSchema,
   resolveEffectiveDisplayScale,
   type CustomTranslationChannel,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
+  type DroppedHostFileItem,
   type OpenHostTerminalResult,
   type ProfileTranslationStreamSnapshot,
   type TranslateTextInput,

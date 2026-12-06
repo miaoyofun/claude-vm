@@ -189,8 +189,8 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 53 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(53);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 54 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(54);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
@@ -221,6 +221,7 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('STORAGE_DIAGNOSTICS');
     expect(indexSource).toContain('STORAGE_PRUNE_CACHES');
     expect(indexSource).toContain('RUNTIME_OPEN_HOST_TERMINAL');
+    expect(indexSource).toContain('RUNTIME_DROP_VNC_FILES');
     expect(indexSource).toContain('TRANSLATION_GET_STATE');
     expect(indexSource).toContain('TRANSLATION_UPDATE_SETTINGS');
     expect(indexSource).toContain('TRANSLATION_TRANSLATE_TEXT');
@@ -231,11 +232,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('fullscreenable: false');
     expect(indexSource).not.toContain('clipboard-sanitized-write');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 53)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 54)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(53);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(54);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
@@ -246,6 +247,7 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('getStorageDiagnostics');
     expect(preloadSource).toContain('pruneCaches');
     expect(preloadSource).toContain('openHostTerminal');
+    expect(preloadSource).toContain('dropFilesToVnc');
     expect(preloadSource).toContain('getTranslationState');
     expect(preloadSource).toContain('updateTranslationSettings');
     expect(preloadSource).toContain('translateText');

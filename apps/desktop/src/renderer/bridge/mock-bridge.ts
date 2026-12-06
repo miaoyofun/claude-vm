@@ -1,4 +1,6 @@
 import {
+  DropVncFilesInputSchema,
+  DropVncFilesResultSchema,
   OpenHostTerminalResultSchema,
   ProfileTranslationStreamSnapshotSchema,
   TranslateTextInputSchema,
@@ -23,6 +25,8 @@ import {
   type CreateProfileInput,
   type CustomTranslationChannel,
   type DispatchAccountInput,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
   type FingerprintIdentity,
@@ -3822,6 +3826,22 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         ok: true,
         deliveredToPopout: false,
         companionOpened: true,
+      });
+    },
+
+    async dropFilesToVnc(rawInput: DropVncFilesInput): Promise<DropVncFilesResult> {
+      const parsed = DropVncFilesInputSchema.parse(rawInput);
+      const profile = profiles.find((p) => p.id === parsed.profileId);
+      if (!profile) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const wsHome = profile.fingerprint.guestUsers.workspaceHome;
+      const guestPaths = parsed.files.map((f) => `${wsHome}/Downloads/${f.name}`);
+      return DropVncFilesResultSchema.parse({
+        ok: true,
+        deliveredCount: guestPaths.length,
+        guestPaths,
+        method: 'xdnd',
       });
     },
 

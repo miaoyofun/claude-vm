@@ -3,6 +3,9 @@ import {
   AuthorizedMountSchema,
   CanvasPolicySchema,
   CustomTranslationChannelSchema,
+  DropVncFilesInputSchema,
+  DropVncFilesResultSchema,
+  DroppedHostFileItemSchema,
   EgressCheckResultSchema,
   FingerprintIdentitySchema,
   GraphicsBackendSchema,
@@ -31,6 +34,9 @@ import {
   WebGLPolicySchema,
   WorkbenchSurfaceSchema,
   type CustomTranslationChannel,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
+  type DroppedHostFileItem,
   type EgressCheckResult,
   type FingerprintIdentity,
   type OpenHostTerminalResult,
@@ -89,6 +95,7 @@ export const IPC_CHANNELS = {
   RUNTIME_OPEN_SURFACE: 'claudedeck:runtime:open-surface',
   RUNTIME_OPEN_VNC_WINDOW: 'claudedeck:runtime:open-vnc-window',
   RUNTIME_OPEN_HOST_TERMINAL: 'claudedeck:runtime:open-host-terminal',
+  RUNTIME_DROP_VNC_FILES: 'claudedeck:runtime:drop-vnc-files',
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
   RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
@@ -596,6 +603,10 @@ export interface ClaudeDeckBridgeApi {
   ): Promise<RuntimeInstanceInfo>;
   openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }>;
   openHostTerminal(profileId: string): Promise<OpenHostTerminalResult>;
+  dropFilesToVnc(
+    input: DropVncFilesInput,
+    rawDomFiles?: readonly unknown[],
+  ): Promise<DropVncFilesResult>;
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
@@ -634,6 +645,9 @@ export interface ClaudeDeckBridgeApi {
 export {
   AuthorizedMountSchema,
   CustomTranslationChannelSchema,
+  DropVncFilesInputSchema,
+  DropVncFilesResultSchema,
+  DroppedHostFileItemSchema,
   EgressCheckResultSchema,
   FingerprintIdentitySchema,
   OpenHostTerminalResultSchema,
@@ -657,6 +671,9 @@ export {
   VncTranslatorControlResultSchema,
   WorkbenchSurfaceSchema,
   type CustomTranslationChannel,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
+  type DroppedHostFileItem,
   type OpenHostTerminalResult,
   type ProfileTranslationStreamSnapshot,
   type TranslateTextInput,

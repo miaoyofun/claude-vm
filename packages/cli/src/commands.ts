@@ -68,7 +68,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const FALLBACK_CLI_VERSION = '0.1.5';
+const FALLBACK_CLI_VERSION = '0.1.6';
 
 function resolveCliPackageVersion(): string {
   try {

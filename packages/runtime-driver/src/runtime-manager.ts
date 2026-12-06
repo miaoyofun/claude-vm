@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
+  DropVncFilesInputSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildIsolatedHostToolEnv,
@@ -14,6 +15,8 @@ import {
   isValidIanaTimezone,
   validateAuthorizedMount,
   type AuthorizedMount,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
   type EgressCheckResult,
   type Profile,
   type ProfileDiagnosticsReport,
@@ -3746,6 +3749,373 @@ export class ProfileRuntimeManager {
       this.runtimes.delete(profileId);
       this.lastEgressByProfile.delete(profileId);
     });
+  }
+
+  public async dropFilesToGuestVnc(
+    profile: Profile,
+    rawInput: DropVncFilesInput,
+  ): Promise<DropVncFilesResult> {
+    const parsed = DropVncFilesInputSchema.parse(rawInput);
+    if (parsed.profileId !== profile.id) {
+      throw new Error('Profile ID mismatch in dropFilesToGuestVnc request.');
+    }
+    const active = this.runtimes.get(profile.id);
+    if (!active || active.info.status !== 'running') {
+      throw new Error('当前隔离环境尚未运行，请先启动环境后再拖入文件。');
+    }
+
+    const workspaceUser = profile.fingerprint.guestUsers.workspaceUser;
+    const workspaceHome = profile.fingerprint.guestUsers.workspaceHome;
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(workspaceUser)) {
+      throw new Error('Invalid guest workspaceUser identifier.');
+    }
+
+    const MAX_SINGLE_DROP_BYTES = 256 * 1024 * 1024;
+    const MAX_TOTAL_DROP_BYTES = 512 * 1024 * 1024;
+    const MAX_BASE64_DROP_BYTES = 25 * 1024 * 1024;
+
+    const sanitizeDroppedFileName = (rawName: string, used: Set<string>): string => {
+      const leaf = rawName.split(/[\\/]/).pop() ?? 'dropped-file';
+      const cleaned = Array.from(leaf)
+        .filter((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= 0x20 && code !== 0x7f && ch !== '/' && ch !== '\\';
+        })
+        .join('')
+        .trim();
+      const baseCandidate =
+        !cleaned || cleaned === '.' || cleaned === '..' ? 'dropped-file' : cleaned;
+      const dotIdx = baseCandidate.lastIndexOf('.');
+      const stemRaw = dotIdx > 0 ? baseCandidate.slice(0, dotIdx) : baseCandidate;
+      const extRaw = dotIdx > 0 ? baseCandidate.slice(dotIdx).slice(0, 32) : '';
+      let stem = stemRaw;
+      while (Buffer.byteLength(`${stem}${extRaw}`, 'utf8') > 180 && stem.length > 1) {
+        stem = stem.slice(0, -1);
+      }
+      let candidate = `${stem}${extRaw}`;
+      let suffix = 2;
+      while (used.has(candidate.toLowerCase())) {
+        candidate = `${stem}-${suffix}${extRaw}`;
+        suffix += 1;
+      }
+      used.add(candidate.toLowerCase());
+      return candidate;
+    };
+
+    const normalizedWorkRoot = path.resolve(this.workRootDir);
+    const normalizedHome = path.resolve(this.hostHomeDir);
+    const forbiddenHostPrefixes = [
+      path.join(normalizedHome, '.ssh'),
+      path.join(normalizedHome, '.gnupg'),
+      path.join(normalizedHome, '.aws'),
+      path.join(normalizedHome, '.kube'),
+      normalizedWorkRoot,
+    ];
+
+    const isForbiddenDroppedHostFile = (realFile: string): boolean => {
+      const cmpTarget = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
+      for (const prefix of forbiddenHostPrefixes) {
+        const cmpPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
+        if (
+          cmpTarget === cmpPrefix ||
+          cmpTarget.startsWith(`${cmpPrefix}${path.sep}`)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const hostStageDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-drop-'));
+    await fs.promises.chmod(hostStageDir, 0o700).catch(() => undefined);
+
+    try {
+      const usedNames = new Set<string>();
+      const stagedNames: string[] = [];
+      let totalBytes = 0;
+
+      for (const item of parsed.files) {
+        const safeName = sanitizeDroppedFileName(item.name, usedNames);
+        const stagedDest = path.join(hostStageDir, safeName);
+
+        if (item.hostPath && item.hostPath.trim().length > 0) {
+          let realFile: string;
+          try {
+            realFile = await fs.promises.realpath(item.hostPath.trim());
+          } catch {
+            throw new Error(`无法读取拖入文件 "${safeName}"，请确认文件存在且具有读取权限。`);
+          }
+          if (isForbiddenDroppedHostFile(realFile)) {
+            throw new Error(`安全策略拦截：禁止将敏感凭据或系统配置目录文件 "${safeName}" 拖入虚拟机。`);
+          }
+          const st = await fs.promises.stat(realFile);
+          if (st.isDirectory()) {
+            throw new Error(
+              `暂不支持直接拖入文件夹 "${safeName}"，请压缩为 .zip 后拖入，或在环境设置中挂载为项目目录。`,
+            );
+          }
+          if (!st.isFile()) {
+            throw new Error(`仅支持拖入普通文件（"${safeName}" 类型不受支持）。`);
+          }
+          if (st.size > MAX_SINGLE_DROP_BYTES) {
+            throw new Error(`单文件大小超出 256 MiB 限制（"${safeName}"）。`);
+          }
+          totalBytes += st.size;
+          if (totalBytes > MAX_TOTAL_DROP_BYTES) {
+            throw new Error('单次拖入文件总大小超出 512 MiB 限制。');
+          }
+          await fs.promises.copyFile(realFile, stagedDest);
+          await fs.promises.chmod(stagedDest, 0o600).catch(() => undefined);
+        } else if (item.base64Data !== undefined) {
+          const buf = Buffer.from(item.base64Data, 'base64');
+          if (buf.byteLength > MAX_BASE64_DROP_BYTES) {
+            throw new Error(`内存拖放对象超出 25 MiB 限制（"${safeName}"）。`);
+          }
+          totalBytes += buf.byteLength;
+          if (totalBytes > MAX_TOTAL_DROP_BYTES) {
+            throw new Error('单次拖入文件总大小超出限制。');
+          }
+          await fs.promises.writeFile(stagedDest, buf, { mode: 0o600 });
+        } else {
+          throw new Error(`无法解析拖入文件 "${safeName}" 的本地路径，请从 Finder 重新拖入。`);
+        }
+
+        stagedNames.push(safeName);
+      }
+
+      const guestPaths = stagedNames.map((n) => `${workspaceHome}/Downloads/${n}`);
+      const vmName = active.limaVmName;
+      const limactlBin = this.resolveLimactlBinary();
+      if (!vmName || !limactlBin) {
+        return {
+          ok: true,
+          deliveredCount: guestPaths.length,
+          guestPaths,
+          method: 'staged-only',
+        };
+      }
+
+      const { rootDir, limaHome } = await this.resolveLimaDirectories();
+      const limaEnv = this.buildCleanLimaEnv(
+        rootDir,
+        limaHome,
+        profile.geo.resolvedTimezone ?? 'UTC',
+        profile.geo.resolvedLocale,
+      );
+
+      const nonce = crypto.randomBytes(6).toString('hex');
+      const vmStageDir = `/tmp/claudedeck-drop-${nonce}`;
+      const shortId = profile.id.replace(/-/g, '').slice(0, 8);
+      const netnsName = `cd_prof_${shortId}`;
+      const screenW = Math.max(320, profile.fingerprint.display.screenWidth);
+      const screenH = Math.max(240, profile.fingerprint.display.screenHeight);
+      const clampedX = Math.max(12, Math.min(screenW - 12, parsed.dropX));
+      const clampedY = Math.max(12, Math.min(screenH - 12, parsed.dropY));
+
+      await this.execLimaRaw(
+        limactlBin,
+        ['copy', '-r', hostStageDir, `${vmName}:${vmStageDir}`],
+        limaEnv,
+        60_000,
+      );
+
+      const guestDropScript = [
+        'set -euo pipefail',
+        'PROFILE_ID="$1"; NETNS_NAME="$2"; WS_USER="$3"; DROP_X="$4"; DROP_Y="$5"; STAGE_DIR="$6"',
+        'shift 6',
+        'cleanup() { rm -rf -- "${STAGE_DIR}" 2>/dev/null || true; }',
+        'trap cleanup EXIT',
+        'WS_ROOT="/var/lib/claudedeck/${PROFILE_ID}/homes/ws"',
+        'if [[ ! -d "${WS_ROOT}" || -L "${WS_ROOT}" ]]; then',
+        '  echo "Error: guest workspace home not found for profile." >&2',
+        '  exit 1',
+        'fi',
+        'WS_UID="$(stat -c "%u" "${WS_ROOT}")"',
+        'WS_GID="$(stat -c "%g" "${WS_ROOT}")"',
+        'DL_DIR="${WS_ROOT}/Downloads"',
+        'if [[ -L "${DL_DIR}" ]]; then',
+        '  echo "Error: refusing symlinked Downloads directory." >&2',
+        '  exit 1',
+        'fi',
+        'install -d -m 0755 -o "${WS_UID}" -g "${WS_GID}" "${DL_DIR}"',
+        'GUEST_FILES=()',
+        'for fname in "$@"; do',
+        '  src="${STAGE_DIR}/${fname}"',
+        '  dst="${DL_DIR}/${fname}"',
+        '  if [[ -f "${src}" && ! -L "${src}" && ! -L "${dst}" ]]; then',
+        '    cp -f -- "${src}" "${dst}"',
+        '    chown "${WS_UID}:${WS_GID}" "${dst}"',
+        '    chmod 0644 "${dst}"',
+        '    GUEST_FILES+=("/home/${WS_USER}/Downloads/${fname}")',
+        '  fi',
+        'done',
+        'NPID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | head -n 1 || true)"',
+        'if [[ -z "${NPID}" ]]; then',
+        '  echo "CLAUDEDECK_DROP_METHOD=staged-only"',
+        '  exit 0',
+        'fi',
+        'nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY=":2" XAUTHORITY="/run/desktop-session/ws/Xauthority" XDG_RUNTIME_DIR="/tmp/xdg-${WS_USER}" PATH="/usr/bin:/bin" python3 - "${DROP_X}" "${DROP_Y}" "${GUEST_FILES[@]}" <<\'PYEOF\'',
+        'import ctypes, ctypes.util, os, select, subprocess, sys, time, urllib.parse',
+        'drop_x, drop_y = int(sys.argv[1]), int(sys.argv[2])',
+        'files = [os.path.abspath(p) for p in sys.argv[3:]]',
+        'uri_str = "".join("file://" + urllib.parse.quote(p) + "\\r\\n" for p in files)',
+        'uri_payload = uri_str.encode("utf-8")',
+        'x11_lib = ctypes.util.find_library("X11") or "libX11.so.6"',
+        'X11 = ctypes.cdll.LoadLibrary(x11_lib)',
+        'DisplayP, Window, Atom, Time, Bool = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int',
+        'class XClientMessageData(ctypes.Union): _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]',
+        'class XClientMessageEvent(ctypes.Structure): _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", Bool), ("display", DisplayP), ("window", Window), ("message_type", Atom), ("format", ctypes.c_int), ("data", XClientMessageData)]',
+        'class XSelectionRequestEvent(ctypes.Structure): _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", Bool), ("display", DisplayP), ("owner", Window), ("requestor", Window), ("selection", Atom), ("target", Atom), ("property", Atom), ("time", Time)]',
+        'class XSelectionEvent(ctypes.Structure): _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", Bool), ("display", DisplayP), ("requestor", Window), ("selection", Atom), ("target", Atom), ("property", Atom), ("time", Time)]',
+        'class XPropertyEvent(ctypes.Structure): _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", Bool), ("display", DisplayP), ("window", Window), ("atom", Atom), ("time", Time), ("state", ctypes.c_int)]',
+        'class XEvent(ctypes.Union): _fields_ = [("type", ctypes.c_int), ("xclient", XClientMessageEvent), ("xselectionrequest", XSelectionRequestEvent), ("xselection", XSelectionEvent), ("xproperty", XPropertyEvent), ("pad", ctypes.c_long * 24)]',
+        'X11.XOpenDisplay.argtypes, X11.XOpenDisplay.restype = [ctypes.c_char_p], DisplayP',
+        'X11.XDefaultRootWindow.argtypes, X11.XDefaultRootWindow.restype = [DisplayP], Window',
+        'X11.XInternAtom.argtypes, X11.XInternAtom.restype = [DisplayP, ctypes.c_char_p, Bool], Atom',
+        'X11.XCreateSimpleWindow.argtypes, X11.XCreateSimpleWindow.restype = [DisplayP, Window, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong], Window',
+        'X11.XSelectInput.argtypes = [DisplayP, Window, ctypes.c_long]',
+        'X11.XSetSelectionOwner.argtypes = [DisplayP, Atom, Window, Time]',
+        'X11.XGetWindowProperty.argtypes, X11.XGetWindowProperty.restype = [DisplayP, Window, Atom, ctypes.c_long, ctypes.c_long, Bool, Atom, ctypes.POINTER(Atom), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int',
+        'X11.XFree.argtypes = [ctypes.c_void_p]',
+        'X11.XTranslateCoordinates.argtypes, X11.XTranslateCoordinates.restype = [DisplayP, Window, Window, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(Window)], Bool',
+        'X11.XChangeProperty.argtypes = [DisplayP, Window, Atom, Atom, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]',
+        'X11.XSendEvent.argtypes, X11.XSendEvent.restype = [DisplayP, Window, Bool, ctypes.c_long, ctypes.POINTER(XEvent)], ctypes.c_int',
+        'X11.XFlush.argtypes, X11.XPending.argtypes, X11.XPending.restype = [DisplayP], [DisplayP], ctypes.c_int',
+        'X11.XNextEvent.argtypes, X11.XConnectionNumber.argtypes, X11.XConnectionNumber.restype = [DisplayP, ctypes.POINTER(XEvent)], [DisplayP], ctypes.c_int',
+        'X11.XDestroyWindow.argtypes, X11.XCloseDisplay.argtypes = [DisplayP, Window], [DisplayP]',
+        'dpy = X11.XOpenDisplay(None)',
+        'if not dpy:',
+        '    print("CLAUDEDECK_DROP_METHOD=staged-only"); sys.exit(0)',
+        'root = X11.XDefaultRootWindow(dpy)',
+        'atom = lambda n: X11.XInternAtom(dpy, n.encode(), 0)',
+        'a_aware, a_sel, a_enter, a_pos, a_status, a_drop, a_finished, a_copy, a_typelist, a_uri, a_targets, a_utf8, a_active, a_ts = [',
+        '    atom(x) for x in ("XdndAware","XdndSelection","XdndEnter","XdndPosition","XdndStatus","XdndDrop","XdndFinished","XdndActionCopy","XdndTypeList","text/uri-list","TARGETS","UTF8_STRING","_NET_ACTIVE_WINDOW","_CD_DROP_TS")',
+        ']',
+        'def get_ver(w):',
+        '    at, af, ni, ba, pr = Atom(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()',
+        '    v = None',
+        '    if X11.XGetWindowProperty(dpy, w, a_aware, 0, 1, 0, 0, ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pr)) == 0 and pr.value and ni.value >= 1:',
+        '        v = min(5, int(ctypes.cast(pr, ctypes.POINTER(ctypes.c_ulong))[0]))',
+        '    if pr.value: X11.XFree(pr)',
+        '    return v',
+        'cur, target_win, ver = root, None, 5',
+        'for _ in range(32):',
+        '    vv = get_ver(cur)',
+        '    if vv is not None: target_win, ver = cur, vv',
+        '    dx, dy, ch = ctypes.c_int(), ctypes.c_int(), Window()',
+        '    if not X11.XTranslateCoordinates(dpy, root, cur, drop_x, drop_y, ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(ch)) or not ch.value: break',
+        '    cur = ch.value',
+        'if not target_win:',
+        '    at, af, ni, ba, pr = Atom(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()',
+        '    if X11.XGetWindowProperty(dpy, root, a_active, 0, 1, 0, 0, ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pr)) == 0 and pr.value and ni.value >= 1:',
+        '        aw = ctypes.cast(pr, ctypes.POINTER(ctypes.c_ulong))[0]',
+        '        vv = get_ver(aw) if aw else None',
+        '        if vv is not None: target_win, ver = aw, vv',
+        '    if pr.value: X11.XFree(pr)',
+        'accepted_xdnd = False',
+        'if target_win:',
+        '    src_win = X11.XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0)',
+        '    X11.XSelectInput(dpy, src_win, 1 << 22); dummy = ctypes.c_ubyte(1)',
+        '    X11.XChangeProperty(dpy, src_win, a_ts, 4, 8, 0, ctypes.byref(dummy), 1); X11.XFlush(dpy)',
+        '    ev, fd, server_time = XEvent(), X11.XConnectionNumber(dpy), 0',
+        '    t_end = time.monotonic() + 0.5',
+        '    while not server_time and time.monotonic() < t_end:',
+        '        while X11.XPending(dpy) > 0:',
+        '            X11.XNextEvent(dpy, ctypes.byref(ev))',
+        '            if ev.type == 28: server_time = ev.xproperty.time',
+        '        if not server_time: select.select([fd], [], [], 0.03)',
+        '    X11.XChangeProperty(dpy, src_win, a_typelist, 4, 32, 0, (Atom * 1)(a_uri), 1)',
+        '    X11.XSetSelectionOwner(dpy, a_sel, src_win, server_time)',
+        '    def send_cm(mtype, l0, l1, l2, l3, l4):',
+        '        cm = XEvent(); cm.xclient.type, cm.xclient.display, cm.xclient.window, cm.xclient.message_type, cm.xclient.format = 33, dpy, target_win, mtype, 32',
+        '        cm.xclient.data.l[0], cm.xclient.data.l[1], cm.xclient.data.l[2], cm.xclient.data.l[3], cm.xclient.data.l[4] = l0, l1, l2, l3, l4',
+        '        X11.XSendEvent(dpy, target_win, 0, 0, ctypes.byref(cm)); X11.XFlush(dpy)',
+        '    coords = ((drop_x & 0xFFFF) << 16) | (drop_y & 0xFFFF)',
+        '    send_cm(a_enter, src_win, (ver << 24), a_uri, 0, 0)',
+        '    send_cm(a_pos, src_win, 0, coords, server_time, a_copy)',
+        '    dropped, finished, pos_retries, last_pos, start = False, False, 0, time.monotonic(), time.monotonic()',
+        '    while time.monotonic() - start < 2.2 and not finished:',
+        '        while X11.XPending(dpy) > 0:',
+        '            X11.XNextEvent(dpy, ctypes.byref(ev))',
+        '            if ev.type == 30:',
+        '                req = ev.xselectionrequest; prop = req.property or req.target; nt = XEvent()',
+        '                nt.xselection.type, nt.xselection.display, nt.xselection.requestor, nt.xselection.selection, nt.xselection.target, nt.xselection.time, nt.xselection.property = 31, dpy, req.requestor, req.selection, req.target, req.time, prop',
+        '                if req.target == a_targets: X11.XChangeProperty(dpy, req.requestor, prop, 4, 32, 0, (Atom * 3)(a_targets, a_uri, a_utf8), 3)',
+        '                elif req.target in (a_uri, a_utf8):',
+        '                    buf = ctypes.create_string_buffer(uri_payload, len(uri_payload))',
+        '                    X11.XChangeProperty(dpy, req.requestor, prop, req.target, 8, 0, buf, len(uri_payload))',
+        '                else: nt.xselection.property = 0',
+        '                X11.XSendEvent(dpy, req.requestor, 0, 0, ctypes.byref(nt)); X11.XFlush(dpy)',
+        '            elif ev.type == 33:',
+        '                if ev.xclient.message_type == a_status and not dropped:',
+        '                    if (ev.xclient.data.l[1] & 1) == 1:',
+        '                        accepted_xdnd = True',
+        '                        send_cm(a_drop, src_win, 0, server_time + pos_retries + 1, 0, 0); dropped = True',
+        '                    elif pos_retries >= 6:',
+        '                        send_cm(a_drop, src_win, 0, server_time + pos_retries + 1, 0, 0); dropped = True',
+        '                elif ev.xclient.message_type == a_finished:',
+        '                    finished = True; break',
+        '        if not dropped and time.monotonic() - last_pos >= 0.05 and pos_retries < 7:',
+        '            pos_retries += 1; last_pos = time.monotonic()',
+        '            send_cm(a_pos, src_win, 0, coords + (pos_retries % 2), server_time + pos_retries, a_copy)',
+        '        select.select([fd], [], [], 0.02)',
+        '    X11.XDestroyWindow(dpy, src_win)',
+        'X11.XCloseDisplay(dpy)',
+        'if accepted_xdnd:',
+        '    print("CLAUDEDECK_DROP_METHOD=xdnd")',
+        'else:',
+        '    try:',
+        '        subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "text/uri-list"], stdin=subprocess.PIPE).communicate(uri_payload, timeout=1.5)',
+        '        print("CLAUDEDECK_DROP_METHOD=clipboard")',
+        '    except Exception:',
+        '        print("CLAUDEDECK_DROP_METHOD=staged-only")',
+        'PYEOF',
+      ].join('\n');
+
+      const { stdout } = await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/env',
+          '-i',
+          'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          '/bin/bash',
+          '-c',
+          guestDropScript,
+          '--',
+          profile.id,
+          netnsName,
+          workspaceUser,
+          String(clampedX),
+          String(clampedY),
+          vmStageDir,
+          ...stagedNames,
+        ],
+        limaEnv,
+        30_000,
+      );
+
+      const method: DropVncFilesResult['method'] = stdout.includes('CLAUDEDECK_DROP_METHOD=xdnd')
+        ? 'xdnd'
+        : stdout.includes('CLAUDEDECK_DROP_METHOD=clipboard')
+          ? 'clipboard'
+          : 'staged-only';
+
+      return {
+        ok: true,
+        deliveredCount: guestPaths.length,
+        guestPaths,
+        method,
+      };
+    } finally {
+      await fs.promises.rm(hostStageDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   public inspectDiagnostics(

@@ -2634,15 +2634,16 @@ describe('@claudedeck/shared security invariants', () => {
   });
 
   describe('v0.1.5 Translation & Host-Terminal schemas, IPC contracts, and security hardening', () => {
-    it('exposes all 53 unique IPC_CHANNELS and validates v0.1.5 translation + host-terminal + VNC control schemas', () => {
+    it('exposes all 54 unique IPC_CHANNELS and validates v0.1.5 translation + host-terminal + VNC control/drop schemas', () => {
       const channelKeys = Object.keys(IPC_CHANNELS);
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelKeys).toHaveLength(53);
-      expect(new Set(channelValues).size).toBe(53);
+      expect(channelKeys).toHaveLength(54);
+      expect(new Set(channelValues).size).toBe(54);
 
       expect(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL).toBe(
         'claudedeck:runtime:open-host-terminal',
       );
+      expect(IPC_CHANNELS.RUNTIME_DROP_VNC_FILES).toBe('claudedeck:runtime:drop-vnc-files');
       expect(IPC_CHANNELS.TRANSLATION_GET_STATE).toBe('claudedeck:translation:get-state');
       expect(IPC_CHANNELS.TRANSLATION_UPDATE_SETTINGS).toBe(
         'claudedeck:translation:update-settings',

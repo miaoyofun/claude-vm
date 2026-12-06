@@ -159,7 +159,7 @@ describe('translator-bridge', () => {
       });
       expect(resolved.source).toBe('external-dynamic');
       expect(resolved.resolvedPath).toBe(coreFile);
-      expect(resolved.displayPath).toBe(
+      expect(resolved.displayPath.replaceAll('\\', '/')).toBe(
         '~/Documents/workspace-alpha/deepseek-translator/core/index.mjs',
       );
 

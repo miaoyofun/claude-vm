@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import {
   IPC_CHANNELS,
   type AccountDispatchDecision,
@@ -6,6 +6,8 @@ import {
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type DispatchAccountInput,
+  type DropVncFilesInput,
+  type DropVncFilesResult,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
   type FingerprintIdentity,
@@ -162,6 +164,34 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   },
   openHostTerminal(profileId: string): Promise<OpenHostTerminalResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL, profileId);
+  },
+  dropFilesToVnc(
+    input: DropVncFilesInput,
+    rawDomFiles?: readonly unknown[],
+  ): Promise<DropVncFilesResult> {
+    const enrichedFiles = Array.isArray(input.files)
+      ? input.files.map((item, idx) => {
+          if (item.hostPath && item.hostPath.trim().length > 0) {
+            return item;
+          }
+          const rawFile = rawDomFiles?.[idx];
+          if (rawFile && typeof webUtils?.getPathForFile === 'function') {
+            try {
+              const resolvedPath = webUtils.getPathForFile(rawFile as File);
+              if (typeof resolvedPath === 'string' && resolvedPath.trim().length > 0) {
+                return { ...item, hostPath: resolvedPath };
+              }
+            } catch {
+              // Fall back to base64Data if provided
+            }
+          }
+          return item;
+        })
+      : [];
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_DROP_VNC_FILES, {
+      ...input,
+      files: enrichedFiles,
+    });
   },
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_STATUS, profileId);

@@ -27,6 +27,7 @@ import {
   type AddManualProxyInput,
   type CreateProfileInput,
   type DispatchAccountInput,
+  type DropVncFilesInput,
   type ExportProfilesBackupInput,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
@@ -641,6 +642,25 @@ function registerIpcHandlers(
   );
   handleTrustedIpc(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL, (_e, profileId: string) =>
     service.openHostTerminal(profileId),
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.RUNTIME_DROP_VNC_FILES,
+    async (event: IpcMainInvokeEvent, input: DropVncFilesInput) => {
+      const isMain = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame,
+      );
+      if (!isMain) {
+        const auxProfileId = getAuxiliaryProfileIdForFrame(event.senderFrame);
+        if (!auxProfileId || !input || typeof input !== 'object' || auxProfileId !== input.profileId) {
+          throw new Error(
+            `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_DROP_VNC_FILES}".`,
+          );
+        }
+      }
+      return service.dropFilesToVnc(input);
+    },
   );
   ipcMain.handle(
     IPC_CHANNELS.RUNTIME_STATUS,
@@ -1371,6 +1391,7 @@ function attachSmokeTestHarness(
         typeof bridge.getHostRuntimeCapabilities === 'function' &&
         typeof bridge.openVncPopoutWindow === 'function' &&
         typeof bridge.openHostTerminal === 'function' &&
+        typeof bridge.dropFilesToVnc === 'function' &&
         typeof bridge.readClipboardText === 'function' &&
         typeof bridge.writeClipboardText === 'function' &&
         typeof bridge.closeIsolatedWindow === 'function' &&
@@ -1410,8 +1431,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 53) {
-        throw new Error('Smoke assertion failed: expected 53 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 54) {
+        throw new Error('Smoke assertion failed: expected 54 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
