@@ -301,7 +301,7 @@ describe('Claude-VM Desktop Console UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /合成链路 \(Save Chain\)/i }));
 
     expect(await screen.findByText('Three-Hop-Chain')).toBeTruthy();
-    expect(screen.getByText('3 Hops')).toBeTruthy();
+    expect(screen.getByText('3 跳')).toBeTruthy();
   });
 
   it('supports batch selection, tiling 2 profiles side-by-side, and encrypted .cdeck backup export/import modals', async () => {
@@ -418,7 +418,7 @@ describe('Claude-VM Desktop Console UI', () => {
     // Verify Mihomo install guide bar, official release URL & Pure-Node fallback badge
     await waitFor(() => {
       expect(screen.getByText('brew install mihomo')).toBeTruthy();
-      expect(screen.getByText(/Pure-Node HTTP\/SOCKS5 Bridge Fallback Active/i)).toBeTruthy();
+      expect(screen.getByText(/Pure-Node HTTP\/SOCKS5 回退桥接已激活/)).toBeTruthy();
       expect(screen.getByText('https://github.com/MetaCubeX/mihomo/releases/latest')).toBeTruthy();
     });
 
@@ -1038,9 +1038,9 @@ describe('Claude-VM Desktop Console UI', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Mihomo Core Installed')).toBeTruthy();
+      expect(screen.getByText('Mihomo 内核已安装')).toBeTruthy();
     });
-    expect(screen.queryByText(/Pure-Node HTTP\/SOCKS5 Bridge Fallback Active/i)).toBeNull();
+    expect(screen.queryByText(/Pure-Node HTTP\/SOCKS5 回退桥接已激活/)).toBeNull();
 
     // Non-encrypted unimportable client shows client.reason instead of encrypted text
     fireEvent.click(screen.getByRole('button', { name: /扫描本机配置/i }));
@@ -1094,14 +1094,38 @@ describe('Claude-VM Desktop Console UI', () => {
       mihomoBinaryPath: null,
     };
 
+    const sampleAuditProfile = await baseApi.createProfile({
+      name: 'Audit-Seq-Profile',
+      group: 'Audit',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
     const { rerender } = render(
       <SecurityGuardrailsView profiles={[]} proxiesState={emptyProxies} api={seqApi} />,
     );
     expect(callNum).toBe(1);
     expect(screen.getByTestId('guardrails-header-badge').textContent).toMatch(/Auditing/i);
 
-    // Changing profiles reference triggers audit #2 while audit #1 is still in flight
+    // Unchanged security fingerprint (bare array reference update) MUST NOT re-trigger fleet audit
     rerender(<SecurityGuardrailsView profiles={[]} proxiesState={emptyProxies} api={seqApi} />);
+    expect(callNum).toBe(1);
+
+    // Changing security-relevant profile fields triggers audit #2 while audit #1 is still in flight
+    rerender(
+      <SecurityGuardrailsView
+        profiles={[sampleAuditProfile]}
+        proxiesState={emptyProxies}
+        api={seqApi}
+      />,
+    );
     expect(callNum).toBe(2);
 
     // Newer audit #2 resolves first with a CRITICAL collision finding
@@ -2047,13 +2071,13 @@ describe('Claude-VM Desktop Console UI', () => {
       <ProxyPoolView proxiesState={proxies} api={baseApi} onProxiesUpdated={onUpdated} />,
     );
 
-    // 1. Proxy table cells carry responsive stacked data-label attributes
+    // 1. Proxy table cells carry localized responsive stacked data-label attributes
     const tableRegion = screen.getByRole('region', { name: 'Proxy Pool Nodes' });
     const firstRowCells = tableRegion.querySelectorAll('tbody tr:first-child td');
-    expect(firstRowCells[0]?.getAttribute('data-label')).toBe('协议 Protocol');
-    expect(firstRowCells[1]?.getAttribute('data-label')).toBe('服务器与端口 Endpoint');
-    expect(firstRowCells[2]?.getAttribute('data-label')).toBe('传输与 TLS Transport');
-    expect(firstRowCells[3]?.getAttribute('data-label')).toBe('TCP 延迟 Latency');
+    expect(firstRowCells[0]?.getAttribute('data-label')).toBe('协议');
+    expect(firstRowCells[1]?.getAttribute('data-label')).toBe('服务器与端口');
+    expect(firstRowCells[2]?.getAttribute('data-label')).toBe('传输与 TLS');
+    expect(firstRowCells[3]?.getAttribute('data-label')).toBe('TCP 延迟');
 
     // 2. Mihomo installer rejects missing / invalid SHA-256 and accepts valid 64-hex digest
     const shaInput = await screen.findByLabelText(/SHA-256 校验摘要/i);
@@ -2069,7 +2093,7 @@ describe('Claude-VM Desktop Console UI', () => {
 
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith({ expectedSha256: validSha });
-      expect(screen.getByText('Mihomo Core Installed')).toBeTruthy();
+      expect(screen.getByText('Mihomo 内核已安装')).toBeTruthy();
     });
     unmount();
 
@@ -2271,10 +2295,10 @@ describe('Claude-VM Desktop Console UI', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: /智能分配下一可用账号/i }));
-    // Profiles change while dispatch #1 is in flight -> invalidates dispatch #1
+    // Deleting the candidate profile while dispatch #1 is in flight drops the stale deleted winner
     rerenderPool(
       <AccountPoolView
-        profiles={[...profilesNow]}
+        profiles={[]}
         busyProfileIds={new Set()}
         api={dispatchSeqApi}
         onProfilesChanged={vi.fn()}
@@ -3440,6 +3464,15 @@ describe('Claude-VM Desktop Console UI', () => {
     expect(await screen.findByRole('heading', { name: 'Proxy Pool & Chains' })).toBeTruthy();
     expect(screen.getByLabelText('Paste proxy list')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Add to Pool' })).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        screen.getByText('Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)'),
+      ).toBeTruthy();
+      expect(screen.getByText('Pure-Node HTTP/SOCKS5 Bridge Fallback Active')).toBeTruthy();
+      expect(screen.getByText('Release Asset:')).toBeTruthy();
+      expect(screen.getByText('Target Path:')).toBeTruthy();
+      expect(screen.getByText('Official Releases URL:')).toBeTruthy();
+    });
 
     // 5. Toggle back to Chinese -> restores zh-CN, localStorage, and Chinese copy across views
     fireEvent.click(zhBtn);
@@ -4351,5 +4384,534 @@ describe('Claude-VM Desktop Console UI', () => {
     });
     // Because getProxiesState() exposes dedupKey, ProxyPoolView already recognizes it as a duplicate or adds 0!
     expect(screen.getByText('重复 1 条')).toBeTruthy();
+  });
+
+  it('updates Guest Alias live as user types /Users/dev/alpha (never stuck on project), validates remote-vps fields, and syncs partial save mutations on Cancel', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Wave3B Modal Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Wave3B',
+    });
+    const prof = await baseApi.createProfile({
+      name: 'Original-Modal-Name',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    const realAddMount = baseApi.addAuthorizedMount.bind(baseApi);
+    let failSecondMountOnce = true;
+    vi.spyOn(baseApi, 'addAuthorizedMount').mockImplementation(async (profileId, mount) => {
+      if (mount.hostPath === '/tmp-symlink/canon-app') {
+        return realAddMount(profileId, {
+          ...mount,
+          hostPath: '/private/tmp-symlink/canon-app',
+        });
+      }
+      if (failSecondMountOnce && mount.hostPath === '/workspace-host/fail-mount') {
+        failSecondMountOnce = false;
+        throw new Error('Simulated mount failure after profile update');
+      }
+      return realAddMount(profileId, mount);
+    });
+    window.claudedeck = baseApi;
+
+    render(<App />);
+    await screen.findByText('Original-Modal-Name');
+
+    // 1. Open New Profile modal and type '/' -> '/Users' -> '/Users/dev/alpha' character-by-character
+    fireEvent.click(screen.getByRole('button', { name: /\+ 新建隔离环境/i }));
+    const createDialog = screen.getByRole('dialog', { name: /新建隔离环境/i });
+    const mountPathInput = within(createDialog).getByLabelText(
+      /宿主机项目路径/i,
+    ) as HTMLInputElement;
+    const aliasInput = within(createDialog).getByLabelText(/容器内别名/i) as HTMLInputElement;
+
+    fireEvent.change(mountPathInput, { target: { value: '/' } });
+    expect(aliasInput.value).toBe('');
+
+    fireEvent.change(mountPathInput, { target: { value: 'C:\\' } });
+    expect(aliasInput.value).toBe('');
+
+    fireEvent.change(mountPathInput, { target: { value: '/Users' } });
+    expect(aliasInput.value).toBe('Users');
+
+    fireEvent.change(mountPathInput, { target: { value: '/Users/dev/alpha' } });
+    expect(aliasInput.value).toBe('alpha');
+
+    // Manual edit in Guest Alias locks custom value until cleared to ''
+    fireEvent.change(aliasInput, { target: { value: 'custom-alpha' } });
+    fireEvent.change(mountPathInput, { target: { value: '/Users/dev/beta' } });
+    expect(aliasInput.value).toBe('custom-alpha');
+
+    fireEvent.change(aliasInput, { target: { value: '' } });
+    fireEvent.change(mountPathInput, { target: { value: '/Users/dev/gamma' } });
+    expect(aliasInput.value).toBe('gamma');
+    fireEvent.change(mountPathInput, { target: { value: '' } });
+    expect(aliasInput.value).toBe('');
+
+    // 2. Client-side remote-vps & name/group length validation
+    fireEvent.change(within(createDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'X'.repeat(81) },
+    });
+    fireEvent.click(within(createDialog).getByRole('button', { name: /创建隔离环境/i }));
+    expect(within(createDialog).getByRole('alert').textContent).toMatch(/80/);
+
+    fireEvent.change(within(createDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Valid-VPS-Profile' },
+    });
+    fireEvent.change(within(createDialog).getByLabelText(/隔离运行模式/i), {
+      target: { value: 'remote-vps' },
+    });
+    fireEvent.change(within(createDialog).getByLabelText(/WSS 隧道地址/i), {
+      target: { value: 'ws://insecure.example.com:8443' },
+    });
+    fireEvent.click(within(createDialog).getByRole('button', { name: /创建隔离环境/i }));
+    expect(within(createDialog).getByRole('alert').textContent).toMatch(/wss:\/\//i);
+
+    fireEvent.change(within(createDialog).getByLabelText(/WSS 隧道地址/i), {
+      target: { value: 'wss://secure-vps.example.com:8443' },
+    });
+    fireEvent.change(within(createDialog).getByLabelText(/固定证书 SHA-256 指纹/i), {
+      target: { value: 'not-64-hex' },
+    });
+    fireEvent.click(within(createDialog).getByRole('button', { name: /创建隔离环境/i }));
+    expect(within(createDialog).getByRole('alert').textContent).toMatch(/64/);
+
+    const colonHexPin = Array.from({ length: 32 }, () => 'AB').join(':');
+    fireEvent.change(within(createDialog).getByLabelText(/固定证书 SHA-256 指纹/i), {
+      target: { value: colonHexPin },
+    });
+    fireEvent.change(within(createDialog).getByLabelText(/Bearer 认证令牌/i), {
+      target: { value: 'short' },
+    });
+    fireEvent.click(within(createDialog).getByRole('button', { name: /创建隔离环境/i }));
+    expect(within(createDialog).getByRole('alert').textContent).toMatch(/8/);
+
+    fireEvent.click(within(createDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+
+    const realRemoveMount = baseApi.removeAuthorizedMount.bind(baseApi);
+    let failRollbackRemoveOnce = true;
+    vi.spyOn(baseApi, 'removeAuthorizedMount').mockImplementation(async (profileId, mountId) => {
+      if (failRollbackRemoveOnce) {
+        failRollbackRemoveOnce = false;
+        throw new Error('Simulated rollback remove failure leaving canonicalized mount persisted');
+      }
+      return realRemoveMount(profileId, mountId);
+    });
+
+    // 3. Partial save desync + symlink canonicalization retry:
+    //    updateProfile succeeds + mount #1 canonicalizes '/tmp-symlink/canon-app' -> '/private/tmp-symlink/canon-app',
+    //    mount #2 fails, rollback remove fails -> syncDraftMountIds matches by guestAlias so retry doesn't hit Duplicate guest alias,
+    //    AND clicking Cancel beforehand syncs parent App state via onProfileMutated!
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const editDialog = screen.getByRole('dialog', { name: /编辑隔离环境 · Original-Modal-Name/i });
+    fireEvent.change(within(editDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Renamed-Before-Mount-Err' },
+    });
+    fireEvent.change(within(editDialog).getByLabelText(/宿主机项目路径/i), {
+      target: { value: '/tmp-symlink/canon-app' },
+    });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    fireEvent.change(within(editDialog).getByLabelText(/宿主机项目路径/i), {
+      target: { value: '/workspace-host/fail-mount' },
+    });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    fireEvent.click(within(editDialog).getByRole('button', { name: /保存修改/i }));
+
+    await waitFor(() => {
+      expect(within(editDialog).getByRole('alert').textContent).toContain(
+        'Simulated mount failure after profile update',
+      );
+      // syncDraftMountIds updated draft hostPath from '/tmp-symlink/canon-app' to '/private/tmp-symlink/canon-app'
+      expect(within(editDialog).getByText('/private/tmp-symlink/canon-app')).toBeTruthy();
+    });
+
+    // Retry Save directly -> canon-app is NOT re-added (no Duplicate guest alias!), only fail-mount is added!
+    fireEvent.click(within(editDialog).getByRole('button', { name: /保存修改/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    const afterRetry = (await baseApi.listProfiles()).find((p) => p.id === prof.id)!;
+    expect(afterRetry.authorizedMounts.map((m) => m.hostPath)).toEqual([
+      '/private/tmp-symlink/canon-app',
+      '/workspace-host/fail-mount',
+    ]);
+
+    // Also verify Cancel after partial save error never leaves App displaying stale profile name
+    failSecondMountOnce = true;
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const editDialogCancel = screen.getByRole('dialog', {
+      name: /编辑隔离环境 · Renamed-Before-Mount-Err/i,
+    });
+    fireEvent.change(within(editDialogCancel).getByLabelText(/环境名称/i), {
+      target: { value: 'Synced-On-Cancel-Name' },
+    });
+    fireEvent.click(within(editDialogCancel).getByRole('button', { name: /Remove mount fail-mount/i }));
+    fireEvent.change(within(editDialogCancel).getByLabelText(/宿主机项目路径/i), {
+      target: { value: '/workspace-host/fail-mount' },
+    });
+    fireEvent.click(within(editDialogCancel).getByRole('button', { name: /添加挂载 \(Add Mount\)/i }));
+    fireEvent.click(within(editDialogCancel).getByRole('button', { name: /保存修改/i }));
+
+    await waitFor(() => {
+      expect(within(editDialogCancel).getByRole('alert').textContent).toContain(
+        'Simulated mount failure after profile update',
+      );
+    });
+
+    fireEvent.click(within(editDialogCancel).getByRole('button', { name: /取消 \(Cancel\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Synced-On-Cancel-Name')).toBeTruthy();
+      expect(screen.queryByText('Renamed-Before-Mount-Err')).toBeNull();
+    });
+
+    // 4. activeSessionCount > 0 security lock in ProfileFormModal
+    await baseApi.updateClaudeAccountMeta({
+      profileId: prof.id,
+      activeSessionCount: 2,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /编辑 \(Edit\)/i }));
+    const lockedDialog = await screen.findByRole('dialog', {
+      name: /编辑隔离环境 · Synced-On-Cancel-Name/i,
+    });
+    await waitFor(() => {
+      expect(within(lockedDialog).getByTestId('running-profile-lock-hint')).toBeTruthy();
+      expect(
+        (within(lockedDialog).getByLabelText(/隔离运行模式/i) as HTMLSelectElement).disabled,
+      ).toBe(true);
+    });
+    fireEvent.click(within(lockedDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+  });
+
+  it('renders Chain Hop badge instead of Timeout for non-entry hops, clears Manual Proxy secrets on Cancel, rejects port 99999, and handles all-duplicate Quick Import', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const addManualSpy = vi.spyOn(baseApi, 'addManualProxy');
+    const nowIso = new Date().toISOString();
+    const initialProxies: ProxiesStateSnapshot = {
+      sources: [
+        {
+          id: 'src_chain_hop',
+          name: 'Chain Pool',
+          kind: 'uri-list',
+          nodeCount: 2,
+          secretRefId: null,
+          updatedAt: nowIso,
+        },
+      ],
+      nodes: [
+        {
+          id: 'n_chain_exit',
+          name: 'US-Exit-Chain-Hop',
+          sourceId: 'src_chain_hop',
+          protocol: 'socks5',
+          server: '198.51.100.88',
+          port: 1080,
+          tls: false,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'socks5' },
+          dedupKey: buildAutoProxyDedupKeyFromRaw('socks5', '198.51.100.88', 1080),
+          secretRefId: null,
+          latencyMs: null,
+          lastError: 'Skipped direct TCP probe (non-entry hop in proxy chain)',
+        },
+        {
+          id: 'n_real_timeout',
+          name: 'DE-Dead-Relay',
+          sourceId: 'src_chain_hop',
+          protocol: 'vless',
+          server: '203.0.113.99',
+          port: 443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'vless' },
+          secretRefId: null,
+          latencyMs: null,
+          lastError: 'ETIMEDOUT after 4000ms',
+        },
+      ],
+      chains: [],
+      mihomoRunning: false,
+      mihomoBinaryPath: null,
+    };
+
+    function buildAutoProxyDedupKeyFromRaw(proto: 'socks5', server: string, port: number): string {
+      return `${proto}://${server}:${port}`;
+    }
+
+    const customApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      importProxyContent: vi.fn(async () => initialProxies),
+    };
+
+    render(
+      <LocaleProvider>
+        <ProxyPoolView
+          proxiesState={initialProxies}
+          api={customApi}
+          onProxiesUpdated={vi.fn()}
+        />
+      </LocaleProvider>,
+    );
+
+    // 1. Non-entry chain-hop node renders neutral '防关联跳过' badge (not red '超时'), with title={lastError}
+    const chainHopBadgeZh = screen.getByText('防关联跳过');
+    expect(chainHopBadgeZh.className).toContain('badge--cyan');
+    expect(chainHopBadgeZh.className).not.toContain('badge--err');
+    expect(chainHopBadgeZh.getAttribute('title')).toContain('Skipped direct TCP probe');
+
+    const timeoutBadgeZh = screen.getByText('超时');
+    expect(timeoutBadgeZh.className).toContain('badge--err');
+    expect(timeoutBadgeZh.getAttribute('title')).toBe('ETIMEDOUT after 4000ms');
+
+    // Flip to EN -> 'Chain Hop' and 'Timeout'
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: 'claudedeck:ui-lang', newValue: 'en' }),
+      );
+    });
+    expect(screen.getByText('Chain Hop')).toBeTruthy();
+    expect(screen.getByText('Timeout')).toBeTruthy();
+
+    // Flip back to ZH
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: 'claudedeck:ui-lang', newValue: 'zh' }),
+      );
+    });
+
+    // 2. Manual Proxy modal rejects port 99999 and clears password/SSH key on Cancel
+    fireEvent.click(screen.getByRole('button', { name: /手动节点 \(Manual Proxy\)/i }));
+    const manualDialog = screen.getByRole('dialog', { name: /添加手动代理节点/i });
+
+    fireEvent.change(within(manualDialog).getByLabelText(/节点名称/i), {
+      target: { value: 'Bad-Port-Node' },
+    });
+    fireEvent.change(within(manualDialog).getByLabelText(/协议类型/i), {
+      target: { value: 'ssh' },
+    });
+    fireEvent.change(within(manualDialog).getByLabelText(/服务器地址/i), {
+      target: { value: '198.51.100.77' },
+    });
+    fireEvent.change(within(manualDialog).getByLabelText(/端口/i), {
+      target: { value: '99999' },
+    });
+    fireEvent.change(within(manualDialog).getByLabelText(/密码/i), {
+      target: { value: 'ManualSecretPass777' },
+    });
+    fireEvent.change(within(manualDialog).getByLabelText(/SSH 私钥 PEM/i), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-pem\n-----END OPENSSH PRIVATE KEY-----' },
+    });
+
+    fireEvent.click(within(manualDialog).getByRole('button', { name: /保存节点 \(Add Node\)/i }));
+    expect(within(manualDialog).getByRole('alert').textContent).toMatch(/65535/);
+    expect(addManualSpy).not.toHaveBeenCalled();
+
+    // Click Cancel -> closes modal and wipes password, PEM, and port state
+    fireEvent.click(within(manualDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+    expect(document.body.innerHTML).not.toContain('ManualSecretPass777');
+    expect(document.body.innerHTML).not.toContain('secret-pem');
+
+    // Re-open Manual Proxy modal -> confirm password & server are empty and port reset to '1080'
+    fireEvent.click(screen.getByRole('button', { name: /手动节点 \(Manual Proxy\)/i }));
+    const reopenedDialog = screen.getByRole('dialog', { name: /添加手动代理节点/i });
+    expect((within(reopenedDialog).getByLabelText(/密码/i) as HTMLInputElement).value).toBe('');
+    expect((within(reopenedDialog).getByLabelText(/端口/i) as HTMLInputElement).value).toBe('1080');
+    fireEvent.click(within(reopenedDialog).getByRole('button', { name: /取消 \(Cancel\)/i }));
+
+    // 3. Chain Studio rejects duplicate hop self-loops client-side
+    const hop1 = screen.getByLabelText(/第 1 跳：中转入口/i) as HTMLSelectElement;
+    const hop2 = screen.getByLabelText(/第 2 跳：落地出口/i) as HTMLSelectElement;
+    fireEvent.change(screen.getByLabelText(/链路名称/i), {
+      target: { value: 'Self-Loop-Chain' },
+    });
+    fireEvent.change(hop1, { target: { value: 'n_chain_exit' } });
+    fireEvent.change(hop2, { target: { value: 'n_chain_exit' } });
+    fireEvent.click(screen.getByRole('button', { name: /合成链路 \(Save Chain\)/i }));
+    expect(screen.getByRole('alert').textContent).toMatch(/重复选择同一个节点|self-loop/i);
+
+    // 4. Quick Import with 0 newly added nodes shows duplicate-skipped warning notice
+    const pasteInput = screen.getByLabelText('批量粘贴代理 IP');
+    fireEvent.change(pasteInput, {
+      target: { value: '198.51.100.200:1080:u:p' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '添加到代理池 (1)' }));
+    await waitFor(() => {
+      const statusBanner = screen.getByTestId('proxy-pool-status');
+      expect(statusBanner.className).toContain('alert--warn');
+      expect(statusBanner.textContent).toContain('未新增节点（全部为重复代理，已自动跳过）。');
+    });
+  });
+
+  it('preserves AccountPoolView dispatch winner across background refreshes, flags country mismatch & lastError as unverified, and localizes transitional statuses', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Account Refresh Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+        'socks5://u:p@sg-relay.isp.example.net:1080#SG-Exit',
+      ].join('\n'),
+    });
+
+    const winnerProf = await baseApi.createProfile({
+      name: 'Persistent-Winner-Account',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    const mismatchProf = await baseApi.createProfile({
+      name: 'Mismatch-SG-Account',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#f59e0b',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+
+    await baseApi.verifyProfileEgress(winnerProf.id);
+    await baseApi.verifyProfileEgress(mismatchProf.id);
+    await baseApi.updateClaudeAccountMeta({
+      profileId: winnerProf.id,
+      desktopAuthorized: true,
+      autoDispatch: true,
+      fiveHourUsagePercent: 18,
+      sevenDayUsagePercent: 10,
+      priority: 5,
+    });
+
+    const loaded = await baseApi.listProfiles();
+    // Simulate country mismatch + transitional 'verifying_egress' status on 2nd profile
+    const withMismatchAndTransitional = loaded.map((p) =>
+      p.id === mismatchProf.id
+        ? {
+            ...p,
+            status: 'verifying_egress' as const,
+            proxy: { ...p.proxy, expectedCountryCode: 'US' },
+          }
+        : p,
+    );
+
+    const onVerifySpy = vi.fn();
+    const { rerender } = render(
+      <LocaleProvider>
+        <AccountPoolView
+          profiles={withMismatchAndTransitional}
+          busyProfileIds={new Set()}
+          api={baseApi}
+          onProfilesChanged={vi.fn()}
+          onOpenIsolatedWindow={vi.fn()}
+          onOpenWorkbench={vi.fn()}
+          onVerifyEgress={onVerifySpy}
+        />
+      </LocaleProvider>,
+    );
+
+    // 1. Only winnerProf counts as verified (1/2); mismatchProf shows country mismatch badge, localized status, and Verify IP button!
+    expect(screen.getByText('已验出口 1/2')).toBeTruthy();
+    expect(screen.getByText('核验出口中')).toBeTruthy();
+    expect(screen.getByText(/国家不匹配 \(SG ≠ US\)/)).toBeTruthy();
+    const verifyBtns = screen.getAllByRole('button', { name: /测出口/i });
+    expect(verifyBtns).toHaveLength(1);
+    fireEvent.click(verifyBtns[0]!);
+    expect(onVerifySpy).toHaveBeenCalledWith(mismatchProf.id);
+
+    // 2. Dispatch winner -> winner card appears
+    fireEvent.click(screen.getByRole('button', { name: /智能分配下一可用账号/i }));
+    const winnerCard = await screen.findByTestId('dispatch-winner-card');
+    expect(winnerCard.textContent).toContain('Persistent-Winner-Account');
+
+    // 3. Background refresh updates profiles array reference (e.g. quota tick) -> dispatch winner MUST stay visible!
+    const refreshedProfiles = withMismatchAndTransitional.map((p) =>
+      p.id === winnerProf.id
+        ? {
+            ...p,
+            claudeAccount: { ...p.claudeAccount, fiveHourUsagePercent: 22 },
+          }
+        : p,
+    );
+    rerender(
+      <LocaleProvider>
+        <AccountPoolView
+          profiles={refreshedProfiles}
+          busyProfileIds={new Set()}
+          api={baseApi}
+          onProfilesChanged={vi.fn()}
+          onOpenIsolatedWindow={vi.fn()}
+          onOpenWorkbench={vi.fn()}
+          onVerifyEgress={onVerifySpy}
+        />
+      </LocaleProvider>,
+    );
+    expect(screen.getByTestId('dispatch-winner-card').textContent).toContain(
+      'Persistent-Winner-Account',
+    );
+  });
+
+  it('supports selecting preset and custom screen resolution + HiDPI scale on both Create and Edit in ProfileFormModal', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /新建隔离环境/i }).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getAllByRole('button', { name: /新建隔离环境/i })[0]!);
+    const createDialog = await screen.findByRole('dialog');
+
+    fireEvent.change(within(createDialog).getByLabelText(/环境名称/i), {
+      target: { value: 'Custom-Res-Profile' },
+    });
+
+    const presetSelect = within(createDialog).getByLabelText(/屏幕分辨率与缩放比例/i);
+    fireEvent.change(presetSelect, { target: { value: 'custom' } });
+
+    const widthInput = within(createDialog).getByLabelText(/屏幕宽度/i);
+    const heightInput = within(createDialog).getByLabelText(/屏幕高度/i);
+    const scaleSelect = within(createDialog).getByLabelText(/界面缩放倍率/i);
+
+    fireEvent.change(widthInput, { target: { value: '2240' } });
+    fireEvent.change(heightInput, { target: { value: '1260' } });
+    fireEvent.change(scaleSelect, { target: { value: '2' } });
+
+    fireEvent.click(within(createDialog).getByRole('button', { name: /创建隔离环境/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('2240×1260 · 2x')).toBeTruthy();
+    });
+
+    // Edit the created profile and switch to 1920x1080 @ 1x preset
+    const row = screen.getByText('Custom-Res-Profile').closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: /编辑/i }));
+    const editDialog = await screen.findByRole('dialog');
+    const editPresetSelect = within(editDialog).getByLabelText(/屏幕分辨率与缩放比例/i);
+    fireEvent.change(editPresetSelect, { target: { value: '1920x1080@1' } });
+    fireEvent.click(within(editDialog).getByRole('button', { name: /保存修改/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('1920×1080 · 1x')).toBeTruthy();
+    });
   });
 });

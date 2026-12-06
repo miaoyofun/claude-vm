@@ -77,6 +77,8 @@ const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
 const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
 const MAX_TRACKED_AUTH_IPS = 4096;
 const GRACEFUL_DRAIN_TIMEOUT_MS = 300;
+const DEFAULT_ALLOWED_TUNNEL_PATHS = ['/', '/tunnel'] as const;
+const UPGRADE_REJECTION_DESTROY_FALLBACK_MS = 250;
 
 export interface TunnelHealthzPayload {
   ok: true;
@@ -106,6 +108,7 @@ export interface TunnelServerOptions {
   serviceName?: string;
   certPem?: string;
   keyPem?: string;
+  allowedPaths?: readonly string[];
   maxFailedAuthAttempts?: number;
   authLockoutWindowMs?: number;
   onUpgradeAttempt?: (info: {
@@ -201,6 +204,7 @@ export class TunnelServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly token: string;
+  private readonly allowedPaths: ReadonlySet<string>;
   private readonly maxFailedAuthAttempts: number;
   private readonly authLockoutWindowMs: number;
   private certPem?: string;
@@ -234,6 +238,13 @@ export class TunnelServer {
     this.host = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 0;
     this.token = options.token;
+    const configuredPaths = options.allowedPaths ?? DEFAULT_ALLOWED_TUNNEL_PATHS;
+    this.allowedPaths = new Set(
+      configuredPaths
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+        .map((p) => (p.startsWith('/') ? p : `/${p}`)),
+    );
     this.certPem = options.certPem;
     this.keyPem = options.keyPem;
     this.maxFailedAuthAttempts = Math.max(
@@ -397,6 +408,43 @@ export class TunnelServer {
           // ignore upgrade socket errors
         }
       });
+
+      const rawUrl = req.url ?? '/';
+      let upgradePathname: string | null = null;
+      if (rawUrl.startsWith('/')) {
+        try {
+          upgradePathname = new URL(rawUrl, 'https://localhost').pathname;
+        } catch {
+          upgradePathname = null;
+        }
+      }
+
+      if (!upgradePathname || !this.allowedPaths.has(upgradePathname)) {
+        const destroyTimer = setTimeout(() => {
+          try {
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          } catch {
+            // ignore destroy error
+          }
+        }, UPGRADE_REJECTION_DESTROY_FALLBACK_MS);
+        destroyTimer.unref?.();
+        socket.once('close', () => {
+          clearTimeout(destroyTimer);
+        });
+        try {
+          socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        } catch {
+          clearTimeout(destroyTimer);
+          try {
+            socket.destroy();
+          } catch {
+            // ignore destroy error
+          }
+        }
+        return;
+      }
 
       const remoteIp = (req.socket?.remoteAddress ?? 'unknown').trim() || 'unknown';
       const now = Date.now();

@@ -207,7 +207,7 @@ export const DISPLAY_PRESETS: readonly DisplayIdentity[] = [
     screenHeight: 1440,
     windowWidth: 1728,
     windowHeight: 1080,
-    pixelRatio: 1,
+    pixelRatio: 2,
   },
   {
     screenWidth: 2560,

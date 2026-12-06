@@ -37,6 +37,43 @@ export interface SecretVaultOptions {
 }
 
 /**
+ * Filters legacy `secrets.enc.json` envelopes during macOS (`darwin`) migration so records encrypted
+ * with legacy `safe-storage` (macOS Keychain) are omitted while valid `aes-256-gcm` records are preserved.
+ * Guarantees zero macOS Keychain prompts and prevents startup decryption crashes.
+ */
+export function filterLegacySecretsEnvelopeForDarwin(rawJson: string): string {
+  const parsed = JSON.parse(rawJson) as Partial<SecretsEnvelopeFile>;
+  const retained = Object.create(null) as Record<string, StoredSecretRecordAesGcm>;
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    parsed.records &&
+    typeof parsed.records === 'object' &&
+    !Array.isArray(parsed.records)
+  ) {
+    for (const [key, value] of Object.entries(parsed.records)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
+      if (
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        (value as { scheme?: unknown }).scheme === 'aes-256-gcm'
+      ) {
+        retained[key] = value as StoredSecretRecordAesGcm;
+      }
+    }
+  }
+  const sanitized: SecretsEnvelopeFile = {
+    version: 1,
+    records: retained,
+  };
+  return `${JSON.stringify(sanitized, null, 2)}\n`;
+}
+
+/**
  * Encrypts sensitive strings (proxy credentials, subscription URLs, remote VPS tokens)
  * at rest in `<dataDir>/secrets.enc.json` (`0o600`).
  *
@@ -91,7 +128,7 @@ export class SecretVault {
     } else {
       const key = this.getOrCreateFallbackKey();
       const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
       cipher.setAAD(Buffer.from(id, 'utf8'));
       const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
       const tag = cipher.getAuthTag();
@@ -137,12 +174,22 @@ export class SecretVault {
       }
     }
 
-    const key = this.getOrCreateFallbackKey();
+    const key = this.readExistingFallbackKey();
     const iv = Buffer.from(record.iv, 'base64');
     const tag = Buffer.from(record.tag, 'base64');
+    if (iv.length !== 12) {
+      throw new Error(
+        `Invalid AES-256-GCM IV length for secret "${secretId}": expected 12 bytes, found ${iv.length} bytes.`,
+      );
+    }
+    if (tag.length !== 16) {
+      throw new Error(
+        `Invalid AES-256-GCM auth tag length for secret "${secretId}": expected 16 bytes, found ${tag.length} bytes.`,
+      );
+    }
     const ciphertext = Buffer.from(record.payload, 'base64');
 
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
     if (record.v === 2 || record.aadBound === true) {
       decipher.setAAD(Buffer.from(secretId, 'utf8'));
     }
@@ -160,20 +207,34 @@ export class SecretVault {
     return true;
   }
 
+  private readExistingFallbackKey(): Buffer {
+    if (this.cachedFallbackKey) {
+      return this.cachedFallbackKey;
+    }
+
+    if (!fs.existsSync(this.keyFilePath)) {
+      throw new Error(
+        `Missing fallback vault key at "${this.keyFilePath}": cannot decrypt AES-256-GCM secret without existing keyfile.`,
+      );
+    }
+
+    const raw = fs.readFileSync(this.keyFilePath);
+    if (raw.length !== 32) {
+      throw new Error(
+        `Corrupted fallback vault key at "${this.keyFilePath}": expected 32 bytes, found ${raw.length} bytes. Refusing to overwrite existing keyfile.`,
+      );
+    }
+    this.cachedFallbackKey = raw;
+    return raw;
+  }
+
   private getOrCreateFallbackKey(): Buffer {
     if (this.cachedFallbackKey) {
       return this.cachedFallbackKey;
     }
 
     if (fs.existsSync(this.keyFilePath)) {
-      const raw = fs.readFileSync(this.keyFilePath);
-      if (raw.length !== 32) {
-        throw new Error(
-          `Corrupted fallback vault key at "${this.keyFilePath}": expected 32 bytes, found ${raw.length} bytes. Refusing to overwrite existing keyfile.`,
-        );
-      }
-      this.cachedFallbackKey = raw;
-      return raw;
+      return this.readExistingFallbackKey();
     }
 
     const freshKey = crypto.randomBytes(32);

@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
+import {
+  SecretVault,
+  filterLegacySecretsEnvelopeForDarwin,
+  type SafeStorageAdapter,
+} from './secret-vault.js';
 
 const tempDirs: string[] = [];
 
@@ -265,5 +269,86 @@ describe('SecretVault', () => {
 
     const entries = fs.readdirSync(dataDir);
     expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('throws on missing .vault.key during getSecret() without creating or overwriting .vault.key, rejects truncated GCM tags/IVs, and filters darwin safe-storage legacy records', () => {
+    const dataDir = makeTempDir();
+    const vault = new SecretVault({ dataDir });
+    const secretId = vault.putSecret('immutable-secret-payload');
+
+    // Remove .vault.key to simulate missing keyfile while secrets.enc.json still exists
+    const keyPath = path.join(dataDir, '.vault.key');
+    const savedKey = fs.readFileSync(keyPath);
+    fs.rmSync(keyPath);
+    expect(fs.existsSync(keyPath)).toBe(false);
+
+    const missingKeyVault = new SecretVault({ dataDir });
+    expect(() => missingKeyVault.getSecret(secretId)).toThrow(/Missing fallback vault key/i);
+    // CRITICAL: getSecret() MUST NOT create a new random .vault.key on read!
+    expect(fs.existsSync(keyPath)).toBe(false);
+
+    // Restore original .vault.key and verify secret still decrypts
+    fs.writeFileSync(keyPath, savedKey, { mode: 0o600 });
+    const restoredVault = new SecretVault({ dataDir });
+    expect(restoredVault.getSecret(secretId)).toBe('immutable-secret-payload');
+
+    // Truncated GCM auth tags (e.g. 4-byte / 12-byte) and non-12-byte IVs MUST fail closed
+    const vaultPath = path.join(dataDir, 'secrets.enc.json');
+    const baseEnvelope = JSON.parse(fs.readFileSync(vaultPath, 'utf8')) as {
+      version: 1;
+      records: Record<
+        string,
+        {
+          scheme: 'aes-256-gcm';
+          v?: number;
+          aadBound?: boolean;
+          iv: string;
+          tag: string;
+          payload: string;
+          updatedAt: string;
+        }
+      >;
+    };
+
+    const truncatedTagEnvelope = structuredClone(baseEnvelope);
+    const fullTag = Buffer.from(truncatedTagEnvelope.records[secretId]!.tag, 'base64');
+    truncatedTagEnvelope.records[secretId]!.tag = fullTag.subarray(0, 4).toString('base64');
+    fs.writeFileSync(vaultPath, JSON.stringify(truncatedTagEnvelope, null, 2), 'utf8');
+    expect(() => new SecretVault({ dataDir }).getSecret(secretId)).toThrow(
+      /Invalid AES-256-GCM auth tag length/i,
+    );
+
+    const badIvEnvelope = structuredClone(baseEnvelope);
+    badIvEnvelope.records[secretId]!.iv = crypto.randomBytes(8).toString('base64');
+    fs.writeFileSync(vaultPath, JSON.stringify(badIvEnvelope, null, 2), 'utf8');
+    expect(() => new SecretVault({ dataDir }).getSecret(secretId)).toThrow(
+      /Invalid AES-256-GCM IV length/i,
+    );
+
+    // Zero-Keychain darwin migration filter strips safe-storage records while preserving aes-256-gcm records
+    const mixedLegacyJson = JSON.stringify({
+      version: 1,
+      records: {
+        [secretId]: baseEnvelope.records[secretId],
+        sec_legacy_keychain: {
+          scheme: 'safe-storage',
+          payload: Buffer.from('keychain-blob').toString('base64'),
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    });
+    const filteredDarwinJson = filterLegacySecretsEnvelopeForDarwin(mixedLegacyJson);
+    expect(filteredDarwinJson).not.toContain('safe-storage');
+    expect(filteredDarwinJson).not.toContain('sec_legacy_keychain');
+    expect(filteredDarwinJson).toContain(secretId);
+
+    const migratedDarwinDir = makeTempDir();
+    fs.writeFileSync(path.join(migratedDarwinDir, '.vault.key'), savedKey, { mode: 0o600 });
+    fs.writeFileSync(path.join(migratedDarwinDir, 'secrets.enc.json'), filteredDarwinJson, {
+      mode: 0o600,
+    });
+    const migratedDarwinVault = new SecretVault({ dataDir: migratedDarwinDir, safeStorage: null });
+    expect(migratedDarwinVault.getSecret('sec_legacy_keychain')).toBeNull();
+    expect(migratedDarwinVault.getSecret(secretId)).toBe('immutable-secret-payload');
   });
 });

@@ -21,14 +21,19 @@ export {
 
 export {
   assertAllowedMihomoDownloadUrl,
+  buildVersionedMihomoAssetName,
+  extractExecutableFromZipBuffer,
   getMihomoInstallInfo,
   installMihomoBinary,
   isValidNativeExecutableMagic,
+  resolveLatestMihomoReleaseTag,
+  FALLBACK_MIHOMO_VERSION,
   MIHOMO_RELEASES_URL,
   ALLOWED_MIHOMO_DOWNLOAD_HOSTS,
   MAX_MIHOMO_DOWNLOAD_BYTES,
   MAX_MIHOMO_DECOMPRESSED_BYTES,
   MAX_MIHOMO_REDIRECTS,
+  MAX_MIHOMO_ZIP_ENTRIES,
   type GetMihomoInstallInfoOptions,
   type InstallMihomoBinaryOptions,
 } from './mihomo-installer.js';

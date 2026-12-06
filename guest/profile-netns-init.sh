@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ClaudeDeck Guest Profile Namespace & Anti-Correlation Bootstrap (Debian 13)
 #
-# Creates an isolated per-profile Linux network/UTS/mount/PID namespace inside the
+# Creates an isolated per-profile Linux network/IPC/UTS/mount/PID namespace inside the
 # Debian 13 base VM, loads the fail-closed nftables firewall + DNS :53 DNAT BEFORE
 # starting any user process, binds synthetic machine identity + proxy-aligned
 # timezone/locale files, isolates workspaceUser vs browserUser across separate X11
@@ -478,23 +478,100 @@ chmod 0644 \
   "${ETC_OVERLAY_DIR}/localtime"
 
 # 3. Tear down any previous namespace/forwarder PIDs for this profile cleanly
-#    PIDs are tracked in /run/claudedeck/${PROFILE_ID} so re-staging /var/lib/claudedeck/${PROFILE_ID}
-#    never orphans prior socat forwarders or namespace processes.
+#    PIDs are tracked ONLY in tmpfs /run/claudedeck/${PROFILE_ID} (never persistent ${PROFILE_STATE_DIR},
+#    where stale PIDs across VM reboots could be recycled to unrelated processes).
 RUNTIME_PID_DIR="/run/claudedeck/${PROFILE_ID}"
 install -d -m 0700 -o root -g root /run/claudedeck "${RUNTIME_PID_DIR}"
-for pid_root in "${RUNTIME_PID_DIR}" "${PROFILE_STATE_DIR}"; do
+rm -f "${PROFILE_STATE_DIR}"/*.pid
+
+kill_verified_runtime_pid() {
+  local target_pid="$1"
+  if [[ ! "${target_pid}" =~ ^[0-9]+$ ]] || [[ ! -r "/proc/${target_pid}/cmdline" ]]; then
+    return 0
+  fi
+  local cmdline
+  cmdline="$({ tr '\0' ' ' < "/proc/${target_pid}/cmdline"; } 2>/dev/null || true)"
+  if [[ -z "${cmdline}" ]]; then
+    return 0
+  fi
+  if [[ "${cmdline}" == *"socat"* || \
+        "${cmdline}" == *"unshare"* || \
+        "${cmdline}" == *"${PROFILE_ID}"* || \
+        "${cmdline}" == *"${NETNS_NAME}"* || \
+        "${cmdline}" == *"${PROXY_GATEWAY_IP}"* || \
+        "${cmdline}" == *"127.0.0.1"* ]]; then
+    pkill -KILL -P "${target_pid}" 2>/dev/null || true
+    kill -KILL "${target_pid}" 2>/dev/null || true
+  fi
+}
+
+# Gracefully signal running guest Electron/Chromium processes inside prior netns so SQLite Cookies flush cleanly
+if ip netns list | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
+  TERM_PIDS=()
+  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
+    if [[ "${ns_pid}" =~ ^[0-9]+$ && -r "/proc/${ns_pid}/cmdline" ]]; then
+      ns_cmd="$({ tr '\0' ' ' < "/proc/${ns_pid}/cmdline"; } 2>/dev/null || true)"
+      if [[ ( "${ns_cmd}" == *"desktop-session-launch"* ) || \
+            ( "${ns_cmd}" == *"claude-desktop"* && "${ns_cmd}" != *"--type="* ) || \
+            ( "${ns_cmd}" == *"/usr/bin/chromium"* && "${ns_cmd}" != *"--type="* ) ]]; then
+        kill -TERM "${ns_pid}" 2>/dev/null || true
+        TERM_PIDS+=("${ns_pid}")
+      fi
+    fi
+  done
+  if (( ${#TERM_PIDS[@]} > 0 )); then
+    for _ in {1..20}; do
+      still_alive=0
+      for tp in "${TERM_PIDS[@]}"; do
+        if kill -0 "${tp}" 2>/dev/null; then still_alive=1; break; fi
+      done
+      (( still_alive == 0 )) && break
+      sleep 0.1
+    done
+    sync 2>/dev/null || true
+  fi
+fi
+
+cleanup_runtime_pid_files() {
+  local prev_pid_name prev_pid_file prev_pid
   for prev_pid_name in namespace.pid socat-proxy.pid socat-dns-udp.pid socat-dns-tcp.pid socat-vnc.pid ns-inner.pid; do
-    prev_pid_file="${pid_root}/${prev_pid_name}"
+    prev_pid_file="${RUNTIME_PID_DIR}/${prev_pid_name}"
     if [[ -f "${prev_pid_file}" ]]; then
       prev_pid="$(cat "${prev_pid_file}" 2>/dev/null || true)"
-      if [[ "${prev_pid}" =~ ^[0-9]+$ ]]; then
-        pkill -KILL -P "${prev_pid}" 2>/dev/null || true
-        kill -KILL "${prev_pid}" 2>/dev/null || true
-      fi
+      kill_verified_runtime_pid "${prev_pid}"
       rm -f "${prev_pid_file}"
     fi
   done
-done
+}
+
+# Gracefully signal running guest Electron/Chromium processes inside prior netns so SQLite Cookies flush cleanly
+if ip netns list | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
+  TERM_PIDS=()
+  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
+    if [[ "${ns_pid}" =~ ^[0-9]+$ && -r "/proc/${ns_pid}/cmdline" ]]; then
+      ns_cmd="$({ tr '\0' ' ' < "/proc/${ns_pid}/cmdline"; } 2>/dev/null || true)"
+      if [[ ( "${ns_cmd}" == *"desktop-session-launch"* ) || \
+            ( "${ns_cmd}" == *"claude-desktop"* && "${ns_cmd}" != *"--type="* ) || \
+            ( "${ns_cmd}" == *"/usr/bin/chromium"* && "${ns_cmd}" != *"--type="* ) ]]; then
+        kill -TERM "${ns_pid}" 2>/dev/null || true
+        TERM_PIDS+=("${ns_pid}")
+      fi
+    fi
+  done
+  if (( ${#TERM_PIDS[@]} > 0 )); then
+    for _ in {1..20}; do
+      still_alive=0
+      for tp in "${TERM_PIDS[@]}"; do
+        if kill -0 "${tp}" 2>/dev/null; then still_alive=1; break; fi
+      done
+      (( still_alive == 0 )) && break
+      sleep 0.1
+    done
+    sync 2>/dev/null || true
+  fi
+fi
+
+cleanup_runtime_pid_files
 
 # Create clean network namespace, attach veth directly inside netns (never colliding with root eth0),
 # disable IPv6, and load fail-closed nftables + DNS :53 DNAT
@@ -504,10 +581,10 @@ if ip netns list | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
       kill -KILL "${ns_pid}" 2>/dev/null || true
     fi
   done
-  ip netns del "${NETNS_NAME}"
+  ip netns del "${NETNS_NAME}" 2>/dev/null || true
 fi
 if ip link show "${VETH_HOST}" >/dev/null 2>&1; then
-  ip link del "${VETH_HOST}"
+  ip link del "${VETH_HOST}" 2>/dev/null || true
 fi
 
 ip netns add "${NETNS_NAME}"
@@ -548,15 +625,13 @@ if command -v socat >/dev/null 2>&1 && [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
     > "${RUN_LOG_DIR}/socat-proxy.log" 2>&1 &
   SOCAT_PROXY_PID=$!
   echo "${SOCAT_PROXY_PID}" > "${RUNTIME_PID_DIR}/socat-proxy.pid"
-  echo "${SOCAT_PROXY_PID}" > "${PROFILE_STATE_DIR}/socat-proxy.pid"
 
-  nohup socat \
+  nohup socat -T 15 \
     "UDP4-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
     "UDP4:${HOST_PROXY_UPSTREAM}:${DNS_PORT}" \
     > "${RUN_LOG_DIR}/socat-dns-udp.log" 2>&1 &
   SOCAT_DNS_UDP_PID=$!
   echo "${SOCAT_DNS_UDP_PID}" > "${RUNTIME_PID_DIR}/socat-dns-udp.pid"
-  echo "${SOCAT_DNS_UDP_PID}" > "${PROFILE_STATE_DIR}/socat-dns-udp.pid"
 
   nohup socat \
     "TCP-LISTEN:${DNS_PORT},bind=${PROXY_GATEWAY_IP},reuseaddr,fork" \
@@ -564,12 +639,11 @@ if command -v socat >/dev/null 2>&1 && [[ -n "${HOST_PROXY_UPSTREAM}" ]]; then
     > "${RUN_LOG_DIR}/socat-dns-tcp.log" 2>&1 &
   SOCAT_DNS_TCP_PID=$!
   echo "${SOCAT_DNS_TCP_PID}" > "${RUNTIME_PID_DIR}/socat-dns-tcp.pid"
-  echo "${SOCAT_DNS_TCP_PID}" > "${PROFILE_STATE_DIR}/socat-dns-tcp.pid"
 fi
 
 # Write fail-closed rootfs entry wrapper for Claude Code CLI in PROFILE_BIN_DIR (never inside WORKSPACE_HOME).
 # When invoked from the Lima VM root namespace via `sudo -n`, strictly requires a live namespace PID and enters
-# --mount --uts --net --pid fail-closed (NEVER falling open to runuser in the root namespace).
+# --ipc --mount --uts --net --pid fail-closed (NEVER falling open to runuser in the root namespace).
 GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"
 CODE_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-code-shell"
 cat > "${CODE_WRAPPER_PATH}" <<WRAPPER_EOF
@@ -579,11 +653,15 @@ if ! [[ "\$(id -u)" -eq 0 ]]; then
   echo "Error: claudedeck-code-shell requires root privileges in host namespace." >&2
   exit 1
 fi
-if [[ ! -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+NS_PID_FILE="/run/claudedeck/${PROFILE_ID}/namespace.pid"
+if [[ ! -f "\${NS_PID_FILE}" && -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+  NS_PID_FILE="${PROFILE_STATE_DIR}/namespace.pid"
+fi
+if [[ ! -f "\${NS_PID_FILE}" ]]; then
   echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
   exit 1
 fi
-PARENT_PID="\$(cat "${PROFILE_STATE_DIR}/namespace.pid" 2>/dev/null || true)"
+PARENT_PID="\$(cat "\${NS_PID_FILE}" 2>/dev/null || true)"
 CHILD_PID=""
 if [[ "\${PARENT_PID}" =~ ^[0-9]+$ ]]; then
   CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
@@ -593,14 +671,14 @@ if [[ ! "\${TARGET_PID}" =~ ^[0-9]+$ ]] || ! kill -0 "\${TARGET_PID}" 2>/dev/nul
   echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
   exit 1
 fi
-EXPECTED_NETNS="\$(readlink "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"
-TARGET_NETNS="\$(readlink "/proc/\${CHILD_PID}/ns/net" 2>/dev/null || true)"
+EXPECTED_NETNS="\$(stat -Lc '%d:%i' "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"
+TARGET_NETNS="\$(stat -Lc '%d:%i' "/proc/\${CHILD_PID}/ns/net" 2>/dev/null || true)"
 if [[ -z "\${EXPECTED_NETNS}" || "\${EXPECTED_NETNS}" != "\${TARGET_NETNS}" ]]; then
   echo "Error: Isolated profile namespace netns verification failed; refusing fail-open execution in root namespace." >&2
   exit 1
 fi
 shopt -s execfail 2>/dev/null || true
-exec nsenter --target "\${CHILD_PID}" --mount --uts --net --pid -- \
+exec nsenter --target "\${CHILD_PID}" --ipc --mount --uts --net --pid -- \
   env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
   "${GUEST_HELPERS_DIR}/code-shell" "\$@"
 echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
@@ -609,7 +687,7 @@ WRAPPER_EOF
 chown root:root "${CODE_WRAPPER_PATH}"
 chmod 0700 "${CODE_WRAPPER_PATH}"
 
-# 4. Write inner namespace init payload executed under unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
+# 4. Write inner namespace init payload executed under unshare --ipc --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
 INNER_SCRIPT="${PROFILE_STATE_DIR}/ns-inner-boot.sh"
 cat > "${INNER_SCRIPT}" <<'INNER_EOF'
 #!/usr/bin/env bash
@@ -620,9 +698,12 @@ if ! mountpoint -q /proc 2>/dev/null; then
   mount -t proc proc /proc
 fi
 
-# Give each profile namespace a clean, isolated /tmp (prevents stale X11 locks and cross-profile /tmp leaks)
+# Give each profile namespace a clean, isolated /tmp, /dev/shm, and /var/tmp
+# (prevents stale X11 locks, POSIX shm leaks, and cross-profile temp file correlation)
 mount -t tmpfs -o mode=1777,size=512m tmpfs /tmp
 mkdir -p -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
+mkdir -p /dev/shm && mount -t tmpfs -o mode=1777,nosuid,nodev,size=256m tmpfs /dev/shm
+mkdir -p /var/tmp && mount -t tmpfs -o mode=1777,nosuid,nodev,size=256m tmpfs /var/tmp
 
 # Mount neutral per-session auth & staging tmpfs at /run/desktop-session BEFORE /etc and /workspace/projects
 # so overlayfs upperdir, bindfs /proc/*/cmdline, Xauthority, and vncpasswd files stay private and neutral
@@ -673,8 +754,31 @@ else
   safe_bind_etc "${ETC_OVERLAY_DIR}/hostname" /etc/hostname
   safe_bind_etc "${ETC_OVERLAY_DIR}/timezone" /etc/timezone
   safe_bind_etc "${ETC_OVERLAY_DIR}/hosts" /etc/hosts
-  safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
+  if [[ -L /etc/resolv.conf ]]; then
+    resolv_target="$(readlink -m /etc/resolv.conf 2>/dev/null || true)"
+    if [[ "${resolv_target}" == /run/systemd/resolve/* ]]; then
+      mkdir -p /run/systemd/resolve
+      mount -t tmpfs -o mode=0755,size=1m,uid=0,gid=0 tmpfs /run/systemd/resolve
+      mkdir -p -m 0755 "$(dirname "${resolv_target}")"
+      cp -f "${ETC_OVERLAY_DIR}/resolv.conf" "${resolv_target}"
+      chmod 0644 "${resolv_target}"
+    elif [[ "${resolv_target}" == /run/*/* && "${resolv_target}" != "${SESSION_RUN_DIR}"/* ]]; then
+      resolv_target_dir="$(dirname "${resolv_target}")"
+      mkdir -p "${resolv_target_dir}"
+      mount -t tmpfs -o mode=0755,size=1m,uid=0,gid=0 tmpfs "${resolv_target_dir}"
+      cp -f "${ETC_OVERLAY_DIR}/resolv.conf" "${resolv_target}"
+      chmod 0644 "${resolv_target}"
+    else
+      safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
+    fi
+  else
+    safe_bind_etc "${ETC_OVERLAY_DIR}/resolv.conf" /etc/resolv.conf
+  fi
   safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
+fi
+
+if [[ -d /var/lib/dbus ]] && [[ ! -L /var/lib/dbus/machine-id || "$(readlink /var/lib/dbus/machine-id 2>/dev/null || true)" != "/etc/machine-id" ]]; then
+  mount -t tmpfs -o mode=0755,size=1m,uid=0,gid=0 tmpfs /var/lib/dbus && ln -s /etc/machine-id /var/lib/dbus/machine-id
 fi
 
 hostname "${GUEST_HOSTNAME}"
@@ -723,7 +827,7 @@ mount_project_alias() {
   fi
   if command -v bindfs >/dev/null 2>&1 && [[ -c /dev/fuse ]]; then
     if ! bindfs --force-user="${WORKSPACE_USER}" --force-group="${WORKSPACE_USER}" \
-      "${bindfs_extra[@]}" \
+      ${bindfs_extra[@]+"${bindfs_extra[@]}"} \
       -o "${bindfs_opts}" \
       "${mount_src}" "/workspace/projects/${alias_name}" 2>/dev/null; then
       mount --bind "${mount_src}" "/workspace/projects/${alias_name}"
@@ -740,7 +844,7 @@ mount_project_alias() {
 }
 
 if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
-  mkdir -p "${SESSION_RUN_DIR}/mnt-src" && mount --bind "${PROFILE_MOUNTS_ROOT}" "${SESSION_RUN_DIR}/mnt-src"
+  mkdir -p "${SESSION_RUN_DIR}/mnt-src" && mount --rbind "${PROFILE_MOUNTS_ROOT}" "${SESSION_RUN_DIR}/mnt-src" && mount --make-rprivate "${SESSION_RUN_DIR}/mnt-src"
   if [[ -f "${MOUNTS_MANIFEST_PATH}" ]]; then
     while IFS=$'\t' read -r manifest_alias manifest_mode || [[ -n "${manifest_alias}" ]]; do
       manifest_mode="${manifest_mode%$'\r'}"
@@ -759,7 +863,7 @@ if [[ -d "${PROFILE_MOUNTS_ROOT}" ]]; then
       fi
     done
   fi
-  umount -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src"
+  umount -R -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src" || true
 fi
 
 PROXY_HTTP_URL="http://${PROXY_GATEWAY_IP}:${PROXY_PORT}"
@@ -803,7 +907,11 @@ if [[ "\$(id -u)" -eq 0 ]]; then
     HTTP_PROXY="${PROXY_HTTP_URL}" \
     HTTPS_PROXY="${PROXY_HTTP_URL}" \
     ALL_PROXY="${PROXY_SOCKS_URL}" \
+    http_proxy="${PROXY_HTTP_URL}" \
+    https_proxy="${PROXY_HTTP_URL}" \
+    all_proxy="${PROXY_SOCKS_URL}" \
     NO_PROXY="127.0.0.1,localhost" \
+    no_proxy="127.0.0.1,localhost" \
     bash -c 'cd /workspace/projects && exec claude "\$@"' -- "\$@"
 fi
 cd /workspace/projects
@@ -820,7 +928,11 @@ exec env -i \
   HTTP_PROXY="${PROXY_HTTP_URL}" \
   HTTPS_PROXY="${PROXY_HTTP_URL}" \
   ALL_PROXY="${PROXY_SOCKS_URL}" \
+  http_proxy="${PROXY_HTTP_URL}" \
+  https_proxy="${PROXY_HTTP_URL}" \
+  all_proxy="${PROXY_SOCKS_URL}" \
   NO_PROXY="127.0.0.1,localhost" \
+  no_proxy="127.0.0.1,localhost" \
   claude "\$@"
 INNER_WRAPPER_EOF
 chown root:root "${INNER_CODE_SHELL}"
@@ -846,14 +958,14 @@ OAUTH_EXTRA_ARGS=()
 if [[ -r "\${FLAGS_JSON}" ]]; then
   if command -v jq >/dev/null 2>&1; then
     while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* ]]; then
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* ]]; then
         continue
       fi
       OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
     done < <(jq -j '.args[] | ., "\u0000"' "\${FLAGS_JSON}")
   elif command -v python3 >/dev/null 2>&1; then
     while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* ]]; then
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* ]]; then
         continue
       fi
       OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
@@ -871,7 +983,7 @@ exec /usr/bin/chromium \
   --lang="${BROWSER_LANG}" \
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
   --enforce-webrtc-ip-permission-check \
-  "\${OAUTH_EXTRA_ARGS[@]}" \
+  \${OAUTH_EXTRA_ARGS[@]+"\${OAUTH_EXTRA_ARGS[@]}"} \
   "\$@"
 BROWSER_EOF
 chown root:root "${OAUTH_BROWSER_PATH}"
@@ -913,6 +1025,9 @@ fi
 # Mask /var/lib/claudedeck and /opt/claudedeck with empty 0000 tmpfs BEFORE starting any user process
 # so guest applications cannot inspect /opt/claudedeck or cross-profile /var/lib/claudedeck/<otherId>
 if [[ -d /var/lib/claudedeck ]]; then
+  while IFS= read -r sub_mp; do
+    [[ -n "${sub_mp}" ]] && umount -l "${sub_mp}" 2>/dev/null || true
+  done < <(awk '$5 ~ /^\/var\/lib\/claudedeck\// {print $5}' /proc/self/mountinfo | sort -r)
   mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /var/lib/claudedeck
 fi
 if [[ -d /opt/claudedeck ]]; then
@@ -1045,12 +1160,17 @@ if command -v Xvnc >/dev/null 2>&1; then
   XVNC_STARTED=1
 fi
 
-# Start PulseAudio with synthetic USB audio sink description for workspaceUser without shell eval
+# Create private XDG_RUNTIME_DIR for both workspaceUser and browserUser BEFORE PulseAudio starts
+install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/tmp/xdg-${WORKSPACE_USER}"
+install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/tmp/xdg-${BROWSER_USER}"
+
+# Start isolated PulseAudio with synthetic USB audio sink description for workspaceUser and browserUser without shell eval
 if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; then
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
     LOGNAME="${WORKSPACE_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
@@ -1061,13 +1181,60 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
     LOGNAME="${WORKSPACE_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
     pactl load-module module-null-sink \
       "sink_name=${AUDIO_SINK_NAME}" \
-      "sink_properties=device.description=\"${AUDIO_SINK_DESC// /_}\" device.bus=\"usb\"" >/dev/null 2>&1 || true
+      "sink_properties=device.description=${AUDIO_SINK_DESC// /_}" >/dev/null 2>&1 || true
+
+  runuser -u "${WORKSPACE_USER}" -- env -i \
+    HOME="${WORKSPACE_HOME}" \
+    USER="${WORKSPACE_USER}" \
+    LOGNAME="${WORKSPACE_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    pactl set-default-sink "${AUDIO_SINK_NAME}" >/dev/null 2>&1 || true
+
+  runuser -u "${BROWSER_USER}" -- env -i \
+    HOME="${BROWSER_HOME}" \
+    USER="${BROWSER_USER}" \
+    LOGNAME="${BROWSER_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    pulseaudio --daemonize=yes --exit-idle-time=-1 >/dev/null 2>&1 || true
+
+  runuser -u "${BROWSER_USER}" -- env -i \
+    HOME="${BROWSER_HOME}" \
+    USER="${BROWSER_USER}" \
+    LOGNAME="${BROWSER_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    pactl load-module module-null-sink \
+      "sink_name=${AUDIO_SINK_NAME}" \
+      "sink_properties=device.description=${AUDIO_SINK_DESC// /_}" >/dev/null 2>&1 || true
+
+  runuser -u "${BROWSER_USER}" -- env -i \
+    HOME="${BROWSER_HOME}" \
+    USER="${BROWSER_USER}" \
+    LOGNAME="${BROWSER_USER}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    pactl set-default-sink "${AUDIO_SINK_NAME}" >/dev/null 2>&1 || true
 fi
 
 # Launch Chromium under isolated browserUser after browser X11 socket is ready
@@ -1081,6 +1248,7 @@ if command -v chromium >/dev/null 2>&1; then
     LOGNAME="${BROWSER_USER}" \
     DISPLAY="${BROWSER_VNC_DISPLAY}" \
     XAUTHORITY="${BR_XAUTH}" \
+    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
@@ -1088,7 +1256,11 @@ if command -v chromium >/dev/null 2>&1; then
     HTTP_PROXY="${PROXY_HTTP_URL}" \
     HTTPS_PROXY="${PROXY_HTTP_URL}" \
     ALL_PROXY="${PROXY_SOCKS_URL}" \
+    http_proxy="${PROXY_HTTP_URL}" \
+    https_proxy="${PROXY_HTTP_URL}" \
+    all_proxy="${PROXY_SOCKS_URL}" \
     NO_PROXY="127.0.0.1,localhost" \
+    no_proxy="127.0.0.1,localhost" \
     chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
     > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
 fi
@@ -1101,10 +1273,10 @@ if [[ "${XVNC_STARTED}" -eq 1 ]]; then
   umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
   rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
 
-  # Ensure workspaceUser has a minimal Openbox config that auto-maximizes Claude Desktop cleanly
+  # Ensure workspaceUser has a minimal Openbox config that maximizes Claude Desktop borderlessly (edge-to-edge)
   OB_CONF_DIR="${WORKSPACE_HOME}/.config/openbox"
   OB_RC_FILE="${OB_CONF_DIR}/rc.xml"
-  if [[ ! -f "${OB_RC_FILE}" ]]; then
+  if [[ ! -f "${OB_RC_FILE}" ]] || grep -q "<decor>yes</decor>" "${OB_RC_FILE}" 2>/dev/null; then
     runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
       mkdir -p "${OB_CONF_DIR}"
     runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
@@ -1114,11 +1286,11 @@ if [[ "${XVNC_STARTED}" -eq 1 ]]; then
   <applications>
     <application class="com.anthropic.Claude">
       <maximized>true</maximized>
-      <decor>yes</decor>
+      <decor>no</decor>
     </application>
     <application class="Claude">
       <maximized>true</maximized>
-      <decor>yes</decor>
+      <decor>no</decor>
     </application>
   </applications>
 </openbox_config>
@@ -1216,9 +1388,12 @@ mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0700 "${XDG_RUNTIME_DIR}"
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   KR_DIR="${HOME}/.local/share/keyrings"
-  KR_KEY_FILE="${KR_DIR}/.claudedeck-unlock"
+  KR_KEY_FILE="${KR_DIR}/.keyring-unlock"
   mkdir -p "${KR_DIR}"
   chmod 0700 "${KR_DIR}"
+  if [[ -f "${KR_DIR}/.claudedeck-unlock" && ! -f "${KR_DIR}/.keyring-unlock" ]]; then
+    mv -f "${KR_DIR}/.claudedeck-unlock" "${KR_DIR}/.keyring-unlock"
+  fi
   if [[ ! -s "${KR_KEY_FILE}" ]]; then
     # Remove any legacy empty-password/unlinked login.keyring so --unlock creates a clean unlocked default collection
     rm -f "${KR_DIR}/login.keyring" "${KR_DIR}/default"
@@ -1244,7 +1419,17 @@ if command -v fcitx5 >/dev/null 2>&1; then
   sleep 0.3
 fi
 cd /workspace/projects
-exec claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}"
+STOP_REQUESTED=0
+CLAUDE_CHILD_PID=""
+trap 'STOP_REQUESTED=1; if [[ -n "${CLAUDE_CHILD_PID}" ]]; then kill -TERM "${CLAUDE_CHILD_PID}" 2>/dev/null || true; wait "${CLAUDE_CHILD_PID}" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+while (( STOP_REQUESTED == 0 )); do
+  claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" &
+  CLAUDE_CHILD_PID=$!
+  wait "${CLAUDE_CHILD_PID}" || true
+  CLAUDE_CHILD_PID=""
+  (( STOP_REQUESTED == 1 )) && break
+  sleep 1
+done
 LAUNCHER_EOF
   chown root:root "${DESKTOP_LAUNCHER_PATH}"
   chmod 0755 "${DESKTOP_LAUNCHER_PATH}"
@@ -1362,12 +1547,11 @@ nohup ip netns exec "${NETNS_NAME}" \
     BROWSER_VNC_DISPLAY="${BROWSER_VNC_DISPLAY}" \
     BROWSER_VNC_PORT="${BROWSER_VNC_PORT}" \
     CHROMIUM_FLAGS_PATH="${CHROMIUM_FLAGS_PATH}" \
-  unshare --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL "${INNER_SCRIPT}" \
+  unshare --ipc --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL "${INNER_SCRIPT}" \
   > "${RUN_LOG_DIR}/namespace.log" 2>&1 &
 
 NS_BG_PID=$!
 echo "${NS_BG_PID}" > "${RUNTIME_PID_DIR}/namespace.pid"
-echo "${NS_BG_PID}" > "${PROFILE_STATE_DIR}/namespace.pid"
 
 # Wait for Xvnc + VncAuth secret inside the isolated namespace before opening loopback VNC forwarder
 if command -v Xvnc >/dev/null 2>&1; then
@@ -1379,8 +1563,18 @@ if command -v Xvnc >/dev/null 2>&1; then
     sleep 0.1
     vnc_wait_attempts=$((vnc_wait_attempts - 1))
   done
-  if [[ ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+  if [[ ! -f "${PROFILE_AUTH_DIR}/vnc.ready" || ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
     echo "Error: isolated Xvnc did not become ready within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
+    kill_verified_runtime_pid "${NS_BG_PID}"
+    cleanup_runtime_pid_files
+    for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
+      if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then
+        kill -KILL "${ns_pid}" 2>/dev/null || true
+      fi
+    done
+    ip netns del "${NETNS_NAME}" 2>/dev/null || true
+    ip link del "${VETH_HOST}" 2>/dev/null || true
+    rmdir "${RUNTIME_PID_DIR}" 2>/dev/null || true
     exit 1
   fi
   if command -v socat >/dev/null 2>&1; then
@@ -1390,8 +1584,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       > "${RUN_LOG_DIR}/socat-vnc.log" 2>&1 &
     SOCAT_VNC_PID=$!
     echo "${SOCAT_VNC_PID}" > "${RUNTIME_PID_DIR}/socat-vnc.pid"
-    echo "${SOCAT_VNC_PID}" > "${PROFILE_STATE_DIR}/socat-vnc.pid"
   fi
 fi
 
-echo "Profile ${PROFILE_ID} namespace ${NETNS_NAME} started (PID $(cat "${PROFILE_STATE_DIR}/namespace.pid"))."
+echo "Profile ${PROFILE_ID} namespace ${NETNS_NAME} started (PID $(cat "${RUNTIME_PID_DIR}/namespace.pid"))."

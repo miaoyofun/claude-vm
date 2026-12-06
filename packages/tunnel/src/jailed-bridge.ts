@@ -31,7 +31,11 @@ export const DEFAULT_ALLOWED_EXEC_COMMANDS = [
 ] as const;
 
 const VALID_BARE_COMMAND_NAME = /^[a-zA-Z0-9._-]+$/;
-const PATH_LIKE_TOKEN_REGEX = /^[A-Za-z0-9._@+ -]+(\/[A-Za-z0-9._@+ -]+)*\/?$/;
+const WINDOWS_DRIVE_PREFIX_REGEX = /^[A-Za-z]:/;
+const WINDOWS_UNC_PREFIX_REGEX = /^\\\\/;
+const EMBEDDED_WINDOWS_DRIVE_PATH_REGEX = /(^|[=,:;])[A-Za-z]:(?:[\\/]|$)/;
+const SHORT_FLAG_WINDOWS_DRIVE_REGEX = /^-+[A-Za-z][A-Za-z]:[\\/]/;
+const PATH_LIKE_TOKEN_REGEX = /^[A-Za-z0-9._@+~ -]+([\\/]+[A-Za-z0-9._@+~ -]+)*[\\/]*$/;
 
 export interface JailedMountInfo {
   guestAlias: string;
@@ -67,6 +71,11 @@ export interface JailedExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+}
+
+export interface ScratchNodeShimResult {
+  extraPathDirs: string[];
+  executableToSpawn: string;
 }
 
 export interface JailedProjectBridgeOptions {
@@ -117,7 +126,21 @@ function isSameOrSubPath(parentPath: string, childPath: string): boolean {
     (rel !== '..' &&
       !rel.startsWith(`..${path.sep}`) &&
       !rel.startsWith('../') &&
+      !rel.startsWith('..\\') &&
+      !WINDOWS_DRIVE_PREFIX_REGEX.test(rel) &&
       !path.isAbsolute(rel))
+  );
+}
+
+function hasForbiddenExecPathToken(value: string): boolean {
+  return (
+    value.startsWith('/') ||
+    value.startsWith('\\') ||
+    WINDOWS_UNC_PREFIX_REGEX.test(value) ||
+    WINDOWS_DRIVE_PREFIX_REGEX.test(value) ||
+    value.startsWith('~') ||
+    value.includes('..') ||
+    /^file:/i.test(value)
   );
 }
 
@@ -125,10 +148,19 @@ function isPathLikeToken(token: string): boolean {
   if (!token || token.length > 1024 || token.startsWith('-')) {
     return false;
   }
-  if (!PATH_LIKE_TOKEN_REGEX.test(token)) {
-    return false;
+  if (
+    WINDOWS_DRIVE_PREFIX_REGEX.test(token) ||
+    WINDOWS_UNC_PREFIX_REGEX.test(token) ||
+    token.startsWith('\\')
+  ) {
+    return true;
   }
-  const segments = token.split('/').filter(Boolean);
+  if (!PATH_LIKE_TOKEN_REGEX.test(token)) {
+    if (!token.includes('\\') || /[\s"';<>|&*?\r\n\0]/.test(token)) {
+      return false;
+    }
+  }
+  const segments = token.split(/[\\/]/).filter(Boolean);
   if (segments.length === 0) {
     return false;
   }
@@ -197,6 +229,133 @@ function replaceAllLiteral(haystack: string, needle: string, replacement: string
     return haystack;
   }
   return haystack.split(needle).join(replacement);
+}
+
+export async function ensureScratchNodeShim(params: {
+  scratchBin: string;
+  command: string;
+  allowedCommands: ReadonlySet<string>;
+  hostHomeRaw: string;
+  osHomeDir?: string;
+  hostUsername?: string;
+  execPath?: string;
+  platform?: NodeJS.Platform;
+}): Promise<ScratchNodeShimResult> {
+  const {
+    scratchBin,
+    command,
+    allowedCommands,
+    hostHomeRaw,
+    osHomeDir = os.homedir(),
+    hostUsername = getHostUsernameSafe(),
+    execPath = process.execPath,
+    platform = process.platform,
+  } = params;
+
+  const extraPathDirs: string[] = [];
+  let executableToSpawn = command;
+  const execPathMod = platform === 'win32' ? path.win32 : path;
+  const execBaseName = execPathMod.basename(execPath).toLowerCase();
+
+  if (
+    allowedCommands.has('node') &&
+    (execBaseName === 'node' || execBaseName === 'node.exe')
+  ) {
+    if (platform === 'win32') {
+      const nodeCmdShimPath = path.join(scratchBin, 'node.cmd');
+      const expectedCmdShim = `@"${execPath}" %*\r\n`;
+      let needsCmdWrite = true;
+      try {
+        const existingStat = await fs.promises.lstat(nodeCmdShimPath);
+        if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+          await fs.promises.rm(nodeCmdShimPath, { recursive: true, force: true });
+        } else if (existingStat.isFile()) {
+          const existingContent = await fs.promises.readFile(nodeCmdShimPath, 'utf8');
+          if (existingContent === expectedCmdShim) {
+            needsCmdWrite = false;
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      if (needsCmdWrite) {
+        await fs.promises.writeFile(nodeCmdShimPath, expectedCmdShim, {
+          encoding: 'utf8',
+          mode: 0o700,
+        });
+      }
+
+      const nodeExecDir = execPathMod.dirname(execPath);
+      const nodeExecDirLower = nodeExecDir.replace(/\//g, '\\').toLowerCase();
+      const normalizedOsHomeLower = osHomeDir
+        .replace(/\//g, '\\')
+        .replace(/\\+$/, '')
+        .toLowerCase();
+      const normalizedHostHomeLower = hostHomeRaw
+        .replace(/\//g, '\\')
+        .replace(/\\+$/, '')
+        .toLowerCase();
+      const hostUsernameLower = hostUsername?.toLowerCase();
+
+      const underHome = (homeLower: string): boolean =>
+        Boolean(
+          homeLower &&
+            (nodeExecDirLower === homeLower || nodeExecDirLower.startsWith(`${homeLower}\\`)),
+        );
+
+      const leaksHostIdentity =
+        underHome(normalizedOsHomeLower) ||
+        underHome(normalizedHostHomeLower) ||
+        Boolean(
+          hostUsernameLower &&
+            hostUsernameLower.length >= 2 &&
+            nodeExecDirLower.includes(hostUsernameLower),
+        );
+
+      if (!leaksHostIdentity) {
+        extraPathDirs.push(nodeExecDir);
+      }
+      if (command === 'node') {
+        executableToSpawn = execPath;
+      }
+    } else {
+      const nodeShimPath = path.join(scratchBin, 'node');
+      let needsSymlink = true;
+      try {
+        const existingStat = await fs.promises.lstat(nodeShimPath);
+        if (existingStat.isSymbolicLink()) {
+          const existingTarget = await fs.promises.readlink(nodeShimPath);
+          if (existingTarget === execPath) {
+            needsSymlink = false;
+          } else {
+            await fs.promises.unlink(nodeShimPath);
+          }
+        } else {
+          needsSymlink = false;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      if (needsSymlink) {
+        try {
+          await fs.promises.symlink(execPath, nodeShimPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+            throw err;
+          }
+        }
+      }
+    }
+  }
+
+  extraPathDirs.push(scratchBin);
+  return { extraPathDirs, executableToSpawn };
 }
 
 /**
@@ -540,12 +699,19 @@ export class JailedProjectBridge {
     const normalizedRel = relativePath.trim() === '' ? '.' : relativePath;
 
     try {
-      const targetDir = this.resolveCheckedPath(entry, normalizedRel);
+      const checkedTargetDir = this.resolveCheckedPath(entry, normalizedRel);
 
-      const dirStat = await fs.promises.stat(targetDir);
+      const dirStat = await fs.promises.stat(checkedTargetDir);
       if (!dirStat.isDirectory()) {
         throw new MountSecurityError(
           `Target path "${formatGuestDisplayPath(guestAlias, normalizedRel)}" is not a directory.`,
+        );
+      }
+
+      const targetDir = normalizeNoTrailingSep(fs.realpathSync.native(checkedTargetDir));
+      if (!isSameOrSubPath(entry.pinnedCanonicalRoot, targetDir)) {
+        throw new MountSecurityError(
+          `Symlink escape outside "${toGuestMountPath(guestAlias)}" is forbidden.`,
         );
       }
 
@@ -553,21 +719,45 @@ export class JailedProjectBridge {
       const entries: JailedDirEntry[] = [];
 
       for (const dirent of dirents) {
-        const childRel = path.join(normalizedRel, dirent.name);
-        let resolvedChild: string;
-        try {
-          resolvedChild = this.resolveCheckedPath(entry, childRel);
-        } catch {
-          // Omit entries whose symlinks escape outside the jailed project root
+        if (
+          !dirent.name ||
+          dirent.name === '.' ||
+          dirent.name === '..' ||
+          dirent.name.includes('/') ||
+          dirent.name.includes('\\')
+        ) {
           continue;
         }
 
+        const childFull = path.join(targetDir, dirent.name);
         let childStat: fs.Stats;
         try {
-          childStat = await fs.promises.stat(resolvedChild);
+          childStat = fs.lstatSync(childFull);
         } catch {
-          // Broken symlink or transient file disappearance
+          // Broken entry or transient file disappearance
           continue;
+        }
+
+        if (childStat.isSymbolicLink()) {
+          let resolvedChild: string;
+          try {
+            resolvedChild = normalizeNoTrailingSep(fs.realpathSync.native(childFull));
+          } catch {
+            // Broken or circular symlink
+            continue;
+          }
+
+          if (!isSameOrSubPath(entry.pinnedCanonicalRoot, resolvedChild)) {
+            // Omit entries whose symlinks escape outside the jailed project root
+            continue;
+          }
+
+          try {
+            childStat = fs.statSync(resolvedChild);
+          } catch {
+            // Broken symlink target or transient file disappearance
+            continue;
+          }
         }
 
         if (!childStat.isFile() && !childStat.isDirectory()) {
@@ -809,6 +999,9 @@ export class JailedProjectBridge {
       if (
         cwdRel.startsWith('/') ||
         cwdRel.startsWith('~') ||
+        WINDOWS_DRIVE_PREFIX_REGEX.test(cwdRel) ||
+        WINDOWS_UNC_PREFIX_REGEX.test(cwdRel) ||
+        cwdRel.includes('\\') ||
         cwdRel.includes('..') ||
         cwdRel.includes('\0')
       ) {
@@ -830,30 +1023,29 @@ export class JailedProjectBridge {
         if (typeof arg !== 'string' || arg.includes('\0')) {
           throw new MountSecurityError('Invalid command argument (null byte or non-string).');
         }
-        if (
-          arg.startsWith('/') ||
-          arg.startsWith('~') ||
-          arg.includes('..') ||
-          /^file:/i.test(arg)
-        ) {
+        if (hasForbiddenExecPathToken(arg)) {
           throw new MountSecurityError(
-            'Command arguments must not reference absolute paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
+            'Command arguments must not reference absolute paths, Windows drive/UNC paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
           );
         }
 
         let flagValue: string | undefined;
         if (arg.startsWith('-')) {
+          if (SHORT_FLAG_WINDOWS_DRIVE_REGEX.test(arg) || arg.includes('\\\\')) {
+            throw new MountSecurityError(
+              'Command flag values must not reference absolute paths, Windows drive/UNC paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
+            );
+          }
           const eqIdx = arg.indexOf('=');
           if (eqIdx > 0) {
             flagValue = arg.slice(eqIdx + 1);
             if (
-              flagValue.startsWith('/') ||
-              flagValue.startsWith('~') ||
-              flagValue.includes('..') ||
-              /^file:/i.test(flagValue)
+              hasForbiddenExecPathToken(flagValue) ||
+              EMBEDDED_WINDOWS_DRIVE_PATH_REGEX.test(flagValue) ||
+              flagValue.includes('\\\\')
             ) {
               throw new MountSecurityError(
-                'Command flag values must not reference absolute paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
+                'Command flag values must not reference absolute paths, Windows drive/UNC paths, home shortcuts (~), file:// URIs, or parent traversal (..).',
               );
             }
           }
@@ -868,14 +1060,29 @@ export class JailedProjectBridge {
         }
 
         for (const token of candidatePathTokens) {
-          const candidateAbs = path.resolve(jailedCwd, token);
-          if (!isSameOrSubPath(canonicalMountRoot, candidateAbs)) {
+          if (
+            WINDOWS_DRIVE_PREFIX_REGEX.test(token) ||
+            WINDOWS_UNC_PREFIX_REGEX.test(token) ||
+            token.startsWith('/') ||
+            token.startsWith('\\')
+          ) {
             throw new MountSecurityError(
               `Command argument escapes jailed project "${toGuestMountPath(guestAlias)}".`,
             );
           }
-          const relFromRoot = path.relative(canonicalMountRoot, candidateAbs) || '.';
-          this.resolveCheckedPath(entry, relFromRoot);
+          const normalizedSeparators = token.replace(/\\/g, '/');
+          const variantsToCheck =
+            normalizedSeparators !== token ? [normalizedSeparators, token] : [token];
+          for (const variant of variantsToCheck) {
+            const candidateAbs = path.resolve(jailedCwd, variant);
+            if (!isSameOrSubPath(canonicalMountRoot, candidateAbs)) {
+              throw new MountSecurityError(
+                `Command argument escapes jailed project "${toGuestMountPath(guestAlias)}".`,
+              );
+            }
+            const relFromRoot = path.relative(canonicalMountRoot, candidateAbs) || '.';
+            this.resolveCheckedPath(entry, relFromRoot);
+          }
         }
       }
 
@@ -887,41 +1094,12 @@ export class JailedProjectBridge {
         fs.promises.mkdir(scratchBin, { recursive: true, mode: 0o700 }),
       ]);
 
-      const execBaseName = path.basename(process.execPath).toLowerCase();
-      if (
-        this.allowedCommands.has('node') &&
-        (execBaseName === 'node' || execBaseName === 'node.exe')
-      ) {
-        const nodeShimPath = path.join(scratchBin, 'node');
-        let needsSymlink = true;
-        try {
-          const existingStat = await fs.promises.lstat(nodeShimPath);
-          if (existingStat.isSymbolicLink()) {
-            const existingTarget = await fs.promises.readlink(nodeShimPath);
-            if (existingTarget === process.execPath) {
-              needsSymlink = false;
-            } else {
-              await fs.promises.unlink(nodeShimPath);
-            }
-          } else {
-            needsSymlink = false;
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw err;
-          }
-        }
-
-        if (needsSymlink) {
-          try {
-            await fs.promises.symlink(process.execPath, nodeShimPath);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-              throw err;
-            }
-          }
-        }
-      }
+      const { extraPathDirs, executableToSpawn } = await ensureScratchNodeShim({
+        scratchBin,
+        command,
+        allowedCommands: this.allowedCommands,
+        hostHomeRaw: this.hostHomeRaw,
+      });
 
       // Strictly lock TZ and LANG/LC_ALL for host tool exec (host sidecar tools remain English UTF-8)
       const hostToolLocale = isAllowedPosixLocaleForMode(this.alignedLocale, 'en_US')
@@ -931,7 +1109,7 @@ export class JailedProjectBridge {
         scratchHomeDir: this.scratchHomeDir,
         tz: this.alignedTz,
         posixLocale: hostToolLocale,
-        extraPathDirs: [scratchBin],
+        extraPathDirs,
       });
 
       const hostUsername = getHostUsernameSafe();
@@ -950,7 +1128,7 @@ export class JailedProjectBridge {
 
       return await new Promise<JailedExecResult>((resolve, reject) => {
         execFile(
-          command,
+          executableToSpawn,
           args,
           {
             cwd: jailedCwd,

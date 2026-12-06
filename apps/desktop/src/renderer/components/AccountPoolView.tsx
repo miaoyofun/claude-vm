@@ -33,7 +33,51 @@ export interface AccountPoolViewProps {
   onOpenIsolatedWindow: (profileId: string, target: IsolatedWindowTarget) => void;
   onOpenWorkbench: (profileId: string) => void;
   onVerifyEgress: (profileId: string) => void;
-  onNotify?: (notice: { tone: 'ok' | 'error' | 'info'; message: string }) => void;
+  onNotify?: (notice: { tone: 'ok' | 'warn' | 'error' | 'info'; message: string }) => void;
+}
+
+function isProfileCountryMismatch(p: Profile): boolean {
+  return Boolean(
+    p.proxy.expectedCountryCode &&
+      p.geo.resolvedCountryCode &&
+      p.proxy.expectedCountryCode.trim().toUpperCase() !==
+        p.geo.resolvedCountryCode.trim().toUpperCase(),
+  );
+}
+
+function isProfileVerified(p: Profile): boolean {
+  return Boolean(
+    p.proxy.targetId &&
+      p.geo.resolvedExitIp &&
+      p.geo.resolvedTimezone &&
+      p.status !== 'error' &&
+      !p.lastError &&
+      (!p.proxy.expectedCountryCode ||
+        !p.geo.resolvedCountryCode ||
+        p.proxy.expectedCountryCode.toUpperCase() === p.geo.resolvedCountryCode.toUpperCase()),
+  );
+}
+
+function formatAccountProfileStatus(
+  status: Profile['status'],
+  t: (zh: string, en: string) => string,
+): string {
+  switch (status) {
+    case 'running':
+      return t('运行中', 'Running');
+    case 'stopped':
+      return t('已停止', 'Stopped');
+    case 'error':
+      return t('异常', 'Error');
+    case 'verifying_egress':
+      return t('核验出口中', 'Verifying Egress');
+    case 'provisioning':
+      return t('初始化中', 'Provisioning');
+    case 'stopping':
+      return t('停止中', 'Stopping');
+    default:
+      return String(status);
+  }
 }
 
 const KNOWN_PLANS = ['Free', 'Pro', 'Max 5x', 'Max 20x', 'Team'] as const;
@@ -183,6 +227,8 @@ export function AccountPoolView({
 
   const dispatchReqSeqRef = useRef(0);
   const savingAccountRef = useRef(false);
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
 
   useEffect(() => {
     return () => {
@@ -209,7 +255,7 @@ export function AccountPoolView({
     const nowMs = Date.now();
     for (const p of profiles) {
       if (p.claudeAccount.autoDispatch) autoDispatchCount += 1;
-      if (p.geo.resolvedExitIp && p.geo.resolvedTimezone) verifiedCount += 1;
+      if (isProfileVerified(p)) verifiedCount += 1;
       const effectiveFiveHour = getEffectiveFiveHourUsagePercent(p, nowMs);
       if (effectiveFiveHour >= 90 || p.claudeAccount.sevenDayUsagePercent >= 90) {
         highQuotaCount += 1;
@@ -245,12 +291,15 @@ export function AccountPoolView({
     return profiles.find((p) => p.id === dispatchDecision.selectedProfileId) ?? null;
   }, [dispatchDecision, profiles]);
 
-  // Clear stale dispatch decisions and invalidate in-flight dispatches whenever profiles change
+  // Clear dispatchDecision only when the selected winner profile has been deleted
   useEffect(() => {
-    dispatchReqSeqRef.current += 1;
-    setDispatchDecision(null);
-    setDispatching(false);
-  }, [profiles]);
+    if (
+      dispatchDecision?.selectedProfileId &&
+      !profiles.some((p) => p.id === dispatchDecision.selectedProfileId)
+    ) {
+      setDispatchDecision(null);
+    }
+  }, [dispatchDecision, profiles]);
 
   const openEditModal = (profile: Profile) => {
     setEditingProfile(profile);
@@ -445,6 +494,13 @@ export function AccountPoolView({
         maxSevenDayPercent: parsedMax7d,
       });
       if (reqId !== dispatchReqSeqRef.current) return;
+      if (
+        decision.selectedProfileId &&
+        !profilesRef.current.some((p) => p.id === decision.selectedProfileId)
+      ) {
+        setDispatchDecision(null);
+        return;
+      }
       setDispatchDecision(decision);
     } catch (err) {
       if (reqId !== dispatchReqSeqRef.current) return;
@@ -985,9 +1041,8 @@ export function AccountPoolView({
               {filteredProfiles.map((prof) => {
                 const isBusy = busyProfileIds.has(prof.id);
                 const isToggling = togglingProfileIds.has(prof.id);
-                const egressVerified = Boolean(
-                  prof.geo.resolvedExitIp && prof.geo.resolvedTimezone,
-                );
+                const countryMismatch = isProfileCountryMismatch(prof);
+                const egressVerified = isProfileVerified(prof);
                 const shortLocale = prof.geo.resolvedLocale.replace(/\.UTF-8$/i, '');
 
                 return (
@@ -1014,16 +1069,14 @@ export function AccountPoolView({
                                 ? 'badge badge--ok'
                                 : prof.status === 'error'
                                   ? 'badge badge--err'
-                                  : 'badge'
+                                  : prof.status === 'verifying_egress' ||
+                                      prof.status === 'provisioning' ||
+                                      prof.status === 'stopping'
+                                    ? 'badge badge--cyan'
+                                    : 'badge'
                             }
                           >
-                            {prof.status === 'running'
-                              ? t('运行中', 'running')
-                              : prof.status === 'error'
-                                ? t('异常', 'error')
-                                : prof.status === 'stopped'
-                                  ? t('已停止', 'stopped')
-                                  : prof.status}
+                            {formatAccountProfileStatus(prof.status, t)}
                           </span>
                         </div>
                         <span className="field__hint mono">
@@ -1100,6 +1153,25 @@ export function AccountPoolView({
                             <span className="badge badge--ok mono">
                               <Globe size={11} aria-hidden="true" /> {prof.geo.resolvedExitIp} (
                               {prof.geo.resolvedCountryCode ?? '--'})
+                            </span>
+                          ) : countryMismatch ? (
+                            <span
+                              className="badge badge--err"
+                              title={prof.lastError ?? undefined}
+                            >
+                              <AlertTriangle size={11} aria-hidden="true" />{' '}
+                              {t(
+                                `国家不匹配 (${prof.geo.resolvedCountryCode} ≠ ${prof.proxy.expectedCountryCode})`,
+                                `Country Mismatch (${prof.geo.resolvedCountryCode} ≠ ${prof.proxy.expectedCountryCode})`,
+                              )}
+                            </span>
+                          ) : prof.lastError || prof.status === 'error' ? (
+                            <span
+                              className="badge badge--err"
+                              title={prof.lastError ?? undefined}
+                            >
+                              <AlertTriangle size={11} aria-hidden="true" />{' '}
+                              {t('出口校验异常', 'Unverified · Egress Error')}
                             </span>
                           ) : (
                             <span className="badge badge--warn">

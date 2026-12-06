@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -96,9 +96,26 @@ export function SecurityGuardrailsView({
     };
   }, [api]);
 
+  const securityProfileFingerprint = useMemo(
+    () =>
+      JSON.stringify(
+        profiles.map((p) => ({
+          id: p.id,
+          name: p.name,
+          runtimeMode: p.runtimeMode,
+          fingerprint: p.fingerprint,
+          geo: p.geo,
+          proxy: p.proxy,
+          authorizedMounts: p.authorizedMounts,
+          status: p.status,
+        })),
+      ),
+    [profiles],
+  );
+
   useEffect(() => {
     void runFleetAudit();
-  }, [runFleetAudit, profiles]);
+  }, [runFleetAudit, securityProfileFingerprint]);
 
   const handleVerifyAllEgressClick = async () => {
     if (isBatchVerifying || localBatchVerifyingRef.current) return;

@@ -36,6 +36,10 @@ function parseTargetsArg() {
     .filter(Boolean);
 }
 
+function parseRequireNsisArg() {
+  return process.argv.slice(2).includes('--require-nsis');
+}
+
 function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
@@ -335,7 +339,14 @@ function buildMacDmg({ arch, electronZipPath, stageAppDir, stageGuestDir, workDi
   return [outDmgPath];
 }
 
-function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDir, workDir }) {
+function buildWindowsPackages({
+  arch,
+  electronZipPath,
+  stageAppDir,
+  stageGuestDir,
+  workDir,
+  requireNsis = false,
+}) {
   const archLabel = arch === 'arm64' ? 'arm64' : 'x64';
   const winRoot = path.join(workDir, `win-${archLabel}`);
   const appDir = path.join(winRoot, APP_NAME);
@@ -394,18 +405,27 @@ function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDi
     fs.rmSync(setupPath, { force: true });
 
     const iconIcoPath = path.join(stageAppDir, 'assets', 'icon.ico');
-    const numericVersion = /^\d+\.\d+\.\d+$/.test(APP_VERSION)
-      ? `${APP_VERSION}.0`
-      : '0.1.0.0';
+    const hasIconIco = fs.existsSync(iconIcoPath);
+    const semverMatch = /^(\d+\.\d+\.\d+)/.exec(APP_VERSION);
+    const numericVersion = semverMatch ? `${semverMatch[1]}.0` : '0.1.0.0';
     const nsisScriptPath = path.join(workDir, `installer-${archLabel}.nsi`);
+    const shortcutIconArgs = hasIconIco ? ' "" "${INSTALLED_ICON}" 0' : '';
+    const displayIconValue = hasIconIco ? '${INSTALLED_ICON}' : '$INSTDIR\\${EXE_NAME}';
     const nsisScript = [
       'Unicode True',
       'SetCompressor /SOLID lzma',
       `!define APP_NAME "${APP_NAME}"`,
+      '!define EXE_NAME "${APP_NAME}.exe"',
+      '!define UNINSTALL_EXE "Uninstall-${APP_NAME}.exe"',
       `!define APP_VERSION "${APP_VERSION}"`,
       `!define SOURCE_DIR "${appDir}"`,
       `!define OUT_FILE "${setupPath}"`,
-      ...(fs.existsSync(iconIcoPath) ? [`!define ICON_FILE "${iconIcoPath}"`] : []),
+      ...(hasIconIco
+        ? [
+            `!define ICON_FILE "${iconIcoPath}"`,
+            '!define INSTALLED_ICON "$INSTDIR\\resources\\app\\assets\\icon.ico"',
+          ]
+        : []),
       '',
       'Name "${APP_NAME} ${APP_VERSION}"',
       'OutFile "${OUT_FILE}"',
@@ -416,17 +436,17 @@ function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDi
       `VIProductVersion "${numericVersion}"`,
       'VIAddVersionKey "ProductName" "${APP_NAME}"',
       'VIAddVersionKey "CompanyName" "${APP_NAME}"',
-      'VIAddVersionKey "FileDescription" "${APP_NAME} Setup"',
+      'VIAddVersionKey "FileDescription" "${APP_NAME} Installer"',
       'VIAddVersionKey "FileVersion" "${APP_VERSION}"',
       'VIAddVersionKey "ProductVersion" "${APP_VERSION}"',
       'VIAddVersionKey "LegalCopyright" "MIT License"',
       '',
       '!include "MUI2.nsh"',
       '!define MUI_ABORTWARNING',
-      ...(fs.existsSync(iconIcoPath)
+      ...(hasIconIco
         ? ['!define MUI_ICON "${ICON_FILE}"', '!define MUI_UNICON "${ICON_FILE}"']
         : []),
-      '!define MUI_FINISHPAGE_RUN "$INSTDIR\\${APP_NAME}.exe"',
+      '!define MUI_FINISHPAGE_RUN "$INSTDIR\\${EXE_NAME}"',
       '!define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"',
       '',
       '!insertmacro MUI_PAGE_WELCOME',
@@ -440,28 +460,62 @@ function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDi
       '!insertmacro MUI_LANGUAGE "English"',
       '!insertmacro MUI_LANGUAGE "SimpChinese"',
       '',
+      '!macro STOP_RUNNING_APP',
+      '  nsExec::ExecToStack \'"$SYSDIR\\taskkill.exe" /F /T /IM "${EXE_NAME}"\'',
+      '  Pop $0',
+      '  Pop $1',
+      '  ClearErrors',
+      '!macroend',
+      '',
+      'Function .onInit',
+      '  !insertmacro STOP_RUNNING_APP',
+      'FunctionEnd',
+      '',
+      'Function un.onInit',
+      '  !insertmacro STOP_RUNNING_APP',
+      'FunctionEnd',
+      '',
       'Section "Install" SecMain',
+      '  !insertmacro STOP_RUNNING_APP',
       '  SetOutPath "$INSTDIR"',
-      '  File /r "${SOURCE_DIR}\\*.*"',
+      '  File /r "${SOURCE_DIR}/*"',
+      '  SetOutPath "$INSTDIR"',
       '  WriteRegStr HKCU "Software\\${APP_NAME}" "InstallDir" "$INSTDIR"',
-      '  WriteUninstaller "$INSTDIR\\Uninstall-${APP_NAME}.exe"',
+      '  WriteUninstaller "$INSTDIR\\${UNINSTALL_EXE}"',
       '  CreateDirectory "$SMPROGRAMS\\${APP_NAME}"',
-      '  CreateShortcut "$SMPROGRAMS\\${APP_NAME}\\${APP_NAME}.lnk" "$INSTDIR\\${APP_NAME}.exe" "" "$INSTDIR\\resources\\app\\assets\\icon.ico" 0',
-      '  CreateShortcut "$DESKTOP\\${APP_NAME}.lnk" "$INSTDIR\\${APP_NAME}.exe" "" "$INSTDIR\\resources\\app\\assets\\icon.ico" 0',
+      `  CreateShortcut "$SMPROGRAMS\\\${APP_NAME}\\\${APP_NAME}.lnk" "$INSTDIR\\\${EXE_NAME}"${shortcutIconArgs}`,
+      `  CreateShortcut "$DESKTOP\\\${APP_NAME}.lnk" "$INSTDIR\\\${EXE_NAME}"${shortcutIconArgs}`,
       '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "DisplayName" "${APP_NAME}"',
       '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"',
       '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "Publisher" "${APP_NAME}"',
-      '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "DisplayIcon" "$INSTDIR\\resources\\app\\assets\\icon.ico"',
-      '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "UninstallString" "$\\"$INSTDIR\\Uninstall-${APP_NAME}.exe$\\""',
+      `  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\\${APP_NAME}" "DisplayIcon" "${displayIconValue}"`,
+      '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "UninstallString" "$\\"$INSTDIR\\${UNINSTALL_EXE}$\\""',
+      '  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "QuietUninstallString" "$\\"$INSTDIR\\${UNINSTALL_EXE}$\\" /S"',
       '  WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "NoModify" 1',
       '  WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}" "NoRepair" 1',
       'SectionEnd',
       '',
       'Section "Uninstall"',
+      '  !insertmacro STOP_RUNNING_APP',
       '  Delete "$DESKTOP\\${APP_NAME}.lnk"',
       '  Delete "$SMPROGRAMS\\${APP_NAME}\\${APP_NAME}.lnk"',
       '  RMDir "$SMPROGRAMS\\${APP_NAME}"',
-      '  RMDir /r "$INSTDIR"',
+      '  StrCmp "$INSTDIR" "" skip_instdir_cleanup',
+      '  Delete "$INSTDIR\\${EXE_NAME}"',
+      '  Delete "$INSTDIR\\${UNINSTALL_EXE}"',
+      '  Delete "$INSTDIR\\Uninstall ${APP_NAME}.exe"',
+      '  Delete "$INSTDIR\\*.dll"',
+      '  Delete "$INSTDIR\\*.pak"',
+      '  Delete "$INSTDIR\\*.dat"',
+      '  Delete "$INSTDIR\\*.bin"',
+      '  Delete "$INSTDIR\\*.json"',
+      '  Delete "$INSTDIR\\LICENSE*"',
+      '  Delete "$INSTDIR\\version"',
+      '  RMDir /r "$INSTDIR\\locales"',
+      '  RMDir /r "$INSTDIR\\resources"',
+      '  SetOutPath "$TEMP"',
+      '  RMDir "$INSTDIR"',
+      'skip_instdir_cleanup:',
       '  DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}"',
       '  DeleteRegKey HKCU "Software\\${APP_NAME}"',
       'SectionEnd',
@@ -470,8 +524,12 @@ function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDi
 
     fs.writeFileSync(nsisScriptPath, nsisScript, 'utf8');
     process.stdout.write(`[package] Compiling ${setupName} via makensis...\n`);
-    execFileSync(makensisBin, ['-V2', nsisScriptPath], { stdio: 'inherit' });
+    execFileSync(makensisBin, ['-WX', '-V2', nsisScriptPath], { stdio: 'inherit' });
     builtArtifacts.push(setupPath);
+  } else if (requireNsis) {
+    throw new Error(
+      'makensis (NSIS) is required when --require-nsis is set, but was not found in PATH.',
+    );
   } else {
     process.stdout.write(
       '[package] Warning: makensis not found; skipped Windows Setup .exe (Portable .zip was generated).\n',
@@ -483,6 +541,7 @@ function buildWindowsPackages({ arch, electronZipPath, stageAppDir, stageGuestDi
 
 async function main() {
   const targets = parseTargetsArg();
+  const requireNsis = parseRequireNsisArg();
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-vm-pkg-'));
@@ -509,6 +568,7 @@ async function main() {
             stageAppDir,
             stageGuestDir,
             workDir,
+            requireNsis,
           }),
         );
       } else {

@@ -18,9 +18,12 @@ services:
       - /tmp:size=64m,noexec,nosuid,nodev
     environment:
       NODE_ENV: production
+      CLAUDE_VM_TUNNEL_TOKEN_FILE: /data/tunnel.token
       CLAUDEDECK_TUNNEL_TOKEN_FILE: /data/tunnel.token
-      CLAUDEDECK_PUBLIC_HOST: ${CLAUDEDECK_PUBLIC_HOST:-127.0.0.1}
-      CLAUDEDECK_PUBLIC_PORT: ${CLAUDEDECK_PUBLIC_PORT:-${CLAUDEDECK_PORT:-8787}}
+      CLAUDE_VM_PUBLIC_HOST: ${CLAUDE_VM_PUBLIC_HOST:-${CLAUDEDECK_PUBLIC_HOST:-127.0.0.1}}
+      CLAUDEDECK_PUBLIC_HOST: ${CLAUDE_VM_PUBLIC_HOST:-${CLAUDEDECK_PUBLIC_HOST:-127.0.0.1}}
+      CLAUDE_VM_PUBLIC_PORT: ${CLAUDE_VM_PUBLIC_PORT:-${CLAUDEDECK_PUBLIC_PORT:-${CLAUDE_VM_PORT:-${CLAUDEDECK_PORT:-8787}}}}
+      CLAUDEDECK_PUBLIC_PORT: ${CLAUDE_VM_PUBLIC_PORT:-${CLAUDEDECK_PUBLIC_PORT:-${CLAUDE_VM_PORT:-${CLAUDEDECK_PORT:-8787}}}}
     command:
       - --host
       - 0.0.0.0
@@ -31,9 +34,9 @@ services:
       - --key
       - /data/server.key.pem
     volumes:
-      - ${CLAUDEDECK_DATA_DIR:-claude-vm-data}:/data:ro
+      - ${CLAUDE_VM_VPS_DATA_DIR:-${CLAUDE_VM_DATA_DIR:-${CLAUDEDECK_DATA_DIR:-/opt/claude-vm/data}}}:/data:ro
     ports:
-      - "${CLAUDEDECK_PORT:-8787}:8787"
+      - "${CLAUDE_VM_PORT:-${CLAUDEDECK_PORT:-8787}}:8787"
     healthcheck:
       test:
         - CMD
@@ -47,6 +50,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-
-volumes:
-  claude-vm-data:

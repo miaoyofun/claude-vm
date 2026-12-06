@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import {
   TunnelServer,
   generateSelfSignedTlsCert,
@@ -30,9 +31,28 @@ export interface RemoteServerOptions {
   keyPath?: string;
   certPem?: string;
   keyPem?: string;
+  dataDir?: string;
+  allowedPaths?: readonly string[];
 }
 
 const STRICT_PORT_REGEX = /^\d{1,5}$/;
+const DEFAULT_REMOTE_SERVER_ALLOWED_PATHS = ['/tunnel', '/'] as const;
+
+function pickEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  primaryKey: string,
+  fallbackKey: string,
+): { value: string; key: string } | undefined {
+  const primary = env[primaryKey]?.trim();
+  if (primary) {
+    return { value: primary, key: primaryKey };
+  }
+  const fallback = env[fallbackKey]?.trim();
+  if (fallback) {
+    return { value: fallback, key: fallbackKey };
+  }
+  return undefined;
+}
 
 function parseStrictPort(raw: string | undefined, label: string, allowZero: boolean): number {
   const trimmed = (raw ?? '').trim();
@@ -100,10 +120,29 @@ export async function startRemoteServer(
   options: RemoteServerOptions = {},
 ): Promise<RemoteServerInstance> {
   const host = options.host ?? '0.0.0.0';
-  const port = options.port ?? 8443;
+  const envPort = pickEnv(process.env, 'CLAUDE_VM_PORT', 'CLAUDEDECK_PORT');
+  const port =
+    options.port !== undefined
+      ? options.port
+      : envPort
+        ? parseStrictPort(envPort.value, envPort.key, true)
+        : 8443;
 
-  const envTokenFile = process.env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim();
-  const effectiveTokenFile = options.tokenFile?.trim() || envTokenFile;
+  const envDataDir = pickEnv(process.env, 'CLAUDE_VM_DATA_DIR', 'CLAUDEDECK_DATA_DIR');
+  const effectiveDataDir = options.dataDir?.trim() || envDataDir?.value;
+
+  const envPublicHost = pickEnv(process.env, 'CLAUDE_VM_PUBLIC_HOST', 'CLAUDEDECK_PUBLIC_HOST');
+  const effectivePublicHost = options.publicHost?.trim() || envPublicHost?.value;
+
+  const envTokenFile = pickEnv(
+    process.env,
+    'CLAUDE_VM_TUNNEL_TOKEN_FILE',
+    'CLAUDEDECK_TUNNEL_TOKEN_FILE',
+  );
+  const effectiveTokenFile =
+    options.tokenFile?.trim() ||
+    envTokenFile?.value ||
+    (effectiveDataDir ? path.join(effectiveDataDir, 'tunnel.token') : undefined);
 
   let token: string;
   if (options.token !== undefined) {
@@ -126,15 +165,21 @@ export async function startRemoteServer(
     );
   }
 
-  const hasCertPath = Boolean(options.certPath && options.certPath.trim().length > 0);
-  const hasKeyPath = Boolean(options.keyPath && options.keyPath.trim().length > 0);
-  if (hasCertPath !== hasKeyPath) {
+  const envCertPath = pickEnv(process.env, 'CLAUDE_VM_CERT_PATH', 'CLAUDEDECK_CERT_PATH');
+  const envKeyPath = pickEnv(process.env, 'CLAUDE_VM_KEY_PATH', 'CLAUDEDECK_KEY_PATH');
+  let effectiveCertPath = options.certPath?.trim() || envCertPath?.value;
+  let effectiveKeyPath = options.keyPath?.trim() || envKeyPath?.value;
+  if (Boolean(effectiveCertPath) !== Boolean(effectiveKeyPath)) {
     throw new Error(
       'Fail-closed: both certPath (--cert) and keyPath (--key) must be provided together (partial TLS keypair configuration is forbidden).',
     );
   }
+  if (!hasCertPem && !hasKeyPem && !effectiveCertPath && !effectiveKeyPath && effectiveDataDir) {
+    effectiveCertPath = path.join(effectiveDataDir, 'server.cert.pem');
+    effectiveKeyPath = path.join(effectiveDataDir, 'server.key.pem');
+  }
 
-  const envPublicPort = process.env.CLAUDEDECK_PUBLIC_PORT?.trim();
+  const envPublicPort = pickEnv(process.env, 'CLAUDE_VM_PUBLIC_PORT', 'CLAUDEDECK_PUBLIC_PORT');
   let explicitPublicPort: number | undefined;
   if (options.publicPort !== undefined) {
     if (
@@ -146,16 +191,16 @@ export async function startRemoteServer(
     }
     explicitPublicPort = options.publicPort;
   } else if (envPublicPort) {
-    explicitPublicPort = parseStrictPort(envPublicPort, 'CLAUDEDECK_PUBLIC_PORT', false);
+    explicitPublicPort = parseStrictPort(envPublicPort.value, envPublicPort.key, false);
   }
 
   let certPem = options.certPem;
   let keyPem = options.keyPem;
 
-  if ((!certPem || !keyPem) && options.certPath && options.keyPath) {
+  if ((!certPem || !keyPem) && effectiveCertPath && effectiveKeyPath) {
     const [loadedCert, loadedKey] = await Promise.all([
-      fs.promises.readFile(options.certPath, 'utf8'),
-      fs.promises.readFile(options.keyPath, 'utf8'),
+      fs.promises.readFile(effectiveCertPath, 'utf8'),
+      fs.promises.readFile(effectiveKeyPath, 'utf8'),
     ]);
     certPem = loadedCert;
     keyPem = loadedKey;
@@ -163,7 +208,7 @@ export async function startRemoteServer(
 
   if (!certPem || !keyPem) {
     const rawPublicSan =
-      options.publicHost ?? (host !== '0.0.0.0' && host !== '::' ? host : 'localhost');
+      effectivePublicHost ?? (host !== '0.0.0.0' && host !== '::' ? host : 'localhost');
     const strippedPublicSan = rawPublicSan.trim().replace(/^\[|\]$/g, '');
     const isIp = net.isIP(strippedPublicSan) !== 0;
     const sanIps =
@@ -190,11 +235,12 @@ export async function startRemoteServer(
     serviceName: 'claude-vm-server',
     certPem,
     keyPem,
+    allowedPaths: options.allowedPaths ?? DEFAULT_REMOTE_SERVER_ALLOWED_PATHS,
   });
 
   const bound = await tunnelServer.start();
   const rawAdvertisedHost =
-    options.publicHost ??
+    effectivePublicHost ??
     (host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host);
   const advertisedHost = formatAdvertisedHost(rawAdvertisedHost);
   const advertisedPort = explicitPublicPort ?? bound.port;
@@ -300,33 +346,66 @@ export function parseServerCliArgs(
         cfg.keyPath = next;
         break;
       }
+      case '--data-dir': {
+        const next = argv[++i];
+        if (!next || !next.trim()) throw new Error('--data-dir requires a directory path');
+        cfg.dataDir = next.trim();
+        break;
+      }
       default:
         throw new Error(`Unknown CLI flag: "${arg}"`);
     }
   }
 
-  if (!cfg.token && !cfg.tokenFile && env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim()) {
-    cfg.tokenFile = env.CLAUDEDECK_TUNNEL_TOKEN_FILE.trim();
+  const dataDirEnv = pickEnv(env, 'CLAUDE_VM_DATA_DIR', 'CLAUDEDECK_DATA_DIR');
+  if (!cfg.dataDir && dataDirEnv) {
+    cfg.dataDir = dataDirEnv.value;
   }
-  if (!cfg.publicHost && env.CLAUDEDECK_PUBLIC_HOST?.trim()) {
-    cfg.publicHost = env.CLAUDEDECK_PUBLIC_HOST.trim();
+
+  const tokenFileEnv = pickEnv(env, 'CLAUDE_VM_TUNNEL_TOKEN_FILE', 'CLAUDEDECK_TUNNEL_TOKEN_FILE');
+  if (!cfg.token && !cfg.tokenFile && tokenFileEnv) {
+    cfg.tokenFile = tokenFileEnv.value;
   }
-  if (!cfg.certPath && env.CLAUDEDECK_CERT_PATH?.trim()) {
-    cfg.certPath = env.CLAUDEDECK_CERT_PATH.trim();
+
+  const publicHostEnv = pickEnv(env, 'CLAUDE_VM_PUBLIC_HOST', 'CLAUDEDECK_PUBLIC_HOST');
+  if (!cfg.publicHost && publicHostEnv) {
+    cfg.publicHost = publicHostEnv.value;
   }
-  if (!cfg.keyPath && env.CLAUDEDECK_KEY_PATH?.trim()) {
-    cfg.keyPath = env.CLAUDEDECK_KEY_PATH.trim();
+
+  const certPathEnv = pickEnv(env, 'CLAUDE_VM_CERT_PATH', 'CLAUDEDECK_CERT_PATH');
+  if (!cfg.certPath && certPathEnv) {
+    cfg.certPath = certPathEnv.value;
   }
-  if (!portExplicit && env.CLAUDEDECK_PORT?.trim()) {
-    cfg.port = parseStrictPort(env.CLAUDEDECK_PORT, 'CLAUDEDECK_PORT', true);
+
+  const keyPathEnv = pickEnv(env, 'CLAUDE_VM_KEY_PATH', 'CLAUDEDECK_KEY_PATH');
+  if (!cfg.keyPath && keyPathEnv) {
+    cfg.keyPath = keyPathEnv.value;
   }
-  if (!publicPortExplicit && env.CLAUDEDECK_PUBLIC_PORT?.trim()) {
-    cfg.publicPort = parseStrictPort(env.CLAUDEDECK_PUBLIC_PORT, 'CLAUDEDECK_PUBLIC_PORT', false);
+
+  const portEnv = pickEnv(env, 'CLAUDE_VM_PORT', 'CLAUDEDECK_PORT');
+  if (!portExplicit && portEnv) {
+    cfg.port = parseStrictPort(portEnv.value, portEnv.key, true);
   }
+
+  const publicPortEnv = pickEnv(env, 'CLAUDE_VM_PUBLIC_PORT', 'CLAUDEDECK_PUBLIC_PORT');
+  if (!publicPortExplicit && publicPortEnv) {
+    cfg.publicPort = parseStrictPort(publicPortEnv.value, publicPortEnv.key, false);
+  }
+
   if (!cfg.help && Boolean(cfg.certPath) !== Boolean(cfg.keyPath)) {
     throw new Error(
-      'Fail-closed: both --cert (CLAUDEDECK_CERT_PATH) and --key (CLAUDEDECK_KEY_PATH) must be provided together.',
+      'Fail-closed: both --cert (CLAUDE_VM_CERT_PATH / CLAUDEDECK_CERT_PATH) and --key (CLAUDE_VM_KEY_PATH / CLAUDEDECK_KEY_PATH) must be provided together.',
     );
+  }
+
+  if (cfg.dataDir) {
+    if (!cfg.token && !cfg.tokenFile) {
+      cfg.tokenFile = path.join(cfg.dataDir, 'tunnel.token');
+    }
+    if (!cfg.certPath && !cfg.keyPath) {
+      cfg.certPath = path.join(cfg.dataDir, 'server.cert.pem');
+      cfg.keyPath = path.join(cfg.dataDir, 'server.key.pem');
+    }
   }
 
   return cfg;

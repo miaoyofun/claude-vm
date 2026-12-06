@@ -27,6 +27,7 @@ import {
   PreflightGateError,
   ProfileRuntimeManager,
   deriveProfileNetworkAllocation,
+  detectLimactlBinary,
   materializeProfileBundle,
   renderFailClosedNftables,
   runProfilePreflightGate,
@@ -1812,6 +1813,511 @@ describe('@claudedeck/runtime-driver', () => {
 
       await manager.stopAll();
     } finally {
+      for (const port of Array.from(perPortVncServers.keys())) {
+        await closeSimVncPort(port);
+      }
+    }
+  });
+
+  it('protects concurrent in-flight Lima starts, unmounts stale bind aliases, unwraps SOURCE_BASENAME, blocks hot-stage symlink escapes, cleans up failed startSpec, retries failed stop, and honors guest-provisioned marker', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'lima-regression-root');
+    const projConcurrentA = path.join(tempRoot, 'proj-conc-a');
+    const projConcurrentB = path.join(tempRoot, 'proj-conc-b');
+    const projAliasOld = path.join(tempRoot, 'proj-alias-old');
+    const projAliasNew = path.join(tempRoot, 'proj-alias-new');
+    const projUnwrapSrc = path.join(tempRoot, 'distinct-host-folder-name');
+    const projSymlinkEscape = path.join(tempRoot, 'proj-symlink-escape');
+
+    await Promise.all([
+      fs.promises.mkdir(projConcurrentA, { recursive: true }),
+      fs.promises.mkdir(projConcurrentB, { recursive: true }),
+      fs.promises.mkdir(projAliasOld, { recursive: true }),
+      fs.promises.mkdir(projAliasNew, { recursive: true }),
+      fs.promises.mkdir(path.join(projUnwrapSrc, 'nested'), { recursive: true }),
+      fs.promises.mkdir(projSymlinkEscape, { recursive: true }),
+    ]);
+
+    await fs.promises.writeFile(path.join(projConcurrentA, 'a.ts'), 'export const a = 1;\n', 'utf8');
+    await fs.promises.writeFile(path.join(projConcurrentB, 'b.ts'), 'export const b = 2;\n', 'utf8');
+    await fs.promises.writeFile(path.join(projAliasOld, 'ver.txt'), 'old\n', 'utf8');
+    await fs.promises.writeFile(path.join(projAliasNew, 'ver.txt'), 'new\n', 'utf8');
+    await fs.promises.writeFile(path.join(projUnwrapSrc, 'nested', 'ok.txt'), 'unwrapped\n', 'utf8');
+    await fs.promises.writeFile(path.join(fakeHomeDir, '.ssh', 'id_ed25519'), 'PRIVATE_KEY\n', 'utf8');
+
+    const mountConcA = validateAuthorizedMount(
+      { hostPath: projConcurrentA, guestAlias: 'conc-a', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountConcB = validateAuthorizedMount(
+      { hostPath: projConcurrentB, guestAlias: 'conc-b', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountAliasOld = validateAuthorizedMount(
+      { hostPath: projAliasOld, guestAlias: 'shared-app', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountAliasNew = validateAuthorizedMount(
+      { hostPath: projAliasNew, guestAlias: 'shared-app', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountUnwrap = validateAuthorizedMount(
+      { hostPath: projUnwrapSrc, guestAlias: 'clean-alias', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    const mountEscape = validateAuthorizedMount(
+      { hostPath: projSymlinkEscape, guestAlias: 'escape-alias', readOnly: true },
+      [],
+      { homeDir: fakeHomeDir },
+    );
+    // Add an internal symlink inside projSymlinkEscape pointing outside rootDir to ~/.ssh AFTER mount validation
+    await fs.promises.symlink(
+      path.join(fakeHomeDir, '.ssh'),
+      path.join(projSymlinkEscape, 'leaked-ssh'),
+    );
+
+    // 0. Verify detectLimactlBinary probes win32 limactl.exe paths and autoExecLima fails closed when limactl is absent
+    const fakeWinBinDir = path.join(tempRoot, 'win-lima-bin');
+    await fs.promises.mkdir(fakeWinBinDir, { recursive: true });
+    const fakeWinLimactl = path.join(fakeWinBinDir, 'limactl.exe');
+    await fs.promises.writeFile(fakeWinLimactl, 'MZ-fake-exe', { mode: 0o644 });
+    expect(
+      detectLimactlBinary({
+        platform: 'win32',
+        searchPaths: [path.join(fakeWinBinDir, 'missing.exe'), fakeWinLimactl],
+      }),
+    ).toBe(fakeWinLimactl);
+    expect(
+      detectLimactlBinary({
+        platform: 'win32',
+        searchPaths: [fakeWinBinDir],
+      }),
+    ).toBeNull();
+
+    const missingLimaManager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: true,
+      limactlBinaryOverride: null,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    const missingLimaProfile = createValidTestProfile({ runtimeMode: 'local-vm' });
+    await expect(missingLimaManager.start(missingLimaProfile)).rejects.toThrow(
+      /Lima \(limactl\) is not installed/i,
+    );
+    expect(missingLimaManager.getStatus(missingLimaProfile.id)).toBeNull();
+
+    // Find free test VNC ports
+    const findFreeMixedPort = async (startOffset: number): Promise<number> => {
+      for (let offset = startOffset; offset < startOffset + 80; offset += 1) {
+        const candidateMixed = 24230 + offset;
+        const alloc = deriveProfileNetworkAllocation(candidateMixed);
+        const canBind = await new Promise<boolean>((resolve) => {
+          const srv = net.createServer();
+          srv.once('error', () => resolve(false));
+          srv.listen(alloc.workspaceVncPort, '127.0.0.1', () => {
+            srv.close(() => resolve(true));
+          });
+        });
+        if (canBind) {
+          return candidateMixed;
+        }
+      }
+      throw new Error('Could not find free test VNC port');
+    };
+
+    const p1Port = await findFreeMixedPort(0);
+    const p2Port = await findFreeMixedPort((p1Port - 24230) + 1);
+    const p3Port = await findFreeMixedPort((p2Port - 24230) + 1);
+    const p4Port = await findFreeMixedPort((p3Port - 24230) + 1);
+
+    const profA = createValidTestProfile({
+      name: 'Concurrent Lima A',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountConcA],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-a',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: p1Port,
+        dedicatedDnsPort: p1Port + 1000,
+      },
+    });
+    const profB = createValidTestProfile({
+      name: 'Concurrent Lima B',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountConcB],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-b',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: p2Port,
+        dedicatedDnsPort: p2Port + 1000,
+      },
+    });
+    const profUnwrap = createValidTestProfile({
+      name: 'Hot-Stage Unwrap Profile',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountUnwrap],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-u',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: p3Port,
+        dedicatedDnsPort: p3Port + 1000,
+      },
+    });
+    const profEscape = createValidTestProfile({
+      name: 'Hot-Stage Symlink Escape Profile',
+      runtimeMode: 'local-vm',
+      authorizedMounts: [mountEscape],
+      proxy: {
+        mode: 'node',
+        targetId: 'node-us-e',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: p4Port,
+        dedicatedDnsPort: p4Port + 1000,
+      },
+    });
+
+    let vmCreated = false;
+    let vmRunning = false;
+    let guestProvisionedMarker = false;
+    let installGuestRunCount = 0;
+    let failStartSpecForProfileId: string | null = null;
+    let failNextStopForProfileId: string | null = null;
+    let releaseProfAStage!: () => void;
+    const profAStageGate = new Promise<void>((resolve) => {
+      releaseProfAStage = resolve;
+    });
+    let notifyProfAReachedStage!: () => void;
+    const profAReachedStage = new Promise<void>((resolve) => {
+      notifyProfAReachedStage = resolve;
+    });
+
+    const limaCalls: Array<{ args: string[] }> = [];
+    const perPortVncServers = new Map<number, net.Server>();
+
+    const bindSimVncPort = async (port: number): Promise<void> => {
+      if (perPortVncServers.has(port)) return;
+      const srv = net.createServer((sock) => {
+        sock.setNoDelay(true);
+        sock.on('error', () => sock.destroy());
+        sock.write(Buffer.from('RFB 003.008\n', 'ascii'));
+      });
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(port, '127.0.0.1', () => resolve());
+      });
+      perPortVncServers.set(port, srv);
+    };
+
+    const closeSimVncPort = async (port: number): Promise<void> => {
+      const srv = perPortVncServers.get(port);
+      if (!srv) return;
+      perPortVncServers.delete(port);
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    };
+
+    try {
+      const manager = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: fakeLimaRoot,
+        autoExecLima: true,
+        enableWsVncBridge: false,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async (_bin, args) => {
+          const argv = [...args];
+          limaCalls.push({ args: argv });
+
+          if (argv[0] === 'list' && argv[1] === '--json') {
+            if (!vmCreated) return { stdout: '', stderr: '' };
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmRunning ? 'Running' : 'Stopped' })}\n`,
+              stderr: '',
+            };
+          }
+
+          if (argv[0] === 'start') {
+            const templateArg = argv.find((a) => a.endsWith('base-template.yaml'));
+            const instanceDir = path.join(fakeLimaRoot, 'lima', 'claudedeck-base');
+            await fs.promises.mkdir(instanceDir, { recursive: true });
+            if (templateArg && fs.existsSync(templateArg)) {
+              await fs.promises.copyFile(templateArg, path.join(instanceDir, 'lima.yaml'));
+            }
+            vmCreated = true;
+            vmRunning = true;
+            return { stdout: 'started', stderr: '' };
+          }
+
+          if (argv[0] === 'stop') {
+            vmRunning = false;
+            return { stdout: 'stopped', stderr: '' };
+          }
+
+          // Simulate arm64 VM where claude-desktop is absent and /etc/claude-vm/guest-provisioned is written by install-claude-guest.sh
+          if (argv.some((a) => a.includes('echo READY'))) {
+            const probeScript = argv[argv.indexOf('-c') + 1] ?? '';
+            expect(probeScript).toContain('/etc/claude-vm/guest-provisioned');
+            return { stdout: guestProvisionedMarker ? 'READY\n' : 'MISSING\n', stderr: '' };
+          }
+
+          if (argv.includes('/opt/claudedeck/guest/install-claude-guest.sh')) {
+            installGuestRunCount += 1;
+            guestProvisionedMarker = true;
+            return { stdout: 'provisioned', stderr: '' };
+          }
+
+          // Hold profA right after ensureLimaBaseVmReady released limaLifecycleMutex (before this.runtimes.set!)
+          if (
+            argv[0] === 'copy' &&
+            argv[1] === '-r' &&
+            argv[2]?.endsWith(profA.id)
+          ) {
+            notifyProfAReachedStage();
+            await profAStageGate;
+          }
+
+          if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+            const envArg = argv[argv.indexOf('--env-file') + 1] ?? '';
+            const matchId = /\/var\/lib\/claudedeck\/([^/]+)\/bootstrap\.env$/.exec(envArg);
+            const profId = matchId?.[1] ?? '';
+            if (failStartSpecForProfileId === profId) {
+              throw new Error(`Simulated profile-netns-init.sh failure for ${profId}`);
+            }
+            const matchingProf = [profA, profB, profUnwrap, profEscape].find(
+              (p) => p.id === profId,
+            );
+            if (matchingProf) {
+              const vncPort = deriveProfileNetworkAllocation(
+                matchingProf.proxy.dedicatedMixedPort,
+              ).workspaceVncPort;
+              await bindSimVncPort(vncPort);
+            }
+            return { stdout: 'namespace started', stderr: '' };
+          }
+
+          if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+            return { stdout: 'VncSec99\n', stderr: '' };
+          }
+
+          if (argv.some((a) => a.includes('socat-dns-udp.pid'))) {
+            const profId = argv[argv.length - 3] ?? '';
+            if (failNextStopForProfileId === profId) {
+              failNextStopForProfileId = null;
+              throw new Error(`Simulated transient stop failure for ${profId}`);
+            }
+            const matchingProf = [profA, profB, profUnwrap, profEscape].find(
+              (p) => p.id === profId,
+            );
+            if (matchingProf) {
+              const vncPort = deriveProfileNetworkAllocation(
+                matchingProf.proxy.dedicatedMixedPort,
+              ).workspaceVncPort;
+              await closeSimVncPort(vncPort);
+            }
+            return { stdout: 'stopped namespace', stderr: '' };
+          }
+
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(manager);
+
+      // 1. Concurrent start race protection [P0-5] & guest-provisioned marker [P1-6]:
+      //    Start profA (provisions VM once, sets guestProvisionedMarker=true, then pauses in bundle staging while inFlightLimaStarts holds profA).
+      //    Start profB concurrently while profA is STILL in-flight (not yet in this.runtimes):
+      //    profB MUST detect profA via inFlightLimaStarts, NEVER run `limactl stop`, and skip re-running install-claude-guest.sh!
+      const startAPromise = manager.start(profA, {
+        allConfiguredMounts: [mountConcA, mountAliasOld, mountAliasNew],
+      });
+      await profAReachedStage;
+      expect(manager.getStatus(profA.id)).toBeNull(); // profA is NOT in this.runtimes yet!
+
+      const startBPromise = manager.start(profB);
+      // Let profB enter ensureLimaBaseVmReady while profA is still paused at bundle copy
+      await new Promise((r) => setTimeout(r, 50));
+      releaseProfAStage();
+
+      const [resA, resB] = await Promise.all([startAPromise, startBPromise]);
+      expect(resA.status).toBe('running');
+      expect(resB.status).toBe('running');
+      expect(limaCalls.filter((c) => c.args[0] === 'stop')).toHaveLength(0);
+      expect(installGuestRunCount).toBe(1); // guest-provisioned marker prevented second 600s install!
+
+      // 2. Symlink escape inside hot-staged mount [P0-6] fails closed BEFORE `limactl copy -r` runs!
+      const copyCallsBeforeEscape = limaCalls.filter(
+        (c) => c.args[0] === 'copy' && c.args[2] === projSymlinkEscape,
+      ).length;
+      await expect(manager.start(profEscape)).rejects.toThrow(
+        /Security violation: symbolic link "leaked-ssh" (points|resolves) outside authorized mount root/i,
+      );
+      const copyCallsAfterEscape = limaCalls.filter(
+        (c) => c.args[0] === 'copy' && c.args[2] === projSymlinkEscape,
+      ).length;
+      expect(copyCallsAfterEscape).toBe(copyCallsBeforeEscape);
+
+      // 3. Hot-stage unwrap passes SOURCE_BASENAME ("distinct-host-folder-name") != guestAlias ("clean-alias")
+      //    and unwraps nested directory deterministically in live bash execution!
+      const resUnwrap = await manager.start(profUnwrap);
+      expect(resUnwrap.status).toBe('running');
+      const unwrapCall = limaCalls.find(
+        (c) =>
+          c.args.some((a) => a.includes('SOURCE_BASENAME="$4"')) &&
+          c.args.includes(profUnwrap.id),
+      );
+      expect(unwrapCall).toBeTruthy();
+      expect(unwrapCall!.args.slice(-4)).toEqual([
+        profUnwrap.id,
+        'clean-alias',
+        `/tmp/claudedeck-mnt-${profUnwrap.id}-clean-alias`,
+        'distinct-host-folder-name',
+      ]);
+
+      // Live bash verification of the emitted unwrap script
+      const unwrapScriptRaw = unwrapCall!.args[unwrapCall!.args.indexOf('-c') + 1]!;
+      const simUnwrapRoot = path.join(tempRoot, 'sim-unwrap-mounts');
+      const simStageDir = path.join(tempRoot, 'sim-stage-tmp');
+      await fs.promises.mkdir(path.join(simStageDir, 'distinct-host-folder-name', 'nested'), {
+        recursive: true,
+      });
+      await fs.promises.writeFile(path.join(simStageDir, '.claudedeck-stage-root'), '', 'utf8');
+      await fs.promises.writeFile(
+        path.join(simStageDir, 'distinct-host-folder-name', 'nested', 'ok.txt'),
+        'live-unwrapped\n',
+        'utf8',
+      );
+      const localUnwrapScript = unwrapScriptRaw
+        .replaceAll('/var/lib/claudedeck/mounts', simUnwrapRoot)
+        .replaceAll('-o root -g root ', '')
+        .replaceAll('--one-file-system ', '');
+      const localUnwrapScriptPath = path.join(tempRoot, 'run-unwrap.sh');
+      await fs.promises.writeFile(localUnwrapScriptPath, `${localUnwrapScript}\n`, { mode: 0o755 });
+      await execFileAsync('bash', [
+        localUnwrapScriptPath,
+        profUnwrap.id,
+        'clean-alias',
+        simStageDir,
+        'distinct-host-folder-name',
+      ]);
+      expect(
+        fs.readFileSync(
+          path.join(simUnwrapRoot, profUnwrap.id, 'clean-alias', 'nested', 'ok.txt'),
+          'utf8',
+        ),
+      ).toBe('live-unwrapped\n');
+      expect(fs.existsSync(simStageDir)).toBe(false);
+
+      // 4. Stale bind-mount alias replacement [P0-6]: updating shared-app from mountAliasOld -> mountAliasNew
+      //    unmounts existing mountpoint at ${dst} BEFORE binding new source!
+      const profAlias = {
+        ...profB,
+        authorizedMounts: [mountAliasOld],
+      };
+      await manager.start(profAlias);
+      const callsBeforeSwap = limaCalls.length;
+      await manager.start({
+        ...profB,
+        authorizedMounts: [mountAliasNew],
+      });
+      const swapCalls = limaCalls.slice(callsBeforeSwap);
+      const bindSyncCall = swapCalls.find((c) => c.args.some((a) => a.includes('BIND_SPEC="$2"')));
+      expect(bindSyncCall).toBeTruthy();
+      const bindSyncScript = bindSyncCall!.args[bindSyncCall!.args.indexOf('-c') + 1]!;
+      expect(bindSyncScript).toContain('if mountpoint -q "${dst}" 2>/dev/null; then');
+      expect(bindSyncScript).toContain('umount -l "${dst}" 2>/dev/null || true');
+      expect(bindSyncScript).not.toContain('if ! mountpoint -q "${dst}" 2>/dev/null; then\n      mount --bind');
+
+      // Live bash verification that an already-mounted ${dst} is unmounted and re-bound to the new source
+      const simBindRoot = path.join(tempRoot, 'sim-bind-mounts');
+      const simSharedNewSrc = path.join(tempRoot, 'sim-shared-new-src');
+      const bindActionLog = path.join(tempRoot, 'bind-actions.log');
+      const fakeMountBins = path.join(tempRoot, 'fake-mount-bins');
+      await Promise.all([
+        fs.promises.mkdir(path.join(simBindRoot, profB.id, 'shared-app'), { recursive: true }),
+        fs.promises.mkdir(simSharedNewSrc, { recursive: true }),
+        fs.promises.mkdir(fakeMountBins, { recursive: true }),
+      ]);
+      const mountedMarker = path.join(tempRoot, 'dst-is-mounted');
+      await fs.promises.writeFile(mountedMarker, '1', 'utf8');
+      await fs.promises.writeFile(
+        path.join(fakeMountBins, 'mountpoint'),
+        `#!/bin/sh\n[ -f "${mountedMarker}" ]\n`,
+        { mode: 0o755 },
+      );
+      await fs.promises.writeFile(
+        path.join(fakeMountBins, 'umount'),
+        `#!/bin/sh\nrm -f "${mountedMarker}"\nprintf 'umount %s\\n' "$*" >> "${bindActionLog}"\n`,
+        { mode: 0o755 },
+      );
+      await fs.promises.writeFile(
+        path.join(fakeMountBins, 'mount'),
+        `#!/bin/sh\ntouch "${mountedMarker}"\nprintf 'mount %s\\n' "$*" >> "${bindActionLog}"\n`,
+        { mode: 0o755 },
+      );
+      const localBindScript = bindSyncScript
+        .replaceAll('/var/lib/claudedeck/mounts', simBindRoot)
+        .replaceAll('-o root -g root ', '')
+        .replaceAll('--one-file-system ', '');
+      const localBindScriptPath = path.join(tempRoot, 'run-bind-sync.sh');
+      await fs.promises.writeFile(localBindScriptPath, `${localBindScript}\n`, { mode: 0o755 });
+      await execFileAsync(
+        'bash',
+        [localBindScriptPath, profB.id, `shared-app\t${simSharedNewSrc}`, 'shared-app'],
+        { env: { PATH: `${fakeMountBins}:${process.env.PATH ?? '/usr/bin:/bin'}` } },
+      );
+      const bindActions = fs.readFileSync(bindActionLog, 'utf8');
+      expect(bindActions).toContain(`umount -l ${path.join(simBindRoot, profB.id, 'shared-app')}`);
+      expect(bindActions).toContain(
+        `mount --bind ${simSharedNewSrc} ${path.join(simBindRoot, profB.id, 'shared-app')}`,
+      );
+
+      // 5. Failed startSpec triggers stopSpec cleanup in catch block [P1-2]!
+      await manager.stop(profUnwrap.id);
+      failStartSpecForProfileId = profUnwrap.id;
+      const callsBeforeFailedStart = limaCalls.length;
+      await expect(manager.start(profUnwrap)).rejects.toThrow(/Simulated profile-netns-init\.sh failure/);
+      failStartSpecForProfileId = null;
+      const failedStartCalls = limaCalls.slice(callsBeforeFailedStart);
+      const startSpecIndex = failedStartCalls.findIndex((c) =>
+        c.args.includes('/opt/claudedeck/guest/profile-netns-init.sh'),
+      );
+      const postFailureStopIndex = failedStartCalls.findIndex(
+        (c, idx) => idx > startSpecIndex && c.args.some((a) => a.includes('socat-dns-udp.pid')),
+      );
+      expect(startSpecIndex).toBeGreaterThan(-1);
+      expect(postFailureStopIndex).toBeGreaterThan(startSpecIndex);
+
+      // 6. Retryable stopUnlocked [P1-2]: when execLimaSpec(stopSpec) throws, status becomes 'error'
+      //    and limaVmName is preserved so a subsequent stop() retry tears down the guest namespace!
+      failNextStopForProfileId = profA.id;
+      await expect(manager.stop(profA.id)).rejects.toThrow(/Simulated transient stop failure/);
+      const erroredStatus = manager.getStatus(profA.id);
+      expect(erroredStatus?.status).toBe('error');
+      expect(erroredStatus?.limaVmName).toBe('claudedeck-base');
+
+      const callsBeforeRetryStop = limaCalls.length;
+      const recoveredStop = await manager.stop(profA.id);
+      expect(recoveredStop.status).toBe('stopped');
+      expect(recoveredStop.limaVmName).toBeNull();
+      const retryStopCalls = limaCalls.slice(callsBeforeRetryStop);
+      expect(
+        retryStopCalls.some(
+          (c) =>
+            c.args.some((a) => a.includes('socat-dns-udp.pid')) &&
+            c.args[c.args.length - 3] === profA.id,
+        ),
+      ).toBe(true);
+
+      await manager.stopAll();
+    } finally {
+      releaseProfAStage();
       for (const port of Array.from(perPortVncServers.keys())) {
         await closeSimVncPort(port);
       }

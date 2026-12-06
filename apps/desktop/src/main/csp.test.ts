@@ -15,6 +15,7 @@ import {
   GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS,
   buildMainConsoleCsp,
   evaluateHostClipboardReadGuard,
+  extractAllowedRemoteWssOrigins,
   hashClipboardTextSha256,
   isAllowedMainConsoleRequestUrl,
   isAllowedPopoutNavigationUrl,
@@ -142,8 +143,18 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
       makeRemoteVpsProfile('wss://printer.local:8443/tunnel'),
       makeRemoteVpsProfile('wss://metadata.google.internal/computeMetadata'),
       makeRemoteVpsProfile('wss://*.example.com:8443/tunnel'),
+      makeRemoteVpsProfile('wss://evil$&.example.com:8443/tunnel'),
+      makeRemoteVpsProfile('wss://bad_underscore.example.com:8443/tunnel'),
       makeRemoteVpsProfile('wss://legit-vps.example.org:9443/v1'),
     ];
+
+    expect(
+      Array.from(
+        extractAllowedRemoteWssOrigins([
+          makeRemoteVpsProfile('wss://evil$&.example.com:8443/tunnel'),
+        ]),
+      ),
+    ).toEqual([]);
 
     const csp = buildMainConsoleCsp(hostileProfiles);
     const connectSrc = extractConnectSrcDirective(csp);
@@ -187,6 +198,15 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('removeListener');
 
     expect(indexSource).toContain("protocol.handle('file'");
+    expect(indexSource).toContain('fs.realpathSync.native');
+    expect(indexSource).toContain('isSenderBrowserWindowFocused');
+    expect(indexSource).toContain('BrowserWindow.fromWebContents(event.sender)');
+    expect(indexSource).toContain('session.defaultSession.setPermissionRequestHandler');
+    expect(indexSource).toContain('session.defaultSession.setPermissionCheckHandler');
+    expect(indexSource).toContain('filterLegacySecretsEnvelopeForDarwin');
+    expect(indexSource).toContain(
+      '() => `<meta http-equiv="Content-Security-Policy" content="${metaSafeCsp}" />`',
+    );
     expect(indexSource).toContain('isPackagedBuild');
     expect(indexSource).toContain('!process.defaultApp');
     expect(indexSource).toContain('isInsideDistRenderer');
@@ -464,6 +484,7 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     const sensitiveProfile: Profile = {
       ...rawProfile,
       notes: 'Private internal operator notes & recovery phrase',
+      lastError: 'Internal host stack trace /Users/alice/.ssh/config',
       authorizedMounts: [
         {
           id: 'm1',
@@ -485,6 +506,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(redactedProfile.name).toBe(sensitiveProfile.name);
     expect(redactedProfile.authorizedMounts).toEqual([]);
     expect(redactedProfile.notes).toBe('');
+    expect(redactedProfile.remoteVps).toBeNull();
+    expect(redactedProfile.geo.resolvedExitIp).toBeNull();
+    expect(redactedProfile.geo.resolvedAsn).toBeNull();
+    expect(redactedProfile.proxy.targetId).toBeNull();
+    expect(redactedProfile.lastError).toBeNull();
     expect(redactedProfile.claudeAccount.email).toBeNull();
     expect(redactedProfile.claudeAccount.plan).toBe('Max 20x');
 
@@ -497,6 +523,7 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
       vncWsEndpoint: 'ws://127.0.0.1:6081/websockify',
       vncWsToken: 'ephemeral-ws-token-123',
       vncAuthPassword: 'vnc-pass-8ch',
+      limaVmName: 'claudedeck-host-vm-1',
       claudeCodeLaunchCmd: 'limactl shell claudedeck-1 -- claude',
       codeSessionId: 'sess-1',
       tunnelConnected: true,
@@ -510,8 +537,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
 
     expect(redactRuntimeStatusForPopout(null)).toBeNull();
     const redactedStatus = redactRuntimeStatusForPopout(fullStatus)!;
+    expect(() => RuntimeInstanceInfoSchema.parse(redactedStatus)).not.toThrow();
     expect(redactedStatus.bundleDir).toBe('');
+    expect(redactedStatus.limaVmName).toBeNull();
     expect(redactedStatus.claudeCodeLaunchCmd).toBeNull();
+    expect(redactedStatus.codeSessionId).toBeNull();
     expect(redactedStatus.mountedPaths).toEqual([]);
     expect(redactedStatus.appliedEnv).toEqual({});
     expect(redactedStatus.vncEndpoint).toBe('vnc://127.0.0.1:5901');
@@ -569,6 +599,28 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
         pid,
         indexPathname,
         'http://127.0.0.1:5179',
+      ),
+    ).toBe(false);
+
+    // Windows case-insensitive full file:// pathname normalization (not just drive letter)
+    const winAllowedPathname =
+      '/C:/Users/Alice/AppData/Local/Programs/Claude-VM/resources/dist-renderer/index.html';
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `file:///c:/users/alice/appdata/local/programs/claude-vm/resources/dist-renderer/index.html?view=vnc-popout&profileId=${pid}`,
+        pid,
+        winAllowedPathname,
+        null,
+        'win32',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedPopoutNavigationUrl(
+        `file:///c:/users/alice/appdata/local/programs/claude-vm/resources/dist-renderer/other.html?view=vnc-popout&profileId=${pid}`,
+        pid,
+        winAllowedPathname,
+        null,
+        'win32',
       ),
     ).toBe(false);
   });

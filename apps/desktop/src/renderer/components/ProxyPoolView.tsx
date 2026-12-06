@@ -115,7 +115,10 @@ function stripControlChars(value: string): string {
   return out;
 }
 
-function sanitizeImportFileName(rawName: string): {
+function sanitizeImportFileName(
+  rawName: string,
+  fallbackStem: string,
+): {
   displayName: string;
   sourceStem: string;
 } {
@@ -124,18 +127,18 @@ function sanitizeImportFileName(rawName: string): {
   const cleaned = stripControlChars(baseSegment).trim();
   const displayName = cleaned.slice(0, 120) || 'proxies.txt';
   const withoutExt = displayName.replace(/\.[^.]+$/, '').trim();
-  const sourceStem = (withoutExt || displayName).slice(0, 80) || '代理池';
+  const sourceStem = (withoutExt || displayName).slice(0, 80) || fallbackStem;
   return { displayName, sourceStem };
 }
 
-function readFileTextSafely(file: File): Promise<string> {
+function readFileTextSafely(file: File, readErrorMessage: string): Promise<string> {
   if (typeof file.text === 'function') {
     return file.text();
   }
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-    reader.onerror = () => reject(new Error('读取文件内容失败，请重试。'));
+    reader.onerror = () => reject(new Error(readErrorMessage));
     reader.readAsText(file);
   });
 }
@@ -157,6 +160,7 @@ export function ProxyPoolView({
   const [probing, setProbing] = useState(false);
   const [viewError, setViewError] = useState<string | null>(null);
   const [viewInfo, setViewInfo] = useState<string | null>(null);
+  const [viewInfoTone, setViewInfoTone] = useState<'ok' | 'warn'>('ok');
   const [importModalError, setImportModalError] = useState<string | null>(null);
   const [manualModalError, setManualModalError] = useState<string | null>(null);
 
@@ -330,8 +334,14 @@ export function ProxyPoolView({
       return;
     }
     try {
-      const text = await readFileTextSafely(file);
-      const { displayName, sourceStem } = sanitizeImportFileName(file.name);
+      const text = await readFileTextSafely(
+        file,
+        t('读取文件内容失败，请重试。', 'Failed to read file contents. Please try again.'),
+      );
+      const { displayName, sourceStem } = sanitizeImportFileName(
+        file.name,
+        t('代理池', 'Proxy Pool'),
+      );
       setQuickInputText(text);
       setQuickLoadedFileName(displayName);
       setQuickSourceName(sourceStem);
@@ -397,17 +407,28 @@ export function ProxyPoolView({
       onProxiesUpdated(next);
       setQuickInputText('');
       setQuickLoadedFileName(null);
-      setViewInfo(
-        detectedKind === 'proxy-lines'
-          ? t(
-              `已添加 ${actualAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
-              `Added ${actualAdded} proxy node(s) to "${targetSourceName}" (${next.nodes.length} total in pool).`,
-            )
-          : t(
-              `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
-              `Imported "${targetSourceName}" (${next.nodes.length} total nodes in pool).`,
-            ),
-      );
+      if (actualAdded === 0) {
+        setViewInfoTone('warn');
+        setViewInfo(
+          t(
+            '未新增节点（全部为重复代理，已自动跳过）。',
+            'No new nodes added (all entries were duplicates and skipped).',
+          ),
+        );
+      } else {
+        setViewInfoTone('ok');
+        setViewInfo(
+          detectedKind === 'proxy-lines'
+            ? t(
+                `已添加 ${actualAdded} 条代理至「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+                `Added ${actualAdded} proxy node(s) to "${targetSourceName}" (${next.nodes.length} total in pool).`,
+              )
+            : t(
+                `已成功导入「${targetSourceName}」（代理池共 ${next.nodes.length} 个节点）。`,
+                `Imported "${targetSourceName}" (${next.nodes.length} total nodes in pool).`,
+              ),
+        );
+      }
     } catch (err) {
       setViewError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -502,6 +523,7 @@ export function ProxyPoolView({
       onProxiesUpdated(nextProxies);
       setMihomoDownloadUrl('');
       setMihomoExpectedSha256('');
+      setViewInfoTone('ok');
       setViewInfo(
         t(
           `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${result.binaryPath} (${result.sha256.slice(0, 12)}…)。`,
@@ -551,6 +573,7 @@ export function ProxyPoolView({
     try {
       const next = await api.importLocalProxyClient(client.id);
       onProxiesUpdated(next);
+      setViewInfoTone('ok');
       setViewInfo(
         t(
           `已只读导入本机配置「${client.clientName} · ${client.profileName}」（共 ${next.nodes.length} 个可用节点，原客户端文件零修改）。`,
@@ -613,14 +636,49 @@ export function ProxyPoolView({
     }
   };
 
+  const closeAndResetManualModal = () => {
+    setManualModalOpen(false);
+    setManualModalError(null);
+    setManualName('');
+    setManualProtocol('socks5');
+    setManualServer('');
+    setManualPort('1080');
+    setManualUsername('');
+    setManualPassword('');
+    setManualPrivateKeyPem('');
+    setManualTls(false);
+    setManualSni('');
+  };
+
   const handleAddManualSubmit = async () => {
     if (savingManualRef.current) return;
-    const portNum = Number.parseInt(manualPort, 10);
-    if (!manualName.trim() || !manualServer.trim() || Number.isNaN(portNum)) {
+    const trimmedName = manualName.trim();
+    const trimmedServer = manualServer.trim();
+    if (!trimmedName || !trimmedServer) {
       setManualModalError(
         t(
           '请填写完整节点名称、服务器地址与有效端口。',
           'Node name, server host, and a valid port are required.',
+        ),
+      );
+      return;
+    }
+    if (trimmedName.length > 80) {
+      setManualModalError(
+        t(
+          '节点名称不能超过 80 个字符。',
+          'Node name must be 80 characters or fewer.',
+        ),
+      );
+      return;
+    }
+    const trimmedPort = manualPort.trim();
+    const portNum = /^\d+$/.test(trimmedPort) ? Number.parseInt(trimmedPort, 10) : Number.NaN;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setManualModalError(
+        t(
+          '端口必须为 1 到 65535 之间的有效整数。',
+          'Port must be a valid integer between 1 and 65535.',
         ),
       );
       return;
@@ -630,9 +688,9 @@ export function ProxyPoolView({
     setManualModalError(null);
     try {
       const next = await api.addManualProxy({
-        name: manualName.trim(),
+        name: trimmedName,
         protocol: manualProtocol,
-        server: manualServer.trim(),
+        server: trimmedServer,
         port: portNum,
         username: manualUsername.trim() || undefined,
         password: manualPassword || undefined,
@@ -644,14 +702,7 @@ export function ProxyPoolView({
         sni: manualSni.trim() || undefined,
       });
       onProxiesUpdated(next);
-      setManualModalOpen(false);
-      setManualModalError(null);
-      setManualName('');
-      setManualServer('');
-      setManualUsername('');
-      setManualPassword('');
-      setManualPrivateKeyPem('');
-      setManualSni('');
+      closeAndResetManualModal();
     } catch (err) {
       setManualModalError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -670,9 +721,10 @@ export function ProxyPoolView({
 
   const handleSaveChain = async () => {
     if (savingChainRef.current) return;
+    const trimmedChainName = chainName.trim();
     const validHops = hopIds.map((id) => id.trim()).filter(Boolean);
     if (
-      !chainName.trim() ||
+      !trimmedChainName ||
       validHops.length < 2 ||
       validHops.length > 5 ||
       validHops.length !== hopIds.length
@@ -685,12 +737,30 @@ export function ProxyPoolView({
       );
       return;
     }
+    if (trimmedChainName.length > 80) {
+      setViewError(
+        t(
+          '代理链名称不能超过 80 个字符。',
+          'Chain name must be 80 characters or fewer.',
+        ),
+      );
+      return;
+    }
+    if (new Set(validHops).size !== validHops.length) {
+      setViewError(
+        t(
+          '代理链中不能重复选择同一个节点（禁止自环路由）。',
+          'Proxy chain hops must be distinct nodes (self-loops are forbidden).',
+        ),
+      );
+      return;
+    }
     savingChainRef.current = true;
     setSavingChain(true);
     setViewError(null);
     try {
       const next = await api.saveProxyChain({
-        name: chainName.trim(),
+        name: trimmedChainName,
         hopNodeIds: validHops,
       });
       onProxiesUpdated(next);
@@ -768,6 +838,7 @@ export function ProxyPoolView({
         res.warnings.length > 0 ? ` · 警告：${res.warnings.join('；')}` : '';
       const warningSuffixEn =
         res.warnings.length > 0 ? ` · Warnings: ${res.warnings.join('; ')}` : '';
+      setViewInfoTone('ok');
       setViewInfo(
         t(
           `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${warningSuffixZh}`,
@@ -895,7 +966,7 @@ export function ProxyPoolView({
             type="button"
             className="btn"
             onClick={() => {
-              setManualModalError(null);
+              closeAndResetManualModal();
               setManualModalOpen(true);
             }}
           >
@@ -940,11 +1011,21 @@ export function ProxyPoolView({
         aria-live="polite"
         aria-atomic="true"
         data-testid="proxy-pool-status"
-        className={viewInfo ? 'alert alert--ok' : 'sr-only'}
+        className={
+          viewInfo
+            ? viewInfoTone === 'warn'
+              ? 'alert alert--warn'
+              : 'alert alert--ok'
+            : 'sr-only'
+        }
       >
         {viewInfo ? (
           <>
-            <CheckCircle2 size={16} aria-hidden="true" />
+            {viewInfoTone === 'warn' ? (
+              <AlertTriangle size={16} aria-hidden="true" />
+            ) : (
+              <CheckCircle2 size={16} aria-hidden="true" />
+            )}
             <span>{viewInfo}</span>
           </>
         ) : null}
@@ -1556,15 +1637,15 @@ export function ProxyPoolView({
                 displayedNodes.map((node) => (
                   <tr key={node.id}>
                     <th scope="row">{node.name}</th>
-                    <td data-label={t('协议 Protocol', 'Protocol')}>
+                    <td data-label={t('协议', 'Protocol')}>
                       <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
                     </td>
-                    <td data-label={t('服务器与端口 Endpoint', 'Endpoint')}>
+                    <td data-label={t('服务器与端口', 'Endpoint')}>
                       <span className="mono">
                         {node.server}:{node.port}
                       </span>
                     </td>
-                    <td data-label={t('传输与 TLS Transport', 'Transport & TLS')}>
+                    <td data-label={t('传输与 TLS', 'Transport')}>
                       <div className="badge-row">
                         <span className="badge">{node.transport.toUpperCase()}</span>
                         {node.tls ? (
@@ -1577,7 +1658,7 @@ export function ProxyPoolView({
                         )}
                       </div>
                     </td>
-                    <td data-label={t('TCP 延迟 Latency', 'TCP Latency')}>
+                    <td data-label={t('TCP 延迟', 'Latency')}>
                       {node.latencyMs !== null ? (
                         <span
                           className={
@@ -1587,7 +1668,15 @@ export function ProxyPoolView({
                           {node.latencyMs} ms
                         </span>
                       ) : node.lastError ? (
-                        <span className="badge badge--err">{t('超时', 'Timeout')}</span>
+                        /skipped direct tcp probe/i.test(node.lastError) ? (
+                          <span className="badge badge--cyan" title={node.lastError}>
+                            {t('防关联跳过', 'Chain Hop')}
+                          </span>
+                        ) : (
+                          <span className="badge badge--err" title={node.lastError}>
+                            {t('超时', 'Timeout')}
+                          </span>
+                        )
                       ) : (
                         <span className="badge">{t('未测速', 'Unprobed')}</span>
                       )}
@@ -1752,17 +1841,19 @@ export function ProxyPoolView({
                     <div className="cell-stack">
                       <div className="badge-row">
                         <strong>{chain.name}</strong>
-                        <span className="badge badge--cyan">{chain.hopNodeIds.length} Hops</span>
+                        <span className="badge badge--cyan">
+                          {t(`${chain.hopNodeIds.length} 跳`, `${chain.hopNodeIds.length} Hops`)}
+                        </span>
                       </div>
                       <div className="badge-row">
                         {chain.hopNodeIds.map((hopId, idx) => (
-                          <span key={hopId} className="badge-row">
+                          <span key={`${hopId}-${idx}`} className="badge-row">
                             <span className="badge mono">
                               {idx === 0
-                                ? 'Relay: '
+                                ? t('中转: ', 'Relay: ')
                                 : idx === chain.hopNodeIds.length - 1
-                                  ? 'Exit: '
-                                  : `Hop ${idx + 1}: `}
+                                  ? t('出口: ', 'Exit: ')
+                                  : t(`第 ${idx + 1} 跳: `, `Hop ${idx + 1}: `)}
                               {resolveNodeName(hopId)}
                             </span>
                             {idx < chain.hopNodeIds.length - 1 ? (
@@ -1896,8 +1987,11 @@ export function ProxyPoolView({
                             title={
                               client.reason ??
                               (client.format === 'encrypted-unsupported'
-                                ? 'Encrypted configuration cannot be read directly'
-                                : 'Configuration cannot be imported')
+                                ? t(
+                                    '加密配置不支持直接读取',
+                                    'Encrypted configuration cannot be read directly',
+                                  )
+                                : t('该配置无法导入', 'Configuration cannot be imported'))
                             }
                           >
                             {client.format === 'encrypted-unsupported' ? (
@@ -1951,7 +2045,9 @@ export function ProxyPoolView({
             <span className="badge-row">
               {mihomoInfo ? (
                 mihomoInfo.installed ? (
-                  <span className="badge badge--ok">Mihomo Core Installed</span>
+                  <span className="badge badge--ok">
+                    {t('Mihomo 内核已安装', 'Mihomo Core Installed')}
+                  </span>
                 ) : (
                   <span className="badge badge--cyan">
                     {t('Pure-Node HTTP/SOCKS5 已就绪', 'Pure-Node HTTP/SOCKS5 Ready')}
@@ -1979,10 +2075,16 @@ export function ProxyPoolView({
                 <div className="cell-stack" style={{ gap: '0.5rem' }}>
                   <div className="badge-row">
                     <span className="badge badge--warn">
-                      Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)
+                      {t(
+                        '未安装 Mihomo（VLESS/Trojan/Hysteria2 可选安装）',
+                        'Mihomo Not Installed (Optional for VLESS/Trojan/Hysteria2)',
+                      )}
                     </span>
                     <span className="badge badge--cyan">
-                      Pure-Node HTTP/SOCKS5 Bridge Fallback Active
+                      {t(
+                        'Pure-Node HTTP/SOCKS5 回退桥接已激活',
+                        'Pure-Node HTTP/SOCKS5 Bridge Fallback Active',
+                      )}
                     </span>
                   </div>
                   <div className="badge-row">
@@ -2009,14 +2111,14 @@ export function ProxyPoolView({
                         </button>
                       </>
                     ) : null}
-                    <span className="field__hint">Release Asset:</span>
+                    <span className="field__hint">{t('推荐安装包:', 'Release Asset:')}</span>
                     <code className="badge mono">{mihomoInfo.recommendedAssetName}</code>
-                    <span className="field__hint">Target Path:</span>
+                    <span className="field__hint">{t('目标安装路径:', 'Target Path:')}</span>
                     <code className="badge mono">{mihomoInfo.targetInstallPath}</code>
                   </div>
                   {mihomoInfo.recommendedReleaseUrl ? (
                     <div className="badge-row">
-                      <span className="field__hint">Official Releases URL:</span>
+                      <span className="field__hint">{t('官方发布页:', 'Official Releases URL:')}</span>
                       <code className="badge mono">{mihomoInfo.recommendedReleaseUrl}</code>
                     </div>
                   ) : null}
@@ -2046,7 +2148,10 @@ export function ProxyPoolView({
                           <input
                             id={mihomoShaInputId}
                             className="input input--mono"
-                            placeholder="64-hex SHA-256 digest from official MetaCubeX/mihomo release"
+                            placeholder={t(
+                              '粘贴 MetaCubeX/mihomo 官方发布的 64 位十六进制 SHA-256 摘要',
+                              '64-hex SHA-256 digest from official MetaCubeX/mihomo release',
+                            )}
                             value={mihomoExpectedSha256}
                             onChange={(e) => {
                               setMihomoExpectedSha256(e.target.value);
@@ -2263,20 +2368,14 @@ export function ProxyPoolView({
           '支持静态住宅 ISP HTTP / SOCKS5 / SSH / Trojan / VLESS 节点直连绑定',
           'Add static residential HTTP, SOCKS5, SSH, Trojan, or VLESS proxy nodes',
         )}
-        onClose={() => {
-          setManualModalError(null);
-          setManualModalOpen(false);
-        }}
+        onClose={closeAndResetManualModal}
         footer={
           <>
             <button
               type="button"
               className="btn"
               disabled={savingManual}
-              onClick={() => {
-                setManualModalError(null);
-                setManualModalOpen(false);
-              }}
+              onClick={closeAndResetManualModal}
             >
               {isEn ? (
                 'Cancel'
@@ -2366,6 +2465,8 @@ export function ProxyPoolView({
             <input
               id="man-port"
               type="number"
+              min={1}
+              max={65535}
               className="input input--mono"
               value={manualPort}
               onChange={(e) => setManualPort(e.target.value)}

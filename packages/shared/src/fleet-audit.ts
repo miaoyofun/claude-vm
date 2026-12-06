@@ -13,6 +13,7 @@ import type { AuthorizedMount, Profile } from './schemas.js';
 
 export interface FleetAuditOptions {
   homeDir?: string;
+  platform?: NodeJS.Platform;
 }
 
 interface CollisionOccurrence {
@@ -78,11 +79,47 @@ function collectCollisionFindings(params: {
   return findings;
 }
 
-function replaceLiteralAll(haystack: string, needle: string, replacement: string): string {
-  if (!needle || needle === '/' || /^[A-Za-z]:[\\/]?$/.test(needle) || !haystack.includes(needle)) {
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildHostPathRedactionRegex(needle: string): RegExp | null {
+  const trimmed = needle.trim().replace(/[\\/]+$/, '');
+  if (!trimmed || trimmed.length <= 1 || /^[A-Za-z]:$/.test(trimmed)) {
+    return null;
+  }
+
+  const isWindowsPath = /^[A-Za-z]:(?:[\\/]|$)/.test(needle.trim()) || trimmed.includes('\\');
+  if (isWindowsPath) {
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+    if (segments.length < 2) {
+      return null;
+    }
+    const pattern = segments.map((seg) => escapeRegExp(seg)).join('[\\\\/]+');
+    return new RegExp(pattern, 'gi');
+  }
+
+  if (trimmed.startsWith('/')) {
+    const segments = trimmed.split(/\/+/).filter(Boolean);
+    if (segments.length === 0) {
+      return null;
+    }
+    const pattern = `/${segments.map((seg) => escapeRegExp(seg)).join('/+')}`;
+    return new RegExp(pattern, 'gi');
+  }
+
+  return new RegExp(escapeRegExp(trimmed), 'gi');
+}
+
+export function replaceLiteralAll(haystack: string, needle: string, replacement: string): string {
+  if (!haystack || !needle) {
     return haystack;
   }
-  return haystack.split(needle).join(replacement);
+  const rx = buildHostPathRedactionRegex(needle);
+  if (!rx) {
+    return haystack;
+  }
+  return haystack.replace(rx, () => replacement);
 }
 
 function collectPathVariants(rawPath: string): string[] {
@@ -96,8 +133,20 @@ function collectPathVariants(rawPath: string): string[] {
   };
 
   addVariant(rawPath);
-  if (path.isAbsolute(rawPath)) {
-    const resolved = path.resolve(rawPath);
+  const trimmedRaw = rawPath.trim();
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmedRaw);
+  if (isWinAbs) {
+    const resolvedWin = path.win32.resolve(trimmedRaw);
+    addVariant(resolvedWin);
+    if (process.platform === 'win32') {
+      try {
+        addVariant(fs.realpathSync(resolvedWin));
+      } catch {
+        // Path may be virtual or non-existent during audit / unit tests
+      }
+    }
+  } else if (path.isAbsolute(trimmedRaw)) {
+    const resolved = path.resolve(trimmedRaw);
     addVariant(resolved);
     try {
       addVariant(fs.realpathSync(resolved));
@@ -116,7 +165,7 @@ function safeGuestMountPath(guestAlias: string): string {
   }
 }
 
-function redactMountErrorDetail(
+export function redactMountErrorDetail(
   rawDetail: string,
   mountHostPath: string,
   guestPath: string,
@@ -136,12 +185,21 @@ function redactMountErrorDetail(
     }
   }
 
-  const sortedNeedles = Array.from(needles).sort((a, b) => b.length - a.length);
+  const normalizedNeedleLength = (s: string): number => s.replace(/[\\/]+/g, '/').length;
+  const sortedNeedles = Array.from(needles).sort(
+    (a, b) => normalizedNeedleLength(b) - normalizedNeedleLength(a) || b.length - a.length,
+  );
+
+  let sentinel = '\u0000__CD_REDACTED__\u0000';
+  while (rawDetail.includes(sentinel)) {
+    sentinel = `_${sentinel}_`;
+  }
+
   let detail = rawDetail;
   for (const needle of sortedNeedles) {
-    detail = replaceLiteralAll(detail, needle, guestPath);
+    detail = replaceLiteralAll(detail, needle, sentinel);
   }
-  return detail;
+  return detail.split(sentinel).join(guestPath);
 }
 
 export function runFleetIsolationAudit(
@@ -494,6 +552,7 @@ export function runFleetIsolationAudit(
             {
               homeDir: options.homeDir,
               id: mount.id,
+              platform: options.platform,
             },
           );
           validatedMounts.push(checked);

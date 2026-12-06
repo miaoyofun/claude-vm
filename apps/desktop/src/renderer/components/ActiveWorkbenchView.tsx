@@ -520,15 +520,44 @@ function IsolatedWindowControlBar({
           role="status"
           aria-label="Isolated Window Live Telemetry"
         >
-          <span className="badge badge--cyan mono">Partition: {windowInfo.partition}</span>
-          <span className="badge badge--ok mono">TZ: {windowInfo.appliedTz}</span>
-          <span className="badge badge--cyan mono">Locale: {windowInfo.appliedLocale}</span>
-          <span className={windowInfo.cdpOverridesApplied ? 'badge badge--ok' : 'badge badge--warn'}>
-            CDP Overrides: {windowInfo.cdpOverridesApplied ? 'Active' : 'Inactive'}
+          <span className="badge badge--cyan mono">
+            {t(`分区: ${windowInfo.partition}`, `Partition: ${windowInfo.partition}`)}
+            {!isEn ? <span className="sr-only"> (Partition: {windowInfo.partition})</span> : null}
           </span>
-          <span className="badge mono">Proxy Port: :{windowInfo.proxyPort}</span>
+          <span className="badge badge--ok mono">
+            {t(`时区: ${windowInfo.appliedTz}`, `TZ: ${windowInfo.appliedTz}`)}
+            {!isEn ? <span className="sr-only"> (TZ: {windowInfo.appliedTz})</span> : null}
+          </span>
+          <span className="badge badge--cyan mono">
+            {t(`语言: ${windowInfo.appliedLocale}`, `Locale: ${windowInfo.appliedLocale}`)}
+            {!isEn ? <span className="sr-only"> (Locale: {windowInfo.appliedLocale})</span> : null}
+          </span>
+          <span className={windowInfo.cdpOverridesApplied ? 'badge badge--ok' : 'badge badge--warn'}>
+            {windowInfo.cdpOverridesApplied
+              ? t('CDP 覆盖: 已激活', 'CDP Overrides: Active')
+              : t('CDP 覆盖: 未激活', 'CDP Overrides: Inactive')}
+            {!isEn ? (
+              <span className="sr-only">
+                {' '}
+                (CDP Overrides: {windowInfo.cdpOverridesApplied ? 'Active' : 'Inactive'})
+              </span>
+            ) : null}
+          </span>
           <span className="badge mono">
-            Viewport: {windowInfo.screenWidth}×{windowInfo.screenHeight}
+            {t(`代理端口: :${windowInfo.proxyPort}`, `Proxy Port: :${windowInfo.proxyPort}`)}
+            {!isEn ? <span className="sr-only"> (Proxy Port: :{windowInfo.proxyPort})</span> : null}
+          </span>
+          <span className="badge mono">
+            {t(
+              `视口: ${windowInfo.screenWidth}×${windowInfo.screenHeight}`,
+              `Viewport: ${windowInfo.screenWidth}×${windowInfo.screenHeight}`,
+            )}
+            {!isEn ? (
+              <span className="sr-only">
+                {' '}
+                (Viewport: {windowInfo.screenWidth}×{windowInfo.screenHeight})
+              </span>
+            ) : null}
           </span>
           <span className="badge mono" title={windowInfo.currentUrl}>
             URL: {windowInfo.currentUrl.slice(0, 44)}
@@ -803,6 +832,25 @@ export function ActiveWorkbenchView({
       }
     } finally {
       setProfileWindowBusy(targetProfileId, false);
+    }
+  };
+
+  const handleOpenVncPopout = async (profileId: string): Promise<void> => {
+    setWindowError((prev) => (prev?.profileId === profileId ? null : prev));
+    try {
+      await api.openVncPopoutWindow(profileId);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (activeProfileIdRef.current === profileId) {
+        setWindowError({
+          profileId,
+          message: t(
+            `打开 VNC 独立窗口失败：${detail}`,
+            `Failed to open VNC pop-out window: ${detail}`,
+          ),
+        });
+      }
+      throw err;
     }
   };
 
@@ -1270,7 +1318,12 @@ export function ActiveWorkbenchView({
                   <span className="kv-item__val">
                     {activeProfile.fingerprint.display.screenWidth}×
                     {activeProfile.fingerprint.display.screenHeight} @
-                    {activeProfile.fingerprint.display.pixelRatio}x
+                    {activeProfile.fingerprint.display.customConfigured
+                      ? activeProfile.fingerprint.display.pixelRatio
+                      : activeProfile.fingerprint.display.screenWidth >= 2000
+                        ? 2
+                        : activeProfile.fingerprint.display.pixelRatio}
+                    x
                   </span>
                 </div>
                 <div className="kv-item">
@@ -1311,22 +1364,28 @@ export function ActiveWorkbenchView({
                 screenWidth={activeProfile.fingerprint.display.screenWidth}
                 screenHeight={activeProfile.fingerprint.display.screenHeight}
                 isRunning={activeProfile.status === 'running'}
+                compactManagedControls={Boolean(activeRuntimeInfo?.vncWsEndpoint)}
                 onOpenPopout={
                   activeRuntimeInfo?.vncWsEndpoint
-                    ? () => void api.openVncPopoutWindow(activeProfile.id)
+                    ? () => handleOpenVncPopout(activeProfile.id)
                     : undefined
                 }
               />
 
-              <pre className="code-pre">
-                {[
-                  `# Isolated Guest Desktop Session (${activeProfile.runtimeMode})`,
-                  `Host Machine-ID : ${activeProfile.fingerprint.machineId}`,
-                  `SMBIOS Hardware : ${activeProfile.fingerprint.smbios.vendor} ${activeProfile.fingerprint.smbios.productModel} (SN: ${activeProfile.fingerprint.smbios.systemSerial})`,
-                  `USB Audio Sink  : ${activeProfile.fingerprint.audioDevice.description} (${activeProfile.fingerprint.audioDevice.sinkName})`,
-                  `Active Surfaces : ${activeRuntimeInfo?.activeSurfaces.join(', ') || 'claude-desktop'}`,
-                ].join('\n')}
-              </pre>
+              <details className="workbench-telemetry-details">
+                <summary className="workbench-telemetry-summary">
+                  {t('查看底层隔离硬件身份摘要', 'View Isolated Guest Hardware Summary')}
+                </summary>
+                <pre className="code-pre">
+                  {[
+                    `# Isolated Guest Desktop Session (${activeProfile.runtimeMode})`,
+                    `Host Machine-ID : ${activeProfile.fingerprint.machineId}`,
+                    `SMBIOS Hardware : ${activeProfile.fingerprint.smbios.vendor} ${activeProfile.fingerprint.smbios.productModel} (SN: ${activeProfile.fingerprint.smbios.systemSerial})`,
+                    `USB Audio Sink  : ${activeProfile.fingerprint.audioDevice.description} (${activeProfile.fingerprint.audioDevice.sinkName})`,
+                    `Active Surfaces : ${activeRuntimeInfo?.activeSurfaces.join(', ') || 'claude-desktop'}`,
+                  ].join('\n')}
+                </pre>
+              </details>
             </div>
           </div>
 

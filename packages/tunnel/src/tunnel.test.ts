@@ -7,7 +7,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { MountSecurityError, validateAuthorizedMount } from '@claudedeck/shared';
 import WebSocket, { WebSocketServer } from 'ws';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   JailedProjectBridge,
   TunnelAuthError,
@@ -17,6 +17,7 @@ import {
   TunnelTlsPinError,
   computeCertSha256,
   decodeWsFrameUtf8,
+  ensureScratchNodeShim,
   generateSelfSignedTlsCert,
   normalizeCertFingerprintSha256,
   verifyPinnedCertSha256,
@@ -1771,5 +1772,304 @@ describe('@claudedeck/tunnel', () => {
       httpsSrv.closeAllConnections();
       await new Promise<void>((resolve) => httpsSrv.close(() => resolve()));
     }
+  });
+
+  it('rejects Windows drive-letter, UNC, backslash, and symlink-escaping backslash paths in execInProject and writes node.cmd shim on win32 without symlink()', async () => {
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'win-jail-repo',
+      readOnly: false,
+    });
+
+    await fs.promises.symlink(
+      outsideSecretDir,
+      path.join(rwProjectDir, 'escaped-dir-link'),
+    );
+
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+      allowExec: true,
+      allowedCommands: ['node'],
+    });
+
+    const forbiddenCwds = [
+      'C:\\Users\\alice\\.ssh',
+      'C:/Users/alice/.ssh',
+      '\\\\server\\share\\secret',
+      '\\Windows\\System32',
+      '..\\outside-secrets',
+      'src\\nested',
+    ];
+    for (const badCwd of forbiddenCwds) {
+      await expect(
+        bridge.execInProject('win-jail-repo', 'node', ['-e', 'process.exit(0)'], {
+          relativeCwd: badCwd,
+        }),
+      ).rejects.toBeInstanceOf(MountSecurityError);
+    }
+
+    const forbiddenArgsList: string[][] = [
+      ['C:\\Users\\alice\\.ssh\\id_rsa'],
+      ['C:/Users/alice/.ssh/id_rsa'],
+      ['d:secret.txt'],
+      ['--require=C:\\Users\\alice\\.ssh\\id_rsa'],
+      ['--env=KEY=C:\\Users\\alice\\.ssh\\id_rsa'],
+      ['-IC:\\Users\\alice'],
+      ['\\\\server\\share\\secret'],
+      ['--config=\\\\server\\share\\secret'],
+      ['..\\secret'],
+      ['src\\..\\secret'],
+      ['\\Windows\\System32'],
+      ['--dir=\\Windows\\System32'],
+      ['escaped-dir-link\\id_ed25519'],
+      ['--require=escaped-dir-link\\id_ed25519'],
+    ];
+    for (const badArgs of forbiddenArgsList) {
+      await expect(
+        bridge.execInProject('win-jail-repo', 'node', badArgs),
+      ).rejects.toBeInstanceOf(MountSecurityError);
+    }
+
+    // Verify win32 mode writes scratchBin/node.cmd without calling fs.promises.symlink (avoids Windows EPERM)
+    const winScratchBin = path.join(scratchToolDir, 'win32-bin');
+    await fs.promises.mkdir(winScratchBin, { recursive: true });
+    const symlinkSpy = vi.spyOn(fs.promises, 'symlink');
+    try {
+      const sysShim = await ensureScratchNodeShim({
+        scratchBin: winScratchBin,
+        command: 'node',
+        allowedCommands: new Set(['node', 'npm']),
+        hostHomeRaw: 'C:\\Users\\alice',
+        osHomeDir: 'C:\\Users\\alice',
+        hostUsername: 'alice',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        platform: 'win32',
+      });
+      expect(symlinkSpy).not.toHaveBeenCalled();
+      expect(sysShim.executableToSpawn).toBe('C:\\Program Files\\nodejs\\node.exe');
+      expect(sysShim.extraPathDirs).toEqual(['C:\\Program Files\\nodejs', winScratchBin]);
+
+      const cmdShimPath = path.join(winScratchBin, 'node.cmd');
+      expect(await fs.promises.readFile(cmdShimPath, 'utf8')).toBe(
+        '@"C:\\Program Files\\nodejs\\node.exe" %*\r\n',
+      );
+
+      // When node.exe lives under user's HOME on Windows, PATH omits the leaking dir while executableToSpawn still resolves
+      const userHomeShim = await ensureScratchNodeShim({
+        scratchBin: winScratchBin,
+        command: 'node',
+        allowedCommands: new Set(['node']),
+        hostHomeRaw: 'C:\\Users\\alice',
+        osHomeDir: 'C:\\Users\\alice',
+        hostUsername: 'alice',
+        execPath: 'C:\\Users\\alice\\AppData\\Local\\fnm\\node.exe',
+        platform: 'win32',
+      });
+      expect(symlinkSpy).not.toHaveBeenCalled();
+      expect(userHomeShim.executableToSpawn).toBe(
+        'C:\\Users\\alice\\AppData\\Local\\fnm\\node.exe',
+      );
+      expect(userHomeShim.extraPathDirs).toEqual([winScratchBin]);
+      expect(await fs.promises.readFile(cmdShimPath, 'utf8')).toBe(
+        '@"C:\\Users\\alice\\AppData\\Local\\fnm\\node.exe" %*\r\n',
+      );
+    } finally {
+      symlinkSpy.mockRestore();
+    }
+  });
+
+  it('validates targetDir once in listDirectory, preserves symlink-escape omission and in-jail symlink accuracy, and avoids per-entry realpathSync calls', async () => {
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'listdir-repo',
+      readOnly: false,
+    });
+
+    const bulkDir = path.join(rwProjectDir, 'bulk');
+    await fs.promises.mkdir(path.join(bulkDir, 'subdir'), { recursive: true });
+
+    for (let i = 0; i < 25; i += 1) {
+      const padded = String(i).padStart(2, '0');
+      await fs.promises.writeFile(
+        path.join(bulkDir, `file-${padded}.txt`),
+        `payload-${padded}\n`,
+        'utf8',
+      );
+    }
+
+    // Valid in-jail symlinks (file and directory)
+    await fs.promises.symlink(
+      path.join(rwProjectDir, 'src', 'hello.ts'),
+      path.join(bulkDir, 'valid-file-link'),
+    );
+    await fs.promises.symlink(
+      path.join(rwProjectDir, 'src'),
+      path.join(bulkDir, 'valid-dir-link'),
+    );
+
+    // Escaping and broken symlinks that MUST be omitted
+    await fs.promises.symlink(
+      path.join(outsideSecretDir, 'id_ed25519'),
+      path.join(bulkDir, 'escaped-secret-link'),
+    );
+    await fs.promises.symlink(outsideSecretDir, path.join(bulkDir, 'escaped-dir-link'));
+    await fs.promises.symlink(
+      path.join(outsideSecretDir, 'missing.txt'),
+      path.join(bulkDir, 'broken-outside-link'),
+    );
+    await fs.promises.symlink(
+      path.join(rwProjectDir, 'src', 'missing-inside.ts'),
+      path.join(bulkDir, 'broken-inside-link'),
+    );
+
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+    });
+
+    const realpathNativeSpy = vi.spyOn(fs.realpathSync, 'native');
+    let entries;
+    try {
+      entries = await bridge.listDirectory('listdir-repo', 'bulk');
+    } finally {
+      const callCount = realpathNativeSpy.mock.calls.length;
+      realpathNativeSpy.mockRestore();
+      // 2 calls in assertPinnedMountRootIntact + 1 for targetDir + 6 for the 6 symlinks = 9 (NOT 25+ per regular entry!)
+      expect(callCount).toBeLessThanOrEqual(10);
+    }
+
+    const names = entries.map((e) => e.name);
+    expect(names).not.toContain('escaped-secret-link');
+    expect(names).not.toContain('escaped-dir-link');
+    expect(names).not.toContain('broken-outside-link');
+    expect(names).not.toContain('broken-inside-link');
+    expect(names).toContain('subdir');
+    expect(names).toContain('valid-file-link');
+    expect(names).toContain('valid-dir-link');
+    expect(entries).toHaveLength(28); // 25 regular files + subdir + valid-file-link + valid-dir-link
+
+    const expectedHelloSize = (await fs.promises.stat(path.join(rwProjectDir, 'src', 'hello.ts'))).size;
+    expect(entries.find((e) => e.name === 'valid-file-link')).toEqual({
+      name: 'valid-file-link',
+      kind: 'file',
+      size: expectedHelloSize,
+    });
+    expect(entries.find((e) => e.name === 'valid-dir-link')).toEqual({
+      name: 'valid-dir-link',
+      kind: 'dir',
+      size: 0,
+    });
+    expect(entries.find((e) => e.name === 'subdir')).toEqual({
+      name: 'subdir',
+      kind: 'dir',
+      size: 0,
+    });
+    expect(entries.find((e) => e.name === 'file-00.txt')).toEqual({
+      name: 'file-00.txt',
+      kind: 'file',
+      size: Buffer.byteLength('payload-00\n', 'utf8'),
+    });
+  });
+
+  it('enforces TunnelServer allowedPaths on HTTP upgrade, accepting / and /tunnel by default and rejecting unexpected paths with 404 Not Found', async () => {
+    const token = 'allowed-paths-token-12345678';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+    const info = await server.start();
+
+    // 1. Default /tunnel endpoint succeeds
+    const tunnelClient = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'path-tunnel-session',
+    });
+    activeClients.push(tunnelClient);
+    await tunnelClient.connect();
+    expect((await tunnelClient.ping()).pong).toBe(true);
+
+    // 2. Default / root endpoint also succeeds
+    const rootUrl = `wss://127.0.0.1:${info.port}/`;
+    const rootClient = new TunnelClient({
+      endpointUrl: rootUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'path-root-session',
+    });
+    activeClients.push(rootClient);
+    await rootClient.connect();
+    expect((await rootClient.ping()).pong).toBe(true);
+
+    // 3. Unexpected paths (/admin, /evil) are rejected with HTTP 404 Not Found
+    for (const badPath of ['/admin', '/evil', '/tunnel/nested']) {
+      const badClient = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${info.port}${badPath}`,
+        pinnedCertSha256: info.fingerprintSha256,
+        token,
+        sessionId: `bad-path-${badPath}`,
+      });
+      activeClients.push(badClient);
+      await expect(badClient.connect()).rejects.toThrow(/404/);
+    }
+
+    // Verify raw HTTP/1.1 404 Not Found wire response on unexpected upgrade path
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const sock = tls.connect(
+        {
+          host: '127.0.0.1',
+          port: info.port,
+          rejectUnauthorized: false,
+        },
+        () => {
+          sock.write(
+            [
+              'GET /evil HTTP/1.1',
+              `Host: 127.0.0.1:${info.port}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+              'Sec-WebSocket-Version: 13',
+              `Authorization: Bearer ${token}`,
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        },
+      );
+      sock.on('data', (chunk: Buffer) => chunks.push(chunk));
+      sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      sock.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      sock.on('error', reject);
+    });
+    expect(rawResponse).toContain('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+
+    // 4. Custom allowedPaths restricts upgrades strictly to configured path(s)
+    const customServer = new TunnelServer({
+      token,
+      allowedPaths: ['/custom-ws'],
+    });
+    activeServers.push(customServer);
+    const customInfo = await customServer.start();
+
+    const rejectedDefaultTunnel = new TunnelClient({
+      endpointUrl: customInfo.endpointUrl, // /tunnel
+      pinnedCertSha256: customInfo.fingerprintSha256,
+      token,
+      sessionId: 'rejected-default-tunnel',
+    });
+    activeClients.push(rejectedDefaultTunnel);
+    await expect(rejectedDefaultTunnel.connect()).rejects.toThrow(/404/);
+
+    const acceptedCustomClient = new TunnelClient({
+      endpointUrl: `wss://127.0.0.1:${customInfo.port}/custom-ws`,
+      pinnedCertSha256: customInfo.fingerprintSha256,
+      token,
+      sessionId: 'accepted-custom-tunnel',
+    });
+    activeClients.push(acceptedCustomClient);
+    await acceptedCustomClient.connect();
+    expect((await acceptedCustomClient.ping()).pong).toBe(true);
   });
 });

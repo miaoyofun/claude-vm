@@ -34,6 +34,7 @@ export interface ProfileFormModalProps {
   api: ClaudeDeckBridgeApi;
   onClose: () => void;
   onSaved: (profile: Profile) => void;
+  onProfileMutated?: (profile: Profile) => void;
 }
 
 const ACCENT_PALETTE = [
@@ -45,6 +46,88 @@ const ACCENT_PALETTE = [
   '#3b82f6',
 ] as const;
 
+interface DisplayPresetOption {
+  key: string;
+  width: number;
+  height: number;
+  scale: 1 | 2;
+  zhLabel: string;
+  enLabel: string;
+}
+
+const DISPLAY_PRESET_OPTIONS: readonly DisplayPresetOption[] = [
+  {
+    key: '2560x1440@2',
+    width: 2560,
+    height: 1440,
+    scale: 2,
+    zhLabel: '2560 × 1440 · 2x Retina 推荐（等效 1280×720 清晰视野）',
+    enLabel: '2560 × 1440 · 2x Retina Recommended (1280×720 logical)',
+  },
+  {
+    key: '2560x1600@2',
+    width: 2560,
+    height: 1600,
+    scale: 2,
+    zhLabel: '2560 × 1600 · 2x MacBook Retina（等效 1280×800 清晰视野）',
+    enLabel: '2560 × 1600 · 2x MacBook Retina (1280×800 logical)',
+  },
+  {
+    key: '2880x1800@2',
+    width: 2880,
+    height: 1800,
+    scale: 2,
+    zhLabel: '2880 × 1800 · 2x Retina 宽屏（等效 1440×900 清晰视野）',
+    enLabel: '2880 × 1800 · 2x Retina Wide (1440×900 logical)',
+  },
+  {
+    key: '1920x1080@1',
+    width: 1920,
+    height: 1080,
+    scale: 1,
+    zhLabel: '1920 × 1080 · 1x 标准全高清 (1080p)',
+    enLabel: '1920 × 1080 · 1x Standard Full HD (1080p)',
+  },
+  {
+    key: '1920x1200@1',
+    width: 1920,
+    height: 1200,
+    scale: 1,
+    zhLabel: '1920 × 1200 · 1x 办公宽屏 (16:10)',
+    enLabel: '1920 × 1200 · 1x WUXGA (16:10)',
+  },
+  {
+    key: '1600x900@1',
+    width: 1600,
+    height: 900,
+    scale: 1,
+    zhLabel: '1600 × 900 · 1x 紧凑轻量窗口',
+    enLabel: '1600 × 900 · 1x Compact HD+',
+  },
+  {
+    key: '3840x2160@2',
+    width: 3840,
+    height: 2160,
+    scale: 2,
+    zhLabel: '3840 × 2160 · 2x 4K 超清（等效 1920×1080 视野）',
+    enLabel: '3840 × 2160 · 2x 4K UHD (1920×1080 logical)',
+  },
+] as const;
+
+function resolveEffectiveScaleForDisplay(d: FingerprintIdentity['display']): 1 | 2 {
+  if (d.customConfigured) {
+    return d.pixelRatio;
+  }
+  return d.screenWidth >= 2000 ? 2 : d.pixelRatio;
+}
+
+function matchDisplayPresetKey(width: number, height: number, scale: 1 | 2): string {
+  const found = DISPLAY_PRESET_OPTIONS.find(
+    (opt) => opt.width === width && opt.height === height && opt.scale === scale,
+  );
+  return found ? found.key : 'custom';
+}
+
 interface DraftMount {
   id?: string;
   hostPath: string;
@@ -52,15 +135,28 @@ interface DraftMount {
   readOnly: boolean;
 }
 
+function extractAutoGuestAlias(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed === '/' || trimmed === '\\') {
+    return '';
+  }
+  const withoutTrailing = trimmed.replace(/[\\/]+$/, '');
+  if (!withoutTrailing || /^[a-zA-Z]:$/.test(withoutTrailing)) {
+    return '';
+  }
+  const segments = withoutTrailing.split(/[\\/]+/).filter(Boolean);
+  const lastSeg = segments[segments.length - 1] ?? '';
+  if (!lastSeg || /^[a-zA-Z]:$/.test(lastSeg)) {
+    return '';
+  }
+  const sanitized = lastSeg
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .replace(/^[^a-zA-Z0-9]+/, '');
+  return sanitized.slice(0, 48);
+}
+
 function inferGuestAliasFromPath(rawPath: string): string {
-  const lastSeg = rawPath
-    .trim()
-    .replace(/[\\/]+$/, '')
-    .split(/[\\/]+/)
-    .pop();
-  const sanitized =
-    lastSeg?.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '') ?? '';
-  return (sanitized || 'project').slice(0, 48);
+  return extractAutoGuestAlias(rawPath) || 'project';
 }
 
 export function ProfileFormModal({
@@ -71,6 +167,7 @@ export function ProfileFormModal({
   api,
   onClose,
   onSaved,
+  onProfileMutated,
 }: ProfileFormModalProps) {
   const { isEn, t } = useUiLanguage();
   const [name, setName] = useState('');
@@ -88,6 +185,10 @@ export function ProfileFormModal({
   const [webglPolicy, setWebglPolicy] = useState<WebGLPolicy>('native');
   const [canvasPolicy, setCanvasPolicy] = useState<CanvasPolicy>('block-readback');
   const [graphicsBackend, setGraphicsBackend] = useState<GraphicsBackend>('auto');
+  const [displayPreset, setDisplayPreset] = useState<string>('auto');
+  const [customWidthInput, setCustomWidthInput] = useState<string>('2560');
+  const [customHeightInput, setCustomHeightInput] = useState<string>('1440');
+  const [customScale, setCustomScale] = useState<1 | 2>(2);
 
   // Remote VPS fields
   const [vpsEndpoint, setVpsEndpoint] = useState('wss://vps-edge.example.com:8443');
@@ -103,10 +204,41 @@ export function ProfileFormModal({
 
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [hasOpenIsolatedWin, setHasOpenIsolatedWin] = useState(false);
   const fpReqSeqRef = useRef(0);
   const savingRef = useRef(false);
+  const mountAliasManuallyEditedRef = useRef(false);
   const persistedMountsRef = useRef<AuthorizedMount[]>([]);
-  const isEditingRunning = editingProfile?.status === 'running';
+  const isEditingRunning = Boolean(
+    editingProfile &&
+      (editingProfile.status === 'running' ||
+        editingProfile.status === 'provisioning' ||
+        editingProfile.status === 'stopping' ||
+        (editingProfile.claudeAccount.activeSessionCount ?? 0) > 0 ||
+        hasOpenIsolatedWin),
+  );
+
+  useEffect(() => {
+    if (!open || !editingProfile?.id || typeof api.listIsolatedWindows !== 'function') {
+      setHasOpenIsolatedWin(false);
+      return;
+    }
+    let active = true;
+    const targetId = editingProfile.id;
+    void api
+      .listIsolatedWindows()
+      .then((wins) => {
+        if (active && Array.isArray(wins)) {
+          setHasOpenIsolatedWin(wins.some((w) => w.profileId === targetId));
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, editingProfile?.id, open]);
 
   useEffect(() => {
     return () => {
@@ -136,6 +268,7 @@ export function ProfileFormModal({
     setMountError(null);
     setMountHostPath('');
     setMountAlias('');
+    mountAliasManuallyEditedRef.current = false;
     setMountReadOnly(false);
 
     if (editingProfile) {
@@ -153,6 +286,17 @@ export function ProfileFormModal({
       setWebglPolicy(editingProfile.fingerprint.browserPolicy.webgl);
       setCanvasPolicy(editingProfile.fingerprint.browserPolicy.canvas);
       setGraphicsBackend(editingProfile.fingerprint.browserPolicy.graphicsBackend);
+      const effScale = resolveEffectiveScaleForDisplay(editingProfile.fingerprint.display);
+      setDisplayPreset(
+        matchDisplayPresetKey(
+          editingProfile.fingerprint.display.screenWidth,
+          editingProfile.fingerprint.display.screenHeight,
+          effScale,
+        ),
+      );
+      setCustomWidthInput(String(editingProfile.fingerprint.display.screenWidth));
+      setCustomHeightInput(String(editingProfile.fingerprint.display.screenHeight));
+      setCustomScale(effScale);
       setMounts(
         editingProfile.authorizedMounts.map((m) => ({
           id: m.id,
@@ -184,6 +328,10 @@ export function ProfileFormModal({
       setWebglPolicy('native');
       setCanvasPolicy('block-readback');
       setGraphicsBackend('auto');
+      setDisplayPreset('auto');
+      setCustomWidthInput('2560');
+      setCustomHeightInput('1440');
+      setCustomScale(2);
       setMounts([]);
       persistedMountsRef.current = [];
       setVpsEndpoint('wss://vps-edge.example.com:8443');
@@ -199,14 +347,20 @@ export function ProfileFormModal({
   const handleMountPathChange = (nextPath: string) => {
     setMountHostPath(nextPath);
     if (!nextPath.trim()) {
+      if (!mountAliasManuallyEditedRef.current) {
+        setMountAlias('');
+      }
       setMountError(null);
       return;
     }
-    const inferredAlias = mountAlias.trim() || inferGuestAliasFromPath(nextPath);
-    if (!mountAlias.trim() && /^[a-zA-Z0-9]/.test(inferredAlias)) {
-      setMountAlias(inferredAlias.slice(0, 48));
+    let effectiveAlias = mountAlias;
+    if (!mountAliasManuallyEditedRef.current) {
+      const autoAlias = extractAutoGuestAlias(nextPath);
+      effectiveAlias = autoAlias;
+      setMountAlias(autoAlias);
     }
-    const previewErr = validateMountPathClientPreview(nextPath, inferredAlias, mounts);
+    const aliasForPreview = effectiveAlias.trim() || inferGuestAliasFromPath(nextPath);
+    const previewErr = validateMountPathClientPreview(nextPath, aliasForPreview, mounts);
     setMountError(previewErr);
   };
 
@@ -250,6 +404,7 @@ export function ProfileFormModal({
     ]);
     setMountHostPath('');
     setMountAlias('');
+    mountAliasManuallyEditedRef.current = false;
     setMountReadOnly(false);
     setMountError(null);
   };
@@ -265,8 +420,28 @@ export function ProfileFormModal({
 
   const handleSave = async () => {
     if (savingRef.current) return;
-    if (!name.trim()) {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
       setSubmitError(t('请输入隔离环境名称。', 'Profile name is required.'));
+      return;
+    }
+    if (trimmedName.length > 80) {
+      setSubmitError(
+        t(
+          '隔离环境名称不能超过 80 个字符。',
+          'Profile name must be 80 characters or fewer.',
+        ),
+      );
+      return;
+    }
+    const trimmedGroup = group.trim();
+    if (trimmedGroup.length > 48) {
+      setSubmitError(
+        t(
+          '分组名称不能超过 48 个字符。',
+          'Group name must be 48 characters or fewer.',
+        ),
+      );
       return;
     }
     const ccTrimmed = expectedCountryCode.trim().toUpperCase();
@@ -278,6 +453,101 @@ export function ProfileFormModal({
         ),
       );
       return;
+    }
+
+    let resolvedDisplayOverride: {
+      screenWidth: number;
+      screenHeight: number;
+      pixelRatio: 1 | 2;
+    } | null = null;
+    if (displayPreset !== 'auto') {
+      const matchedOpt = DISPLAY_PRESET_OPTIONS.find((opt) => opt.key === displayPreset);
+      if (matchedOpt) {
+        resolvedDisplayOverride = {
+          screenWidth: matchedOpt.width,
+          screenHeight: matchedOpt.height,
+          pixelRatio: matchedOpt.scale,
+        };
+      } else {
+        const wRaw = customWidthInput.trim();
+        const hRaw = customHeightInput.trim();
+        const wNum = Number.parseInt(wRaw, 10);
+        const hNum = Number.parseInt(hRaw, 10);
+        if (
+          !/^\d+$/.test(wRaw) ||
+          !/^\d+$/.test(hRaw) ||
+          wNum < 800 ||
+          wNum > 3840 ||
+          hNum < 600 ||
+          hNum > 2400
+        ) {
+          setSubmitError(
+            t(
+              '自定义屏幕分辨率范围需在 800–3840（宽）与 600–2400（高）整数像素之间。',
+              'Custom screen resolution must be an integer between 800–3840 (width) and 600–2400 (height).',
+            ),
+          );
+          return;
+        }
+        resolvedDisplayOverride = {
+          screenWidth: wNum,
+          screenHeight: hNum,
+          pixelRatio: customScale,
+        };
+      }
+    }
+
+    let normalizedVpsEndpoint = '';
+    let normalizedVpsCertPin = '';
+    const trimmedVpsToken = vpsToken.trim();
+    if (runtimeMode === 'remote-vps') {
+      const candidateEndpoint = vpsEndpoint.trim();
+      let validWssUrl = false;
+      if (candidateEndpoint) {
+        try {
+          const parsedUrl = new URL(candidateEndpoint);
+          validWssUrl = parsedUrl.protocol === 'wss:' && Boolean(parsedUrl.hostname);
+        } catch {
+          validWssUrl = false;
+        }
+      }
+      if (!validWssUrl) {
+        setSubmitError(
+          t(
+            '远程 VPS 隧道地址必须为有效的加密 wss:// URL（例如 wss://198.51.100.12:8443）。',
+            'Remote VPS endpoint must be a valid encrypted wss:// URL (e.g. wss://198.51.100.12:8443).',
+          ),
+        );
+        return;
+      }
+      normalizedVpsEndpoint = candidateEndpoint;
+
+      const strippedPin = vpsCertPin.trim().replace(/[:\s]/g, '');
+      if (!/^[0-9a-fA-F]{64}$/.test(strippedPin)) {
+        setSubmitError(
+          t(
+            '固定证书 SHA-256 指纹必须为 64 位十六进制字符（可含冒号或空格分隔）。',
+            'Pinned certificate SHA-256 fingerprint must be 64 hex characters (colons or spaces allowed).',
+          ),
+        );
+        return;
+      }
+      normalizedVpsCertPin = strippedPin.toLowerCase();
+
+      const requiresNewToken = !editingProfile || !editingProfile.remoteVps;
+      if (
+        requiresNewToken
+          ? trimmedVpsToken.length < 8
+          : vpsToken.length > 0 && trimmedVpsToken.length < 8
+      ) {
+        setSubmitError(
+          t(
+            '远程 VPS Bearer 认证令牌长度至少为 8 位字符。',
+            'Remote VPS Bearer credential token must be at least 8 characters.',
+          ),
+        );
+        return;
+      }
     }
 
     // Validate & auto-include pending mount input if user typed/picked a path without clicking "+ Add Mount"
@@ -320,10 +590,20 @@ export function ProfileFormModal({
         .filter(Boolean);
 
       if (editingProfile) {
+        const currentEffScale = resolveEffectiveScaleForDisplay(editingProfile.fingerprint.display);
+        const shouldSendDisplayUpdate =
+          resolvedDisplayOverride !== null &&
+          (resolvedDisplayOverride.screenWidth !== editingProfile.fingerprint.display.screenWidth ||
+            resolvedDisplayOverride.screenHeight !==
+              editingProfile.fingerprint.display.screenHeight ||
+            resolvedDisplayOverride.pixelRatio !== currentEffScale ||
+            (resolvedDisplayOverride.pixelRatio !== editingProfile.fingerprint.display.pixelRatio &&
+              !isEditingRunning));
+
         let latestProfile = await api.updateProfile({
           id: editingProfile.id,
-          name: name.trim(),
-          group: group.trim() || 'Default',
+          name: trimmedName,
+          group: trimmedGroup || 'Default',
           tags,
           accentColor,
           runtimeMode,
@@ -331,12 +611,15 @@ export function ProfileFormModal({
           proxyMode,
           proxyTargetId: proxyTargetId || null,
           expectedCountryCode: ccTrimmed || null,
+          ...(shouldSendDisplayUpdate && resolvedDisplayOverride
+            ? { display: resolvedDisplayOverride }
+            : {}),
           remoteVps:
             runtimeMode === 'remote-vps'
               ? {
-                  endpointUrl: vpsEndpoint.trim(),
-                  pinnedCertSha256: vpsCertPin.trim(),
-                  ...(vpsToken.trim() ? { credentialToken: vpsToken.trim() } : {}),
+                  endpointUrl: normalizedVpsEndpoint,
+                  pinnedCertSha256: normalizedVpsCertPin,
+                  ...(trimmedVpsToken ? { credentialToken: trimmedVpsToken } : {}),
                 }
               : null,
         });
@@ -346,7 +629,7 @@ export function ProfileFormModal({
             prev.map((dm) => {
               const byId = dm.id ? persisted.find((pm) => pm.id === dm.id) : undefined;
               if (byId) {
-                return { ...dm, id: byId.id };
+                return { ...dm, id: byId.id, hostPath: byId.hostPath };
               }
               const byIdentity = persisted.find(
                 (pm) =>
@@ -354,7 +637,16 @@ export function ProfileFormModal({
                   pm.hostPath.trim() === dm.hostPath.trim() &&
                   pm.readOnly === dm.readOnly,
               );
-              return { ...dm, id: byIdentity?.id };
+              if (byIdentity) {
+                return { ...dm, id: byIdentity.id, hostPath: byIdentity.hostPath };
+              }
+              const byAlias = persisted.find(
+                (pm) => pm.guestAlias.toLowerCase() === dm.guestAlias.trim().toLowerCase(),
+              );
+              if (byAlias) {
+                return { ...dm, id: byAlias.id, hostPath: byAlias.hostPath };
+              }
+              return { ...dm, id: undefined };
             }),
           );
         };
@@ -411,6 +703,7 @@ export function ProfileFormModal({
               }
             }
             syncDraftMountIds(persistedMountsRef.current);
+            onProfileMutated?.(latestProfile);
             throw mountTxErr;
           }
         }
@@ -418,8 +711,8 @@ export function ProfileFormModal({
         onSaved(latestProfile);
       } else {
         const createPayload: CreateProfileInput = {
-          name: name.trim(),
-          group: group.trim() || 'Default',
+          name: trimmedName,
+          group: trimmedGroup || 'Default',
           tags,
           notes: '',
           accentColor,
@@ -433,15 +726,21 @@ export function ProfileFormModal({
             webgl: webglPolicy,
             canvas: canvasPolicy,
             graphicsBackend,
-            screenWidth: fpPreview?.display.screenWidth,
-            screenHeight: fpPreview?.display.screenHeight,
+            screenWidth: resolvedDisplayOverride?.screenWidth ?? fpPreview?.display.screenWidth,
+            screenHeight: resolvedDisplayOverride?.screenHeight ?? fpPreview?.display.screenHeight,
+            ...(resolvedDisplayOverride
+              ? {
+                  pixelRatio: resolvedDisplayOverride.pixelRatio,
+                  customDisplay: true,
+                }
+              : {}),
           },
           remoteVps:
             runtimeMode === 'remote-vps'
               ? {
-                  endpointUrl: vpsEndpoint.trim(),
-                  pinnedCertSha256: vpsCertPin.trim(),
-                  credentialToken: vpsToken.trim(),
+                  endpointUrl: normalizedVpsEndpoint,
+                  pinnedCertSha256: normalizedVpsCertPin,
+                  credentialToken: trimmedVpsToken,
                 }
               : null,
           initialMounts: effectiveMounts.map((m) => ({
@@ -513,10 +812,15 @@ export function ProfileFormModal({
         >
           <Lock size={15} aria-hidden="true" />
           <span>
-            {t(
-              '运行中的隔离环境已锁定代理与语言配置，请先停止实例再修改',
-              'Stop the running profile before changing runtime, proxy, or locale bindings',
-            )}
+            {editingProfile?.status === 'running'
+              ? t(
+                  '运行中的隔离环境已锁定代理与语言配置，请先停止实例再修改',
+                  'Stop the running profile before changing runtime, proxy, or locale bindings',
+                )
+              : t(
+                  '当前隔离环境正在启停或存在活跃会话/独立窗口，已锁定代理与语言配置，请先停止实例并关闭会话后再修改',
+                  'Stop active runtime transitions or close open sessions/windows before changing runtime, proxy, or locale bindings',
+                )}
           </span>
         </div>
       ) : null}
@@ -719,11 +1023,126 @@ export function ProfileFormModal({
               <span className="kv-item__key">{t('USB 音频与显示器', 'USB Audio & Display')}</span>
               <span className="kv-item__val">
                 {fpPreview.audioDevice.vendor} {fpPreview.audioDevice.model} ·{' '}
-                {fpPreview.display.screenWidth}×{fpPreview.display.screenHeight}
+                {displayPreset === 'auto'
+                  ? `${fpPreview.display.screenWidth}×${fpPreview.display.screenHeight} · ${resolveEffectiveScaleForDisplay(fpPreview.display)}x`
+                  : `${customWidthInput || fpPreview.display.screenWidth}×${customHeightInput || fpPreview.display.screenHeight} · ${customScale}x`}
               </span>
             </div>
           </div>
         ) : null}
+
+        <div className="grid-3">
+          <div className="field" style={{ gridColumn: displayPreset === 'custom' ? 'span 1' : '1 / -1' }}>
+            <label htmlFor="pf-display-preset" className="field__label">
+              {t('屏幕分辨率与缩放比例', 'Screen Resolution & HiDPI Scale')}
+            </label>
+            <select
+              id="pf-display-preset"
+              className="select"
+              value={displayPreset}
+              disabled={isEditingRunning}
+              onChange={(e) => {
+                const nextKey = e.target.value;
+                setDisplayPreset(nextKey);
+                const opt = DISPLAY_PRESET_OPTIONS.find((item) => item.key === nextKey);
+                if (opt) {
+                  setCustomWidthInput(String(opt.width));
+                  setCustomHeightInput(String(opt.height));
+                  setCustomScale(opt.scale);
+                } else if (nextKey === 'auto' && fpPreview) {
+                  setCustomWidthInput(String(fpPreview.display.screenWidth));
+                  setCustomHeightInput(String(fpPreview.display.screenHeight));
+                  setCustomScale(resolveEffectiveScaleForDisplay(fpPreview.display));
+                }
+              }}
+            >
+              {!editingProfile ? (
+                <option value="auto">
+                  {fpPreview
+                    ? t(
+                        `跟随随机指纹预设（当前 ${fpPreview.display.screenWidth}×${fpPreview.display.screenHeight} · ${resolveEffectiveScaleForDisplay(fpPreview.display)}x）`,
+                        `Auto from Fingerprint (${fpPreview.display.screenWidth}×${fpPreview.display.screenHeight} · ${resolveEffectiveScaleForDisplay(fpPreview.display)}x)`,
+                      )
+                    : t('跟随随机指纹预设', 'Auto from Fingerprint')}
+                </option>
+              ) : null}
+              {DISPLAY_PRESET_OPTIONS.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {t(opt.zhLabel, opt.enLabel)}
+                </option>
+              ))}
+              <option value="custom">
+                {t('自定义宽高与缩放 (800–3840 × 600–2400)...', 'Custom Width × Height & Scale...')}
+              </option>
+            </select>
+            <span className="field__hint">
+              {t(
+                '高分辨率（≥ 2560）建议使用 2x Retina 缩放，字体清晰且界面大小适中；环境停止状态下可随时修改。',
+                '2x Retina scale is recommended for ≥ 2560px widths so guest UI text renders crisp and comfortable. Editable whenever profile is stopped.',
+              )}
+            </span>
+          </div>
+
+          {displayPreset === 'custom' ? (
+            <>
+              <div className="field">
+                <label htmlFor="pf-custom-res" className="field__label">
+                  {t('自定义像素宽高 (W × H)', 'Custom Width × Height (px)')}
+                </label>
+                <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
+                  <input
+                    id="pf-custom-res"
+                    type="number"
+                    min={800}
+                    max={3840}
+                    step={8}
+                    className="input input--mono"
+                    aria-label={t('屏幕宽度', 'Screen Width')}
+                    placeholder="2560"
+                    value={customWidthInput}
+                    disabled={isEditingRunning}
+                    onChange={(e) => setCustomWidthInput(e.target.value)}
+                  />
+                  <span className="mono" aria-hidden="true">
+                    ×
+                  </span>
+                  <input
+                    type="number"
+                    min={600}
+                    max={2400}
+                    step={8}
+                    className="input input--mono"
+                    aria-label={t('屏幕高度', 'Screen Height')}
+                    placeholder="1440"
+                    value={customHeightInput}
+                    disabled={isEditingRunning}
+                    onChange={(e) => setCustomHeightInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="pf-custom-scale" className="field__label">
+                  {t('界面缩放倍率', 'UI Scale Factor')}
+                </label>
+                <select
+                  id="pf-custom-scale"
+                  className="select"
+                  value={String(customScale)}
+                  disabled={isEditingRunning}
+                  onChange={(e) => setCustomScale(e.target.value === '2' ? 2 : 1)}
+                >
+                  <option value="2">
+                    {t('2x Retina 高清放大（推荐 ≥2K）', '2x Retina HiDPI (Recommended ≥2K)')}
+                  </option>
+                  <option value="1">
+                    {t('1x 原始像素比例（适合 1080p）', '1x Native 1:1 (Best for 1080p)')}
+                  </option>
+                </select>
+              </div>
+            </>
+          ) : null}
+        </div>
 
         {!editingProfile ? (
           <div className="grid-3">
@@ -1007,10 +1426,14 @@ export function ProfileFormModal({
               value={mountAlias}
               disabled={isEditingRunning}
               onChange={(e) => {
-                setMountAlias(e.target.value);
+                const nextAlias = e.target.value;
+                mountAliasManuallyEditedRef.current = nextAlias !== '';
+                setMountAlias(nextAlias);
                 if (mountHostPath.trim()) {
+                  const aliasForPreview =
+                    nextAlias.trim() || inferGuestAliasFromPath(mountHostPath);
                   setMountError(
-                    validateMountPathClientPreview(mountHostPath, e.target.value, mounts),
+                    validateMountPathClientPreview(mountHostPath, aliasForPreview, mounts),
                   );
                 }
               }}

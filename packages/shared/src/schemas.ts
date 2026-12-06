@@ -141,10 +141,11 @@ export type AudioDeviceIdentity = z.infer<typeof AudioDeviceIdentitySchema>;
 export const DisplayIdentitySchema = z
   .object({
     screenWidth: z.number().int().min(800).max(3840),
-    screenHeight: z.number().int().min(600).max(2160),
+    screenHeight: z.number().int().min(600).max(2400),
     windowWidth: z.number().int().min(800).max(3840),
-    windowHeight: z.number().int().min(600).max(2160),
+    windowHeight: z.number().int().min(600).max(2400),
     pixelRatio: z.union([z.literal(1), z.literal(2)]),
+    customConfigured: z.boolean().optional(),
   })
   .refine(
     (d) => d.windowWidth <= d.screenWidth && d.windowHeight <= d.screenHeight,

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import dns from 'node:dns';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import type http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -5572,6 +5574,683 @@ describe('DeckStateStore & DeckService', () => {
       expect(await service.listProfiles()).toHaveLength(0);
     } finally {
       releaseStart();
+      await service.shutdown();
+    }
+  });
+
+  it('coalesces concurrent startProfileRuntime calls, sweeps cold-start orphans once, and aborts in-flight starts on Mihomo crash or shutdown', async () => {
+    const dataDir = makeWorkspaceTemp('wave2c-coalesce-abort-');
+
+    let orphanSweepCalls = 0;
+    let startCalls = 0;
+    let stopAllCalls = 0;
+    const stopCalls: string[] = [];
+    const liveStatuses = new Map<string, RuntimeInstanceInfo>();
+
+    let releaseBoot!: () => void;
+    let bootGate = new Promise<void>((resolve) => {
+      releaseBoot = resolve;
+    });
+    let notifyEntered!: () => void;
+    let enteredGate = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+
+    let triggerUnexpectedMihomoExit: (() => void) | null = null;
+    const mihomoStub: MihomoManagerLike = {
+      ...createStubMihomo(),
+      setOnUnexpectedExit(handler) {
+        triggerUnexpectedMihomoExit = () => handler(1, null);
+      },
+    };
+
+    const runtimeStub: RuntimeDriverLike = {
+      async cleanupColdStartOrphans() {
+        orphanSweepCalls += 1;
+        return [];
+      },
+      async start(profile) {
+        startCalls += 1;
+        const callNumber = startCalls;
+        notifyEntered();
+        await bootGate;
+        const info: RuntimeInstanceInfo = {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: 'ws://127.0.0.1:49999',
+          vncWsToken: `vnc-token-${callNumber}`,
+          codeSessionId: `code-${callNumber}`,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+        liveStatuses.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        stopCalls.push(profileId);
+        liveStatuses.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async stopAll() {
+        stopAllCalls += 1;
+        liveStatuses.clear();
+      },
+      async openSurface(profileId) {
+        return liveStatuses.get(profileId)!;
+      },
+      getStatus(profileId) {
+        return liveStatuses.get(profileId) ?? null;
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      autoExecLima: true,
+      mihomoManager: mihomoStub,
+      runtimeManager: runtimeStub,
+    });
+
+    try {
+      await service.init();
+      expect(orphanSweepCalls).toBe(1);
+
+      const profile = await service.createProfile({
+        name: 'Coalesce-Boot-Profile',
+        group: 'Wave2C',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+
+      // 1. Concurrent startProfileRuntime(id) calls coalesce onto a single runtimeManager.start
+      const p1 = service.startProfileRuntime(profile.id);
+      const p2 = service.startProfileRuntime(profile.id);
+      const p3 = service.startProfileRuntime(profile.id);
+      await enteredGate;
+      expect(startCalls).toBe(1);
+
+      releaseBoot();
+      const [res1, res2, res3] = await Promise.all([p1, p2, p3]);
+      expect(startCalls).toBe(1);
+      expect(orphanSweepCalls).toBe(1);
+      expect(res1.vncWsToken).toBe('vnc-token-1');
+      expect(res2.vncWsToken).toBe('vnc-token-1');
+      expect(res3.vncWsToken).toBe('vnc-token-1');
+
+      await service.stopProfileRuntime(profile.id);
+
+      // 2. Unexpected Mihomo exit mid-boot aborts the in-flight start, stops late runtime, and keeps status='stopped'
+      bootGate = new Promise<void>((resolve) => {
+        releaseBoot = resolve;
+      });
+      enteredGate = new Promise<void>((resolve) => {
+        notifyEntered = resolve;
+      });
+
+      const crashedBoot = service.startProfileRuntime(profile.id);
+      await enteredGate;
+      expect((await service.listProfiles())[0]?.status).toBe('provisioning');
+
+      triggerUnexpectedMihomoExit!();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((await service.listProfiles())[0]?.status).toBe('stopped');
+
+      releaseBoot();
+      await expect(crashedBoot).rejects.toThrow(/Mihomo proxy sidecar exited unexpectedly/i);
+      expect(liveStatuses.has(profile.id)).toBe(false);
+      const afterCrashBoot = (await service.listProfiles())[0]!;
+      expect(afterCrashBoot.status).toBe('stopped');
+      expect(afterCrashBoot.lastError).toMatch(/Mihomo proxy sidecar exited unexpectedly/i);
+
+      // 3. shutdown() mid-boot aborts the in-flight start and invokes runtimeManager.stopAll() once cleanly
+      bootGate = new Promise<void>((resolve) => {
+        releaseBoot = resolve;
+      });
+      enteredGate = new Promise<void>((resolve) => {
+        notifyEntered = resolve;
+      });
+      stopAllCalls = 0;
+
+      const shutdownBoot = service.startProfileRuntime(profile.id);
+      await enteredGate;
+      await service.shutdown();
+      expect(stopAllCalls).toBe(1);
+
+      releaseBoot();
+      await expect(shutdownBoot).rejects.toThrow(/shutting down/i);
+      expect(liveStatuses.has(profile.id)).toBe(false);
+      expect(service.store.getState().profiles[0]?.status).not.toBe('running');
+    } finally {
+      releaseBoot();
+      await service.shutdown();
+    }
+  });
+
+  it('detects wildcard 0.0.0.0 TCP listeners and occupied 127.0.0.1 UDP DNS ports in isLoopbackPortFree and port allocation', async () => {
+    const dataDir = makeWorkspaceTemp('wave2c-ports-');
+    const service = new DeckService({
+      dataDir,
+      probeHostPorts: true,
+    });
+
+    const wildcardTcp = net.createServer();
+    const udpDns = dgram.createSocket('udp4');
+
+    try {
+      // 1. Wildcard 0.0.0.0 TCP listener MUST be detected by isLoopbackPortFree
+      const wildcardPort = await new Promise<number>((resolve, reject) => {
+        wildcardTcp.once('error', reject);
+        wildcardTcp.listen({ port: 0, host: '0.0.0.0' }, () => {
+          const addr = wildcardTcp.address();
+          if (!addr || typeof addr === 'string') {
+            reject(new Error('Expected TCP AddressInfo'));
+            return;
+          }
+          resolve(addr.port);
+        });
+      });
+
+      expect(await service.isLoopbackPortFree(wildcardPort, false)).toBe(false);
+      await new Promise<void>((resolve) => wildcardTcp.close(() => resolve()));
+      expect(await service.isLoopbackPortFree(wildcardPort, false)).toBe(true);
+
+      // 2. UDP listener on 127.0.0.1 MUST be detected when checkUdp=true
+      const occupiedUdpPort = await new Promise<number>((resolve, reject) => {
+        udpDns.once('error', reject);
+        udpDns.bind({ port: 0, address: '127.0.0.1', exclusive: true }, () => {
+          const addr = udpDns.address();
+          resolve(addr.port);
+        });
+      });
+
+      expect(await service.isLoopbackPortFree(occupiedUdpPort, false)).toBe(true);
+      expect(await service.isLoopbackPortFree(occupiedUdpPort, true)).toBe(false);
+
+      await new Promise<void>((resolve) => udpDns.close(() => resolve()));
+      expect(await service.isLoopbackPortFree(occupiedUdpPort, true)).toBe(true);
+
+      // 3. Occupying UDP 127.0.0.1:34100 causes allocateHostAvailablePorts to skip 34100 for dedicatedDnsPort
+      const udp34100 = dgram.createSocket('udp4');
+      let bound34100 = false;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          udp34100.once('error', reject);
+          udp34100.bind({ port: 34100, address: '127.0.0.1', exclusive: true }, () => {
+            bound34100 = true;
+            resolve();
+          });
+        });
+      } catch {
+        // 34100 already occupied on host; either way profile allocation must not pick 34100!
+      }
+      try {
+        const allocated = await service.createProfile({
+          name: 'UDP-DNS-Skip-34100',
+          group: 'Ports',
+          tags: [],
+          notes: '',
+          accentColor: '#10b981',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: null,
+          initialMounts: [],
+        });
+        expect(allocated.proxy.dedicatedDnsPort).not.toBe(34100);
+      } finally {
+        if (bound34100) {
+          await new Promise<void>((resolve) => udp34100.close(() => resolve()));
+        } else {
+          try {
+            udp34100.close();
+          } catch {
+            // already unbound
+          }
+        }
+      }
+    } finally {
+      try {
+        wildcardTcp.close();
+      } catch {
+        // already closed
+      }
+      try {
+        udpDns.close();
+      } catch {
+        // already closed
+      }
+      await service.shutdown();
+    }
+  });
+
+  it('serializes saveProxyChain, deleteProxyChain, and deleteProxySource under proxyPoolMutationLock, stops affected profiles, and fails closed when real Mihomo binary fails to bind', async () => {
+    const dataDir = makeWorkspaceTemp('wave2c-proxy-lock-');
+
+    let failBinaryStart = false;
+    const controllableMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo',
+      isRunning: () => !failBinaryStart,
+      async applyConfig(params) {
+        if (failBinaryStart) {
+          return {
+            running: false,
+            binaryPath: '/usr/local/bin/mihomo',
+            usingBinary: true,
+            configPath: '/tmp/mihomo.yaml',
+            fallbackBridgePorts: [],
+          };
+        }
+        return {
+          running: params.nodes.length > 0,
+          binaryPath: '/usr/local/bin/mihomo',
+          usingBinary: true,
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {},
+    };
+
+    const runningIds = new Set<string>();
+    const stopOrder: string[] = [];
+    const runtimeStub: RuntimeDriverLike = {
+      async start(profile) {
+        runningIds.add(profile.id);
+        return {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: 'code-1',
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+      },
+      async stop(profileId) {
+        await new Promise((r) => setTimeout(r, 15));
+        stopOrder.push(profileId);
+        runningIds.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface(profileId) {
+        return this.getStatus(profileId)!;
+      },
+      getStatus(profileId) {
+        if (!runningIds.has(profileId)) {
+          return null;
+        }
+        return {
+          profileId,
+          status: 'running',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: 'code-1',
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    let nextWinId = 9100;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: controllableMihomo,
+      runtimeManager: runtimeStub,
+      isolatedWindowManager,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.90',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Seattle',
+        asn: 'AS16509',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 14,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const snap1 = await service.importProxyContent({
+        sourceName: 'Source One',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://u1:p1@s1-a.example.net:1080#S1-A',
+          'socks5://u2:p2@s1-b.example.net:1080#S1-B',
+          'socks5://u3:p3@s1-c.example.net:1080#S1-C',
+        ].join('\n'),
+      });
+      const source1Id = snap1.sources[0]!.id;
+      const [nodeA, nodeB, nodeC] = snap1.nodes;
+
+      const snap2 = await service.importProxyContent({
+        sourceName: 'Source Two',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://u4:p4@s2-a.example.net:1080#S2-A',
+          'socks5://u5:p5@s2-b.example.net:1080#S2-B',
+        ].join('\n'),
+      });
+      const source2Nodes = snap2.nodes.filter((n) => n.sourceId !== source1Id);
+
+      const chainsInit = await service.saveProxyChain({
+        name: 'Chain-AB',
+        hopNodeIds: [nodeA!.id, nodeB!.id],
+      });
+      const chainAbId = chainsInit.chains[0]!.id;
+
+      const chainsTwo = await service.saveProxyChain({
+        name: 'Chain-S2',
+        hopNodeIds: [source2Nodes[0]!.id, source2Nodes[1]!.id],
+      });
+      const chainS2Id = chainsTwo.chains.find((c) => c.name === 'Chain-S2')!.id;
+
+      const pChainAb = await service.createProfile({
+        name: 'Prof-Chain-AB',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'chain',
+        proxyTargetId: chainAbId,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      const pChainS2 = await service.createProfile({
+        name: 'Prof-Chain-S2',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'chain',
+        proxyTargetId: chainS2Id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      const pNodeA = await service.createProfile({
+        name: 'Prof-Node-A',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: nodeA!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      // 1. Fail-closed check when real Mihomo binary returns running: false with bound profile
+      failBinaryStart = true;
+      await expect(service.verifyProfileEgress(pNodeA.id)).rejects.toThrow(
+        /Mihomo proxy sidecar failed to start required profile listeners; aborting fail-closed/i,
+      );
+      failBinaryStart = false;
+
+      // 2. Start all 3 profiles + open isolated windows on pChainAb and pChainS2
+      await service.verifyProfileEgress(pChainAb.id);
+      await service.verifyProfileEgress(pChainS2.id);
+      await service.verifyProfileEgress(pNodeA.id);
+      await service.startProfileRuntime(pChainAb.id);
+      await service.startProfileRuntime(pChainS2.id);
+      await service.startProfileRuntime(pNodeA.id);
+      await service.openIsolatedWindow({ profileId: pChainAb.id, target: 'self-test' });
+      await service.openIsolatedWindow({ profileId: pChainS2.id, target: 'self-test' });
+      expect(await service.listIsolatedWindows()).toHaveLength(2);
+
+      // 3. Fire saveProxyChain, deleteProxyChain, and deleteProxySource CONCURRENTLY:
+      // All three must serialize cleanly under proxyPoolMutationLock and stop all affected profiles + windows!
+      await Promise.all([
+        service.saveProxyChain({
+          id: chainAbId,
+          name: 'Chain-AC',
+          hopNodeIds: [nodeA!.id, nodeC!.id],
+        }),
+        service.deleteProxyChain(chainS2Id),
+        service.deleteProxySource(source1Id),
+      ]);
+
+      expect(runningIds.size).toBe(0);
+      expect(await service.listIsolatedWindows()).toHaveLength(0);
+      expect(stopOrder).toContain(pChainAb.id);
+      expect(stopOrder).toContain(pChainS2.id);
+      expect(stopOrder).toContain(pNodeA.id);
+
+      const finalProfiles = await service.listProfiles();
+      for (const prof of finalProfiles) {
+        expect(prof.status).toBe('stopped');
+        expect(prof.proxy.targetId).toBeNull();
+      }
+      const finalProxies = await service.getProxiesState();
+      expect(finalProxies.chains).toHaveLength(0);
+      expect(finalProxies.sources).toHaveLength(1);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('allows Windows .zip Mihomo URLs on win32 and blocks concurrent installs and profile operations while installing', async () => {
+    const dataDir = makeWorkspaceTemp('wave2c-mihomo-zip-mutex-');
+    const validSha = 'c'.repeat(64);
+    const winZipUrl =
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-amd64-compatible-v1.19.10.zip';
+
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => {
+      releaseInstall = resolve;
+    });
+    let notifyInstallStarted!: () => void;
+    const installStarted = new Promise<void>((resolve) => {
+      notifyInstallStarted = resolve;
+    });
+
+    const installUrls: Array<string | undefined> = [];
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: createStubMihomo(),
+      installMihomoFn: async (opts) => {
+        installUrls.push(opts.downloadUrl);
+        notifyInstallStarted();
+        await installGate;
+        return {
+          installed: true,
+          binaryPath: path.join(opts.workDir, 'bin', 'mihomo.exe'),
+          sha256: validSha,
+          bytesWritten: 4096,
+          installedAt: new Date().toISOString(),
+        };
+      },
+    });
+
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      const profile = await service.createProfile({
+        name: 'Install-Mutex-Profile',
+        group: 'Win',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+
+      // 1. Non-Windows platform rejects .zip URL
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      await expect(
+        service.installMihomoBinary({
+          downloadUrl: winZipUrl,
+          expectedSha256: validSha,
+        }),
+      ).rejects.toThrow(/ZIP archives are not supported/i);
+
+      // 2. Windows (win32) platform ALLOWS .zip URL, and while in flight blocks concurrent install + profile actions
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const activeInstall = service.installMihomoBinary({
+        downloadUrl: winZipUrl,
+        expectedSha256: validSha,
+      });
+      await installStarted;
+
+      await expect(
+        service.installMihomoBinary({
+          downloadUrl: winZipUrl,
+          expectedSha256: validSha,
+        }),
+      ).rejects.toThrow(/already in progress/i);
+
+      await expect(service.startProfileRuntime(profile.id)).rejects.toThrow(
+        /installation is in progress/i,
+      );
+      await expect(service.verifyProfileEgress(profile.id)).rejects.toThrow(
+        /installation is in progress/i,
+      );
+      await expect(
+        service.openIsolatedWindow({ profileId: profile.id, target: 'self-test' }),
+      ).rejects.toThrow(/installation is in progress/i);
+
+      releaseInstall();
+      const installResult = await activeInstall;
+      expect(installResult.installed).toBe(true);
+      expect(installUrls).toEqual([winZipUrl]);
+
+      // 3. Mutex resets cleanly in finally -> verifyProfileEgress is no longer blocked by installingMihomo
+      const egressAfter = await service.verifyProfileEgress(profile.id);
+      expect(egressAfter.error).toMatch(/No proxy node or chain/i);
+    } finally {
+      releaseInstall();
+      if (origPlatformDesc) {
+        Object.defineProperty(process, 'platform', origPlatformDesc);
+      }
       await service.shutdown();
     }
   });

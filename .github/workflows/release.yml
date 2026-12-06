@@ -1,6 +1,9 @@
 name: Build & Publish Release
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -28,7 +31,12 @@ jobs:
           cache: 'pnpm'
 
       - name: Install NSIS (makensis) for Windows Setup .exe
-        run: brew install makensis
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install makensis
+          makensis -VERSION
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -41,14 +49,26 @@ jobs:
           pnpm test
 
       - name: Package macOS (.dmg) & Windows (.exe + Portable .zip)
-        run: node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64
+        run: node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64 --require-nsis
+
+      - name: Verify Release Artifacts & Checksums
+        run: |
+          cd release-artifacts
+          ls -lh
+          test -n "$(ls -1 *-macOS-arm64.dmg)"
+          test -n "$(ls -1 *-macOS-x64.dmg)"
+          test -n "$(ls -1 *-Windows-x64-Setup.exe)"
+          test -n "$(ls -1 *-Windows-x64-Portable.zip)"
+          shasum -a 256 -c SHA256SUMS.txt
 
       - name: Upload Release Artifacts
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
             release-artifacts/*.dmg
             release-artifacts/*.exe
             release-artifacts/*.zip
             release-artifacts/SHA256SUMS.txt
+

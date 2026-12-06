@@ -97,8 +97,10 @@ export const CreateProfileInputSchema = z.object({
       webgl: WebGLPolicySchema.optional(),
       canvas: CanvasPolicySchema.optional(),
       graphicsBackend: GraphicsBackendSchema.optional(),
-      screenWidth: z.number().int().optional(),
-      screenHeight: z.number().int().optional(),
+      screenWidth: z.number().int().min(800).max(3840).optional(),
+      screenHeight: z.number().int().min(600).max(2400).optional(),
+      pixelRatio: z.union([z.literal(1), z.literal(2)]).optional(),
+      customDisplay: z.boolean().optional(),
     })
     .optional(),
   remoteVps: z
@@ -133,6 +135,13 @@ export const UpdateProfileInputSchema = z.object({
   proxyMode: z.enum(['node', 'chain']).optional(),
   proxyTargetId: z.string().nullable().optional(),
   expectedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().optional(),
+  display: z
+    .object({
+      screenWidth: z.number().int().min(800).max(3840),
+      screenHeight: z.number().int().min(600).max(2400),
+      pixelRatio: z.union([z.literal(1), z.literal(2)]),
+    })
+    .optional(),
   remoteVps: z
     .object({
       endpointUrl: z.string().url(),

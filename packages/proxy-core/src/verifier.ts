@@ -19,6 +19,8 @@ import {
 export interface ProbeNodeTcpLatencyOptions {
   /** Test-only override allowing loopback/private TCP targets in unit tests; MUST default to false. */
   allowPrivateTestTarget?: boolean;
+  /** Optional custom socket dialer for deterministic multi-record unit testing. */
+  connectImpl?: (options: net.NetConnectOpts) => net.Socket;
 }
 
 export interface VerifyExitOptions {
@@ -57,10 +59,35 @@ function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+const GEO_SENTINEL_STRINGS: ReadonlySet<string> = new Set([
+  'nil',
+  'null',
+  'unknown',
+  'n/a',
+  'none',
+  'undefined',
+  '-',
+  '--',
+]);
+
 function nonEmptyString(val: unknown): string | null {
   if (typeof val !== 'string') return null;
   const trimmed = val.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function cleanGeoString(val: unknown): string | null {
+  const s = nonEmptyString(val);
+  if (!s) return null;
+  if (GEO_SENTINEL_STRINGS.has(s.toLowerCase())) return null;
+  return s;
+}
+
+function normalizeIsoCountryCode(val: unknown): string | null {
+  const s = nonEmptyString(val);
+  if (!s) return null;
+  if (!/^[A-Za-z]{2}$/.test(s)) return null;
+  return s.toUpperCase();
 }
 
 interface ParsedGeoPayload {
@@ -88,60 +115,78 @@ function extractGeoPayload(rawJson: string): ParsedGeoPayload {
     const msg = nonEmptyString(parsed.message) ?? 'GeoIP lookup reported success=false';
     throw new Error(msg);
   }
+  if (parsed.bogon === true) {
+    throw new Error('GeoIP lookup reported bogon (non-routable/private) IP address.');
+  }
   if (parsed.error === true) {
-    const reason = nonEmptyString(parsed.reason) ?? 'GeoIP lookup reported error=true';
+    const reason =
+      nonEmptyString(parsed.reason) ??
+      nonEmptyString(parsed.message) ??
+      'GeoIP lookup reported error=true';
     throw new Error(reason);
   }
+  if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+    throw new Error(parsed.error.trim());
+  }
+  if (isRecord(parsed.error)) {
+    const errDetail =
+      nonEmptyString(parsed.error.message) ??
+      nonEmptyString(parsed.error.title) ??
+      'GeoIP lookup returned error payload';
+    throw new Error(errDetail);
+  }
 
-  const exitIp = nonEmptyString(parsed.ip) ?? nonEmptyString(parsed.query);
+  const exitIp = cleanGeoString(parsed.ip) ?? cleanGeoString(parsed.query);
   if (!exitIp) {
     throw new Error('GeoIP response did not include an exit IP address.');
   }
 
-  const rawCountry = nonEmptyString(parsed.country);
-  const rawCountryCode =
-    nonEmptyString(parsed.country_code) ??
-    nonEmptyString(parsed.countryCode) ??
-    (rawCountry && /^[A-Za-z]{2}$/.test(rawCountry) ? rawCountry : null);
-  const countryCode = rawCountryCode ? rawCountryCode.toUpperCase() : null;
+  const rawCountry = cleanGeoString(parsed.country);
+  const countryCode =
+    normalizeIsoCountryCode(parsed.country_code) ??
+    normalizeIsoCountryCode(parsed.countryCode) ??
+    normalizeIsoCountryCode(parsed.country);
 
   const countryName =
-    nonEmptyString(parsed.country_name) ??
-    nonEmptyString(parsed.countryName) ??
-    (rawCountry && rawCountry.length > 2 ? rawCountry : null);
+    cleanGeoString(parsed.country_name) ??
+    cleanGeoString(parsed.countryName) ??
+    (rawCountry && !/^[A-Za-z]{2}$/.test(rawCountry) ? rawCountry : null);
 
-  const city = nonEmptyString(parsed.city);
+  const city = cleanGeoString(parsed.city);
 
   let timezone: string | null = null;
   if (typeof parsed.timezone === 'string') {
-    timezone = nonEmptyString(parsed.timezone);
+    timezone = cleanGeoString(parsed.timezone);
   } else if (isRecord(parsed.timezone)) {
-    timezone = nonEmptyString(parsed.timezone.id) ?? nonEmptyString(parsed.timezone.name);
+    timezone = cleanGeoString(parsed.timezone.id) ?? cleanGeoString(parsed.timezone.name);
   } else if (typeof parsed.time_zone === 'string') {
-    timezone = nonEmptyString(parsed.time_zone);
+    timezone = cleanGeoString(parsed.time_zone);
   } else if (isRecord(parsed.time_zone)) {
-    timezone = nonEmptyString(parsed.time_zone.name) ?? nonEmptyString(parsed.time_zone.id);
+    timezone = cleanGeoString(parsed.time_zone.name) ?? cleanGeoString(parsed.time_zone.id);
   }
 
   let asn: string | null = null;
-  if (typeof parsed.asn === 'number') {
+  if (typeof parsed.asn === 'number' && Number.isFinite(parsed.asn)) {
     asn = `AS${parsed.asn}`;
-  } else if (typeof parsed.asn === 'string' && parsed.asn.trim()) {
-    asn = parsed.asn.trim();
-  } else if (isRecord(parsed.connection)) {
-    if (typeof parsed.connection.asn === 'number') {
+  } else if (typeof parsed.asn === 'string') {
+    asn = cleanGeoString(parsed.asn);
+  }
+  if (!asn && isRecord(parsed.connection)) {
+    if (typeof parsed.connection.asn === 'number' && Number.isFinite(parsed.connection.asn)) {
       asn = `AS${parsed.connection.asn}`;
-    } else if (typeof parsed.connection.asn === 'string' && parsed.connection.asn.trim()) {
-      asn = parsed.connection.asn.trim();
-    } else {
-      asn = nonEmptyString(parsed.connection.org);
+    } else if (typeof parsed.connection.asn === 'string') {
+      asn = cleanGeoString(parsed.connection.asn);
+    }
+    if (!asn) {
+      asn = cleanGeoString(parsed.connection.org);
     }
   }
   if (!asn) {
     asn =
-      nonEmptyString(parsed.as) ??
-      nonEmptyString(parsed.org) ??
-      nonEmptyString(parsed.organization);
+      cleanGeoString(parsed.as) ??
+      cleanGeoString(parsed.org) ??
+      cleanGeoString(parsed.organization) ??
+      cleanGeoString(parsed.organization_name);
   }
 
   return {
@@ -495,15 +540,21 @@ export async function verifyExitThroughProxy(
   let lastErrorMsg = 'No egress check endpoints configured.';
   const deadlineMs = Date.now() + timeoutMs;
 
-  for (const endpointUrl of endpoints) {
+  for (let i = 0; i < endpoints.length; i++) {
+    const endpointUrl = endpoints[i]!;
     const remainingTotalMs = deadlineMs - Date.now();
     if (remainingTotalMs <= 0) {
       lastErrorMsg = `Proxy egress verification timed out after ${timeoutMs}ms`;
       break;
     }
+    const remainingEndpoints = endpoints.length - i;
+    const minAttemptFloorMs = Math.min(2500, Math.ceil(timeoutMs / endpoints.length));
     const perAttemptBudgetMs =
       endpoints.length > 1
-        ? Math.min(remainingTotalMs, Math.max(4500, Math.floor(timeoutMs / 2)))
+        ? Math.min(
+            remainingTotalMs,
+            Math.max(minAttemptFloorMs, Math.ceil(remainingTotalMs / remainingEndpoints)),
+          )
         : remainingTotalMs;
     const attemptDeadlineMs = Date.now() + perAttemptBudgetMs;
     try {
@@ -519,7 +570,25 @@ export async function verifyExitThroughProxy(
 
       const expectedCc = options.expectedCountryCode?.trim().toUpperCase() ?? null;
       if (expectedCc) {
-        if (!geo.countryCode || geo.countryCode !== expectedCc) {
+        if (geo.countryCode === null) {
+          lastErrorMsg = `Exit country mismatch: expected "${expectedCc}", but proxy exited in "UNKNOWN" (IP ${geo.exitIp}).`;
+          savedAlignmentFailure = EgressCheckResultSchema.parse({
+            ok: false,
+            exitIp: geo.exitIp,
+            countryCode: null,
+            countryName: geo.countryName,
+            city: geo.city,
+            asn: geo.asn,
+            timezone: geo.timezone,
+            alignedLocale: null,
+            alignedBrowserLang: null,
+            latencyMs,
+            checkedAt: new Date().toISOString(),
+            error: lastErrorMsg,
+          });
+          continue;
+        }
+        if (geo.countryCode !== expectedCc) {
           return EgressCheckResultSchema.parse({
             ok: false,
             exitIp: geo.exitIp,
@@ -532,7 +601,7 @@ export async function verifyExitThroughProxy(
             alignedBrowserLang: null,
             latencyMs,
             checkedAt: new Date().toISOString(),
-            error: `Exit country mismatch: expected "${expectedCc}", but proxy exited in "${geo.countryCode ?? 'UNKNOWN'}" (IP ${geo.exitIp}).`,
+            error: `Exit country mismatch: expected "${expectedCc}", but proxy exited in "${geo.countryCode}" (IP ${geo.exitIp}).`,
           });
         }
       }
@@ -655,11 +724,10 @@ export async function probeNodeTcpLatency(
   }
 
   const allowPrivateTestTarget = options?.allowPrivateTestTarget === true;
-  const start = performance.now();
+  const connectFn = options?.connectImpl ?? net.createConnection;
   const deadlineMs = Date.now() + timeoutMs;
 
-  let connectHost = host;
-  let connectFamily: 4 | 6 | undefined;
+  let dialCandidates: Array<{ host: string; family?: 4 | 6 }> = [{ host }];
 
   if (!allowPrivateTestTarget) {
     if (isPrivateOrLocalHostname(host)) {
@@ -671,8 +739,7 @@ export async function probeNodeTcpLatency(
       if (isForbiddenPrivateIp(host)) {
         return null;
       }
-      connectHost = host;
-      connectFamily = ipVersion === 6 ? 6 : 4;
+      dialCandidates = [{ host, family: ipVersion === 6 ? 6 : 4 }];
     } else {
       const remainingDnsMs = deadlineMs - Date.now();
       if (remainingDnsMs <= 0) {
@@ -686,45 +753,69 @@ export async function probeNodeTcpLatency(
       if (resolved.some((entry) => isForbiddenPrivateIp(entry.address))) {
         return null;
       }
-      const pinned = resolved[0]!;
-      connectHost = pinned.address;
-      connectFamily = pinned.family === 6 ? 6 : 4;
+
+      // Prefer IPv4 (family === 4) first, then fall back to IPv6 (family === 6)
+      const seenAddresses = new Set<string>();
+      const ipv4Candidates: Array<{ host: string; family: 4 | 6 }> = [];
+      const ipv6Candidates: Array<{ host: string; family: 4 | 6 }> = [];
+      for (const entry of resolved) {
+        if (seenAddresses.has(entry.address)) continue;
+        seenAddresses.add(entry.address);
+        if (entry.family === 4) {
+          ipv4Candidates.push({ host: entry.address, family: 4 });
+        } else {
+          ipv6Candidates.push({ host: entry.address, family: 6 });
+        }
+      }
+      dialCandidates = [...ipv4Candidates, ...ipv6Candidates];
     }
   }
 
-  const remainingConnectMs = deadlineMs - Date.now();
-  if (remainingConnectMs <= 0) {
-    return null;
+  for (let idx = 0; idx < dialCandidates.length; idx++) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return null;
+    }
+    const candidate = dialCandidates[idx]!;
+    const remainingCandidates = dialCandidates.length - idx;
+    const attemptTimeoutMs = Math.max(1, Math.ceil(remainingMs / remainingCandidates));
+    const attemptStart = performance.now();
+
+    const connectedElapsed = await new Promise<number | null>((resolve) => {
+      let settled = false;
+
+      const socket = connectFn({
+        host: candidate.host,
+        port: node.port,
+        ...(candidate.family !== undefined ? { family: candidate.family } : {}),
+      });
+
+      const finish = (result: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(result);
+      };
+
+      const timer = setTimeout(() => {
+        finish(null);
+      }, attemptTimeoutMs);
+
+      socket.once('connect', () => {
+        const elapsed = Math.max(1, Math.round(performance.now() - attemptStart));
+        finish(elapsed);
+      });
+
+      socket.once('error', () => {
+        finish(null);
+      });
+    });
+
+    if (connectedElapsed !== null) {
+      return connectedElapsed;
+    }
   }
 
-  return new Promise((resolve) => {
-    let settled = false;
-
-    const socket = net.createConnection({
-      host: connectHost,
-      port: node.port,
-      ...(connectFamily !== undefined ? { family: connectFamily } : {}),
-    });
-
-    const finish = (result: number | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(result);
-    };
-
-    const timer = setTimeout(() => {
-      finish(null);
-    }, Math.max(1, remainingConnectMs));
-
-    socket.once('connect', () => {
-      const elapsed = Math.max(1, Math.round(performance.now() - start));
-      finish(elapsed);
-    });
-
-    socket.once('error', () => {
-      finish(null);
-    });
-  });
+  return null;
 }

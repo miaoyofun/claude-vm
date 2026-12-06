@@ -20,7 +20,12 @@ import {
   probeNodeTcpLatency,
   verifyExitThroughProxy,
 } from './index.js';
-import { Socks5UpstreamAgent, encodeIpv6Bytes, parseConnectAuthority } from './sidecar.js';
+import {
+  SocketByteReader,
+  Socks5UpstreamAgent,
+  encodeIpv6Bytes,
+  parseConnectAuthority,
+} from './sidecar.js';
 import { resolveRedirectUrl } from './verifier.js';
 
 function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<number> {
@@ -815,6 +820,7 @@ proxies:
       expect(dnsCfg['proxy-server-nameserver']).toEqual([
         'https://1.1.1.1/dns-query',
         'https://8.8.8.8/dns-query',
+        'system',
       ]);
 
       // Reject duplicate dedicatedMixedPort across profile bindings
@@ -3174,6 +3180,538 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         liveTunnelSock.destroy();
         await sidecar.stop();
       }
+    });
+
+    it('survives slow/hanging GeoIP providers #1 & #2 via #3, normalizes nil/bogon/string-error payloads without ZodError, and prefers IPv4 with fallback in probeNodeTcpLatency', async () => {
+      const geoHits: string[] = [];
+      const hangingResponses: http.ServerResponse[] = [];
+
+      const geoServer = http.createServer((req, res) => {
+        geoHits.push(req.url ?? '');
+        if (req.url === '/hang-1' || req.url === '/hang-2') {
+          // Never respond -> simulates blackholed ipwho.is & ipinfo.io
+          hangingResponses.push(res);
+          return;
+        }
+        if (req.url === '/geojs-ok') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ip: '198.51.100.77',
+              country: 'United States',
+              country_code: 'US',
+              asn: 'nil',
+              organization_name: 'Cloudflare Warp Org',
+              timezone: 'America/Chicago',
+            }),
+          );
+          return;
+        }
+        if (req.url === '/nil-country') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ip: '198.51.100.78',
+              country: 'nil',
+              country_code: 'nil',
+              city: 'Unknown',
+              asn: 'Unknown',
+              timezone: 'America/New_York',
+            }),
+          );
+          return;
+        }
+        if (req.url === '/usa-3letter') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ip: '198.51.100.79',
+              country_code: 'USA',
+              country: 'N/A',
+              timezone: 'America/Denver',
+            }),
+          );
+          return;
+        }
+        if (req.url === '/bogon') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ip: '127.0.0.1', bogon: true }));
+          return;
+        }
+        if (req.url === '/string-error') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Monthly quota exceeded' }));
+          return;
+        }
+        if (req.url === '/explicit-de') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ip: '198.51.100.80',
+              country_code: 'DE',
+              timezone: 'Europe/Berlin',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      serversToClose.push(geoServer);
+      const geoPort = await listenOnRandomLocalPort(geoServer);
+
+      const forwardProxy = http.createServer((req, res) => {
+        const targetUrl = new URL(req.url ?? '/', `http://127.0.0.1:${geoPort}`);
+        const pReq = http.request(targetUrl, { method: req.method }, (pRes) => {
+          res.writeHead(pRes.statusCode ?? 502, pRes.headers);
+          pRes.pipe(res);
+        });
+        pReq.on('error', () => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
+        res.on('close', () => pReq.destroy());
+        req.pipe(pReq);
+      });
+      forwardProxy.on('connect', (req, clientSock, head) => {
+        const [host, portStr] = (req.url ?? '').split(':');
+        const targetSock = net.connect(Number(portStr), host || '127.0.0.1', () => {
+          clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head.length > 0) targetSock.write(head);
+          targetSock.pipe(clientSock);
+          clientSock.pipe(targetSock);
+        });
+        targetSock.on('error', () => clientSock.destroy());
+        clientSock.on('error', () => targetSock.destroy());
+      });
+      serversToClose.push(forwardProxy);
+      const proxyPort = await listenOnRandomLocalPort(forwardProxy);
+
+      try {
+        // 1. Slow/hanging endpoints #1 & #2 MUST NOT starve endpoint #3 (get.geojs.io)
+        const slowFailover = await verifyExitThroughProxy({
+          mixedPort: proxyPort,
+          expectedCountryCode: 'US',
+          timeoutMs: 1200,
+          endpointUrls: [
+            `http://127.0.0.1:${geoPort}/hang-1`,
+            `http://127.0.0.1:${geoPort}/hang-2`,
+            `http://127.0.0.1:${geoPort}/geojs-ok`,
+            `http://127.0.0.1:${geoPort}/nil-country`,
+          ],
+        });
+        expect(slowFailover.ok).toBe(true);
+        expect(slowFailover.exitIp).toBe('198.51.100.77');
+        expect(slowFailover.countryCode).toBe('US');
+        expect(slowFailover.asn).toBe('Cloudflare Warp Org');
+        expect(slowFailover.timezone).toBe('America/Chicago');
+
+        // 2. bogon: true, string error, country_code: "nil", and "USA" failover cleanly when expectedCountryCode='US'
+        const bogonNilFailover = await verifyExitThroughProxy({
+          mixedPort: proxyPort,
+          expectedCountryCode: 'US',
+          endpointUrls: [
+            `http://127.0.0.1:${geoPort}/bogon`,
+            `http://127.0.0.1:${geoPort}/string-error`,
+            `http://127.0.0.1:${geoPort}/nil-country`,
+            `http://127.0.0.1:${geoPort}/usa-3letter`,
+            `http://127.0.0.1:${geoPort}/geojs-ok`,
+          ],
+        });
+        expect(bogonNilFailover.ok).toBe(true);
+        expect(bogonNilFailover.countryCode).toBe('US');
+
+        // 3. Without expectedCountryCode, country_code: "nil" normalizes to null (no ZodError!)
+        const nilNoExpected = await verifyExitThroughProxy({
+          mixedPort: proxyPort,
+          localeMode: 'en_US',
+          endpointUrls: [`http://127.0.0.1:${geoPort}/nil-country`],
+        });
+        expect(nilNoExpected.ok).toBe(true);
+        expect(nilNoExpected.countryCode).toBeNull();
+        expect(nilNoExpected.city).toBeNull();
+        expect(nilNoExpected.asn).toBeNull();
+        expect(nilNoExpected.timezone).toBe('America/New_York');
+
+        // 4. Explicit 2-letter country mismatch ('DE' !== 'US') still fails closed immediately without hitting fallback
+        geoHits.length = 0;
+        const explicitMismatch = await verifyExitThroughProxy({
+          mixedPort: proxyPort,
+          expectedCountryCode: 'US',
+          endpointUrls: [
+            `http://127.0.0.1:${geoPort}/explicit-de`,
+            `http://127.0.0.1:${geoPort}/geojs-ok`,
+          ],
+        });
+        expect(explicitMismatch.ok).toBe(false);
+        expect(explicitMismatch.countryCode).toBe('DE');
+        expect(geoHits).toEqual(['/explicit-de']);
+      } finally {
+        for (const r of hangingResponses) {
+          r.destroy();
+        }
+      }
+
+      // 5. probeNodeTcpLatency prefers IPv4 over IPv6 and falls back across resolved records
+      const connectAttempts: Array<{ host?: string; port?: number; family?: number }> = [];
+      const lookupSpy = vi
+        .spyOn(dns.promises, 'lookup')
+        .mockResolvedValueOnce([
+          { address: '2001:db8::1', family: 6 },
+          { address: '203.0.113.10', family: 4 },
+          { address: '203.0.113.11', family: 4 },
+        ] as unknown as dns.LookupAddress[]);
+
+      try {
+        const latencyMs = await probeNodeTcpLatency(
+          { server: 'dualstack.example.com', port: 443 },
+          1500,
+          {
+            connectImpl: (opts) => {
+              const tcpOpts = opts as net.TcpNetConnectOpts;
+              connectAttempts.push({
+                host: tcpOpts.host,
+                port: tcpOpts.port,
+                family: tcpOpts.family,
+              });
+              const fakeSock = new net.Socket();
+              queueMicrotask(() => {
+                if (tcpOpts.host === '203.0.113.11') {
+                  fakeSock.emit('connect');
+                } else {
+                  fakeSock.emit('error', new Error('ECONNREFUSED'));
+                }
+              });
+              return fakeSock;
+            },
+          },
+        );
+        expect(latencyMs).not.toBeNull();
+        // Tried IPv4 records first (203.0.113.10 failed -> fell back to 203.0.113.11 -> succeeded before touching IPv6!)
+        expect(connectAttempts.map((a) => a.host)).toEqual([
+          '203.0.113.10',
+          '203.0.113.11',
+        ]);
+        expect(connectAttempts[0]?.family).toBe(4);
+      } finally {
+        lookupSpy.mockRestore();
+      }
+    });
+
+    it('reconciles per-profile Mihomo instances incrementally, preserves running Profile A on Profile B port-conflict or startup crash, and guards SocketByteReader on ended sockets', async () => {
+      // 1. SocketByteReader safety when socket has already emitted 'end' with buffered remainder
+      const serverChunks: Buffer[] = [];
+      let resolveHalfClosed!: () => void;
+      const halfClosedDone = new Promise<void>((r) => {
+        resolveHalfClosed = r;
+      });
+      const halfCloseServer = net.createServer((srvSock) => {
+        srvSock.write(Buffer.from('PARTIAL_DATA', 'ascii'));
+        srvSock.end();
+        srvSock.on('data', (c) => serverChunks.push(c));
+        srvSock.once('close', () => resolveHalfClosed());
+      });
+      serversToClose.push(halfCloseServer);
+      const halfClosePort = await listenOnRandomLocalPort(halfCloseServer);
+
+      await new Promise<void>((resolve, reject) => {
+        const clientSock = net.createConnection({ host: '127.0.0.1', port: halfClosePort });
+        const reader = new SocketByteReader(clientSock);
+        // Attempt to read more bytes than server sent before FIN
+        void reader
+          .readExact(64, 1000)
+          .then(() => reject(new Error('Expected premature socket close error')))
+          .catch((err: unknown) => {
+            try {
+              expect(String(err)).toMatch(/closed prematurely/i);
+              expect(clientSock.readableEnded).toBe(true);
+              // Neither detachAndUnshiftRemainder() nor detachOnly() may throw ERR_STREAM_UNSHIFT_AFTER_END_EVENT!
+              expect(() => reader.detachAndUnshiftRemainder()).not.toThrow();
+              expect(() => reader.detachOnly()).not.toThrow();
+              clientSock.destroy();
+              resolve();
+            } catch (assertErr) {
+              clientSock.destroy();
+              reject(assertErr);
+            }
+          });
+      });
+      await halfClosedDone;
+      expect(serverChunks).toEqual([]);
+
+      // 2. Per-profile isolated Mihomo binary reconciliation + foreign port-conflict & crash resilience
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-incremental-bin-'));
+      tempDirs.push(workDir);
+      const binDir = path.join(workDir, 'bin');
+      await fsp.mkdir(binDir, { recursive: true });
+      const fakeMihomoPath = path.join(binDir, 'mihomo');
+
+      const mixedA = await getUnusedHighPort();
+      const dnsA = await getUnusedHighPort();
+      const crashMixedB = await getUnusedHighPort();
+      const crashDnsB = await getUnusedHighPort();
+      const healthyMixedB = await getUnusedHighPort();
+      const healthyDnsB = await getUnusedHighPort();
+
+      // Fake mihomo parses `port: <N>` lines from `-f <configPath>` and opens TCP echo servers on each mixed port
+      // (unless port === crashMixedB, where it writes actionable stderr and exits 1!)
+      const multiInstanceScript = `#!${process.execPath}
+const fs = require('node:fs');
+const net = require('node:net');
+const fIdx = process.argv.indexOf('-f');
+const cfgPath = fIdx !== -1 ? process.argv[fIdx + 1] : '';
+const content = cfgPath ? fs.readFileSync(cfgPath, 'utf8') : '';
+const portMatches = [...content.matchAll(/^\\s*port:\\s*(\\d+)\\s*$/gm)].map((m) => Number(m[1]));
+if (portMatches.includes(${crashMixedB})) {
+  process.stderr.write('FATAL: mock mihomo failed to initialize outbound on port ${crashMixedB}\\n');
+  process.exit(1);
+}
+for (const p of portMatches) {
+  const srv = net.createServer((sock) => {
+    sock.on('data', (chunk) => sock.write(chunk));
+  });
+  srv.listen(p, '127.0.0.1');
+}
+setInterval(() => {}, 10000);
+`;
+      await fsp.writeFile(fakeMihomoPath, multiInstanceScript, { mode: 0o755 });
+      await fsp.chmod(fakeMihomoPath, 0o755);
+
+      const sidecar = new MihomoSidecarManager({
+        workDir,
+        portReadyTimeoutMs: 1_500,
+      });
+      sidecarsToStop.push(sidecar);
+
+      const bindingA = {
+        profileId: 'aaaa0000-0000-4000-8000-000000000001',
+        binding: {
+          mode: 'node' as const,
+          targetId: null,
+          expectedCountryCode: null,
+          dedicatedMixedPort: mixedA,
+          dedicatedDnsPort: dnsA,
+        },
+      };
+
+      const resA = await sidecar.applyConfig({
+        nodes: [],
+        chains: [],
+        profileBindings: [bindingA],
+      });
+      expect(resA.running).toBe(true);
+      const pidA = sidecar.getPid();
+      expect(pidA).not.toBeNull();
+
+      // Open a persistent TCP socket to Profile A's mihomo listener
+      const liveSockA = await new Promise<net.Socket>((resolve, reject) => {
+        const s = net.createConnection({ host: '127.0.0.1', port: mixedA }, () => resolve(s));
+        s.once('error', reject);
+      });
+
+      try {
+        let sockADropped = false;
+        liveSockA.once('close', () => {
+          sockADropped = true;
+        });
+
+        // 2a. Foreign port collision on new Profile B MUST throw WITHOUT killing Profile A!
+        const foreignSrv = net.createServer((s) => s.end());
+        serversToClose.push(foreignSrv);
+        const foreignPort = await listenOnRandomLocalPort(foreignSrv);
+        const freeDnsForForeign = await getUnusedHighPort();
+
+        await expect(
+          sidecar.applyConfig({
+            nodes: [],
+            chains: [],
+            profileBindings: [
+              bindingA,
+              {
+                profileId: 'bbbb0000-0000-4000-8000-000000000002',
+                binding: {
+                  mode: 'node',
+                  targetId: null,
+                  expectedCountryCode: null,
+                  dedicatedMixedPort: foreignPort,
+                  dedicatedDnsPort: freeDnsForForeign,
+                },
+              },
+            ],
+          }),
+        ).rejects.toThrow(`Port ${foreignPort} is already occupied by another host process`);
+
+        expect(sidecar.isRunning()).toBe(true);
+        expect(sidecar.getPid()).toBe(pidA);
+        expect(sockADropped).toBe(false);
+
+        // 2b. Startup crash on new Profile B MUST throw Error including recentStderr WITHOUT killing Profile A!
+        await expect(
+          sidecar.applyConfig({
+            nodes: [],
+            chains: [],
+            profileBindings: [
+              bindingA,
+              {
+                profileId: 'cccc0000-0000-4000-8000-000000000003',
+                binding: {
+                  mode: 'node',
+                  targetId: null,
+                  expectedCountryCode: null,
+                  dedicatedMixedPort: crashMixedB,
+                  dedicatedDnsPort: crashDnsB,
+                },
+              },
+            ],
+          }),
+        ).rejects.toThrow(/FATAL: mock mihomo failed to initialize outbound/);
+
+        expect(sidecar.isRunning()).toBe(true);
+        expect(sidecar.getPid()).toBe(pidA);
+        expect(sockADropped).toBe(false);
+
+        // 2c. Adding healthy Profile B succeeds incrementally while Profile A keeps exact same PID & open socket!
+        const resAB = await sidecar.applyConfig({
+          nodes: [],
+          chains: [],
+          profileBindings: [
+            bindingA,
+            {
+              profileId: 'dddd0000-0000-4000-8000-000000000004',
+              binding: {
+                mode: 'node',
+                targetId: null,
+                expectedCountryCode: null,
+                dedicatedMixedPort: healthyMixedB,
+                dedicatedDnsPort: healthyDnsB,
+              },
+            },
+          ],
+        });
+        expect(resAB.running).toBe(true);
+        expect(sidecar.getPid()).toBe(pidA);
+        expect(sockADropped).toBe(false);
+
+        const echoFromA = await new Promise<string>((resolve, reject) => {
+          liveSockA.once('data', (c) => resolve(c.toString('utf8')));
+          liveSockA.once('error', reject);
+          liveSockA.write('PROFILE_A_UNINTERRUPTED');
+        });
+        expect(echoFromA).toBe('PROFILE_A_UNINTERRUPTED');
+
+        // Verify Profile B's port is also live
+        const bLatency = await probeNodeTcpLatency(
+          { server: '127.0.0.1', port: healthyMixedB },
+          1000,
+          { allowPrivateTestTarget: true },
+        );
+        expect(bLatency).not.toBeNull();
+
+        // 2d. Removing Profile B stops Profile B cleanly while keeping Profile A untouched
+        await sidecar.applyConfig({
+          nodes: [],
+          chains: [],
+          profileBindings: [bindingA],
+        });
+        expect(sidecar.isRunning()).toBe(true);
+        expect(sidecar.getPid()).toBe(pidA);
+        expect(sockADropped).toBe(false);
+      } finally {
+        liveSockA.destroy();
+        await sidecar.stop();
+      }
+
+      // 3. Fallback mode endpointsToProbe skips unbound/VLESS mixed ports (only probes desired fallback specs)
+      //    and connectViaUpstreamHops shares a single deadlineMs across all hops
+      const fbWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-fb-probe-deadline-'));
+      tempDirs.push(fbWorkDir);
+      const foreignMixedForUnbound = net.createServer((s) => s.end());
+      serversToClose.push(foreignMixedForUnbound);
+      const occupiedUnboundMixedPort = await listenOnRandomLocalPort(foreignMixedForUnbound);
+      const unboundDnsPort = await getUnusedHighPort();
+
+      const slowHopServer = net.createServer((sock) => {
+        // Accepts TCP, delays 110ms before replying 200 to CONNECT so 2 hops (220ms) exceed 180ms single deadline
+        sock.once('data', () => {
+          setTimeout(() => {
+            if (!sock.destroyed) {
+              sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            }
+          }, 110);
+        });
+      });
+      serversToClose.push(slowHopServer);
+      const slowHopPort = await listenOnRandomLocalPort(slowHopServer);
+
+      const hopA = createManualProxyNode('manual', {
+        name: 'Slow-Hop-A',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: slowHopPort,
+        tls: false,
+      });
+      const hopB = createManualProxyNode('manual', {
+        name: 'Slow-Hop-B',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: slowHopPort,
+        tls: false,
+      });
+
+      const chainMixedPort = await getUnusedHighPort();
+      const chainDnsPort = await getUnusedHighPort();
+      const fbSidecar = new MihomoSidecarManager({
+        workDir: fbWorkDir,
+        binaryPath: path.join(fbWorkDir, 'absent-mihomo'),
+        bridgeHandshakeTimeoutMs: 180,
+      });
+      sidecarsToStop.push(fbSidecar);
+
+      const fbApplied = await fbSidecar.applyConfig({
+        nodes: [hopA, hopB],
+        chains: [{ id: 'slow-2hop', name: 'Slow 2-Hop', hopNodeIds: [hopA.id, hopB.id] }],
+        profileBindings: [
+          {
+            profileId: 'eeee0000-0000-4000-8000-000000000005',
+            binding: {
+              mode: 'node',
+              targetId: null, // unbound -> not in desiredMixedSpecs!
+              expectedCountryCode: null,
+              dedicatedMixedPort: occupiedUnboundMixedPort,
+              dedicatedDnsPort: unboundDnsPort,
+            },
+          },
+          {
+            profileId: 'ffff0000-0000-4000-8000-000000000006',
+            binding: {
+              mode: 'chain',
+              targetId: 'slow-2hop',
+              expectedCountryCode: null,
+              dedicatedMixedPort: chainMixedPort,
+              dedicatedDnsPort: chainDnsPort,
+            },
+          },
+        ],
+      });
+      expect(fbApplied.running).toBe(true);
+      expect(fbApplied.fallbackBridgePorts).toEqual([chainMixedPort]);
+
+      // Dialing through 2 slow hops (110ms + 110ms > 180ms total budget) must fail within single deadline
+      const chainStart = Date.now();
+      const chainConnectStatus = await new Promise<string>((resolve) => {
+        const s = net.createConnection({ host: '127.0.0.1', port: chainMixedPort }, () => {
+          s.write('CONNECT 198.51.100.1:80 HTTP/1.1\r\nHost: 198.51.100.1:80\r\n\r\n');
+        });
+        let data = '';
+        s.on('data', (c) => {
+          data += c.toString('utf8');
+        });
+        s.once('close', () => resolve(data));
+        s.once('error', () => resolve(data));
+      });
+      expect(Date.now() - chainStart).toBeLessThan(600);
+      expect(chainConnectStatus).not.toContain('200 Connection Established');
+      await fbSidecar.stop();
     });
   });
 });

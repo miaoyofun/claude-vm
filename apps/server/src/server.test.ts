@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { promisify } from 'node:util';
-import { TunnelClient } from '@claudedeck/tunnel';
+import { TunnelClient, generateSelfSignedTlsCert } from '@claudedeck/tunnel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   formatConnectionBanner,
@@ -498,13 +499,17 @@ describe('@claudedeck/server', () => {
     running.push(ipv6Instance);
     expect(ipv6Instance.endpointUrl).toBe('wss://[2001:db8::1]:9443/tunnel');
 
-    // 4. Verify deploy/Dockerfile includes packages/cli/package.json and docker-compose.yml passes CLAUDEDECK_PUBLIC_PORT
+    // 4. Verify deploy/Dockerfile includes packages/cli/package.json and docker-compose.yml uses host bind mount without empty named volume
     const [dockerfile, composeFile] = await Promise.all([
       fs.promises.readFile(path.resolve(__dirname, '../../../deploy/Dockerfile'), 'utf8'),
       fs.promises.readFile(path.resolve(__dirname, '../../../deploy/docker-compose.yml'), 'utf8'),
     ]);
     expect(dockerfile).toContain('COPY packages/cli/package.json ./packages/cli/package.json');
     expect(composeFile).toContain('CLAUDEDECK_PUBLIC_PORT');
+    expect(composeFile).toContain('CLAUDE_VM_PUBLIC_PORT');
+    expect(composeFile).toContain('/opt/claude-vm/data');
+    expect(composeFile).toContain('CLAUDE_VM_VPS_DATA_DIR');
+    expect(composeFile).not.toContain('claude-vm-data');
   });
 
   it('exposes zero-secret server session metrics refreshed by TunnelClient WS heartbeats while keeping /healthz strict', async () => {
@@ -573,5 +578,156 @@ describe('@claudedeck/server', () => {
       await new Promise((r) => setTimeout(r, 15));
     }
     expect(instance.server.getSessionMetrics()).toEqual([]);
+  });
+
+  it('resolves CLAUDE_VM_* env vars with fallback to CLAUDEDECK_* and boots from CLAUDE_VM_DATA_DIR', async () => {
+    // 1. CLAUDE_VM_* takes precedence over CLAUDEDECK_* when both are set
+    const precedenceCfg = parseServerCliArgs([], {
+      CLAUDE_VM_TUNNEL_TOKEN_FILE: '/etc/claude-vm-vps/vm.token',
+      CLAUDEDECK_TUNNEL_TOKEN_FILE: '/etc/claudedeck/legacy.token',
+      CLAUDE_VM_PUBLIC_HOST: 'vm-edge.example.com',
+      CLAUDEDECK_PUBLIC_HOST: 'legacy.example.com',
+      CLAUDE_VM_PORT: '8991',
+      CLAUDEDECK_PORT: '8787',
+      CLAUDE_VM_PUBLIC_PORT: '9443',
+      CLAUDEDECK_PUBLIC_PORT: '8443',
+      CLAUDE_VM_CERT_PATH: '/etc/claude-vm-vps/cert.pem',
+      CLAUDEDECK_CERT_PATH: '/etc/claudedeck/cert.pem',
+      CLAUDE_VM_KEY_PATH: '/etc/claude-vm-vps/key.pem',
+      CLAUDEDECK_KEY_PATH: '/etc/claudedeck/key.pem',
+    });
+    expect(precedenceCfg.tokenFile).toBe('/etc/claude-vm-vps/vm.token');
+    expect(precedenceCfg.publicHost).toBe('vm-edge.example.com');
+    expect(precedenceCfg.port).toBe(8991);
+    expect(precedenceCfg.publicPort).toBe(9443);
+    expect(precedenceCfg.certPath).toBe('/etc/claude-vm-vps/cert.pem');
+    expect(precedenceCfg.keyPath).toBe('/etc/claude-vm-vps/key.pem');
+
+    // 2. Blank CLAUDE_VM_* cleanly falls back to CLAUDEDECK_*
+    const fallbackCfg = parseServerCliArgs([], {
+      CLAUDE_VM_PUBLIC_HOST: '   ',
+      CLAUDEDECK_PUBLIC_HOST: 'fallback.example.com',
+      CLAUDE_VM_PORT: '',
+      CLAUDEDECK_PORT: '8888',
+    });
+    expect(fallbackCfg.publicHost).toBe('fallback.example.com');
+    expect(fallbackCfg.port).toBe(8888);
+
+    // 3. Strict port validation and fail-closed partial cert/key checks apply to CLAUDE_VM_*
+    expect(() => parseServerCliArgs([], { CLAUDE_VM_PORT: '99999' })).toThrow(
+      /Invalid CLAUDE_VM_PORT/i,
+    );
+    expect(() => parseServerCliArgs([], { CLAUDE_VM_PUBLIC_PORT: '0' })).toThrow(
+      /Invalid CLAUDE_VM_PUBLIC_PORT/i,
+    );
+    expect(() =>
+      parseServerCliArgs([], { CLAUDE_VM_CERT_PATH: '/etc/claude-vm-vps/only-cert.pem' }),
+    ).toThrow(/Fail-closed/i);
+
+    // 4. CLAUDE_VM_DATA_DIR populates tokenFile, certPath, and keyPath and boots startRemoteServer
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claude-vm-datadir-'));
+    tempDirs.push(tmpDir);
+
+    const expectedToken = 'claude-vm-datadir-secret-token-123456';
+    const generatedTls = await generateSelfSignedTlsCert({
+      commonName: 'claude-vm-vps',
+      sanDns: ['localhost', 'vps.claude-vm.test'],
+      sanIps: ['127.0.0.1'],
+    });
+    await Promise.all([
+      fs.promises.writeFile(path.join(tmpDir, 'tunnel.token'), `${expectedToken}\n`, {
+        mode: 0o600,
+      }),
+      fs.promises.writeFile(path.join(tmpDir, 'server.cert.pem'), generatedTls.certPem, {
+        mode: 0o644,
+      }),
+      fs.promises.writeFile(path.join(tmpDir, 'server.key.pem'), generatedTls.keyPem, {
+        mode: 0o600,
+      }),
+    ]);
+
+    const dataDirCfg = parseServerCliArgs(['--host', '127.0.0.1'], {
+      CLAUDE_VM_DATA_DIR: tmpDir,
+      CLAUDE_VM_PORT: '0',
+      CLAUDE_VM_PUBLIC_HOST: 'vps.claude-vm.test',
+      CLAUDE_VM_PUBLIC_PORT: '9876',
+    });
+    expect(dataDirCfg.dataDir).toBe(tmpDir);
+    expect(dataDirCfg.tokenFile).toBe(path.join(tmpDir, 'tunnel.token'));
+    expect(dataDirCfg.certPath).toBe(path.join(tmpDir, 'server.cert.pem'));
+    expect(dataDirCfg.keyPath).toBe(path.join(tmpDir, 'server.key.pem'));
+
+    const instance = await startRemoteServer(dataDirCfg);
+    running.push(instance);
+    expect(instance.token).toBe(expectedToken);
+    expect(instance.fingerprintSha256).toBe(generatedTls.fingerprintSha256);
+    expect(instance.endpointUrl).toBe('wss://vps.claude-vm.test:9876/tunnel');
+  });
+
+  it('rejects unknown WebSocket upgrade paths with HTTP 404 Not Found while allowing /tunnel and /', async () => {
+    const token = 'upgrade-path-guard-secret-token-123456';
+    const instance = await startRemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      publicHost: '127.0.0.1',
+      token,
+    });
+    running.push(instance);
+
+    // 1. /tunnel and / succeed with valid auth
+    for (const okPath of ['/tunnel', '/']) {
+      const client = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${instance.port}${okPath}`,
+        pinnedCertSha256: instance.fingerprintSha256,
+        token,
+        sessionId: `ok-upgrade-${okPath}`,
+      });
+      await client.connect();
+      expect((await client.ping()).pong).toBe(true);
+      await client.close();
+    }
+
+    // 2. Unknown upgrade paths fail with 404 Not Found even when presenting a valid Bearer token
+    for (const badPath of ['/unknown', '/ws', '/healthz', '/tunnel/extra']) {
+      const badClient = new TunnelClient({
+        endpointUrl: `wss://127.0.0.1:${instance.port}${badPath}`,
+        pinnedCertSha256: instance.fingerprintSha256,
+        token,
+        sessionId: `bad-upgrade-${badPath}`,
+      });
+      await expect(badClient.connect()).rejects.toThrow(/404/);
+      await badClient.close();
+    }
+
+    const rawWireResponse = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const sock = tls.connect(
+        {
+          host: '127.0.0.1',
+          port: instance.port,
+          rejectUnauthorized: false,
+        },
+        () => {
+          sock.write(
+            [
+              'GET /unrecognized-ws-endpoint HTTP/1.1',
+              `Host: 127.0.0.1:${instance.port}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+              'Sec-WebSocket-Version: 13',
+              `Authorization: Bearer ${token}`,
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        },
+      );
+      sock.on('data', (chunk: Buffer) => chunks.push(chunk));
+      sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      sock.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      sock.on('error', reject);
+    });
+    expect(rawWireResponse).toMatch(/^HTTP\/1\.1 404 Not Found\r\n/);
   });
 });

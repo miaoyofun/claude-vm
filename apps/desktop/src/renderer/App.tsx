@@ -294,6 +294,14 @@ function AppContent() {
     [profiles],
   );
 
+  const liveEditingProfile = useMemo(
+    () =>
+      editingProfile
+        ? (profiles.find((p) => p.id === editingProfile.id) ?? editingProfile)
+        : null,
+    [editingProfile, profiles],
+  );
+
   const handleSeedDemoSetup = async () => {
     if (seedingRef.current) return;
     seedingRef.current = true;
@@ -415,6 +423,7 @@ function AppContent() {
         message: t('隔离环境实例已安全停止。', 'Isolated runtime stopped cleanly.'),
       });
     } catch (err) {
+      await reloadAll();
       setNotice({
         tone: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -459,6 +468,7 @@ function AppContent() {
         ),
       });
     } catch (err) {
+      await reloadAll();
       setNotice({
         tone: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -481,6 +491,7 @@ function AppContent() {
         ),
       });
     } catch (err) {
+      await reloadAll();
       setNotice({
         tone: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -642,7 +653,7 @@ function AppContent() {
       const skippedSuffixZh = skippedRunning > 0 ? `，已跳过 ${skippedRunning} 个运行中环境` : '';
       const skippedSuffixEn = skippedRunning > 0 ? `, skipped ${skippedRunning} already running` : '';
       setNotice({
-        tone: failCount > 0 && okCount === 0 ? 'error' : 'ok',
+        tone: failCount > 0 ? (okCount > 0 ? 'warn' : 'error') : 'ok',
         message: t(
           `批量启动完成：${okCount} 个隔离环境已运行，${failCount} 个被安全门禁拦截${skippedSuffixZh}。`,
           `Batch launch complete: ${okCount} running, ${failCount} blocked by preflight gate${skippedSuffixEn}.`,
@@ -709,7 +720,7 @@ function AppContent() {
       const skippedSuffixEn = skippedStopped > 0 ? `, skipped ${skippedStopped} already stopped` : '';
       const failSuffixEn = failCount > 0 ? `, ${failCount} failed` : '';
       setNotice({
-        tone: failCount > 0 && stoppedCount === 0 ? 'error' : 'info',
+        tone: failCount > 0 ? (stoppedCount > 0 ? 'warn' : 'error') : 'info',
         message: t(
           `批量停止完成：已安全停止 ${stoppedCount} 个隔离环境实例${skippedSuffixZh}${failSuffixZh}。`,
           `Batch stop complete: stopped ${stoppedCount} profile(s)${skippedSuffixEn}${failSuffixEn}.`,
@@ -1041,6 +1052,7 @@ function AppContent() {
             onOpenEditModal={(prof) => {
               setEditingProfile(prof);
               setModalOpen(true);
+              void reloadAll();
             }}
             onLaunchProfile={(id) => void handleLaunchProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
@@ -1118,12 +1130,21 @@ function AppContent() {
 
       <ProfileFormModal
         open={modalOpen}
-        editingProfile={editingProfile}
+        editingProfile={liveEditingProfile}
         proxyNodes={proxiesState.nodes}
         proxyChains={proxiesState.chains}
         api={api}
         onClose={() => setModalOpen(false)}
+        onProfileMutated={(mutated) => {
+          setProfiles((prev) => prev.map((p) => (p.id === mutated.id ? mutated : p)));
+          setEditingProfile((prev) => (prev && prev.id === mutated.id ? mutated : prev));
+          void reloadAll();
+        }}
         onSaved={(saved) => {
+          setProfiles((prev) => {
+            const exists = prev.some((p) => p.id === saved.id);
+            return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
+          });
           setEditingProfile((prev) => (prev && prev.id === saved.id ? saved : prev));
           void reloadAll();
         }}

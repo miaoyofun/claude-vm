@@ -76,16 +76,27 @@ export function redactProfileForPopout(profile: Profile): Profile {
     ...profile,
     notes: '',
     authorizedMounts: [],
+    remoteVps: null,
+    geo: {
+      ...profile.geo,
+      resolvedExitIp: null,
+      resolvedAsn: null,
+    },
+    proxy: {
+      ...profile.proxy,
+      targetId: null,
+    },
     claudeAccount: {
       ...profile.claudeAccount,
       email: null,
     },
+    lastError: null,
   };
 }
 
 /**
- * Strips host filesystem paths, launch commands, and guest environment variables before returning
- * runtime status to a single-profile VNC popout frame while preserving VNC connection fields.
+ * Strips host filesystem paths, launch commands, VM/session IDs, and guest environment variables before
+ * returning runtime status to a single-profile VNC popout frame while preserving VNC connection fields.
  */
 export function redactRuntimeStatusForPopout(
   status: RuntimeInstanceInfo | null,
@@ -96,7 +107,9 @@ export function redactRuntimeStatusForPopout(
   return {
     ...status,
     bundleDir: '',
+    limaVmName: null,
     claudeCodeLaunchCmd: null,
+    codeSessionId: null,
     mountedPaths: [],
     appliedEnv: {},
   };
@@ -110,6 +123,7 @@ export function isAllowedPopoutNavigationUrl(
   profileId: string,
   allowedIndexFilePathname: string,
   allowedDevOrigin: string | null,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!targetUrl || !profileId) {
     return false;
@@ -129,9 +143,7 @@ export function isAllowedPopoutNavigationUrl(
       return false;
     }
     const normalizePathname = (pathname: string): string =>
-      process.platform === 'win32'
-        ? pathname.replace(/^\/([A-Z]):/, (_m, drive: string) => `/${drive.toLowerCase()}:`)
-        : pathname;
+      platform === 'win32' ? pathname.toLowerCase() : pathname;
     return normalizePathname(parsed.pathname) === normalizePathname(allowedIndexFilePathname);
   } catch {
     return false;
@@ -176,7 +188,7 @@ export function extractAllowedRemoteWssOrigins(profiles: readonly Profile[]): Se
       continue;
     }
 
-    if (!parsed.host || /[\s;,'"*]/.test(parsed.host)) {
+    if (!parsed.host || !/^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(parsed.host)) {
       continue;
     }
 

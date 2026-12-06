@@ -27,6 +27,8 @@ export interface HostSidecarEnvInput {
   tz?: string;
   posixLocale?: string;
   extraPathDirs?: readonly string[];
+  platform?: NodeJS.Platform;
+  systemRoot?: string;
 }
 
 const FORBIDDEN_ENV_KEY_PATTERNS = [
@@ -132,14 +134,55 @@ export function buildIsolatedGuestEnv(input: GuestEnvInput): Record<string, stri
   return env;
 }
 
+const SAFE_WINDOWS_SYSROOT_REGEX = /^[A-Za-z]:[\\/](?:[A-Za-z0-9._ -]+[\\/]?)*$/;
+
+function resolveSafeWindowsSystemRoot(explicitSystemRoot?: string): string {
+  const procEnv = typeof process !== 'undefined' && process.env ? process.env : undefined;
+  const nonEmpty = (s: string | undefined): string | undefined =>
+    s !== undefined && s.trim().length > 0 ? s : undefined;
+  const rawCandidate =
+    explicitSystemRoot !== undefined
+      ? explicitSystemRoot
+      : (nonEmpty(procEnv?.SystemRoot) ?? nonEmpty(procEnv?.WINDIR) ?? 'C:\\Windows');
+  const trimmed = rawCandidate.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('\0') ||
+    trimmed.includes('..') ||
+    !SAFE_WINDOWS_SYSROOT_REGEX.test(trimmed)
+  ) {
+    return 'C:\\Windows';
+  }
+  const normalized = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
+  const segments = normalized.split('\\');
+  if (
+    segments.length < 2 ||
+    segments.slice(1).some((seg) => !seg.trim() || seg === '.' || seg === '..') ||
+    /^[A-Za-z]:\\Users(?:\\|$)/i.test(normalized)
+  ) {
+    return 'C:\\Windows';
+  }
+  return normalized;
+}
+
 /**
  * Constructs a sanitized minimal environment for host-side helper processes
  * (such as the Mihomo proxy sidecar or jailed project tunnel commands)
  * without leaking host `process.env` secrets, `$HOME`, `$USER`, or host `LANG`/`TZ`.
  */
 export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<string, string> {
-  if (!input.scratchHomeDir || input.scratchHomeDir === '/') {
+  const trimmedScratch = input.scratchHomeDir.trim();
+  if (
+    !trimmedScratch ||
+    trimmedScratch.includes('\0') ||
+    trimmedScratch === '/' ||
+    /^[\\/]+$/.test(trimmedScratch) ||
+    /^[A-Za-z]:[\\/]*$/.test(trimmedScratch)
+  ) {
     throw new EnvIsolationError('Host tool scratchHomeDir must be a dedicated non-root directory.');
+  }
+  if (input.extraPathDirs?.some((dir) => dir.includes('\0'))) {
+    throw new EnvIsolationError('Null byte in host tool extraPathDirs.');
   }
   const tz = input.tz ?? 'UTC';
   if (!isValidIanaTimezone(tz)) {
@@ -148,6 +191,40 @@ export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<str
   const locale = input.posixLocale ?? 'en_US.UTF-8';
   if (!VALID_ENGLISH_UTF8_LOCALE.test(locale)) {
     throw new EnvIsolationError(`Invalid locale "${locale}" for host tool environment.`);
+  }
+
+  const effectivePlatform: NodeJS.Platform =
+    input.platform ?? (typeof process !== 'undefined' ? process.platform : 'linux');
+
+  if (effectivePlatform === 'win32') {
+    const sysRoot = resolveSafeWindowsSystemRoot(input.systemRoot);
+    const basePaths = [
+      ...(input.extraPathDirs ?? []),
+      `${sysRoot}\\System32`,
+      sysRoot,
+      `${sysRoot}\\System32\\Wbem`,
+      `${sysRoot}\\System32\\WindowsPowerShell\\v1.0`,
+    ];
+    const winTmp = `${trimmedScratch.replace(/[\\/]+$/, '')}\\tmp`;
+
+    return {
+      HOME: trimmedScratch,
+      USERPROFILE: trimmedScratch,
+      TMPDIR: winTmp,
+      TEMP: winTmp,
+      TMP: winTmp,
+      USER: 'claudedeck',
+      LOGNAME: 'claudedeck',
+      PATH: Array.from(new Set(basePaths)).join(';'),
+      SystemRoot: sysRoot,
+      WINDIR: sysRoot,
+      COMSPEC: `${sysRoot}\\System32\\cmd.exe`,
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      LANG: locale,
+      LC_ALL: locale,
+      TZ: tz,
+      TERM: 'xterm-256color',
+    };
   }
 
   const basePaths = [
@@ -161,8 +238,8 @@ export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<str
   ];
 
   return {
-    HOME: input.scratchHomeDir,
-    TMPDIR: `${input.scratchHomeDir}/tmp`,
+    HOME: trimmedScratch,
+    TMPDIR: `${trimmedScratch.replace(/\/+$/, '')}/tmp`,
     USER: 'claudedeck',
     LOGNAME: 'claudedeck',
     PATH: Array.from(new Set(basePaths)).join(':'),
@@ -173,11 +250,184 @@ export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<str
   };
 }
 
+function isWindowsStylePath(p: string): boolean {
+  return /^[A-Za-z]:(?:[\\/]|$)/.test(p) || p.includes('\\');
+}
+
+function hasParentTraversalSegment(p: string): boolean {
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
+}
+
+function normalizeSlashPath(rawPath: string, treatBackslashAsSep: boolean): string {
+  const unified = treatBackslashAsSep ? rawPath.replace(/\\/g, '/') : rawPath;
+  const winDriveMatch = /^([A-Za-z]:)(?:\/(.*))?$/.exec(unified);
+  if (winDriveMatch) {
+    const drive = winDriveMatch[1]!;
+    const rest = winDriveMatch[2] ?? '';
+    const stack: string[] = [];
+    for (const seg of rest.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    return stack.length === 0 ? `${drive}/` : `${drive}/${stack.join('/')}`;
+  }
+  if (unified.startsWith('/')) {
+    const stack: string[] = [];
+    for (const seg of unified.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    return stack.length === 0 ? '/' : `/${stack.join('/')}`;
+  }
+  return unified.replace(/\/+$/, '');
+}
+
+function splitPathListSegments(pathValue: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  for (let i = 0; i < pathValue.length; i += 1) {
+    const ch = pathValue[i]!;
+    if (ch === ';') {
+      const cleaned = current.trim().replace(/^"+|"+$/g, '');
+      if (cleaned) segments.push(cleaned);
+      current = '';
+      continue;
+    }
+    if (ch === ':') {
+      const unquotedCurrent = current.trimStart().replace(/^"+/, '');
+      const next = pathValue[i + 1];
+      const isWinDrivePrefix =
+        unquotedCurrent.length === 1 &&
+        /^[A-Za-z]$/.test(unquotedCurrent) &&
+        (next === '\\' ||
+          next === '/' ||
+          next === undefined ||
+          next === ';' ||
+          next === ':' ||
+          next === '"');
+      if (!isWinDrivePrefix) {
+        const cleaned = current.trim().replace(/^"+|"+$/g, '');
+        if (cleaned) segments.push(cleaned);
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  const cleaned = current.trim().replace(/^"+|"+$/g, '');
+  if (cleaned) segments.push(cleaned);
+  return segments;
+}
+
+export function isAllowedScratchSubpath(
+  candidateValue: string,
+  hostHomeDir: string,
+  allowedScratchDirs?: readonly string[],
+): boolean {
+  const trimmedCandidate = candidateValue.trim().replace(/^"+|"+$/g, '');
+  if (
+    !trimmedCandidate ||
+    trimmedCandidate.includes('\0') ||
+    hasParentTraversalSegment(trimmedCandidate)
+  ) {
+    return false;
+  }
+
+  const segments = splitPathListSegments(trimmedCandidate);
+  if (segments.length !== 1) {
+    return false;
+  }
+
+  const trimmedHome = hostHomeDir.trim();
+  const isWinStyle = isWindowsStylePath(trimmedHome) || isWindowsStylePath(trimmedCandidate);
+  const isCaseInsensitive =
+    isWinStyle ||
+    (typeof process !== 'undefined' &&
+      (process.platform === 'darwin' || process.platform === 'win32'));
+
+  const normCandidate = normalizeSlashPath(trimmedCandidate, isWinStyle);
+  if (normCandidate === '/' || /^[A-Za-z]:\/$/.test(normCandidate)) {
+    return false;
+  }
+
+  const normHome = trimmedHome ? normalizeSlashPath(trimmedHome, isWinStyle) : '';
+  const cmpCandidate = isCaseInsensitive ? normCandidate.toLowerCase() : normCandidate;
+  const cmpHome = isCaseInsensitive ? normHome.toLowerCase() : normHome;
+
+  if (cmpHome && (cmpCandidate === cmpHome || cmpHome.startsWith(`${cmpCandidate}/`))) {
+    return false;
+  }
+
+  if (allowedScratchDirs) {
+    for (const rawScratch of allowedScratchDirs) {
+      const trimmedScratch = rawScratch.trim();
+      if (
+        !trimmedScratch ||
+        trimmedScratch.includes('\0') ||
+        hasParentTraversalSegment(trimmedScratch)
+      ) {
+        continue;
+      }
+      const winScratch = isWinStyle || isWindowsStylePath(trimmedScratch);
+      const caseInsensitive = isCaseInsensitive || winScratch;
+      const normScratch = normalizeSlashPath(trimmedScratch, winScratch);
+      if (normScratch === '/' || /^[A-Za-z]:\/$/.test(normScratch)) {
+        continue;
+      }
+      const cmpScratch = caseInsensitive ? normScratch.toLowerCase() : normScratch;
+      const cmpCand = caseInsensitive
+        ? normalizeSlashPath(trimmedCandidate, winScratch).toLowerCase()
+        : normCandidate;
+      const cmpH = cmpHome
+        ? caseInsensitive
+          ? normalizeSlashPath(trimmedHome, winScratch).toLowerCase()
+          : normHome
+        : '';
+
+      if (cmpH && (cmpScratch === cmpH || cmpH.startsWith(`${cmpScratch}/`))) {
+        continue;
+      }
+      if (winScratch && cmpH && cmpScratch === `${cmpH}/appdata/local/temp`) {
+        continue;
+      }
+      if (cmpCand === cmpScratch || cmpCand.startsWith(`${cmpScratch}/`)) {
+        return true;
+      }
+    }
+  }
+
+  if (trimmedHome && isWindowsStylePath(trimmedHome)) {
+    const winHome = normalizeSlashPath(trimmedHome, true).toLowerCase();
+    if (!/^[a-z]:\/$/.test(winHome)) {
+      const winCand = normalizeSlashPath(trimmedCandidate, true);
+      const winCandLower = winCand.toLowerCase();
+      const tempPrefix = `${winHome}/appdata/local/temp/`;
+      if (winCandLower.startsWith(tempPrefix)) {
+        const remainder = winCand.slice(tempPrefix.length);
+        const firstSegment = remainder.split('/')[0] ?? '';
+        if (firstSegment.trim().length > 0 && firstSegment !== '.' && firstSegment !== '..') {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 function isHostHomeOrSubpath(value: string, hostHomeDir: string): boolean {
   const trimmedHome = hostHomeDir.trim();
   if (!trimmedHome) return false;
 
-  const isWinStyle = /^[A-Za-z]:[\\/]/.test(trimmedHome) || trimmedHome.includes('\\');
+  const isWinStyle = isWindowsStylePath(trimmedHome) || isWindowsStylePath(value);
   const isCaseInsensitive =
     isWinStyle ||
     (typeof process !== 'undefined' &&
@@ -190,19 +440,56 @@ function isHostHomeOrSubpath(value: string, hostHomeDir: string): boolean {
   if (!cleanHome) return false;
 
   const cleanVal = stripTrailing(value);
-  const normHome = isWinStyle ? cleanHome.replace(/\\/g, '/') : cleanHome;
+  const normHome = normalizeSlashPath(cleanHome, isWinStyle);
   const normVal = isWinStyle ? cleanVal.replace(/\\/g, '/') : cleanVal;
+  const resolvedVal = normalizeSlashPath(value, isWinStyle);
   const rawNormVal = isWinStyle ? value.replace(/\\/g, '/') : value;
 
   const cmpHome = isCaseInsensitive ? normHome.toLowerCase() : normHome;
   const cmpVal = isCaseInsensitive ? normVal.toLowerCase() : normVal;
+  const cmpResolvedVal = isCaseInsensitive ? resolvedVal.toLowerCase() : resolvedVal;
   const cmpRawVal = isCaseInsensitive ? rawNormVal.toLowerCase() : rawNormVal;
 
-  if (cmpVal === cmpHome) return true;
+  if (cmpVal === cmpHome || cmpResolvedVal === cmpHome) return true;
   if (cmpHome === '/' || /^[a-z]:\/$/i.test(cmpHome)) {
     return false;
   }
-  return cmpVal.startsWith(`${cmpHome}/`) || cmpRawVal.startsWith(`${cmpHome}/`);
+  return (
+    cmpVal.startsWith(`${cmpHome}/`) ||
+    cmpResolvedVal.startsWith(`${cmpHome}/`) ||
+    cmpRawVal.startsWith(`${cmpHome}/`)
+  );
+}
+
+function isSingleValueHostHomeLeak(
+  candidate: string,
+  hostHomeDir: string,
+  allowedScratchDirs?: readonly string[],
+): boolean {
+  if (!isHostHomeOrSubpath(candidate, hostHomeDir)) {
+    return false;
+  }
+  return !isAllowedScratchSubpath(candidate, hostHomeDir, allowedScratchDirs);
+}
+
+function hasDisallowedHostHomeLeak(
+  rawValue: string,
+  hostHomeDir: string,
+  allowedScratchDirs?: readonly string[],
+): boolean {
+  if (!hostHomeDir.trim() || !rawValue) {
+    return false;
+  }
+  const segments = splitPathListSegments(rawValue);
+  for (const segment of segments) {
+    if (isSingleValueHostHomeLeak(segment, hostHomeDir, allowedScratchDirs)) {
+      return true;
+    }
+  }
+  if (segments.length === 0) {
+    return isSingleValueHostHomeLeak(rawValue, hostHomeDir, allowedScratchDirs);
+  }
+  return false;
 }
 
 /**
@@ -211,7 +498,12 @@ function isHostHomeOrSubpath(value: string, hostHomeDir: string): boolean {
  */
 export function assertZeroHostEnvLeak(
   candidateEnv: Readonly<Record<string, string>>,
-  hostInfo: { hostHomeDir: string; hostUsername?: string; localeMode?: LocaleMode },
+  hostInfo: {
+    hostHomeDir: string;
+    hostUsername?: string;
+    localeMode?: LocaleMode;
+    allowedScratchDirs?: readonly string[];
+  },
 ): void {
   const localeMode: LocaleMode = hostInfo.localeMode ?? 'en_US';
   for (const [key, val] of Object.entries(candidateEnv)) {
@@ -230,7 +522,10 @@ export function assertZeroHostEnvLeak(
     } else if (FORBIDDEN_ENV_KEY_PATTERNS.some((rx) => rx.test(key))) {
       throw new EnvIsolationError(`Leaked forbidden env key: ${key}`);
     }
-    if (hostInfo.hostHomeDir && isHostHomeOrSubpath(val, hostInfo.hostHomeDir)) {
+    if (
+      hostInfo.hostHomeDir &&
+      hasDisallowedHostHomeLeak(val, hostInfo.hostHomeDir, hostInfo.allowedScratchDirs)
+    ) {
       throw new EnvIsolationError(`Leaked host HOME directory in env var ${key}`);
     }
     if (

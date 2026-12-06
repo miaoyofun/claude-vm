@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -189,6 +190,16 @@ function areCanonicalValuesEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonicalizeJsonValue(a)) === JSON.stringify(canonicalizeJsonValue(b));
 }
 
+class AbortedRuntimeStartError extends Error {
+  public readonly reason: 'shutdown' | 'mihomo-exit' | 'stopped';
+
+  constructor(message: string, reason: 'shutdown' | 'mihomo-exit' | 'stopped') {
+    super(message);
+    this.name = 'AbortedRuntimeStartError';
+    this.reason = reason;
+  }
+}
+
 export interface RuntimeDriverLike {
   start(
     profile: Profile,
@@ -197,6 +208,7 @@ export interface RuntimeDriverLike {
   ): Promise<RuntimeInstanceInfo>;
   stop(profileId: string): Promise<RuntimeInstanceInfo>;
   stopAll?(): Promise<void>;
+  cleanupColdStartOrphans?(preserveProfileIds?: readonly string[]): Promise<string[]>;
   openSurface(profileId: string, surface: WorkbenchSurface): Promise<RuntimeInstanceInfo>;
   getStatus(profileId: string): RuntimeInstanceInfo | null;
   removeProfileArtifacts?(profileId: string): Promise<void> | void;
@@ -213,6 +225,7 @@ export interface MihomoManagerLike {
   }): Promise<{
     running: boolean;
     binaryPath: string | null;
+    usingBinary?: boolean;
     configPath: string;
     fallbackBridgePorts: number[];
   }>;
@@ -249,7 +262,7 @@ export interface DeckServiceOptions {
   /** Override whether host loopback TCP ports are probed on profile allocation. */
   probeHostPorts?: boolean;
   /** Optional custom loopback port availability probe (used in deterministic unit tests). */
-  portFreeProbe?: (port: number) => Promise<boolean>;
+  portFreeProbe?: (port: number, checkUdp?: boolean) => Promise<boolean>;
 }
 
 export interface ImportProfilesBackupRemapOptions {
@@ -282,18 +295,29 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly proxyRefreshLocks = new Map<string, Promise<void>>();
   private proxyPoolMutationLock: Promise<void> = Promise.resolve();
   private profileAllocationLock: Promise<void> = Promise.resolve();
-  private readonly inFlightRuntimeStarts = new Set<string>();
+  private readonly inFlightRuntimeStarts = new Map<string, Promise<RuntimeInstanceInfo>>();
+  private readonly abortedInFlightStarts = new WeakMap<
+    Promise<RuntimeInstanceInfo>,
+    { reason: 'shutdown' | 'mihomo-exit' | 'stopped'; errorMessage: string }
+  >();
   private readonly pendingProfileDeletions = new Set<string>();
   private readonly managedSessionCounts = new Map<string, number>();
   private readonly historicalProxyNodesById = new Map<string, BackupProxyNodeDescriptor>();
   private readonly historicalProxyChainsById = new Map<string, ProxyChain>();
   private readonly probeHostPortsOnAllocate: boolean;
-  private readonly portFreeProbe: (port: number) => Promise<boolean>;
+  private readonly portFreeProbe: (port: number, checkUdp?: boolean) => Promise<boolean>;
+  private readonly autoExecLima: boolean;
+  private coldStartOrphanSweepTriggered = false;
+  private coldStartOrphanSweepPromise: Promise<void> | null = null;
+  private installingMihomo = false;
+  private isShuttingDown = false;
 
   constructor(options: DeckServiceOptions) {
     this.dataDir = path.resolve(options.dataDir);
+    this.autoExecLima = options.autoExecLima ?? false;
     this.probeHostPortsOnAllocate = options.probeHostPorts ?? options.mihomoManager === undefined;
-    this.portFreeProbe = options.portFreeProbe ?? ((port) => this.isLoopbackPortFree(port));
+    this.portFreeProbe =
+      options.portFreeProbe ?? ((port, checkUdp = false) => this.isLoopbackPortFree(port, checkUdp));
     this.homeDir = options.homeDir ? path.resolve(options.homeDir) : undefined;
     this.vault = new SecretVault({
       dataDir: this.dataDir,
@@ -355,6 +379,32 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     this.migratePlaintextNodeSecretsIfNeeded();
+    if (this.autoExecLima) {
+      void this.triggerColdStartOrphanSweepOnce();
+    }
+  }
+
+  public async init(): Promise<void> {
+    await this.triggerColdStartOrphanSweepOnce();
+  }
+
+  private triggerColdStartOrphanSweepOnce(): Promise<void> {
+    if (this.coldStartOrphanSweepTriggered) {
+      return this.coldStartOrphanSweepPromise ?? Promise.resolve();
+    }
+    this.coldStartOrphanSweepTriggered = true;
+    if (
+      !this.autoExecLima ||
+      typeof this.runtimeManager.cleanupColdStartOrphans !== 'function'
+    ) {
+      return Promise.resolve();
+    }
+    const sweep = this.runtimeManager
+      .cleanupColdStartOrphans()
+      .then(() => undefined)
+      .catch(() => undefined);
+    this.coldStartOrphanSweepPromise = sweep;
+    return sweep;
   }
 
   public async listProfiles(): Promise<Profile[]> {
@@ -574,12 +624,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
       return false;
     })();
 
+    const displayChanging =
+      input.display !== undefined &&
+      (input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
+        input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
+        input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
+
     const securityFieldChanging =
       nextProxyMode !== existing.proxy.mode ||
       nextProxyTargetId !== existing.proxy.targetId ||
       nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
       nextLocaleMode !== existing.geo.localeMode ||
       nextRuntimeMode !== existing.runtimeMode ||
+      displayChanging ||
       remoteVpsChanging;
 
     const hasOpenIsolatedWindow =
@@ -659,6 +716,27 @@ export class DeckService implements ClaudeDeckBridgeApi {
           ...resetLocaleFields,
         };
 
+    const nextFingerprint =
+      input.display !== undefined
+        ? {
+            ...existing.fingerprint,
+            display: {
+              screenWidth: input.display.screenWidth,
+              screenHeight: input.display.screenHeight,
+              windowWidth: Math.max(
+                800,
+                Math.min(input.display.screenWidth, Math.floor(input.display.screenWidth * 0.85)),
+              ),
+              windowHeight: Math.max(
+                600,
+                Math.min(input.display.screenHeight, Math.floor(input.display.screenHeight * 0.85)),
+              ),
+              pixelRatio: input.display.pixelRatio,
+              customConfigured: true,
+            },
+          }
+        : existing.fingerprint;
+
     const candidate = ProfileSchema.parse({
       ...existing,
       name: input.name !== undefined ? input.name.trim() : existing.name,
@@ -667,6 +745,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       notes: input.notes !== undefined ? input.notes : existing.notes,
       accentColor: input.accentColor ?? existing.accentColor,
       runtimeMode: nextRuntimeMode,
+      fingerprint: nextFingerprint,
       geo: nextGeo,
       proxy: {
         ...existing.proxy,
@@ -1650,6 +1729,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public async installMihomoBinary(
     rawInput?: InstallMihomoInput,
   ): Promise<MihomoInstallResult> {
+    if (this.installingMihomo) {
+      throw new Error(
+        'A Mihomo binary installation is already in progress. Wait for the current installation to complete.',
+      );
+    }
+
     const input = InstallMihomoInputSchema.parse(rawInput ?? {});
 
     // Refuse replacing the Mihomo binary while any profile runtime is active or any isolated window is open.
@@ -1674,9 +1759,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
         throw new Error(`Invalid Mihomo download URL "${rawUrl}".`);
       }
       assertAllowedMihomoDownloadUrl(parsedUrl, false, false, rawUrl);
-      if (parsedUrl.pathname.toLowerCase().endsWith('.zip')) {
+      if (process.platform !== 'win32' && parsedUrl.pathname.toLowerCase().endsWith('.zip')) {
         throw new Error(
-          'ZIP archives are not supported by installMihomoBinary; supply a .gz archive or raw mihomo executable URL.',
+          `ZIP archives are not supported by installMihomoBinary on platform "${process.platform}"; supply a .gz archive or raw mihomo executable URL.`,
         );
       }
     }
@@ -1687,25 +1772,30 @@ export class DeckService implements ClaudeDeckBridgeApi {
       );
     }
 
-    const wasRunning = this.mihomo.isRunning();
-    if (wasRunning) {
-      await this.mihomo.stop();
-    }
+    this.installingMihomo = true;
     try {
-      const result = await this.installMihomoFn({
-        workDir: path.join(this.dataDir, 'mihomo'),
-        downloadUrl: input.downloadUrl,
-        expectedSha256: trimmedSha,
-      });
-      if (result.installed) {
-        await this.syncMihomoSidecarSafe();
-      }
-      return result;
-    } catch (err) {
+      const wasRunning = this.mihomo.isRunning();
       if (wasRunning) {
-        await this.syncMihomoSidecarSafe();
+        await this.mihomo.stop();
       }
-      throw err;
+      try {
+        const result = await this.installMihomoFn({
+          workDir: path.join(this.dataDir, 'mihomo'),
+          downloadUrl: input.downloadUrl,
+          expectedSha256: trimmedSha,
+        });
+        if (result.installed) {
+          await this.syncMihomoSidecarSafe();
+        }
+        return result;
+      } catch (err) {
+        if (wasRunning) {
+          await this.syncMihomoSidecarSafe();
+        }
+        throw err;
+      }
+    } finally {
+      this.installingMihomo = false;
     }
   }
 
@@ -1834,109 +1924,127 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async deleteProxySource(sourceId: string): Promise<ProxiesStateSnapshot> {
-    return this.runExclusiveForSource(sourceId, async () => {
-      const initialState = this.store.getState();
-      const initialSource = initialState.proxySources.find((s) => s.id === sourceId);
-      if (!initialSource) {
-        throw new Error(`Proxy source "${sourceId}" not found.`);
-      }
-
-      const previewRemovedNodeIds = new Set(
-        initialState.proxyNodes.filter((n) => n.sourceId === sourceId).map((n) => n.id),
-      );
-      const previewRemovedChainIds = new Set(
-        initialState.proxyChains
-          .filter((chain) => chain.hopNodeIds.some((hopId) => previewRemovedNodeIds.has(hopId)))
-          .map((chain) => chain.id),
-      );
-
-      for (const p of initialState.profiles) {
-        const boundToAffected =
-          (p.proxy.mode === 'node' &&
-            p.proxy.targetId !== null &&
-            previewRemovedNodeIds.has(p.proxy.targetId)) ||
-          (p.proxy.mode === 'chain' &&
-            p.proxy.targetId !== null &&
-            previewRemovedChainIds.has(p.proxy.targetId));
-        if (boundToAffected) {
-          this.safeCloseVncPopout(p.id);
-          if (this.isProfileRuntimeBusy(p.id)) {
-            await this.stopProfileRuntime(p.id);
-          } else {
-            await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
-          }
-          this.syncPersistedActiveSessionCount(p.id);
-          this.lastEgressByProfile.delete(p.id);
-        }
-      }
-
-      const secretIdsToRemove: string[] = [];
-      this.store.mutate((draft) => {
-        const source = draft.proxySources.find((s) => s.id === sourceId);
-        if (!source) {
+    return this.runExclusiveForSource(sourceId, () =>
+      this.withProxyPoolMutationLock(async () => {
+        const initialState = this.store.getState();
+        const initialSource = initialState.proxySources.find((s) => s.id === sourceId);
+        if (!initialSource) {
           throw new Error(`Proxy source "${sourceId}" not found.`);
         }
-        if (source.secretRefId) {
-          secretIdsToRemove.push(source.secretRefId);
-        }
 
-        const removedNodeIds = new Set<string>();
-        for (const node of draft.proxyNodes) {
-          if (node.sourceId === sourceId) {
-            removedNodeIds.add(node.id);
-            this.recordProxyCatalogHistory([node], []);
-            if (node.secretRefId) {
-              secretIdsToRemove.push(node.secretRefId);
-            }
-          }
-        }
-
-        draft.proxySources = draft.proxySources.filter((s) => s.id !== sourceId);
-        draft.proxyNodes = draft.proxyNodes.filter((n) => n.sourceId !== sourceId);
-
-        const removedChainIds = new Set<string>();
-        draft.proxyChains = draft.proxyChains.filter((chain) => {
-          const broken = chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId));
-          if (broken) {
-            removedChainIds.add(chain.id);
-            this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
-          }
-          return !broken;
-        });
-
-        for (const profile of draft.profiles) {
-          if (
+        const isProfileAffectedBySource = (
+          profile: Profile,
+          state: { proxyNodes: readonly ProxyNode[]; proxyChains: readonly ProxyChain[] },
+        ): boolean => {
+          const removedNodeIds = new Set(
+            state.proxyNodes.filter((n) => n.sourceId === sourceId).map((n) => n.id),
+          );
+          const removedChainIds = new Set(
+            state.proxyChains
+              .filter((chain) => chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId)))
+              .map((chain) => chain.id),
+          );
+          return (
             (profile.proxy.mode === 'node' &&
-              profile.proxy.targetId &&
+              profile.proxy.targetId !== null &&
               removedNodeIds.has(profile.proxy.targetId)) ||
             (profile.proxy.mode === 'chain' &&
-              profile.proxy.targetId &&
+              profile.proxy.targetId !== null &&
               removedChainIds.has(profile.proxy.targetId))
-          ) {
-            this.safeCloseVncPopout(profile.id);
-            profile.proxy.targetId = null;
-            const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-            profile.geo.resolvedExitIp = null;
-            profile.geo.resolvedCountryCode = null;
-            profile.geo.resolvedCity = null;
-            profile.geo.resolvedAsn = null;
-            profile.geo.resolvedTimezone = null;
-            profile.geo.resolvedLocale = defaultLocale.posixLocale;
-            profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-            profile.geo.lastVerifiedAt = null;
-            profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
-            profile.updatedAt = new Date().toISOString();
+          );
+        };
+
+        await this.stopAffectedProfilesLoop(isProfileAffectedBySource);
+
+        const secretIdsToRemove: string[] = [];
+        this.store.mutate((draft) => {
+          const source = draft.proxySources.find((s) => s.id === sourceId);
+          if (!source) {
+            throw new Error(`Proxy source "${sourceId}" not found.`);
           }
+
+          const removedNodeIds = new Set(
+            draft.proxyNodes.filter((n) => n.sourceId === sourceId).map((n) => n.id),
+          );
+          const previewBrokenChainIds = new Set(
+            draft.proxyChains
+              .filter((chain) => chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId)))
+              .map((chain) => chain.id),
+          );
+
+          this.assertNoAffectedProfilesBusy(
+            draft.profiles,
+            (profile) =>
+              (profile.proxy.mode === 'node' &&
+                profile.proxy.targetId !== null &&
+                removedNodeIds.has(profile.proxy.targetId)) ||
+              (profile.proxy.mode === 'chain' &&
+                profile.proxy.targetId !== null &&
+                previewBrokenChainIds.has(profile.proxy.targetId)),
+            'proxy source deletion',
+          );
+
+          if (source.secretRefId) {
+            secretIdsToRemove.push(source.secretRefId);
+          }
+          for (const node of draft.proxyNodes) {
+            if (node.sourceId === sourceId) {
+              this.recordProxyCatalogHistory([node], []);
+              if (node.secretRefId) {
+                secretIdsToRemove.push(node.secretRefId);
+              }
+            }
+          }
+
+          draft.proxySources = draft.proxySources.filter((s) => s.id !== sourceId);
+          draft.proxyNodes = draft.proxyNodes.filter((n) => n.sourceId !== sourceId);
+
+          const removedChainIds = new Set<string>();
+          draft.proxyChains = draft.proxyChains.filter((chain) => {
+            const broken = chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId));
+            if (broken) {
+              removedChainIds.add(chain.id);
+              this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+            }
+            return !broken;
+          });
+
+          const nowIso = new Date().toISOString();
+          for (const profile of draft.profiles) {
+            if (
+              (profile.proxy.mode === 'node' &&
+                profile.proxy.targetId &&
+                removedNodeIds.has(profile.proxy.targetId)) ||
+              (profile.proxy.mode === 'chain' &&
+                profile.proxy.targetId &&
+                removedChainIds.has(profile.proxy.targetId))
+            ) {
+              this.safeCloseVncPopout(profile.id);
+              profile.proxy.targetId = null;
+              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
+              profile.geo.resolvedExitIp = null;
+              profile.geo.resolvedCountryCode = null;
+              profile.geo.resolvedCity = null;
+              profile.geo.resolvedAsn = null;
+              profile.geo.resolvedTimezone = null;
+              profile.geo.resolvedLocale = defaultLocale.posixLocale;
+              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
+              profile.geo.lastVerifiedAt = null;
+              profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
+              profile.updatedAt = nowIso;
+              this.lastEgressByProfile.delete(profile.id);
+            }
+          }
+        });
+
+        for (const secretId of secretIdsToRemove) {
+          this.vault.deleteSecret(secretId);
         }
-      });
 
-      for (const secretId of secretIdsToRemove) {
-        this.vault.deleteSecret(secretId);
-      }
-
-      await this.syncMihomoSidecarSafe();
-      return this.getProxiesState();
-    });
+        await this.syncMihomoSidecarSafe();
+        return this.getProxiesState();
+      }),
+    );
   }
 
   public async saveProxyChain(rawInput: SaveProxyChainInput): Promise<ProxiesStateSnapshot> {
@@ -1946,71 +2054,127 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error('Proxy chain cannot contain duplicate hop nodes (self-loop forbidden).');
     }
 
-    const initialState = this.store.getState();
-    const initialNodeIdSet = new Set(initialState.proxyNodes.map((n) => n.id));
-    for (const hopId of input.hopNodeIds) {
-      if (!initialNodeIdSet.has(hopId)) {
-        throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
-      }
-    }
-
-    const trimmedChainId = input.id?.trim() || null;
-    let hopsChanged = false;
-    let affectedProfileIds: string[] = [];
-    if (trimmedChainId) {
-      const existingChain = initialState.proxyChains.find((c) => c.id === trimmedChainId);
-      hopsChanged =
-        existingChain !== undefined &&
-        (existingChain.hopNodeIds.length !== input.hopNodeIds.length ||
-          existingChain.hopNodeIds.some((hopId, idx) => hopId !== input.hopNodeIds[idx]));
-      if (hopsChanged) {
-        affectedProfileIds = initialState.profiles
-          .filter((p) => p.proxy.mode === 'chain' && p.proxy.targetId === trimmedChainId)
-          .map((p) => p.id);
-      }
-    }
-
-    if (hopsChanged) {
-      for (const profileId of affectedProfileIds) {
-        this.safeCloseVncPopout(profileId);
-        if (this.isProfileRuntimeBusy(profileId)) {
-          await this.stopProfileRuntime(profileId);
-        } else {
-          await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
-        }
-        this.syncPersistedActiveSessionCount(profileId);
-        this.lastEgressByProfile.delete(profileId);
-      }
-    }
-
-    let savedChain: ProxyChain | null = null;
-    this.store.mutate((draft) => {
-      const nodeIdSet = new Set(draft.proxyNodes.map((n) => n.id));
+    return this.withProxyPoolMutationLock(async () => {
+      const initialState = this.store.getState();
+      const initialNodeIdSet = new Set(initialState.proxyNodes.map((n) => n.id));
       for (const hopId of input.hopNodeIds) {
-        if (!nodeIdSet.has(hopId)) {
+        if (!initialNodeIdSet.has(hopId)) {
           throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
         }
       }
 
-      const chainRecord = ProxyChainSchema.parse({
-        id: trimmedChainId || `chain_${crypto.randomUUID()}`,
-        name: input.name.trim(),
-        hopNodeIds: input.hopNodeIds,
-      });
-      savedChain = chainRecord;
+      const trimmedChainId = input.id?.trim() || null;
+      const areChainHopsMutated = (state: { proxyChains: readonly ProxyChain[] }): boolean => {
+        if (!trimmedChainId) {
+          return false;
+        }
+        const existingChain = state.proxyChains.find((c) => c.id === trimmedChainId);
+        return (
+          existingChain !== undefined &&
+          (existingChain.hopNodeIds.length !== input.hopNodeIds.length ||
+            existingChain.hopNodeIds.some((hopId, idx) => hopId !== input.hopNodeIds[idx]))
+        );
+      };
 
-      const existingIdx = draft.proxyChains.findIndex((c) => c.id === chainRecord.id);
-      if (existingIdx >= 0) {
-        draft.proxyChains[existingIdx] = chainRecord;
-      } else {
-        draft.proxyChains.push(chainRecord);
+      if (trimmedChainId) {
+        await this.stopAffectedProfilesLoop(
+          (profile, state) =>
+            areChainHopsMutated(state) &&
+            profile.proxy.mode === 'chain' &&
+            profile.proxy.targetId === trimmedChainId,
+        );
       }
 
-      if (hopsChanged && trimmedChainId) {
+      let savedChain: ProxyChain | null = null;
+      this.store.mutate((draft) => {
+        const nodeIdSet = new Set(draft.proxyNodes.map((n) => n.id));
+        for (const hopId of input.hopNodeIds) {
+          if (!nodeIdSet.has(hopId)) {
+            throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
+          }
+        }
+
+        const liveHopsChanged = areChainHopsMutated(draft);
+        if (liveHopsChanged && trimmedChainId) {
+          this.assertNoAffectedProfilesBusy(
+            draft.profiles,
+            (profile) =>
+              profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId,
+            'proxy chain update',
+          );
+        }
+
+        const chainRecord = ProxyChainSchema.parse({
+          id: trimmedChainId || `chain_${crypto.randomUUID()}`,
+          name: input.name.trim(),
+          hopNodeIds: input.hopNodeIds,
+        });
+        savedChain = chainRecord;
+
+        const existingIdx = draft.proxyChains.findIndex((c) => c.id === chainRecord.id);
+        if (existingIdx >= 0) {
+          draft.proxyChains[existingIdx] = chainRecord;
+        } else {
+          draft.proxyChains.push(chainRecord);
+        }
+
+        if (liveHopsChanged && trimmedChainId) {
+          const nowIso = new Date().toISOString();
+          for (const profile of draft.profiles) {
+            if (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) {
+              this.safeCloseVncPopout(profile.id);
+              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
+              profile.geo.resolvedExitIp = null;
+              profile.geo.resolvedCountryCode = null;
+              profile.geo.resolvedCity = null;
+              profile.geo.resolvedAsn = null;
+              profile.geo.resolvedTimezone = null;
+              profile.geo.resolvedLocale = defaultLocale.posixLocale;
+              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
+              profile.geo.lastVerifiedAt = null;
+              profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
+              profile.updatedAt = nowIso;
+              this.lastEgressByProfile.delete(profile.id);
+            }
+          }
+        }
+      });
+
+      if (savedChain) {
+        this.historicalProxyChainsById.set(
+          (savedChain as ProxyChain).id,
+          structuredClone(savedChain),
+        );
+      }
+      await this.syncMihomoSidecarSafe();
+      return this.getProxiesState();
+    });
+  }
+
+  public async deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot> {
+    return this.withProxyPoolMutationLock(async () => {
+      await this.stopAffectedProfilesLoop(
+        (profile) => profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId,
+      );
+
+      this.store.mutate((draft) => {
+        this.assertNoAffectedProfilesBusy(
+          draft.profiles,
+          (profile) => profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId,
+          'proxy chain deletion',
+        );
+
+        for (const chain of draft.proxyChains) {
+          if (chain.id === chainId) {
+            this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+          }
+        }
+        draft.proxyChains = draft.proxyChains.filter((c) => c.id !== chainId);
         const nowIso = new Date().toISOString();
         for (const profile of draft.profiles) {
-          if (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) {
+          if (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) {
             this.safeCloseVncPopout(profile.id);
+            profile.proxy.targetId = null;
             const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
             profile.geo.resolvedExitIp = null;
             profile.geo.resolvedCountryCode = null;
@@ -2025,59 +2189,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
             this.lastEgressByProfile.delete(profile.id);
           }
         }
-      }
+      });
+
+      await this.syncMihomoSidecarSafe();
+      return this.getProxiesState();
     });
-
-    if (savedChain) {
-      this.historicalProxyChainsById.set((savedChain as ProxyChain).id, structuredClone(savedChain));
-    }
-    await this.syncMihomoSidecarSafe();
-    return this.getProxiesState();
-  }
-
-  public async deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot> {
-    const initialState = this.store.getState();
-    for (const p of initialState.profiles) {
-      if (p.proxy.mode === 'chain' && p.proxy.targetId === chainId) {
-        this.safeCloseVncPopout(p.id);
-        if (this.isProfileRuntimeBusy(p.id)) {
-          await this.stopProfileRuntime(p.id);
-        } else {
-          await this.isolatedWindowManager?.closeWindow(p.id).catch(() => undefined);
-        }
-        this.syncPersistedActiveSessionCount(p.id);
-        this.lastEgressByProfile.delete(p.id);
-      }
-    }
-
-    this.store.mutate((draft) => {
-      for (const chain of draft.proxyChains) {
-        if (chain.id === chainId) {
-          this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
-        }
-      }
-      draft.proxyChains = draft.proxyChains.filter((c) => c.id !== chainId);
-      for (const profile of draft.profiles) {
-        if (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) {
-          this.safeCloseVncPopout(profile.id);
-          profile.proxy.targetId = null;
-          const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-          profile.geo.resolvedExitIp = null;
-          profile.geo.resolvedCountryCode = null;
-          profile.geo.resolvedCity = null;
-          profile.geo.resolvedAsn = null;
-          profile.geo.resolvedTimezone = null;
-          profile.geo.resolvedLocale = defaultLocale.posixLocale;
-          profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-          profile.geo.lastVerifiedAt = null;
-          profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
-          profile.updatedAt = new Date().toISOString();
-        }
-      }
-    });
-
-    await this.syncMihomoSidecarSafe();
-    return this.getProxiesState();
   }
 
   public async probeNodesLatency(nodeIds?: string[]): Promise<ProxiesStateSnapshot> {
@@ -2155,6 +2271,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async verifyProfileEgress(profileId: string): Promise<EgressCheckResult> {
+    if (this.installingMihomo) {
+      throw new Error(
+        'Cannot verify profile egress while Mihomo binary installation is in progress. Wait for installation to finish.',
+      );
+    }
     const state = this.store.getState();
     const profile = state.profiles.find((p) => p.id === profileId);
     if (!profile) {
@@ -2444,104 +2565,215 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (!profile) {
       throw new Error(`Profile "${profileId}" not found.`);
     }
-
-    this.inFlightRuntimeStarts.add(profileId);
-    try {
-      if (profile.proxy.targetId) {
-        this.assertBoundProxyNodesRehydratableStrict(state, profile);
-      }
-
-      this.store.mutate((draft) => {
-        const target = draft.profiles.find((p) => p.id === profileId);
-        if (target && target.status !== 'running') {
-          target.status = 'provisioning';
-          target.lastError = null;
-          target.updatedAt = new Date().toISOString();
-        }
-      });
-
-      const allConfiguredMounts = state.profiles
-        .filter((p) => p.runtimeMode === 'local-vm' || p.runtimeMode === 'local-container')
-        .flatMap((p) => p.authorizedMounts.map((m) => ({ ...m, profileId: p.id })));
-
-      // runtimeManager.start runs verifyProfileEgress preflight, which syncs Mihomo once
-      const instance = await this.runtimeManager.start(
-        profile,
-        (secretId) => this.vault.getSecret(secretId),
-        { allConfiguredMounts },
+    if (this.pendingProfileDeletions.has(profileId)) {
+      throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
+    }
+    if (this.isShuttingDown) {
+      throw new Error('Cannot start profile runtime while DeckService is shutting down.');
+    }
+    if (this.installingMihomo) {
+      throw new Error(
+        'Cannot start profile runtime while Mihomo binary installation is in progress. Wait for installation to finish.',
       );
+    }
 
-      this.inFlightRuntimeStarts.delete(profileId);
+    const existingStart = this.inFlightRuntimeStarts.get(profileId);
+    if (existingStart) {
+      return existingStart;
+    }
 
-      // Fail-closed if deleteProfile is in progress or removed the profile while runtimeManager.start was in flight
-      if (
-        this.pendingProfileDeletions.has(profileId) ||
-        !this.store.getState().profiles.some((p) => p.id === profileId)
-      ) {
-        await this.runtimeManager.stop(profileId).catch(() => undefined);
-        if (!this.pendingProfileDeletions.has(profileId)) {
-          await this.cleanupProfileRuntimeArtifacts(profileId).catch(() => undefined);
+    const startPromise: Promise<RuntimeInstanceInfo> = Promise.resolve().then(
+      async (): Promise<RuntimeInstanceInfo> => {
+      try {
+        const preAbort = this.abortedInFlightStarts.get(startPromise);
+        if (preAbort || this.isShuttingDown) {
+          throw new AbortedRuntimeStartError(
+            preAbort?.errorMessage ??
+              'Profile runtime start aborted because DeckService is shutting down.',
+            preAbort?.reason ?? 'shutdown',
+          );
         }
-        throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
-      }
 
-      const liveSessionCount = this.getLiveSessionCount(profileId);
-      const effectiveCount =
-        instance.status === 'running' ? Math.max(1, liveSessionCount) : liveSessionCount;
-      this.managedSessionCounts.set(profileId, effectiveCount);
-
-      this.store.mutate((draft) => {
-        const target = draft.profiles.find((p) => p.id === profileId);
-        if (target) {
-          target.status = instance.status;
-          target.lastError = null;
-          target.claudeAccount = {
-            ...target.claudeAccount,
-            activeSessionCount: effectiveCount,
-          };
-          if (instance.appliedEnv.TZ && isValidIanaTimezone(instance.appliedEnv.TZ)) {
-            target.geo.resolvedTimezone = instance.appliedEnv.TZ;
-          }
-          if (
-            instance.appliedEnv.LANG &&
-            isAllowedPosixLocaleForMode(instance.appliedEnv.LANG, target.geo.localeMode)
-          ) {
-            target.geo.resolvedLocale = instance.appliedEnv.LANG;
-          }
-          target.updatedAt = new Date().toISOString();
+        if (this.autoExecLima) {
+          await this.triggerColdStartOrphanSweepOnce();
         }
-      });
 
-      return instance;
-    } catch (err) {
-      this.inFlightRuntimeStarts.delete(profileId);
-      if (!this.pendingProfileDeletions.has(profileId)) {
-        const liveSessionCount = this.getLiveSessionCount(profileId);
-        this.managedSessionCounts.set(profileId, liveSessionCount);
-        const message = err instanceof Error ? err.message : String(err);
+        const latestState = this.store.getState();
+        const latestProfile = latestState.profiles.find((p) => p.id === profileId);
+        if (!latestProfile || this.pendingProfileDeletions.has(profileId)) {
+          throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
+        }
+
+        if (latestProfile.proxy.targetId) {
+          this.assertBoundProxyNodesRehydratableStrict(latestState, latestProfile);
+        }
+
         this.store.mutate((draft) => {
           const target = draft.profiles.find((p) => p.id === profileId);
-          if (target) {
-            target.status = 'error';
-            target.claudeAccount = {
-              ...target.claudeAccount,
-              activeSessionCount: liveSessionCount,
-            };
-            target.lastError = this.redactErrorForState(
-              message,
-              target.authorizedMounts.map((m) => m.hostPath),
-            );
+          if (target && target.status !== 'running') {
+            target.status = 'provisioning';
+            target.lastError = null;
             target.updatedAt = new Date().toISOString();
           }
         });
+
+        const allConfiguredMounts = latestState.profiles
+          .filter((p) => p.runtimeMode === 'local-vm' || p.runtimeMode === 'local-container')
+          .flatMap((p) => p.authorizedMounts.map((m) => ({ ...m, profileId: p.id })));
+
+        // runtimeManager.start runs verifyProfileEgress preflight, which syncs Mihomo once
+        const instance = await this.runtimeManager.start(
+          latestProfile,
+          (secretId) => this.vault.getSecret(secretId),
+          { allConfiguredMounts },
+        );
+
+        // Fail-closed if deleteProfile is in progress or removed the profile while runtimeManager.start was in flight
+        if (
+          this.pendingProfileDeletions.has(profileId) ||
+          !this.store.getState().profiles.some((p) => p.id === profileId)
+        ) {
+          await this.runtimeManager.stop(profileId).catch(() => undefined);
+          if (!this.pendingProfileDeletions.has(profileId)) {
+            await this.cleanupProfileRuntimeArtifacts(profileId).catch(() => undefined);
+          }
+          throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
+        }
+
+        const postAbort = this.abortedInFlightStarts.get(startPromise);
+        if (postAbort || this.isShuttingDown) {
+          this.safeCloseVncPopout(profileId);
+          await this.runtimeManager.stop(profileId).catch(() => undefined);
+          const effectiveReason = postAbort?.reason ?? 'shutdown';
+          const effectiveError =
+            postAbort?.errorMessage ??
+            'Profile runtime start aborted because DeckService is shutting down.';
+          if (!this.isShuttingDown) {
+            const liveCount = this.getLiveSessionCount(profileId);
+            this.managedSessionCounts.set(profileId, liveCount);
+            this.store.mutate((draft) => {
+              const target = draft.profiles.find((p) => p.id === profileId);
+              if (target) {
+                target.status = 'stopped';
+                target.claudeAccount = {
+                  ...target.claudeAccount,
+                  activeSessionCount: liveCount,
+                };
+                if (effectiveReason === 'mihomo-exit') {
+                  target.lastError = effectiveError;
+                }
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+          }
+          throw new AbortedRuntimeStartError(effectiveError, effectiveReason);
+        }
+
+        if (this.inFlightRuntimeStarts.get(profileId) === startPromise) {
+          this.inFlightRuntimeStarts.delete(profileId);
+        }
+
+        const liveSessionCount = this.getLiveSessionCount(profileId);
+        const effectiveCount =
+          instance.status === 'running' ? Math.max(1, liveSessionCount) : liveSessionCount;
+        this.managedSessionCounts.set(profileId, effectiveCount);
+
+        this.store.mutate((draft) => {
+          const target = draft.profiles.find((p) => p.id === profileId);
+          if (target) {
+            target.status = instance.status;
+            target.lastError = null;
+            target.claudeAccount = {
+              ...target.claudeAccount,
+              activeSessionCount: effectiveCount,
+            };
+            if (instance.appliedEnv.TZ && isValidIanaTimezone(instance.appliedEnv.TZ)) {
+              target.geo.resolvedTimezone = instance.appliedEnv.TZ;
+            }
+            if (
+              instance.appliedEnv.LANG &&
+              isAllowedPosixLocaleForMode(instance.appliedEnv.LANG, target.geo.localeMode)
+            ) {
+              target.geo.resolvedLocale = instance.appliedEnv.LANG;
+            }
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+
+        return instance;
+      } catch (err) {
+        if (this.inFlightRuntimeStarts.get(profileId) === startPromise) {
+          this.inFlightRuntimeStarts.delete(profileId);
+        }
+        const abortInfo = this.abortedInFlightStarts.get(startPromise);
+        if (err instanceof AbortedRuntimeStartError || abortInfo || this.isShuttingDown) {
+          if (
+            abortInfo &&
+            !(err instanceof AbortedRuntimeStartError) &&
+            !this.pendingProfileDeletions.has(profileId) &&
+            !this.isShuttingDown
+          ) {
+            const liveCount = this.getLiveSessionCount(profileId);
+            this.managedSessionCounts.set(profileId, liveCount);
+            this.store.mutate((draft) => {
+              const target = draft.profiles.find((p) => p.id === profileId);
+              if (target) {
+                target.status = 'stopped';
+                target.claudeAccount = {
+                  ...target.claudeAccount,
+                  activeSessionCount: liveCount,
+                };
+                if (abortInfo.reason === 'mihomo-exit') {
+                  target.lastError = abortInfo.errorMessage;
+                }
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+          }
+          throw err;
+        }
+
+        if (!this.pendingProfileDeletions.has(profileId)) {
+          const liveSessionCount = this.getLiveSessionCount(profileId);
+          this.managedSessionCounts.set(profileId, liveSessionCount);
+          const message = err instanceof Error ? err.message : String(err);
+          this.store.mutate((draft) => {
+            const target = draft.profiles.find((p) => p.id === profileId);
+            if (target) {
+              target.status = 'error';
+              target.claudeAccount = {
+                ...target.claudeAccount,
+                activeSessionCount: liveSessionCount,
+              };
+              target.lastError = this.redactErrorForState(
+                message,
+                target.authorizedMounts.map((m) => m.hostPath),
+              );
+              target.updatedAt = new Date().toISOString();
+            }
+          });
+        }
+        throw err;
+      } finally {
+        if (this.inFlightRuntimeStarts.get(profileId) === startPromise) {
+          this.inFlightRuntimeStarts.delete(profileId);
+        }
       }
-      throw err;
-    } finally {
-      this.inFlightRuntimeStarts.delete(profileId);
-    }
+    });
+
+    this.inFlightRuntimeStarts.set(profileId, startPromise);
+    return startPromise;
   }
 
   public async stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
+    const inFlight = this.inFlightRuntimeStarts.get(profileId);
+    if (inFlight) {
+      this.abortedInFlightStarts.set(inFlight, {
+        reason: 'stopped',
+        errorMessage: `Profile "${profileId}" runtime start was cancelled by stopProfileRuntime.`,
+      });
+      this.inFlightRuntimeStarts.delete(profileId);
+    }
     this.safeCloseVncPopout(profileId);
     await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
     const instance = await this.runtimeManager.stop(profileId);
@@ -2760,6 +2992,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
     rawInput: OpenIsolatedWindowInput,
   ): Promise<IsolatedWindowInfo> {
     const parsed = OpenIsolatedWindowInputSchema.parse(rawInput);
+    if (this.installingMihomo) {
+      throw new Error(
+        'Cannot open isolated window while Mihomo binary installation is in progress. Wait for installation to finish.',
+      );
+    }
     const initialProfile = this.store.getState().profiles.find((p) => p.id === parsed.profileId);
     if (!initialProfile) {
       throw new Error(`Profile "${parsed.profileId}" not found.`);
@@ -3084,7 +3321,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           const browserVncPort = 5900 + slot * 2 + 1;
           const [mixedFree, dnsFree, wsVncFree, brVncFree] = await Promise.all([
             this.portFreeProbe(resolvedBinding.dedicatedMixedPort),
-            this.portFreeProbe(resolvedBinding.dedicatedDnsPort),
+            this.portFreeProbe(resolvedBinding.dedicatedDnsPort, true),
             this.portFreeProbe(workspaceVncPort),
             this.portFreeProbe(browserVncPort),
           ]);
@@ -3144,17 +3381,62 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async shutdown(): Promise<void> {
-    await this.isolatedWindowManager?.closeAll().catch(() => undefined);
+    this.isShuttingDown = true;
+    const inFlightIds = Array.from(this.inFlightRuntimeStarts.keys());
+    for (const [profileId, startPromise] of this.inFlightRuntimeStarts.entries()) {
+      this.abortedInFlightStarts.set(startPromise, {
+        reason: 'shutdown',
+        errorMessage: 'Profile runtime start aborted because DeckService is shutting down.',
+      });
+      this.inFlightRuntimeStarts.delete(profileId);
+    }
+
     const state = this.store.getState();
     for (const profile of state.profiles) {
       this.safeCloseVncPopout(profile.id);
-      if (this.isProfileRuntimeBusy(profile.id)) {
-        await this.runtimeManager.stop(profile.id).catch(() => undefined);
+    }
+    for (const profileId of inFlightIds) {
+      this.safeCloseVncPopout(profileId);
+    }
+
+    await this.isolatedWindowManager?.closeAll().catch(() => undefined);
+    await this.mihomo.stop().catch(() => undefined);
+
+    if (typeof this.runtimeManager.stopAll === 'function') {
+      await this.withBoundedShutdownTimeout(
+        this.runtimeManager.stopAll().catch(() => undefined),
+        15_000,
+      );
+    } else {
+      const busyIds = new Set<string>(inFlightIds);
+      for (const profile of state.profiles) {
+        if (this.isProfileRuntimeBusy(profile.id)) {
+          busyIds.add(profile.id);
+        }
+      }
+      await Promise.allSettled(
+        Array.from(busyIds).map((profileId) => this.runtimeManager.stop(profileId)),
+      );
+    }
+
+    this.managedSessionCounts.clear();
+  }
+
+  private async withBoundedShutdownTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        work,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
       }
     }
-    this.managedSessionCounts.clear();
-    await this.runtimeManager.stopAll?.().catch(() => undefined);
-    await this.mihomo.stop().catch(() => undefined);
   }
 
   private getProfileScratchToolDir(profileId: string): string {
@@ -3315,8 +3597,35 @@ export class DeckService implements ClaudeDeckBridgeApi {
     );
   }
 
-  private isLoopbackPortFree(port: number): Promise<boolean> {
-    return new Promise((resolve) => {
+  public async isLoopbackPortFree(port: number, checkUdp = false): Promise<boolean> {
+    const tcpAccepting = await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      sock.unref();
+      let settled = false;
+      const finish = (inUse: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        sock.removeAllListeners();
+        sock.destroy();
+        resolve(inUse);
+      };
+      sock.setTimeout(100, () => finish(false));
+      sock.once('connect', () => finish(true));
+      sock.once('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EACCES') {
+          finish(true);
+          return;
+        }
+        finish(false);
+      });
+    });
+    if (tcpAccepting) {
+      return false;
+    }
+
+    const tcpBindable = await new Promise<boolean>((resolve) => {
       const probe = net.createServer();
       probe.unref();
       probe.once('error', () => {
@@ -3325,6 +3634,51 @@ export class DeckService implements ClaudeDeckBridgeApi {
       probe.listen({ port, host: '127.0.0.1', exclusive: true }, () => {
         probe.close(() => resolve(true));
       });
+    });
+    if (!tcpBindable) {
+      return false;
+    }
+
+    if (!checkUdp) {
+      return true;
+    }
+
+    return new Promise<boolean>((resolve) => {
+      const udpSocket = dgram.createSocket('udp4');
+      udpSocket.unref();
+      let settled = false;
+      const finish = (free: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        udpSocket.removeAllListeners();
+        try {
+          udpSocket.close(() => resolve(free));
+        } catch {
+          resolve(free);
+        }
+      };
+      udpSocket.once('error', () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        udpSocket.removeAllListeners();
+        try {
+          udpSocket.close();
+        } catch {
+          // Socket may remain unbound after EADDRINUSE
+        }
+        resolve(false);
+      });
+      try {
+        udpSocket.bind({ port, address: '127.0.0.1', exclusive: true }, () => {
+          finish(true);
+        });
+      } catch {
+        finish(false);
+      }
     });
   }
 
@@ -3394,7 +3748,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (usedPorts.has(dnsPort) || dnsPort === selectedMixedPort) {
         continue;
       }
-      if (await this.portFreeProbe(dnsPort)) {
+      if (await this.portFreeProbe(dnsPort, true)) {
         selectedDnsPort = dnsPort;
         break;
       }
@@ -3611,7 +3965,64 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return cleaned;
   }
 
-  private async runExclusiveProxyPoolMutation<T>(fn: () => Promise<T>): Promise<T> {
+  private async stopAffectedProfilesLoop(
+    isProfileAffected: (
+      profile: Profile,
+      state: ReturnType<DeckStateStore['getState']>,
+    ) => boolean,
+    maxPasses = 4,
+  ): Promise<void> {
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+      const liveState = this.store.getState();
+      const openWindowProfileIds = new Set(
+        (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
+      );
+      const affectedToStop = liveState.profiles.filter(
+        (profile) =>
+          isProfileAffected(profile, liveState) &&
+          (this.isProfileRuntimeBusy(profile.id) || openWindowProfileIds.has(profile.id)),
+      );
+      if (affectedToStop.length === 0) {
+        return;
+      }
+      for (const profile of affectedToStop) {
+        this.safeCloseVncPopout(profile.id);
+        if (this.isProfileRuntimeBusy(profile.id)) {
+          await this.stopProfileRuntime(profile.id);
+        }
+        if (
+          openWindowProfileIds.has(profile.id) ||
+          (this.isolatedWindowManager?.listOpen().some((w) => w.profileId === profile.id) ?? false)
+        ) {
+          await this.isolatedWindowManager?.closeWindow(profile.id).catch(() => undefined);
+        }
+        this.syncPersistedActiveSessionCount(profile.id);
+        this.lastEgressByProfile.delete(profile.id);
+      }
+    }
+  }
+
+  private assertNoAffectedProfilesBusy(
+    profiles: readonly Profile[],
+    isProfileAffected: (profile: Profile) => boolean,
+    operationLabel: string,
+  ): void {
+    const openWindowProfileIds = new Set(
+      (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
+    );
+    for (const profile of profiles) {
+      if (!isProfileAffected(profile)) {
+        continue;
+      }
+      if (this.isProfileRuntimeBusy(profile.id) || openWindowProfileIds.has(profile.id)) {
+        throw new Error(
+          `Cannot complete ${operationLabel}: affected profile "${profile.name}" became active concurrently. Stop the profile and retry.`,
+        );
+      }
+    }
+  }
+
+  private async withProxyPoolMutationLock<T>(fn: () => Promise<T>): Promise<T> {
     const previous = this.proxyPoolMutationLock;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -3629,6 +4040,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
     } finally {
       release();
     }
+  }
+
+  private async runExclusiveProxyPoolMutation<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withProxyPoolMutationLock(fn);
   }
 
   private async runExclusiveForSource<T>(sourceId: string, fn: () => Promise<T>): Promise<T> {
@@ -3676,19 +4091,41 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   private async handleMihomoUnexpectedExit(): Promise<void> {
+    if (this.isShuttingDown) {
+      return;
+    }
     this.lastEgressByProfile.clear();
+    const inFlightIds = Array.from(this.inFlightRuntimeStarts.keys());
+    for (const [profileId, startPromise] of this.inFlightRuntimeStarts.entries()) {
+      this.abortedInFlightStarts.set(startPromise, {
+        reason: 'mihomo-exit',
+        errorMessage: 'Mihomo proxy sidecar exited unexpectedly; runtime stopped (fail-closed).',
+      });
+      this.inFlightRuntimeStarts.delete(profileId);
+    }
+
     const closedWindowIds = new Set(
       (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
     );
     await this.isolatedWindowManager?.closeAll().catch(() => undefined);
     const state = this.store.getState();
-    const stoppedIds: string[] = [];
+    const stoppedSet = new Set<string>(inFlightIds);
+    for (const profileId of inFlightIds) {
+      this.safeCloseVncPopout(profileId);
+      await this.runtimeManager.stop(profileId).catch(() => undefined);
+      this.managedSessionCounts.set(profileId, 0);
+    }
     for (const profile of state.profiles) {
       const live = this.runtimeManager.getStatus(profile.id);
-      if (live && live.status === 'running') {
+      if (
+        live &&
+        (live.status === 'running' ||
+          live.status === 'provisioning' ||
+          live.status === 'verifying_egress')
+      ) {
         this.safeCloseVncPopout(profile.id);
         await this.runtimeManager.stop(profile.id).catch(() => undefined);
-        stoppedIds.push(profile.id);
+        stoppedSet.add(profile.id);
       } else if (closedWindowIds.has(profile.id)) {
         this.safeCloseVncPopout(profile.id);
       }
@@ -3696,16 +4133,20 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     await this.runtimeManager.stopAll?.().catch(() => undefined);
     if (
-      stoppedIds.length > 0 ||
+      stoppedSet.size > 0 ||
       closedWindowIds.size > 0 ||
       state.profiles.some((p) => p.claudeAccount.activeSessionCount > 0)
     ) {
-      const stoppedSet = new Set(stoppedIds);
       const nowIso = new Date().toISOString();
       this.store.mutate((draft) => {
         for (const profile of draft.profiles) {
           if (stoppedSet.has(profile.id) || closedWindowIds.has(profile.id)) {
-            if (stoppedSet.has(profile.id) || profile.status === 'running') {
+            if (
+              stoppedSet.has(profile.id) ||
+              profile.status === 'running' ||
+              profile.status === 'provisioning' ||
+              profile.status === 'verifying_egress'
+            ) {
               profile.status = 'stopped';
             }
             profile.claudeAccount = {
@@ -3853,14 +4294,29 @@ export class DeckService implements ClaudeDeckBridgeApi {
       );
     const activeChains = state.proxyChains.filter((chain) => referencedChainIds.has(chain.id));
 
-    await this.mihomo.applyConfig({
+    const profileBindings = state.profiles.map((p) => ({
+      profileId: p.id,
+      binding: p.proxy,
+    }));
+
+    const applyRes = await this.mihomo.applyConfig({
       nodes: rehydratedNodes,
       chains: activeChains,
-      profileBindings: state.profiles.map((p) => ({
-        profileId: p.id,
-        binding: p.proxy,
-      })),
+      profileBindings,
     });
+
+    const hasRequiredProxyBinding = profileBindings.some(
+      (b) => (b.binding.mode as string) !== 'direct' && b.binding.targetId !== null,
+    );
+    const usingBinary =
+      typeof applyRes.usingBinary === 'boolean'
+        ? applyRes.usingBinary
+        : Boolean(applyRes.binaryPath);
+    if (hasRequiredProxyBinding && applyRes.running === false && usingBinary) {
+      throw new Error(
+        'Mihomo proxy sidecar failed to start required profile listeners; aborting fail-closed.',
+      );
+    }
   }
 
   public async readClipboardText(): Promise<string> {

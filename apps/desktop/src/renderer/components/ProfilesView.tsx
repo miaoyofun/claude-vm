@@ -176,6 +176,8 @@ export function ProfilesView({
     message: string;
   } | null>(null);
   const localBatchVerifyingRef = useRef(false);
+  const exportBusyRef = useRef(false);
+  const importBusyRef = useRef(false);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -365,6 +367,7 @@ export function ProfilesView({
   };
 
   const handleGenerateBackup = async () => {
+    if (exportBusyRef.current) return;
     if (activeSelectedIds.length === 0) {
       setExportError(t('请至少选择一个隔离环境。', 'Select at least one profile.'));
       return;
@@ -383,6 +386,7 @@ export function ProfilesView({
       return;
     }
 
+    exportBusyRef.current = true;
     setExportBusy(true);
     setExportError(null);
     setCopiedPayload(false);
@@ -396,6 +400,7 @@ export function ProfilesView({
     } catch (err) {
       setExportError(err instanceof Error ? err.message : String(err));
     } finally {
+      exportBusyRef.current = false;
       setExportBusy(false);
     }
   };
@@ -445,6 +450,7 @@ export function ProfilesView({
   };
 
   const handleImportBackupSubmit = async () => {
+    if (importBusyRef.current) return;
     if (importPassphrase.length < 8) {
       setImportError(
         t(
@@ -468,6 +474,7 @@ export function ProfilesView({
       return;
     }
 
+    importBusyRef.current = true;
     setImportBusy(true);
     setImportError(null);
     setImportSuccess(null);
@@ -489,6 +496,7 @@ export function ProfilesView({
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
     } finally {
+      importBusyRef.current = false;
       setImportBusy(false);
     }
   };
@@ -1116,7 +1124,13 @@ export function ProfilesView({
                         <div className="badge-row">
                           <span className="badge">
                             {profile.fingerprint.display.screenWidth}×
-                            {profile.fingerprint.display.screenHeight}
+                            {profile.fingerprint.display.screenHeight} ·{' '}
+                            {profile.fingerprint.display.customConfigured
+                              ? profile.fingerprint.display.pixelRatio
+                              : profile.fingerprint.display.screenWidth >= 2000
+                                ? 2
+                                : profile.fingerprint.display.pixelRatio}
+                            x
                           </span>
                           <span className="badge">
                             {profile.fingerprint.audioDevice.vendor}{' '}

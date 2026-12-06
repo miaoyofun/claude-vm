@@ -278,7 +278,8 @@ function synthesizeMockFingerprint(
       screenHeight,
       windowWidth: Math.min(1440, screenWidth),
       windowHeight: Math.min(900, screenHeight),
-      pixelRatio: 2,
+      pixelRatio: overrides?.pixelRatio ?? (screenWidth >= 2000 ? 2 : 1),
+      ...(overrides?.customDisplay ? { customConfigured: true } : {}),
     },
     browserPolicy: {
       webgl: overrides?.webgl ?? 'native',
@@ -761,12 +762,18 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const isRunning =
         existing.status === 'running' || runtimes.get(existing.id)?.status === 'running';
       const hasOpenIsolatedWindow = isolatedWindows.has(existing.id);
+      const displayChanging =
+        input.display !== undefined &&
+        (input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
+          input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
+          input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
       const securityFieldChanging =
         nextProxyMode !== existing.proxy.mode ||
         nextProxyTargetId !== existing.proxy.targetId ||
         nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
         nextLocaleMode !== existing.geo.localeMode ||
         nextRuntimeMode !== existing.runtimeMode ||
+        displayChanging ||
         remoteVpsChanging;
 
       if ((isRunning || hasOpenIsolatedWindow) && securityFieldChanging) {
@@ -813,6 +820,30 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               localeMode: nextLocaleMode,
             };
 
+      const nextFingerprint: Profile['fingerprint'] =
+        input.display !== undefined
+          ? {
+              ...existing.fingerprint,
+              display: {
+                screenWidth: input.display.screenWidth,
+                screenHeight: input.display.screenHeight,
+                windowWidth: Math.max(
+                  800,
+                  Math.min(input.display.screenWidth, Math.floor(input.display.screenWidth * 0.85)),
+                ),
+                windowHeight: Math.max(
+                  600,
+                  Math.min(
+                    input.display.screenHeight,
+                    Math.floor(input.display.screenHeight * 0.85),
+                  ),
+                ),
+                pixelRatio: input.display.pixelRatio,
+                customConfigured: true,
+              },
+            }
+          : existing.fingerprint;
+
       const updated: Profile = {
         ...existing,
         name: input.name ?? existing.name,
@@ -821,6 +852,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         notes: input.notes ?? existing.notes,
         accentColor: input.accentColor ?? existing.accentColor,
         runtimeMode: nextRuntimeMode,
+        fingerprint: nextFingerprint,
         geo: nextGeo,
         proxy: {
           ...existing.proxy,

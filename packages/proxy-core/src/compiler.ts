@@ -416,6 +416,7 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
       'proxy-server-nameserver': [
         'https://1.1.1.1/dns-query',
         'https://8.8.8.8/dns-query',
+        'system',
       ],
       nameserver: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'],
     },

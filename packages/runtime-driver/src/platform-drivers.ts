@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   HostRuntimeCapabilitiesSchema,
@@ -466,18 +467,43 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   'PROFILE_ID="$1"',
   'NETNS_NAME="$2"',
   'VETH_HOST="$3"',
-  'for pid_root in "/run/claudedeck/${PROFILE_ID}" "/var/lib/claudedeck/${PROFILE_ID}"; do',
-  '  for pid_name in namespace.pid socat-proxy.pid socat-dns-udp.pid socat-dns-tcp.pid socat-vnc.pid ns-inner.pid; do',
-  '    PID_FILE="${pid_root}/${pid_name}"',
-  '    if [[ -f "${PID_FILE}" ]]; then',
-  '      PROC_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
-  '      if [[ "${PROC_PID}" =~ ^[0-9]+$ ]]; then',
+  'rm -f "/var/lib/claudedeck/${PROFILE_ID}"/*.pid 2>/dev/null || true',
+  'if command -v ip >/dev/null 2>&1 && ip netns list 2>/dev/null | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
+  '  TERM_PIDS=()',
+  '  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do',
+  '    if [[ "${ns_pid}" =~ ^[0-9]+$ && -r "/proc/${ns_pid}/cmdline" ]]; then',
+  '      NS_CMD="$({ tr \'\\0\' \' \' < "/proc/${ns_pid}/cmdline"; } 2>/dev/null || true)"',
+  '      if [[ ( "${NS_CMD}" == *"desktop-session-launch"* ) || ( "${NS_CMD}" == *"claude-desktop"* && "${NS_CMD}" != *"--type="* ) || ( "${NS_CMD}" == *"/usr/bin/chromium"* && "${NS_CMD}" != *"--type="* ) ]]; then',
+  '        kill -TERM "${ns_pid}" 2>/dev/null || true',
+  '        TERM_PIDS+=("${ns_pid}")',
+  '      fi',
+  '    fi',
+  '  done',
+  '  if (( ${#TERM_PIDS[@]} > 0 )); then',
+  '    for _ in {1..20}; do',
+  '      STILL_ALIVE=0',
+  '      for tp in "${TERM_PIDS[@]}"; do',
+  '        if kill -0 "${tp}" 2>/dev/null; then STILL_ALIVE=1; break; fi',
+  '      done',
+  '      (( STILL_ALIVE == 0 )) && break',
+  '      sleep 0.1',
+  '    done',
+  '    sync 2>/dev/null || true',
+  '  fi',
+  'fi',
+  'for pid_name in namespace.pid socat-proxy.pid socat-dns-udp.pid socat-dns-tcp.pid socat-vnc.pid ns-inner.pid; do',
+  '  PID_FILE="/run/claudedeck/${PROFILE_ID}/${pid_name}"',
+  '  if [[ -f "${PID_FILE}" ]]; then',
+  '    PROC_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
+  '    if [[ "${PROC_PID}" =~ ^[0-9]+$ && -r "/proc/${PROC_PID}/cmdline" ]]; then',
+  '      PROC_CMDLINE="$({ tr \'\\0\' \' \' < "/proc/${PROC_PID}/cmdline"; } 2>/dev/null || true)"',
+  '      if [[ -n "${PROC_CMDLINE}" && ( "${PROC_CMDLINE}" == *"socat"* || "${PROC_CMDLINE}" == *"unshare"* || "${PROC_CMDLINE}" == *"${PROFILE_ID}"* || "${PROC_CMDLINE}" == *"${NETNS_NAME}"* || "${PROC_CMDLINE}" == *"127.0.0.1"* ) ]]; then',
   '        pkill -KILL -P "${PROC_PID}" 2>/dev/null || true',
   '        kill -KILL "${PROC_PID}" 2>/dev/null || true',
   '      fi',
-  '      rm -f "${PID_FILE}"',
   '    fi',
-  '  done',
+  '    rm -f "${PID_FILE}"',
+  '  fi',
   'done',
   'rm -rf "/run/claudedeck/${PROFILE_ID}"',
   'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
@@ -486,10 +512,22 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   '      kill -KILL "${ns_pid}" 2>/dev/null || true',
   '    fi',
   '  done',
-  '  ip netns del "${NETNS_NAME}"',
+  '  ip netns del "${NETNS_NAME}" 2>/dev/null || true',
   'fi',
   'if ip link show "${VETH_HOST}" >/dev/null 2>&1; then',
-  '  ip link del "${VETH_HOST}"',
+  '  ip link del "${VETH_HOST}" 2>/dev/null || true',
+  'fi',
+  'MOUNTS_DIR="/var/lib/claudedeck/mounts/${PROFILE_ID}"',
+  'if [[ -d "${MOUNTS_DIR}" && ! -L "${MOUNTS_DIR}" ]]; then',
+  '  shopt -s nullglob dotglob',
+  '  for entry in "${MOUNTS_DIR}"/*; do',
+  '    if mountpoint -q "${entry}" 2>/dev/null; then',
+  '      ENTRY_FSTYPE="$(findmnt -n -o FSTYPE --target "${entry}" 2>/dev/null || true)"',
+  '      if [[ -n "${ENTRY_FSTYPE}" && "${ENTRY_FSTYPE}" != "virtiofs" ]]; then',
+  '        umount -l "${entry}" 2>/dev/null || true',
+  '      fi',
+  '    fi',
+  '  done',
   'fi',
 ].join('\n');
 
@@ -828,6 +866,42 @@ export function generateLinuxNativeNetnsPlan(
   };
 }
 
+export interface GenerateWindowsWsl2BootstrapOptions {
+  /** Optional host directory containing `profile-netns-init.sh` to stage into `/opt/claudedeck/guest/profile-netns-init.sh`. */
+  guestScriptsDir?: string;
+}
+
+function resolveDefaultHostGuestInitScript(
+  bundleDir: string,
+  options?: GenerateWindowsWsl2BootstrapOptions,
+): string | null {
+  const candidates: string[] = [];
+  if (options?.guestScriptsDir !== undefined) {
+    if (options.guestScriptsDir.trim().length > 0) {
+      candidates.push(path.join(options.guestScriptsDir.trim(), 'profile-netns-init.sh'));
+    }
+  } else {
+    candidates.push(path.resolve(bundleDir, '..', '..', 'guest', 'profile-netns-init.sh'));
+    try {
+      candidates.push(fileURLToPath(new URL('../../../guest/profile-netns-init.sh', import.meta.url)));
+    } catch {
+      // ignore URL resolution errors in non-file environments
+    }
+  }
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      !candidate.includes('\0') &&
+      !candidate.includes('\r') &&
+      !candidate.includes('\n') &&
+      fs.existsSync(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 /**
  * Generates a hardened PowerShell bootstrap script for running an isolated Debian 13
  * ClaudeDeck profile inside Windows WSL2 without leaking Windows environment variables,
@@ -836,6 +910,7 @@ export function generateLinuxNativeNetnsPlan(
 export function generateWindowsWsl2BootstrapScript(
   profile: Profile,
   bundle: MaterializedProfileBundle,
+  options: GenerateWindowsWsl2BootstrapOptions = {},
 ): string {
   const safeProfileId = assertSafeProfileId(profile.id);
   const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
@@ -847,6 +922,7 @@ export function generateWindowsWsl2BootstrapScript(
   if (!/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(safeGuestIp)) {
     throw new Error(`Invalid guestIp "${bundle.guestIp}" in profile bundle.`);
   }
+  const detectedGuestInitPath = resolveDefaultHostGuestInitScript(safeBundleDir, options);
 
   const lines = [
     '#Requires -Version 5.1',
@@ -862,8 +938,9 @@ export function generateWindowsWsl2BootstrapScript(
     'Set-StrictMode -Version Latest',
     '$ErrorActionPreference = \'Stop\'',
     '',
-    '# Prevent Windows host environment variables from leaking across WSLENV into Debian 13',
+    '# Prevent Windows host environment variables from leaking across WSLENV into Debian 13 and force UTF-8 wsl.exe output',
     '$env:WSLENV = \'\'',
+    '$env:WSL_UTF8 = \'1\'',
     '',
     `$WslExe = Join-Path $env:SystemRoot 'System32\\wsl.exe'`,
     'if (-not (Test-Path -LiteralPath $WslExe)) {',
@@ -878,9 +955,10 @@ export function generateWindowsWsl2BootstrapScript(
     `$GuestIp = ${psSingleQuote(safeGuestIp)}`,
     `$WorkspaceVncPort = ${bundle.vncPort}`,
     `$BrowserVncPort = ${bundle.browserVncPort}`,
+    `$HostGuestInitScript = ${psSingleQuote(detectedGuestInitPath ?? '')}`,
     '',
     '# 1. Verify Debian 13 WSL2 distribution exists and runs on WSL version 2',
-    '$InstalledDistros = @(& $WslExe --list --quiet 2>$null | ForEach-Object { ($_ -replace "`0", \'\').Trim() } | Where-Object { $_ -ne \'\' })',
+    '$InstalledDistros = @(& $WslExe --list --quiet 2>$null | ForEach-Object { ($_ -replace "`0", \'\' -replace \'^\\uFEFF\', \'\').Trim() } | Where-Object { $_ -ne \'\' })',
     'if ($InstalledDistros -notcontains $DistroName) {',
     '  Write-Host "Distribution \'$DistroName\' not found. Provision Debian 13 base image first:"',
     '  Write-Host "  wsl --import $DistroName C:\\ProgramData\\ClaudeDeck\\wsl\\$DistroName <debian-13-rootfs.tar.gz> --version 2"',
@@ -888,7 +966,7 @@ export function generateWindowsWsl2BootstrapScript(
     '}',
     '& $WslExe --set-version $DistroName 2 | Out-Null',
     '',
-    '# 2. Enforce hardened /etc/wsl.conf (disable Windows C:\\Users automount, PATH inheritance, and Win32 interop)',
+    '# 2. Enforce hardened /etc/wsl.conf ONLY when content differs so booting a sibling profile never terminates active sessions',
     '$HardenedWslConf = @"',
     '[automount]',
     'enabled = false',
@@ -902,17 +980,23 @@ export function generateWindowsWsl2BootstrapScript(
     '"@',
     '$WslConfBytes = [System.Text.Encoding]::UTF8.GetBytes(($HardenedWslConf -replace "`r`n", "`n") + "`n")',
     '$WslConfB64 = [System.Convert]::ToBase64String($WslConfBytes)',
-    '$DecodeWslConfCmd = @\'',
+    '$ReadExistingWslConfCmd = @\'',
+    'if [ -f /etc/wsl.conf ]; then base64 /etc/wsl.conf | tr -d \'\\r\\n\'; fi',
+    '\'@',
+    '$ExistingWslConfB64 = ((& $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $ReadExistingWslConfCmd 2>$null) -join \'\').Trim()',
+    'if ($ExistingWslConfB64 -ne $WslConfB64) {',
+    '  $DecodeWslConfCmd = @\'',
     'umask 022 && tr -d \'\\r\\n\' | base64 -d > /etc/wsl.conf',
     '\'@',
-    '$WslConfB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeWslConfCmd',
-    'if ($LASTEXITCODE -ne 0) {',
-    '  throw "Failed to write hardened /etc/wsl.conf in $DistroName (exit code $LASTEXITCODE)"',
-    '}',
-    '# Terminate distro immediately so /etc/wsl.conf automount and interop disablement take effect before staging',
-    '& $WslExe --terminate $DistroName',
-    'if ($LASTEXITCODE -ne 0) {',
-    '  throw "Failed to restart $DistroName via wsl --terminate (exit code $LASTEXITCODE)"',
+    '  $WslConfB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeWslConfCmd',
+    '  if ($LASTEXITCODE -ne 0) {',
+    '    throw "Failed to write hardened /etc/wsl.conf in $DistroName (exit code $LASTEXITCODE)"',
+    '  }',
+    '  # Terminate distro only when /etc/wsl.conf changed so automount and interop disablement take effect before staging',
+    '  & $WslExe --terminate $DistroName',
+    '  if ($LASTEXITCODE -ne 0) {',
+    '    throw "Failed to restart $DistroName via wsl --terminate (exit code $LASTEXITCODE)"',
+    '  }',
     '}',
     '',
     '# 3. Create isolated per-profile state directory and stage ONLY profile bundle artifacts (zero host $HOME exposure)',
@@ -941,6 +1025,25 @@ export function generateWindowsWsl2BootstrapScript(
     '  $ArtifactB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeArtifactCmd -- $TargetGuestPath',
     '  if ($LASTEXITCODE -ne 0) {',
     '    throw "Failed to stage profile bundle artifact $ArtifactName (exit code $LASTEXITCODE)"',
+    '  }',
+    '}',
+    '',
+    '# Stage guest/profile-netns-init.sh into /opt/claudedeck/guest/profile-netns-init.sh (0755) when present on disk',
+    '$GuestInitCandidates = @()',
+    'if ($HostGuestInitScript -ne \'\') { $GuestInitCandidates += $HostGuestInitScript }',
+    'if ($PSScriptRoot) { $GuestInitCandidates += (Join-Path $PSScriptRoot \'guest\\profile-netns-init.sh\') }',
+    '$GuestInitCandidates += (Join-Path $BundleDir \'..\\..\\guest\\profile-netns-init.sh\')',
+    '$InstallGuestInitCmd = @\'',
+    'install -d -m 0755 /opt/claudedeck/guest && umask 022 && tr -d \'\\r\\n\' | base64 -d > /opt/claudedeck/guest/profile-netns-init.sh && chmod 0755 /opt/claudedeck/guest/profile-netns-init.sh',
+    '\'@',
+    'foreach ($CandidateGuestInit in $GuestInitCandidates) {',
+    '  if ($CandidateGuestInit -and (Test-Path -LiteralPath $CandidateGuestInit)) {',
+    '    $GuestInitB64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($CandidateGuestInit))',
+    '    $GuestInitB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $InstallGuestInitCmd',
+    '    if ($LASTEXITCODE -ne 0) {',
+    '      throw "Failed to stage /opt/claudedeck/guest/profile-netns-init.sh (exit code $LASTEXITCODE)"',
+    '    }',
+    '    break',
     '  }',
     '}',
     '',

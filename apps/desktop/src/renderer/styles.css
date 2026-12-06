@@ -1947,10 +1947,29 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .vnc-viewer__toolbar--popout {
-  padding: 8px 14px 8px 82px;
+  padding: 6px 14px 6px 82px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   -webkit-app-region: drag;
+}
+
+.workbench-telemetry-details {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 8px 12px;
+}
+
+.workbench-telemetry-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.workbench-telemetry-details[open] .workbench-telemetry-summary {
+  margin-block-end: 8px;
 }
 
 .vnc-viewer__toolbar--popout button,

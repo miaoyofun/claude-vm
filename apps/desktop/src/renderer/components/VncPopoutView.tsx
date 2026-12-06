@@ -108,13 +108,15 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
           setCustomError(null);
           setRuntimeInfo((prev) => {
             // Preserve an already healthy running session on silent background refreshes
-            // unless the runtime stopped or wsEndpoint rotated (e.g. profile restart).
+            // unless the runtime stopped or VNC endpoint/credentials rotated (e.g. profile restart).
             if (
               silent &&
               prev &&
               prev.status === 'running' &&
               prev.vncWsEndpoint &&
-              prev.vncWsEndpoint === status.vncWsEndpoint
+              prev.vncWsEndpoint === status.vncWsEndpoint &&
+              prev.vncWsToken === status.vncWsToken &&
+              prev.vncAuthPassword === status.vncAuthPassword
             ) {
               return prev;
             }

@@ -685,7 +685,7 @@ describe('platform-drivers & guest provisioning', () => {
     expect(netnsInit).toContain('MOUNTS_MANIFEST_PATH="${PROFILE_STATE_DIR}/mounts.manifest"');
     expect(netnsInit).toContain('local mount_src="${SESSION_RUN_DIR}/mnt-src/${alias_name}"');
     expect(netnsInit).toContain('fsname=projectfs');
-    expect(netnsInit).toContain('umount -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src"');
+    expect(netnsInit).toContain('umount -R -l "${SESSION_RUN_DIR}/mnt-src" && rmdir "${SESSION_RUN_DIR}/mnt-src"');
     expect(netnsInit).toContain('--perms=a-w');
     expect(netnsInit).toContain('mount -o remount,bind,ro "/workspace/projects/${alias_name}"');
     expect(netnsInit).toContain('GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"');
@@ -693,10 +693,11 @@ describe('platform-drivers & guest provisioning', () => {
     expect(netnsInit).toContain('chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}"');
     expect(netnsInit).toContain('mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /var/lib/claudedeck');
     expect(netnsInit).toContain('mount -t tmpfs -o mode=0000,size=4k,uid=0,gid=0 tmpfs /opt/claudedeck');
+    expect(netnsInit).toContain('NS_PID_FILE="/run/claudedeck/${PROFILE_ID}/namespace.pid"');
     expect(netnsInit).toContain('TARGET_PID="\\${CHILD_PID}"');
-    expect(netnsInit).toContain('EXPECTED_NETNS="\\$(readlink "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"');
-    expect(netnsInit).toContain('TARGET_NETNS="\\$(readlink "/proc/\\${CHILD_PID}/ns/net" 2>/dev/null || true)"');
-    expect(netnsInit).toContain('exec nsenter --target "\\${CHILD_PID}" --mount --uts --net --pid --');
+    expect(netnsInit).toContain('EXPECTED_NETNS="\\$(stat -Lc \'%d:%i\' "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"');
+    expect(netnsInit).toContain('TARGET_NETNS="\\$(stat -Lc \'%d:%i\' "/proc/\\${CHILD_PID}/ns/net" 2>/dev/null || true)"');
+    expect(netnsInit).toContain('exec nsenter --target "\\${CHILD_PID}" --ipc --mount --uts --net --pid --');
 
     // Stage bundle command preserves ${PREV_TARGET}/homes across restarts
     const stageSpecs = buildStageBundleToLimaCommand(
@@ -712,6 +713,8 @@ describe('platform-drivers & guest provisioning', () => {
       netnsInit,
     );
     expect(wrapperMatch?.[1]).toBeTruthy();
+    const simProfileId = '12345678-1234-4234-8234-123456789abc';
+    const runPidRootSim = path.join(tempRoot, 'sim-run-claudedeck');
     const stateDirSim = path.join(tempRoot, 'sim-state');
     const fakeBinDir = path.join(tempRoot, 'fake-root-bins');
     const runuserCanary = path.join(tempRoot, 'FAIL_OPEN_RUNUSER_EXECUTED');
@@ -719,11 +722,12 @@ describe('platform-drivers & guest provisioning', () => {
     const mockChildPidFile = path.join(tempRoot, 'mock-child-pid');
     const mockTargetNetnsFile = path.join(tempRoot, 'mock-target-netns');
     await Promise.all([
+      fs.promises.mkdir(runPidRootSim, { recursive: true }),
       fs.promises.mkdir(stateDirSim, { recursive: true }),
       fs.promises.mkdir(fakeBinDir, { recursive: true }),
     ]);
 
-    // Simulate id -u == 0, ps --ppid, readlink netns check, and a canary runuser
+    // Simulate id -u == 0, ps --ppid, stat -Lc '%d:%i' netns check, and a canary runuser
     await fs.promises.writeFile(path.join(fakeBinDir, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
     await fs.promises.writeFile(
       path.join(fakeBinDir, 'ps'),
@@ -731,13 +735,17 @@ describe('platform-drivers & guest provisioning', () => {
       { mode: 0o755 },
     );
     await fs.promises.writeFile(
-      path.join(fakeBinDir, 'readlink'),
+      path.join(fakeBinDir, 'stat'),
       `#!/bin/sh
-case "$1" in
-  /run/netns/cd_prof_12345678) echo "net:[4026532500]" ;;
-  /proc/*/ns/net) if [ -f "${mockTargetNetnsFile}" ]; then cat "${mockTargetNetnsFile}"; fi ;;
-  *) exit 1 ;;
-esac
+if [ "$1" = "-Lc" ] && [ "$2" = "%d:%i" ]; then
+  case "$3" in
+    /run/netns/cd_prof_12345678) echo "3:4026532500" ;;
+    /proc/*/ns/net) if [ -f "${mockTargetNetnsFile}" ]; then cat "${mockTargetNetnsFile}"; else exit 1; fi ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
 `,
       { mode: 0o755 },
     );
@@ -754,6 +762,8 @@ esac
 
     const renderedWrapper = wrapperMatch![1]!
       .replace(/\\\$/g, '$')
+      .replaceAll('/run/claudedeck/${PROFILE_ID}', path.join(runPidRootSim, simProfileId))
+      .replaceAll('${PROFILE_ID}', simProfileId)
       .replaceAll('${PROFILE_STATE_DIR}', stateDirSim)
       .replaceAll('${NETNS_NAME}', 'cd_prof_12345678')
       .replaceAll('${GUEST_HELPERS_DIR}', '/usr/local/libexec/desktop-helpers');
@@ -769,7 +779,7 @@ esac
     ).rejects.toMatchObject({ code: 1 });
     await fs.promises.writeFile(path.join(fakeBinDir, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
 
-    // (a) Missing namespace.pid -> fail-closed exit 1 with exact error message
+    // (a) Missing namespace.pid in both /run/claudedeck/<id> and PROFILE_STATE_DIR -> fail-closed exit 1 with exact error message
     await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
       code: 1,
       stderr: expect.stringContaining(
@@ -778,7 +788,7 @@ esac
     });
     expect(fs.existsSync(runuserCanary)).toBe(false);
 
-    // (b) Live PARENT_PID in namespace.pid with NO child PID -> NEVER falls back to PARENT_PID, exits 1
+    // (b) Live PARENT_PID in PROFILE_STATE_DIR/namespace.pid fallback with NO child PID -> NEVER falls back to PARENT_PID, exits 1
     await fs.promises.writeFile(
       path.join(stateDirSim, 'namespace.pid'),
       `${process.pid}\n`,
@@ -795,7 +805,7 @@ esac
 
     // (c) Live CHILD_PID, but /proc/<CHILD_PID>/ns/net does not match /run/netns/<NETNS_NAME> -> exits 1 before nsenter
     await fs.promises.writeFile(mockChildPidFile, `${process.pid}\n`, 'utf8');
-    await fs.promises.writeFile(mockTargetNetnsFile, 'net:[4026531992]\n', 'utf8');
+    await fs.promises.writeFile(mockTargetNetnsFile, '3:4026531992\n', 'utf8');
     await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
       code: 1,
       stderr: expect.stringContaining('netns verification failed'),
@@ -803,8 +813,16 @@ esac
     expect(fs.existsSync(nsenterInvokedMarker)).toBe(false);
     expect(fs.existsSync(runuserCanary)).toBe(false);
 
-    // (d) Live CHILD_PID with verified matching netns, but nsenter fails -> exits 1 immediately, NEVER falls open to runuser!
-    await fs.promises.writeFile(mockTargetNetnsFile, 'net:[4026532500]\n', 'utf8');
+    // (d) Live CHILD_PID via primary /run/claudedeck/<id>/namespace.pid with verified matching netns,
+    //     but nsenter fails -> exits 1 immediately, NEVER falls open to runuser!
+    await fs.promises.mkdir(path.join(runPidRootSim, simProfileId), { recursive: true });
+    await fs.promises.writeFile(
+      path.join(runPidRootSim, simProfileId, 'namespace.pid'),
+      `${process.pid}\n`,
+      'utf8',
+    );
+    await fs.promises.writeFile(path.join(stateDirSim, 'namespace.pid'), 'not-a-pid\n', 'utf8');
+    await fs.promises.writeFile(mockTargetNetnsFile, '3:4026532500\n', 'utf8');
     await expect(execFileAsync('bash', [wrapperPath], { env: testEnv })).rejects.toMatchObject({
       code: 1,
     });
@@ -926,5 +944,240 @@ esac
     // 9. useradd disables subordinate UID/GID ranges so 3+ profiles (7+ guest users) never exhaust Lima's /etc/subuid
     const subUidDisables = netnsInit.match(/-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0/g) ?? [];
     expect(subUidDisables.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('STOP_NAMESPACE_GUEST_SCRIPT kills only cmdline-verified tmpfs /run PIDs, ignores persistent /var/lib PIDs, and unmounts only non-virtiofs mounts', async () => {
+    const profileId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const stopSpec = buildStopProfileNamespaceCommand('claudedeck-base', profileId);
+    const stopScriptRaw = stopSpec.args[stopSpec.args.indexOf('-c') + 1] ?? '';
+
+    const rawScriptCheckPath = path.join(tempRoot, 'stop-raw-check.sh');
+    await fs.promises.writeFile(rawScriptCheckPath, `${stopScriptRaw}\n`, 'utf8');
+    const { stderr: syntaxStderr } = await execFileAsync('bash', ['-n', rawScriptCheckPath]);
+    expect(syntaxStderr).toBe('');
+
+    // Verify persistent /var/lib/claudedeck/*.pid is ONLY removed, never read into PROC_PID / killed
+    expect(stopScriptRaw).not.toContain('for pid_root in');
+    expect(stopScriptRaw).toContain('rm -f "/var/lib/claudedeck/${PROFILE_ID}"/*.pid');
+    expect(stopScriptRaw).toContain('PID_FILE="/run/claudedeck/${PROFILE_ID}/${pid_name}"');
+    expect(stopScriptRaw).toContain('ip netns del "${NETNS_NAME}" 2>/dev/null || true');
+    expect(stopScriptRaw).toContain('ip link del "${VETH_HOST}" 2>/dev/null || true');
+    expect(stopScriptRaw).toContain('findmnt -n -o FSTYPE --target "${entry}"');
+
+    // Execute STOP_NAMESPACE_GUEST_SCRIPT against simulated /run, /var/lib, /proc, and mountpoints
+    const simRunDir = path.join(tempRoot, 'sim-run');
+    const simVarDir = path.join(tempRoot, 'sim-var');
+    const simProcDir = path.join(tempRoot, 'sim-proc');
+    const fakeBin = path.join(tempRoot, 'stop-fake-bins');
+    const killLog = path.join(tempRoot, 'kill.log');
+    const umountLog = path.join(tempRoot, 'umount.log');
+
+    await Promise.all([
+      fs.promises.mkdir(path.join(simRunDir, profileId), { recursive: true }),
+      fs.promises.mkdir(path.join(simVarDir, profileId), { recursive: true }),
+      fs.promises.mkdir(path.join(simVarDir, 'mounts', profileId, 'virtio-proj'), { recursive: true }),
+      fs.promises.mkdir(path.join(simVarDir, 'mounts', profileId, 'bind-proj'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '4242'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '5151'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '6161'), { recursive: true }),
+      fs.promises.mkdir(fakeBin, { recursive: true }),
+    ]);
+
+    // Stale PID 4242 in persistent /var/lib/claudedeck/<id>/socat-proxy.pid (even with matching cmdline!) must NEVER be killed
+    await fs.promises.writeFile(path.join(simVarDir, profileId, 'socat-proxy.pid'), '4242\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '4242', 'cmdline'),
+      'socat\0TCP-LISTEN:24100\0',
+      'utf8',
+    );
+
+    // Recycled unrelated PID 5151 in tmpfs /run/claudedeck/<id>/socat-vnc.pid must NEVER be killed
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'socat-vnc.pid'), '5151\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '5151', 'cmdline'),
+      'postgres\0-D\0/var/lib/postgresql/data\0',
+      'utf8',
+    );
+
+    // Verified namespace PID 6161 in tmpfs /run/claudedeck/<id>/namespace.pid MUST be killed
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'namespace.pid'), '6161\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '6161', 'cmdline'),
+      `unshare\0--ipc\0/var/lib/claudedeck/${profileId}/ns-inner-boot.sh\0`,
+      'utf8',
+    );
+
+    const logKillScript = [
+      '#!/usr/bin/env bash',
+      `printf '%s %s\\n' "$(basename "$0")" "$*" >> "${killLog}"`,
+      'exit 0',
+      '',
+    ].join('\n');
+    await fs.promises.writeFile(path.join(fakeBin, 'pkill_ext'), logKillScript, { mode: 0o755 });
+    await fs.promises.writeFile(path.join(fakeBin, 'kill_ext'), logKillScript, { mode: 0o755 });
+    await fs.promises.writeFile(
+      path.join(fakeBin, 'ip'),
+      '#!/bin/sh\nif [ "$1" = "netns" ] && [ "$2" = "list" ]; then echo "cd_prof_aaaaaaaa"; fi\nexit 0\n',
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBin, 'mountpoint'),
+      '#!/bin/sh\nexit 0\n',
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBin, 'findmnt'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *virtio-proj*) echo "virtiofs" ;;',
+        '  *bind-proj*) echo "ext4" ;;',
+        '  *) echo "" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(fakeBin, 'umount'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${umountLog}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const simStopScript = stopScriptRaw
+      .replaceAll('/run/claudedeck', simRunDir)
+      .replaceAll('/var/lib/claudedeck', simVarDir)
+      .replaceAll('/proc/', `${simProcDir}/`)
+      .replaceAll('pkill -KILL', 'pkill_ext -KILL')
+      .replaceAll('kill -KILL', 'kill_ext -KILL');
+    const simStopPath = path.join(tempRoot, 'sim-stop.sh');
+    await fs.promises.writeFile(simStopPath, `${simStopScript}\n`, { mode: 0o755 });
+
+    await execFileAsync('bash', [simStopPath, profileId, 'cd_prof_aaaaaaaa', 'vh_aaaaaaaa'], {
+      env: { PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+    });
+
+    // Leftover persistent .pid file removed without killing 4242; recycled 5151 spared; verified 6161 killed
+    expect(fs.existsSync(path.join(simVarDir, profileId, 'socat-proxy.pid'))).toBe(false);
+    expect(fs.existsSync(path.join(simRunDir, profileId))).toBe(false);
+    const killOut = fs.readFileSync(killLog, 'utf8');
+    expect(killOut).not.toContain('4242');
+    expect(killOut).not.toContain('5151');
+    expect(killOut).toContain('pkill_ext -KILL -P 6161');
+    expect(killOut).toContain('kill_ext -KILL 6161');
+
+    // Only non-virtiofs bind-proj was unmounted; virtio-proj was preserved
+    const umountOut = fs.readFileSync(umountLog, 'utf8');
+    expect(umountOut).toContain('bind-proj');
+    expect(umountOut).not.toContain('virtio-proj');
+  });
+
+  it('WSL2 bootstrap enforces UTF-8/BOM stripping, conditional wsl.conf without unnecessary --terminate, guest script staging, and pixelRatio-matched SCREEN_SCALE', async () => {
+    const qhd1xProfile = createTestProfile();
+    qhd1xProfile.fingerprint = {
+      ...qhd1xProfile.fingerprint,
+      display: {
+        screenWidth: 2560,
+        screenHeight: 1440,
+        windowWidth: 1920,
+        windowHeight: 1080,
+        pixelRatio: 1,
+        customConfigured: true,
+      },
+    };
+    const alignedGeo = resolveAlignedGeoLocale(
+      { timezone: 'Asia/Tokyo', countryCode: 'JP' },
+      'en_US',
+    );
+    const workRootDir = path.join(tempRoot, 'work-qhd');
+    const bundle1x = await materializeProfileBundle(
+      workRootDir,
+      qhd1xProfile,
+      alignedGeo,
+      {
+        HOME: qhd1xProfile.fingerprint.guestUsers.workspaceHome,
+        USER: qhd1xProfile.fingerprint.guestUsers.workspaceUser,
+        TZ: 'Asia/Tokyo',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+      },
+      { hostHomeDir: path.join(tempRoot, 'fake-home') },
+    );
+
+    // 1a. Explicit customConfigured 2560x1440 with pixelRatio: 1 honors SCREEN_SCALE=1
+    const boot1x = await fs.promises.readFile(bundle1x.bootstrapEnvPath, 'utf8');
+    const flags1x = JSON.parse(await fs.promises.readFile(bundle1x.chromiumFlagsPath, 'utf8')) as {
+      args: string[];
+    };
+    expect(boot1x).toContain('SCREEN_WIDTH=2560\n');
+    expect(boot1x).toContain('SCREEN_HEIGHT=1440\n');
+    expect(boot1x).toContain('SCREEN_SCALE=1\n');
+    expect(flags1x.args).toContain('--force-device-scale-factor=1');
+
+    // 1b. Legacy auto-generated 2560x1440 without customConfigured auto-upgrades to 2x Retina (SCREEN_SCALE=2)
+    const legacyQhdProfile = createTestProfile();
+    legacyQhdProfile.fingerprint = {
+      ...legacyQhdProfile.fingerprint,
+      display: {
+        screenWidth: 2560,
+        screenHeight: 1440,
+        windowWidth: 1920,
+        windowHeight: 1080,
+        pixelRatio: 1,
+      },
+    };
+    const bundleLegacy2x = await materializeProfileBundle(
+      path.join(tempRoot, 'work-qhd-legacy'),
+      legacyQhdProfile,
+      alignedGeo,
+      {
+        HOME: legacyQhdProfile.fingerprint.guestUsers.workspaceHome,
+        USER: legacyQhdProfile.fingerprint.guestUsers.workspaceUser,
+        TZ: 'Asia/Tokyo',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+      },
+      { hostHomeDir: path.join(tempRoot, 'fake-home') },
+    );
+    const bootLegacy2x = await fs.promises.readFile(bundleLegacy2x.bootstrapEnvPath, 'utf8');
+    const flagsLegacy2x = JSON.parse(
+      await fs.promises.readFile(bundleLegacy2x.chromiumFlagsPath, 'utf8'),
+    ) as { args: string[] };
+    expect(bootLegacy2x).toContain('SCREEN_SCALE=2\n');
+    expect(flagsLegacy2x.args).toContain('--force-device-scale-factor=2');
+
+    // 2. WSL2 PowerShell bootstrap sets WSL_UTF8=1, strips leading UTF-8 BOM, guards wsl --terminate behind $ExistingWslConfB64 -ne $WslConfB64, and stages profile-netns-init.sh (0755)
+    const customGuestDir = path.join(tempRoot, 'custom-guest-scripts');
+    await fs.promises.mkdir(customGuestDir, { recursive: true });
+    const stagedHostInitPath = path.join(customGuestDir, 'profile-netns-init.sh');
+    await fs.promises.writeFile(stagedHostInitPath, '#!/usr/bin/env bash\nexit 0\n', 'utf8');
+
+    const wslScript = generateWindowsWsl2BootstrapScript(qhd1xProfile, bundle1x, {
+      guestScriptsDir: customGuestDir,
+    });
+    expect(wslScript).toContain("$env:WSL_UTF8 = '1'");
+    expect(wslScript).toContain("-replace '^\\uFEFF', ''");
+    expect(wslScript).toContain('if ($ExistingWslConfB64 -ne $WslConfB64) {');
+    expect(wslScript).toContain(`$HostGuestInitScript = '${stagedHostInitPath}'`);
+    expect(wslScript).toContain(
+      'install -d -m 0755 /opt/claudedeck/guest && umask 022 && tr -d \'\\r\\n\' | base64 -d > /opt/claudedeck/guest/profile-netns-init.sh && chmod 0755 /opt/claudedeck/guest/profile-netns-init.sh',
+    );
+    expect(wslScript).not.toContain('ReadAllText');
+
+    // Verify wsl --terminate is strictly inside the conditional block (`if ($ExistingWslConfB64 -ne $WslConfB64) { ... }`)
+    const condBlockMatch =
+      /if \(\$ExistingWslConfB64 -ne \$WslConfB64\) \{([\s\S]*?)\n\}/.exec(wslScript);
+    expect(condBlockMatch?.[1]).toBeTruthy();
+    expect(condBlockMatch![1]).toContain('& $WslExe --terminate $DistroName');
+    const outsideCondScript = wslScript.replace(condBlockMatch![0], '');
+    expect(outsideCondScript).not.toContain('--terminate');
+
+    // When guestScriptsDir has no profile-netns-init.sh on disk, $HostGuestInitScript falls back cleanly to ''
+    const emptyGuestDir = path.join(tempRoot, 'empty-guest-scripts');
+    await fs.promises.mkdir(emptyGuestDir, { recursive: true });
+    const wslNoHostScript = generateWindowsWsl2BootstrapScript(qhd1xProfile, bundle1x, {
+      guestScriptsDir: emptyGuestDir,
+    });
+    expect(wslNoHostScript).toContain("$HostGuestInitScript = ''");
   });
 });

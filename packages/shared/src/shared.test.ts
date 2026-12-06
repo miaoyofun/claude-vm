@@ -34,6 +34,7 @@ import {
   inspectProfileBackupEnvelope,
   isAllowedBrowserLangForMode,
   isAllowedPosixLocaleForMode,
+  isAllowedScratchSubpath,
   isForbiddenPrivateIp,
   isPrivateOrLocalHostname,
   isSelfReferentialProxyLoopback,
@@ -41,6 +42,8 @@ import {
   isValidIpv6Address,
   parseAutoProxyInput,
   parseAutoProxyLine,
+  redactMountErrorDetail,
+  replaceLiteralAll,
   resolveAlignedGeoLocale,
   resolveJailedProjectPath,
   runFleetIsolationAudit,
@@ -693,6 +696,207 @@ describe('@claudedeck/shared security invariants', () => {
         }),
       ).toThrow(EnvIsolationError);
     });
+
+    it('builds isolated win32 host tool env with SystemRoot, WINDIR, COMSPEC, PATHEXT, TEMP/TMP, USERPROFILE, and ;-joined PATH while rejecting drive roots', () => {
+      for (const badRoot of ['', '   ', '/', 'C:', 'C:\\', 'C:/', 'D:\\', 'e:/']) {
+        expect(() =>
+          buildIsolatedHostToolEnv({
+            scratchHomeDir: badRoot,
+            platform: 'win32',
+          }),
+        ).toThrow(EnvIsolationError);
+      }
+
+      const scratchDir = 'C:\\Users\\Alice\\AppData\\Local\\Temp\\claudedeck-scratch-123';
+      const winEnv = buildIsolatedHostToolEnv({
+        scratchHomeDir: `${scratchDir}\\`,
+        tz: 'America/New_York',
+        posixLocale: 'en_US.UTF-8',
+        extraPathDirs: [`${scratchDir}\\bin`, 'D:\\WinRoot\\System32'],
+        platform: 'win32',
+        systemRoot: 'D:\\WinRoot',
+      });
+
+      expect(winEnv).toEqual({
+        HOME: `${scratchDir}\\`,
+        USERPROFILE: `${scratchDir}\\`,
+        TMPDIR: `${scratchDir}\\tmp`,
+        TEMP: `${scratchDir}\\tmp`,
+        TMP: `${scratchDir}\\tmp`,
+        USER: 'claudedeck',
+        LOGNAME: 'claudedeck',
+        PATH: [
+          `${scratchDir}\\bin`,
+          'D:\\WinRoot\\System32',
+          'D:\\WinRoot',
+          'D:\\WinRoot\\System32\\Wbem',
+          'D:\\WinRoot\\System32\\WindowsPowerShell\\v1.0',
+        ].join(';'),
+        SystemRoot: 'D:\\WinRoot',
+        WINDIR: 'D:\\WinRoot',
+        COMSPEC: 'D:\\WinRoot\\System32\\cmd.exe',
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        TZ: 'America/New_York',
+        TERM: 'xterm-256color',
+      });
+
+      // Malformed or user-home SystemRoot in host env safely falls back to C:\Windows
+      const prevSystemRoot = process.env.SystemRoot;
+      const prevWindir = process.env.WINDIR;
+      try {
+        for (const poisonedRoot of [
+          'C:\\Users\\Alice\\FakeWindows',
+          'C:\\Windows\\..\\Users\\Alice',
+          'C:\\Windows;C:\\Evil',
+          'C:\\',
+          '/usr/bin',
+        ]) {
+          process.env.SystemRoot = poisonedRoot;
+          delete process.env.WINDIR;
+          const fallbackEnv = buildIsolatedHostToolEnv({
+            scratchHomeDir: scratchDir,
+            platform: 'win32',
+          });
+          expect(fallbackEnv.SystemRoot).toBe('C:\\Windows');
+          expect(fallbackEnv.WINDIR).toBe('C:\\Windows');
+          expect(fallbackEnv.COMSPEC).toBe('C:\\Windows\\System32\\cmd.exe');
+        }
+      } finally {
+        if (prevSystemRoot === undefined) {
+          delete process.env.SystemRoot;
+        } else {
+          process.env.SystemRoot = prevSystemRoot;
+        }
+        if (prevWindir === undefined) {
+          delete process.env.WINDIR;
+        } else {
+          process.env.WINDIR = prevWindir;
+        }
+      }
+
+      // Non-win32 platforms preserve exact POSIX keys and ':'-joined PATH
+      for (const posixPlatform of ['darwin', 'linux'] as const) {
+        const posixEnv = buildIsolatedHostToolEnv({
+          scratchHomeDir: '/tmp/claudedeck-posix-sidecar',
+          platform: posixPlatform,
+        });
+        expect(posixEnv.USERPROFILE).toBeUndefined();
+        expect(posixEnv.COMSPEC).toBeUndefined();
+        expect(posixEnv.PATHEXT).toBeUndefined();
+        expect(posixEnv.TEMP).toBeUndefined();
+        expect(posixEnv.TMP).toBeUndefined();
+        expect(posixEnv.PATH).toContain(':');
+        expect(posixEnv.PATH).not.toContain(';');
+      }
+    });
+
+    it('allows dedicated Windows Temp scratch dirs and explicit allowedScratchDirs in assertZeroHostEnvLeak while blocking host home and bare Temp leaks', () => {
+      const winHome = 'C:\\Users\\Alice';
+      const winScratch = 'C:\\Users\\Alice\\AppData\\Local\\Temp\\claudedeck-scratch-123';
+
+      const winToolEnv = buildIsolatedHostToolEnv({
+        scratchHomeDir: winScratch,
+        extraPathDirs: [`${winScratch}\\bin`],
+        platform: 'win32',
+        systemRoot: 'C:\\Windows',
+      });
+
+      expect(() =>
+        assertZeroHostEnvLeak(winToolEnv, {
+          hostHomeDir: winHome,
+          hostUsername: 'Alice',
+        }),
+      ).not.toThrow();
+
+      // Forward-slash / lowercase variants of dedicated Windows Temp child dir also pass
+      expect(() =>
+        assertZeroHostEnvLeak(
+          {
+            HOME: 'c:/users/alice/appdata/local/temp/claudedeck-scratch-123',
+            TEMP: 'c:\\users\\alice\\appdata\\local\\temp\\claudedeck-scratch-123\\tmp',
+            PATH: 'c:/users/alice/appdata/local/temp/claudedeck-scratch-123/bin;C:\\Windows\\System32',
+          },
+          { hostHomeDir: winHome, hostUsername: 'Alice' },
+        ),
+      ).not.toThrow();
+
+      // Explicit allowedScratchDirs works on both Windows and POSIX
+      expect(() =>
+        assertZeroHostEnvLeak(
+          {
+            HOME: '/Users/alice/Library/Caches/claudedeck-scratch-99',
+            TMPDIR: '/Users/alice/Library/Caches/claudedeck-scratch-99/tmp',
+            PATH: '/Users/alice/Library/Caches/claudedeck-scratch-99/bin:/usr/local/bin:/usr/bin',
+          },
+          {
+            hostHomeDir: '/Users/alice',
+            allowedScratchDirs: ['/Users/alice/Library/Caches/claudedeck-scratch-99'],
+          },
+        ),
+      ).not.toThrow();
+
+      expect(isAllowedScratchSubpath(winScratch, winHome)).toBe(true);
+      expect(isAllowedScratchSubpath(`${winScratch}\\tmp`, winHome)).toBe(true);
+      expect(isAllowedScratchSubpath(winHome, winHome, [winHome])).toBe(false);
+      expect(
+        isAllowedScratchSubpath('C:\\Users\\Alice\\AppData\\Local\\Temp', winHome),
+      ).toBe(false);
+
+      // Bare host home, .ssh, Documents, AppData\Roaming, bare AppData\Local\Temp, and '..' traversal MUST still throw
+      for (const disallowedWinPath of [
+        'C:\\Users\\Alice',
+        'C:\\Users\\Alice\\',
+        'C:\\Users\\Alice\\.ssh',
+        'C:\\Users\\Alice\\Documents',
+        'C:\\Users\\Alice\\AppData\\Roaming',
+        'C:\\Users\\Alice\\AppData\\Local\\Temp',
+        'C:\\Users\\Alice\\AppData\\Local\\Temp\\',
+        'C:\\Users\\Alice\\AppData\\Local\\Temp\\.',
+        `${winScratch}\\..\\..\\..\\..\\.ssh`,
+      ]) {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { HOME: disallowedWinPath },
+            { hostHomeDir: winHome, allowedScratchDirs: [winScratch] },
+          ),
+        ).toThrow(EnvIsolationError);
+
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { TEMP: disallowedWinPath },
+            { hostHomeDir: winHome, allowedScratchDirs: [winScratch] },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      // Multi-segment PATH (';' or ':') containing BOTH an allowed scratch dir AND a non-scratch hostHome path MUST throw
+      for (const leakedPathList of [
+        `${winScratch}\\bin;C:\\Users\\Alice\\.local\\bin`,
+        `C:\\Windows\\System32;c:\\users\\alice\\Documents\\bin`,
+        `C:/Users/Alice/AppData/Local/Temp/claudedeck-scratch-123/bin:C:/Users/Alice/.local/bin`,
+      ]) {
+        expect(() =>
+          assertZeroHostEnvLeak(
+            { PATH: leakedPathList },
+            { hostHomeDir: winHome, allowedScratchDirs: [winScratch] },
+          ),
+        ).toThrow(EnvIsolationError);
+      }
+
+      expect(() =>
+        assertZeroHostEnvLeak(
+          {
+            PATH: '/Users/alice/Library/Caches/claudedeck-scratch-99/bin:/Users/alice/bin:/usr/bin',
+          },
+          {
+            hostHomeDir: '/Users/alice',
+            allowedScratchDirs: ['/Users/alice/Library/Caches/claudedeck-scratch-99'],
+          },
+        ),
+      ).toThrow(EnvIsolationError);
+    });
   });
 
   describe('Hostname and MAC schemas', () => {
@@ -1106,6 +1310,107 @@ describe('@claudedeck/shared security invariants', () => {
       expect(mountFindings[0]!.summary).toContain('/workspace/projects/ssh-creds');
       expect(mountFindings[1]!.summary).toContain('/workspace/projects/home-root');
       expect(mountFindings[2]!.summary).toContain('/workspace/projects/missing-proj');
+    });
+
+    it('redacts Windows and macOS paths case-insensitively and across slash variants without regex injection', () => {
+      // Direct helper checks: Windows case + slash variants + regex metacharacters + '$' replacement safety
+      const winSpecialNeedle = 'C:\\Users\\Alice (Corp)\\[Secret+Vault].v1$prod';
+      const winMixedError =
+        'Access denied at c:/users/alice (corp)/[secret+vault].v1$prod\\keys and c:\\users\\alice (corp)\\[secret+vault].v1$prod';
+      const redactedDirect = replaceLiteralAll(
+        winMixedError,
+        winSpecialNeedle,
+        '/workspace/projects/safe$&alias',
+      );
+      expect(redactedDirect).toBe(
+        'Access denied at /workspace/projects/safe$&alias\\keys and /workspace/projects/safe$&alias',
+      );
+      expect(redactedDirect.toLowerCase()).not.toContain('alice');
+      expect(redactedDirect.toLowerCase()).not.toContain('secret+vault');
+
+      // Root needles must never corrupt strings
+      expect(replaceLiteralAll('/workspace/projects/app', '/', '/REDACTED')).toBe(
+        '/workspace/projects/app',
+      );
+      expect(replaceLiteralAll('C:\\Users\\Alice', 'C:\\', '/REDACTED')).toBe('C:\\Users\\Alice');
+
+      // redactMountErrorDetail across mixed-case Windows and macOS paths
+      const winDetail = redactMountErrorDetail(
+        'Failed to canonicalize c:/users/alice/Private (Repo)/[Key+1] under c:\\users\\alice',
+        'C:\\Users\\Alice\\Private (Repo)\\[Key+1]',
+        '/workspace/projects/win-repo',
+        'C:\\Users\\Alice',
+      );
+      expect(winDetail).toBe(
+        'Failed to canonicalize /workspace/projects/win-repo under /workspace/projects/win-repo',
+      );
+      expect(winDetail.toLowerCase()).not.toContain('alice');
+
+      const macDetail = redactMountErrorDetail(
+        'Permission error reading /users/alice.dev/(work)+[vault]$1/.ssh in /USERS/ALICE.DEV',
+        '/Users/Alice.Dev/(Work)+[Vault]$1/.ssh',
+        '/workspace/projects/mac-vault',
+        '/Users/Alice.Dev',
+      );
+      expect(macDetail).toBe(
+        'Permission error reading /workspace/projects/mac-vault in /workspace/projects/mac-vault',
+      );
+      expect(macDetail.toLowerCase()).not.toContain('alice.dev');
+
+      // End-to-end runFleetIsolationAudit with case-variant Windows and macOS error messages
+      const statSpy = vi.spyOn(fs, 'statSync').mockImplementation((targetPath) => {
+        const p = String(targetPath);
+        if (p.toLowerCase().includes('alice')) {
+          throw new Error(`EACCES: permission denied, stat '${p.toLowerCase().replace(/\\/g, '/')}'`);
+        }
+        throw new Error('ENOENT');
+      });
+
+      try {
+        const winProfile = makeAuditProfile(31, {
+          name: 'Win-Case-Leaker',
+          authorizedMounts: [
+            {
+              id: 'win-m1',
+              hostPath: 'C:\\Users\\Alice (Corp)\\Secret[Vault]+1',
+              guestAlias: 'win-vault',
+              readOnly: true,
+            },
+          ],
+        });
+        const winReport = runFleetIsolationAudit([winProfile], {
+          homeDir: 'C:\\Users\\Alice (Corp)',
+          platform: 'win32',
+        });
+        const winMountFinding = winReport.findings.find((f) => f.category === 'mount-isolation');
+        expect(winMountFinding).toBeDefined();
+        expect(winMountFinding!.summary).toContain('/workspace/projects/win-vault');
+        expect(winMountFinding!.summary.toLowerCase()).not.toContain('alice');
+        expect(winMountFinding!.summary.toLowerCase()).not.toContain('secret[vault]');
+
+        const macProfile = makeAuditProfile(32, {
+          name: 'Mac-Case-Leaker',
+          authorizedMounts: [
+            {
+              id: 'mac-m1',
+              hostPath: '/Users/Alice.Admin/Private(Vault)+2',
+              guestAlias: 'mac-vault',
+              readOnly: true,
+            },
+          ],
+        });
+        const macReport = runFleetIsolationAudit([macProfile], {
+          homeDir: '/Users/Alice.Admin',
+          platform: 'darwin',
+        });
+        const macMountFinding = macReport.findings.find((f) => f.category === 'mount-isolation');
+        expect(macMountFinding).toBeDefined();
+        expect(macMountFinding!.summary).toContain('/workspace/projects/mac-vault');
+        expect(macMountFinding!.summary.toLowerCase()).not.toContain('alice.admin');
+        expect(macMountFinding!.summary.toLowerCase()).not.toContain('private(vault)');
+      } finally {
+        statSpy.mockRestore();
+      }
     });
 
     it('flags non-English locale, missing/invalid TZ, country mismatch, and unbound proxy with severity matching run state', () => {

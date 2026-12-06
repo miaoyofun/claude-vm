@@ -1386,9 +1386,6 @@ describe('Isolated Window Helpers & Manager', () => {
         get languages() {
           return ['zh-CN'];
         }
-        get webdriver() {
-          return true;
-        }
         get gpu() {
           return gpuInstance;
         }
@@ -1469,7 +1466,7 @@ describe('Isolated Window Helpers & Manager', () => {
       deviceMemory: number;
       language: string;
       languages: readonly string[];
-      webdriver: boolean;
+      webdriver?: boolean;
       gpu: { requestAdapter(): Promise<unknown> };
     };
     expect(sNav.hardwareConcurrency).toBe(6);
@@ -1477,7 +1474,13 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(sNav.language).toBe('en-GB');
     expect(sNav.languages).toEqual(['en-GB', 'en']);
     expect(Object.isFrozen(sNav.languages)).toBe(true);
-    expect(sNav.webdriver).toBe(false);
+    // WorkerNavigator.prototype must NEVER define webdriver (matches real Chromium Workers)
+    expect(
+      'webdriver' in
+        (strictWorker.workerScope.WorkerNavigator as { prototype: object }).prototype,
+    ).toBe(false);
+    expect('webdriver' in sNav).toBe(false);
+    expect(sNav.webdriver).toBeUndefined();
     expect(await sNav.gpu.requestAdapter()).toBeNull();
 
     const sOff = new strictWorker.MockOffscreenCanvas(4, 4);
@@ -1526,6 +1529,68 @@ describe('Isolated Window Helpers & Manager', () => {
     await manager.closeWindow(profile.id);
     await manager.closeWindow(profile.id);
     expect(closedEvents).toEqual([profile.id]);
+
+    // Verify buildIsolatedPageWorldScript shares maskedNativeFns across same-origin iframes and preserves silent AudioBuffer zeros
+    const sharedRealmToken = 'fedcba9876543210fedcba9876543210';
+    const pageScript = buildIsolatedPageWorldScript({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'disabled',
+      canvas: 'block-readback',
+      browserLang: 'en-GB',
+      acceptLanguage: 'en-GB,en;q=0.9',
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      noiseSeed: 0x2468ace0,
+      realmGuardToken: sharedRealmToken,
+    });
+    const buildFrameRealm = (topWin?: Record<string, unknown>) => {
+      class FrameCanvas {
+        getContext() {
+          return null;
+        }
+        toDataURL() {
+          return '';
+        }
+        toBlob() {}
+      }
+      class FrameAudioBuffer {
+        private readonly ch = new Float32Array(32);
+        getChannelData() {
+          return this.ch;
+        }
+        copyFromChannel(dst: Float32Array, _c: number, offset = 0) {
+          dst.set(this.ch.subarray(offset, offset + dst.length), 0);
+        }
+      }
+      const winObj: Record<string, unknown> = {
+        screen: { width: 2560, height: 1440 },
+        devicePixelRatio: 1,
+      };
+      winObj.window = winObj;
+      winObj.top = topWin ?? winObj;
+      winObj.parent = topWin ?? winObj;
+      const vmCtx = vm.createContext({
+        window: winObj,
+        HTMLCanvasElement: FrameCanvas,
+        AudioBuffer: FrameAudioBuffer,
+      });
+      winObj.Function = vm.runInContext('Function', vmCtx);
+      return { vmCtx, winObj, FrameCanvas, FrameAudioBuffer };
+    };
+    const parentFrame = buildFrameRealm();
+    vm.runInContext(pageScript, parentFrame.vmCtx);
+    const childFrame = buildFrameRealm(parentFrame.winObj);
+    vm.runInContext(pageScript, childFrame.vmCtx);
+    const childToStr = (
+      childFrame.winObj.Function as { prototype: { toString: (this: unknown) => string } }
+    ).prototype.toString;
+    expect(childToStr.call(parentFrame.FrameCanvas.prototype.toDataURL)).toBe(
+      'function toDataURL() { [native code] }',
+    );
+    const silentAudio = new parentFrame.FrameAudioBuffer();
+    expect(Array.from(silentAudio.getChannelData())).toEqual(new Array(32).fill(0));
   });
 });
 

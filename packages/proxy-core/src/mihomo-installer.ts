@@ -15,6 +15,8 @@ import {
 const gunzipAsync = promisify(zlib.gunzip);
 
 export const MIHOMO_RELEASES_URL = 'https://github.com/MetaCubeX/mihomo/releases/latest';
+export const FALLBACK_MIHOMO_VERSION = 'v1.19.10';
+export const MAX_MIHOMO_ZIP_ENTRIES = 4;
 
 export const ALLOWED_MIHOMO_DOWNLOAD_HOSTS: readonly string[] = [
   'github.com',
@@ -61,6 +63,8 @@ export interface GetMihomoInstallInfoOptions {
 export interface InstallMihomoBinaryOptions {
   workDir: string;
   downloadUrl?: string;
+  /** Optional override for the GitHub latest-release redirect endpoint when downloadUrl is omitted. */
+  releasesLatestUrl?: string;
   expectedSha256?: string; // 64-hex SHA-256 of the downloaded archive or binary
   platform?: NodeJS.Platform;
   arch?: string;
@@ -195,12 +199,120 @@ function hasDotPathSegment(pathname: string, rawUrl?: string): boolean {
   return false;
 }
 
-function assertNotZipUrl(url: URL): void {
-  if (url.pathname.toLowerCase().endsWith('.zip')) {
+function assertNotZipUrl(url: URL, platform: NodeJS.Platform): void {
+  if (platform !== 'win32' && url.pathname.toLowerCase().endsWith('.zip')) {
     throw new Error(
-      'ZIP archives are not supported by installMihomoBinary; supply a .gz archive or raw mihomo executable URL.',
+      `ZIP archives are not supported on platform "${platform}"; supply a .gz archive or raw mihomo executable URL.`,
     );
   }
+}
+
+const RELEASE_TAG_LOCATION_RE =
+  /\/releases\/tag\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?)(?:[/?#]|$)/;
+const SAFE_RELEASE_TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$/;
+
+export function buildVersionedMihomoAssetName(
+  unversionedAssetName: string,
+  tag: string,
+): string {
+  const cleanTag = tag.trim();
+  if (!SAFE_RELEASE_TAG_RE.test(cleanTag) || segmentIsTraversal(cleanTag)) {
+    throw new Error(`Invalid Mihomo release tag "${tag}".`);
+  }
+  const lower = unversionedAssetName.toLowerCase();
+  for (const ext of ['.gz', '.zip', '.exe']) {
+    if (lower.endsWith(ext)) {
+      const stem = unversionedAssetName.slice(0, -ext.length);
+      if (stem.endsWith(`-${cleanTag}`)) {
+        return unversionedAssetName;
+      }
+      return `${stem}-${cleanTag}${unversionedAssetName.slice(-ext.length)}`;
+    }
+  }
+  if (unversionedAssetName.endsWith(`-${cleanTag}`)) {
+    return unversionedAssetName;
+  }
+  return `${unversionedAssetName}-${cleanTag}`;
+}
+
+export function resolveLatestMihomoReleaseTag(options?: {
+  releasesUrl?: string;
+  timeoutMs?: number;
+  allowInsecureTestUrl?: boolean;
+}): Promise<string> {
+  const rawReleasesUrl = options?.releasesUrl?.trim() || MIHOMO_RELEASES_URL;
+  const allowInsecureTestUrl = options?.allowInsecureTestUrl === true;
+  const timeoutMs = options?.timeoutMs ?? 5_000;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawReleasesUrl);
+    assertAllowedMihomoDownloadUrl(parsedUrl, allowInsecureTestUrl, false, rawReleasesUrl);
+  } catch {
+    return Promise.resolve(FALLBACK_MIHOMO_VERSION);
+  }
+
+  return new Promise((resolve) => {
+    const client = parsedUrl.protocol === 'https:' ? https : http;
+    let settled = false;
+
+    const finish = (tag: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(tag);
+    };
+
+    const req = client.request(
+      parsedUrl,
+      {
+        method: 'HEAD',
+        agent: false,
+        headers: {
+          'User-Agent': 'ClaudeDeck-Mihomo-Installer/0.1',
+          Accept: '*/*',
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        res.resume();
+        const statusCode = res.statusCode ?? 0;
+        const location =
+          typeof res.headers.location === 'string' ? res.headers.location.trim() : '';
+        if (
+          (statusCode === 301 ||
+            statusCode === 302 ||
+            statusCode === 303 ||
+            statusCode === 307 ||
+            statusCode === 308) &&
+          location
+        ) {
+          const match = RELEASE_TAG_LOCATION_RE.exec(location);
+          const candidateTag = match?.[1] ?? '';
+          if (
+            candidateTag &&
+            SAFE_RELEASE_TAG_RE.test(candidateTag) &&
+            !segmentIsTraversal(candidateTag)
+          ) {
+            finish(candidateTag);
+            return;
+          }
+        }
+        finish(FALLBACK_MIHOMO_VERSION);
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(FALLBACK_MIHOMO_VERSION);
+    }, Math.max(1, timeoutMs));
+
+    req.on('error', () => {
+      finish(FALLBACK_MIHOMO_VERSION);
+    });
+
+    req.end();
+  });
 }
 
 export function assertAllowedMihomoDownloadUrl(
@@ -461,6 +573,7 @@ async function downloadPayloadWithRedirects(
   initialUrl: URL,
   allowInsecureTestUrl: boolean,
   timeoutMs: number,
+  platform: NodeJS.Platform,
   initialRawUrl?: string,
 ): Promise<{ payload: Buffer; finalUrl: URL }> {
   const deadlineMs = Date.now() + timeoutMs;
@@ -470,7 +583,7 @@ async function downloadPayloadWithRedirects(
   for (let redirectCount = 0; redirectCount <= MAX_MIHOMO_REDIRECTS; redirectCount++) {
     const isRedirectHop = redirectCount > 0;
     assertAllowedMihomoDownloadUrl(currentUrl, allowInsecureTestUrl, isRedirectHop, currentRawUrl);
-    assertNotZipUrl(currentUrl);
+    assertNotZipUrl(currentUrl, platform);
 
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) {
@@ -501,9 +614,9 @@ async function downloadPayloadWithRedirects(
           `Blocked insecure HTTPS to HTTP redirect downgrade from ${currentUrl.origin} to ${nextUrl.origin}.`,
         );
       }
-      // Re-validate strict redirect-hop allowlist and reject .zip before following
+      // Re-validate strict redirect-hop allowlist and reject .zip on non-win32 before following
       assertAllowedMihomoDownloadUrl(nextUrl, allowInsecureTestUrl, true, outcome.location);
-      assertNotZipUrl(nextUrl);
+      assertNotZipUrl(nextUrl, platform);
       currentUrl = nextUrl;
       currentRawUrl = outcome.location;
       continue;
@@ -528,9 +641,336 @@ function isZipMagic(buf: Buffer): boolean {
     buf.length >= 4 &&
     buf[0] === 0x50 &&
     buf[1] === 0x4b &&
-    buf[2] === 0x03 &&
-    buf[3] === 0x04
+    ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06))
   );
+}
+
+const CRC32_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    const byte = buf[i]!;
+    crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function isAllowedCompanionZipEntry(baseName: string): boolean {
+  const lower = baseName.toLowerCase();
+  return (
+    lower === 'license' ||
+    lower.startsWith('license.') ||
+    lower === 'readme' ||
+    lower.startsWith('readme.') ||
+    lower === 'copying' ||
+    lower.startsWith('copying.') ||
+    lower === 'notice' ||
+    lower.startsWith('notice.')
+  );
+}
+
+function validateSafeZipEntryPath(entryName: string): { isDirectory: boolean; baseName: string } {
+  if (!entryName || entryName.length > 255 || entryName.includes('\0')) {
+    throw new Error('Invalid or empty entry filename in Mihomo .zip archive.');
+  }
+  for (let i = 0; i < entryName.length; i++) {
+    const code = entryName.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`Unsafe control character in Mihomo .zip entry "${entryName}".`);
+    }
+  }
+  if (
+    entryName.startsWith('/') ||
+    entryName.includes('\\') ||
+    entryName.includes(':')
+  ) {
+    throw new Error(`Blocked unsafe path in Mihomo .zip entry "${entryName}".`);
+  }
+
+  const isDirectory = entryName.endsWith('/');
+  const trimmed = isDirectory ? entryName.slice(0, -1) : entryName;
+  if (!trimmed) {
+    throw new Error(`Invalid directory entry "${entryName}" in Mihomo .zip archive.`);
+  }
+  const segments = trimmed.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Blocked path traversal in Mihomo .zip entry "${entryName}".`);
+    }
+  }
+  return {
+    isDirectory,
+    baseName: segments[segments.length - 1]!,
+  };
+}
+
+interface ZipCentralDirectoryEntry {
+  fileName: string;
+  compressionMethod: number;
+  crc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+export function extractExecutableFromZipBuffer(zipBuf: Buffer): Buffer {
+  const ZIP_EOCD_SIG = 0x06054b50;
+  const ZIP_CD_SIG = 0x02014b50;
+  const ZIP_LOCAL_SIG = 0x04034b50;
+
+  if (zipBuf.length < 22) {
+    throw new Error('Failed to extract Mihomo .zip archive: archive is truncated (< 22 bytes).');
+  }
+
+  const minEocdOffset = Math.max(0, zipBuf.length - 22 - 0xffff);
+  let eocdOffset = -1;
+  for (let pos = zipBuf.length - 22; pos >= minEocdOffset; pos--) {
+    if (zipBuf.readUInt32LE(pos) === ZIP_EOCD_SIG) {
+      const commentLen = zipBuf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === zipBuf.length) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: End of Central Directory (EOCD) record not found.',
+    );
+  }
+
+  const diskNumber = zipBuf.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = zipBuf.readUInt16LE(eocdOffset + 6);
+  const entriesOnDisk = zipBuf.readUInt16LE(eocdOffset + 8);
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+
+  if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
+    throw new Error('Failed to extract Mihomo .zip archive: multi-disk archives are not supported.');
+  }
+  if (
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new Error('Failed to extract Mihomo .zip archive: ZIP64 archives are not supported.');
+  }
+  if (totalEntries === 0 || totalEntries > MAX_MIHOMO_ZIP_ENTRIES) {
+    throw new Error(
+      `Failed to extract Mihomo .zip archive: archive contains ${totalEntries} entries (expected 1..${MAX_MIHOMO_ZIP_ENTRIES}).`,
+    );
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: Central Directory bounds exceed archive size.',
+    );
+  }
+
+  const exeEntries: ZipCentralDirectoryEntry[] = [];
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > cdEnd || zipBuf.readUInt32LE(cursor) !== ZIP_CD_SIG) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: corrupted Central Directory file header.',
+      );
+    }
+
+    const versionMadeBy = zipBuf.readUInt16LE(cursor + 4);
+    const flags = zipBuf.readUInt16LE(cursor + 8);
+    const compressionMethod = zipBuf.readUInt16LE(cursor + 10);
+    const crc32 = zipBuf.readUInt32LE(cursor + 16);
+    const compressedSize = zipBuf.readUInt32LE(cursor + 20);
+    const uncompressedSize = zipBuf.readUInt32LE(cursor + 24);
+    const fileNameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraFieldLen = zipBuf.readUInt16LE(cursor + 30);
+    const fileCommentLen = zipBuf.readUInt16LE(cursor + 32);
+    const diskNumStart = zipBuf.readUInt16LE(cursor + 34);
+    const externalAttrs = zipBuf.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBuf.readUInt32LE(cursor + 42);
+
+    const nextCursor = cursor + 46 + fileNameLen + extraFieldLen + fileCommentLen;
+    if (nextCursor > cdEnd) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: Central Directory entry exceeds directory size.',
+      );
+    }
+    if (diskNumStart !== 0) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: multi-disk entry is not supported.',
+      );
+    }
+    // Bit 0: traditional encryption; Bit 6: strong encryption
+    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: encrypted ZIP entries are not supported.',
+      );
+    }
+    if (compressionMethod !== 0 && compressionMethod !== 8) {
+      throw new Error(
+        `Failed to extract Mihomo .zip archive: unsupported compression method ${compressionMethod}.`,
+      );
+    }
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
+      throw new Error('Failed to extract Mihomo .zip archive: ZIP64 entry sizes are not supported.');
+    }
+    if (uncompressedSize > MAX_MIHOMO_DECOMPRESSED_BYTES) {
+      throw new Error(
+        `Failed to extract Mihomo .zip archive: declared uncompressed size (${uncompressedSize} bytes) exceeds maximum allowed ${MAX_MIHOMO_DECOMPRESSED_BYTES} bytes.`,
+      );
+    }
+
+    // Reject POSIX symbolic links (S_IFLNK = 0o120000) and Windows reparse points (0x0400)
+    const unixModeType = (externalAttrs >>> 16) & 0o170000;
+    const creatorHostOs = (versionMadeBy >>> 8) & 0xff;
+    if (unixModeType === 0o120000) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: symbolic link entries are forbidden.',
+      );
+    }
+    if ((creatorHostOs === 0 || creatorHostOs === 10) && (externalAttrs & 0x0400) !== 0) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: Windows reparse-point/symlink entries are forbidden.',
+      );
+    }
+
+    const fileName = zipBuf.subarray(cursor + 46, cursor + 46 + fileNameLen).toString('utf8');
+    const { isDirectory, baseName } = validateSafeZipEntryPath(fileName);
+
+    if (isDirectory) {
+      if (uncompressedSize !== 0) {
+        throw new Error(
+          `Failed to extract Mihomo .zip archive: directory entry "${fileName}" has non-zero payload.`,
+        );
+      }
+    } else if (baseName.toLowerCase().endsWith('.exe')) {
+      exeEntries.push({
+        fileName,
+        compressionMethod,
+        crc32,
+        compressedSize,
+        uncompressedSize,
+        localHeaderOffset,
+      });
+    } else if (!isAllowedCompanionZipEntry(baseName)) {
+      throw new Error(
+        `Failed to extract Mihomo .zip archive: unexpected non-executable entry "${fileName}".`,
+      );
+    }
+
+    cursor = nextCursor;
+  }
+
+  if (cursor !== cdEnd) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: Central Directory length mismatch.',
+    );
+  }
+  if (exeEntries.length !== 1) {
+    throw new Error(
+      `Failed to extract Mihomo .zip archive: expected exactly 1 .exe entry, found ${exeEntries.length}.`,
+    );
+  }
+
+  const targetEntry = exeEntries[0]!;
+  if (
+    targetEntry.localHeaderOffset + 30 > cdOffset ||
+    zipBuf.readUInt32LE(targetEntry.localHeaderOffset) !== ZIP_LOCAL_SIG
+  ) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: invalid Local File Header signature or offset.',
+    );
+  }
+
+  const localFlags = zipBuf.readUInt16LE(targetEntry.localHeaderOffset + 6);
+  const localMethod = zipBuf.readUInt16LE(targetEntry.localHeaderOffset + 8);
+  const localNameLen = zipBuf.readUInt16LE(targetEntry.localHeaderOffset + 26);
+  const localExtraLen = zipBuf.readUInt16LE(targetEntry.localHeaderOffset + 28);
+
+  if ((localFlags & 0x0001) !== 0 || (localFlags & 0x0040) !== 0) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: Local File Header marks entry as encrypted.',
+    );
+  }
+  if (localMethod !== targetEntry.compressionMethod) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: Local File Header compression method mismatch.',
+    );
+  }
+
+  const localFileName = zipBuf
+    .subarray(
+      targetEntry.localHeaderOffset + 30,
+      targetEntry.localHeaderOffset + 30 + localNameLen,
+    )
+    .toString('utf8');
+  validateSafeZipEntryPath(localFileName);
+
+  const dataStart = targetEntry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + targetEntry.compressedSize;
+  if (dataStart > dataEnd || dataEnd > cdOffset) {
+    throw new Error(
+      'Failed to extract Mihomo .zip archive: compressed entry data exceeds archive bounds.',
+    );
+  }
+
+  const compressedSlice = zipBuf.subarray(dataStart, dataEnd);
+  let extracted: Buffer;
+
+  if (targetEntry.compressionMethod === 0) {
+    if (targetEntry.compressedSize !== targetEntry.uncompressedSize) {
+      throw new Error(
+        'Failed to extract Mihomo .zip archive: stored entry compressed/uncompressed size mismatch.',
+      );
+    }
+    if (compressedSlice.length > MAX_MIHOMO_DECOMPRESSED_BYTES) {
+      throw new Error(
+        `Failed to extract Mihomo .zip archive: stored entry exceeds ${MAX_MIHOMO_DECOMPRESSED_BYTES} bytes.`,
+      );
+    }
+    extracted = Buffer.from(compressedSlice);
+  } else {
+    try {
+      extracted = zlib.inflateRawSync(compressedSlice, {
+        maxOutputLength: MAX_MIHOMO_DECOMPRESSED_BYTES,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to decompress Mihomo .zip deflate stream: ${detail}`);
+    }
+  }
+
+  if (extracted.length > MAX_MIHOMO_DECOMPRESSED_BYTES) {
+    throw new Error(
+      `Failed to extract Mihomo .zip archive: inflated binary exceeds ${MAX_MIHOMO_DECOMPRESSED_BYTES} bytes.`,
+    );
+  }
+  if (extracted.length !== targetEntry.uncompressedSize) {
+    throw new Error(
+      `Failed to extract Mihomo .zip archive: inflated size (${extracted.length}) did not match declared size (${targetEntry.uncompressedSize}).`,
+    );
+  }
+  const actualCrc32 = computeCrc32(extracted);
+  if (actualCrc32 !== targetEntry.crc32) {
+    throw new Error(
+      `Failed to extract Mihomo .zip archive: CRC-32 mismatch (expected 0x${targetEntry.crc32.toString(16)}, got 0x${actualCrc32.toString(16)}).`,
+    );
+  }
+
+  return extracted;
 }
 
 /**
@@ -567,6 +1007,7 @@ export async function installMihomoBinary(
     expectedDigestBuf = Buffer.from(expectedSha256Lower, 'hex');
   }
 
+  const overallDeadlineMs = Date.now() + timeoutMs;
   const hasCustomDownloadUrl = options.downloadUrl !== undefined;
   let rawUrl: string;
   if (hasCustomDownloadUrl) {
@@ -575,8 +1016,40 @@ export async function installMihomoBinary(
       throw new Error('downloadUrl cannot be empty.');
     }
   } else {
-    const assetName = resolveRecommendedAssetName(platform, arch);
-    rawUrl = `${MIHOMO_RELEASES_URL}/download/${assetName}`;
+    if (!allowInsecureTestUrl && expectedDigestBuf === null) {
+      throw new Error(
+        'Mihomo binary installation requires a non-empty 64-character hexadecimal expectedSha256 digest.',
+      );
+    }
+    const releasesLatestUrl = options.releasesLatestUrl?.trim() || MIHOMO_RELEASES_URL;
+    let parsedReleasesUrl: URL;
+    try {
+      parsedReleasesUrl = new URL(releasesLatestUrl);
+    } catch {
+      throw new Error(`Invalid Mihomo releasesLatestUrl "${releasesLatestUrl}".`);
+    }
+    assertAllowedMihomoDownloadUrl(
+      parsedReleasesUrl,
+      allowInsecureTestUrl,
+      false,
+      releasesLatestUrl,
+    );
+
+    const tagLookupBudgetMs = Math.max(1, Math.min(5_000, Math.floor(timeoutMs / 2) || timeoutMs));
+    const resolvedTag = await resolveLatestMihomoReleaseTag({
+      releasesUrl: releasesLatestUrl,
+      timeoutMs: tagLookupBudgetMs,
+      allowInsecureTestUrl,
+    });
+    const unversionedAssetName = resolveRecommendedAssetName(platform, arch);
+    const versionedAssetName = buildVersionedMihomoAssetName(unversionedAssetName, resolvedTag);
+    const releasesPathMarker = '/releases/';
+    const markerIdx = parsedReleasesUrl.pathname.indexOf(releasesPathMarker);
+    const releasesBaseUrl =
+      markerIdx !== -1
+        ? `${parsedReleasesUrl.origin}${parsedReleasesUrl.pathname.slice(0, markerIdx + '/releases'.length)}`
+        : releasesLatestUrl.replace(/\/+$/, '');
+    rawUrl = `${releasesBaseUrl}/download/${resolvedTag}/${versionedAssetName}`;
   }
 
   let initialUrl: URL;
@@ -587,7 +1060,7 @@ export async function installMihomoBinary(
   }
 
   assertAllowedMihomoDownloadUrl(initialUrl, allowInsecureTestUrl, false, rawUrl);
-  assertNotZipUrl(initialUrl);
+  assertNotZipUrl(initialUrl, platform);
 
   if (!allowInsecureTestUrl && expectedDigestBuf === null) {
     throw new Error(
@@ -595,10 +1068,12 @@ export async function installMihomoBinary(
     );
   }
 
+  const remainingDownloadTimeoutMs = Math.max(1, overallDeadlineMs - Date.now());
   const { payload, finalUrl } = await downloadPayloadWithRedirects(
     initialUrl,
     allowInsecureTestUrl,
-    timeoutMs,
+    remainingDownloadTimeoutMs,
+    platform,
     rawUrl,
   );
 
@@ -621,17 +1096,20 @@ export async function installMihomoBinary(
   const finalPathLower = finalUrl.pathname.toLowerCase();
   const looksLikeZip =
     initialPathLower.endsWith('.zip') || finalPathLower.endsWith('.zip') || isZipMagic(payload);
-  if (looksLikeZip) {
+  if (looksLikeZip && platform !== 'win32') {
     throw new Error(
-      'ZIP archives are not supported by installMihomoBinary; supply a .gz archive or raw mihomo executable URL.',
+      `ZIP archives are not supported on platform "${platform}"; supply a .gz archive or raw mihomo executable URL.`,
     );
   }
 
   const looksLikeGzip =
-    initialPathLower.endsWith('.gz') || finalPathLower.endsWith('.gz') || isGzipMagic(payload);
+    !looksLikeZip &&
+    (initialPathLower.endsWith('.gz') || finalPathLower.endsWith('.gz') || isGzipMagic(payload));
 
   let binaryBytes: Buffer;
-  if (looksLikeGzip) {
+  if (looksLikeZip) {
+    binaryBytes = extractExecutableFromZipBuffer(payload);
+  } else if (looksLikeGzip) {
     try {
       binaryBytes = await gunzipAsync(payload, {
         maxOutputLength: MAX_MIHOMO_DECOMPRESSED_BYTES,

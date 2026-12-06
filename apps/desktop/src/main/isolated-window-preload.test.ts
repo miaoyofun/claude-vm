@@ -535,8 +535,8 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(gl2.getParameter(0x9245)).toBe(spoofedVendor);
     expect(gl2.getParameter(0x9246)).toBe(spoofedRenderer);
     expect(gl2.getParameter(0x1f02)).toBe('WebGL 2.0');
-    expect(nativeA.origWebglGetParameter).toHaveBeenCalledTimes(1);
-    expect(nativeA.origWebgl2GetParameter).toHaveBeenCalledTimes(1);
+    expect(nativeA.origWebglGetParameter).toHaveBeenCalledTimes(3);
+    expect(nativeA.origWebgl2GetParameter).toHaveBeenCalledTimes(3);
 
     // WebGL disabled continues returning null from getContext
     const disabledProfile = await runProfile(0x11223344, 'disabled', 'block-readback');
@@ -1514,6 +1514,342 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       staticRealmSymOnToString: false,
       symbolCallThrewTypeError: true,
       staticRealmSymbolCallThrewTypeError: true,
+    });
+  });
+
+  it('shares maskedNativeFns across same-origin iframes via secret realmGuardToken, preserves silent AudioBuffer zeros + copyFromChannel parity, and enforces WebIDL/WebGL2/Battery/screenX invariants', async () => {
+    const sharedToken = '0123456789abcdef0123456789abcdef';
+    const script = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      noiseSeed: 0x13579bdf,
+      webglVendor: 'Google Inc. (Apple)',
+      webglRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)',
+      realmGuardToken: sharedToken,
+    });
+    expect(script).toBeTruthy();
+
+    // 1. Cross-realm Function.prototype.toString sharing between top window and same-origin child iframe
+    const makeRealmSandbox = (topWin?: Record<string, unknown>) => {
+      class RealmScreen {}
+      const screenInst = new RealmScreen();
+      class RealmBatteryManager {}
+      class RealmNavigator {
+        get userAgent() {
+          return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
+        }
+        async getBattery() {
+          return { charging: false, level: 0.22 };
+        }
+      }
+      const navInst = new RealmNavigator();
+      class RealmCanvas {
+        public width = 4;
+        public height = 4;
+        getContext() {
+          return null;
+        }
+        toDataURL() {
+          return 'data:image/png;base64,AAAA';
+        }
+        toBlob(cb?: (b: unknown) => void) {
+          cb?.(null);
+        }
+      }
+      class RealmAudioBuffer {
+        private readonly channels: Float32Array[];
+        constructor(opts: { length: number; numberOfChannels?: number; sampleRate?: number }) {
+          const count = opts.numberOfChannels ?? 1;
+          this.channels = Array.from({ length: count }, () => new Float32Array(opts.length));
+        }
+        getChannelData(ch: number) {
+          return this.channels[ch]!;
+        }
+        copyFromChannel(dst: Float32Array, ch: number, offset = 0) {
+          const src = this.channels[ch]!;
+          const n = Math.min(dst.length, Math.max(0, src.length - offset));
+          if (n > 0) {
+            dst.set(src.subarray(offset, offset + n), 0);
+          }
+        }
+      }
+      class RealmAnalyserNode {
+        getFloatFrequencyData(arr: Float32Array) {
+          if (arr.length >= 4) {
+            arr[0] = -Infinity;
+            arr[1] = 0;
+            arr[2] = -52.5;
+            arr[3] = -68.25;
+          }
+        }
+        getFloatTimeDomainData(arr: Float32Array) {
+          if (arr.length >= 4) {
+            arr[0] = 0;
+            arr[1] = 0.5;
+            arr[2] = -0.25;
+            arr[3] = 0;
+          }
+        }
+      }
+      let debugExtEnabled = false;
+      class RealmWebGL2 {
+        getExtension(name: string) {
+          if (name === 'WEBGL_debug_renderer_info') {
+            debugExtEnabled = true;
+            return { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+          }
+          return null;
+        }
+        getParameter(pname: number) {
+          if ((pname === 0x9245 || pname === 0x9246) && !debugExtEnabled) {
+            return null;
+          }
+          if (pname === 0x9245) return 'Raw Host Vendor';
+          if (pname === 0x9246) return 'Raw Host Renderer';
+          return 'ok';
+        }
+        readPixels(
+          _x: number,
+          _y: number,
+          w: number,
+          h: number,
+          _fmt: number,
+          _type: number,
+          dstOrOffset: Uint8Array | number,
+        ) {
+          if (typeof dstOrOffset !== 'number') {
+            for (let i = 0; i < w * h * 4; i += 4) {
+              dstOrOffset[i] = 80 + (i >> 2);
+              dstOrOffset[i + 1] = 120 + (i >> 2);
+              dstOrOffset[i + 2] = 160 + (i >> 2);
+              dstOrOffset[i + 3] = 255;
+            }
+          }
+        }
+        getBufferSubData(target: number, _srcByteOffset: number, dst: Uint8Array) {
+          for (let i = 0; i < dst.length; i += 4) {
+            dst[i] = target === 0x88eb ? 80 + (i >> 2) : 77;
+            dst[i + 1] = target === 0x88eb ? 120 + (i >> 2) : 77;
+            dst[i + 2] = target === 0x88eb ? 160 + (i >> 2) : 77;
+            dst[i + 3] = 255;
+          }
+        }
+      }
+
+      const win: Record<string, unknown> = {
+        screen: screenInst,
+        navigator: navInst,
+        devicePixelRatio: 1,
+        screenX: 1480,
+        screenY: -320,
+        screenLeft: 1480,
+        screenTop: -320,
+      };
+      win.window = win;
+      win.top = topWin ?? win;
+      win.parent = topWin ?? win;
+
+      const ctxObj: Record<string, unknown> = {
+        window: win,
+        Screen: RealmScreen,
+        Navigator: RealmNavigator,
+        navigator: navInst,
+        BatteryManager: RealmBatteryManager,
+        EventTarget,
+        HTMLCanvasElement: RealmCanvas,
+        AudioBuffer: RealmAudioBuffer,
+        AnalyserNode: RealmAnalyserNode,
+        WebGL2RenderingContext: RealmWebGL2,
+      };
+      const vmCtx = vm.createContext(ctxObj);
+      win.Function = vm.runInContext('Function', vmCtx);
+      return { vmCtx, win, RealmCanvas, RealmAudioBuffer, RealmAnalyserNode, RealmWebGL2, RealmBatteryManager };
+    };
+
+    const topRealm = makeRealmSandbox();
+    vm.runInContext(script!, topRealm.vmCtx);
+
+    const iframeRealm = makeRealmSandbox(topRealm.win);
+    vm.runInContext(script!, iframeRealm.vmCtx);
+
+    const iframeFnToString = iframeRealm.win.Function as { prototype: { toString: (this: unknown) => string } };
+    const topFnToString = topRealm.win.Function as { prototype: { toString: (this: unknown) => string } };
+    expect(
+      iframeFnToString.prototype.toString.call(topRealm.RealmCanvas.prototype.toDataURL),
+    ).toBe('function toDataURL() { [native code] }');
+    expect(
+      topFnToString.prototype.toString.call(iframeRealm.RealmCanvas.prototype.toDataURL),
+    ).toBe('function toDataURL() { [native code] }');
+    expect(
+      iframeFnToString.prototype.toString.call(topFnToString.prototype.toString),
+    ).toBe('function toString() { [native code] }');
+
+    // Proxy trap probe MUST match ES2019 callable-Proxy native output without leaking REALM_GUARD_SYM / SHARED_WM_SYM
+    const proxyTrapKeys: PropertyKey[] = [];
+    const proxyProbe = new Proxy(function () {}, {
+      getOwnPropertyDescriptor(target, key) {
+        proxyTrapKeys.push(key);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      get(target, key, receiver) {
+        proxyTrapKeys.push(key);
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(topFnToString.prototype.toString.call(proxyProbe)).toBe('function () { [native code] }');
+    expect(proxyTrapKeys).toEqual([]);
+    const TopTypeError = vm.runInContext('TypeError', topRealm.vmCtx) as ErrorConstructor;
+    expect(() => topFnToString.prototype.toString.call(new Proxy({}, {}))).toThrow(TopTypeError);
+
+    // 2. Silent AudioBuffer remains 100% zeros, while non-zero signal has exact getChannelData === copyFromChannel parity
+    const silentBuf = new topRealm.RealmAudioBuffer({ length: 64, sampleRate: 44100 });
+    expect(Array.from(silentBuf.getChannelData(0))).toEqual(new Array(64).fill(0));
+    const silentCopy = new Float32Array(64).fill(1);
+    silentBuf.copyFromChannel(silentCopy, 0, 0);
+    expect(Array.from(silentCopy)).toEqual(new Array(64).fill(0));
+
+    const signalBuf = new topRealm.RealmAudioBuffer({ length: 64, sampleRate: 44100 });
+    const rawCh = signalBuf.getChannelData(0);
+    for (let i = 0; i < rawCh.length; i += 1) {
+      rawCh[i] = i < 8 ? 0 : Math.sin(i * 0.2) * 0.5;
+    }
+    const copySlice = new Float32Array(32);
+    signalBuf.copyFromChannel(copySlice, 0, 16);
+    const channelAfter = signalBuf.getChannelData(0);
+    // Leading silent samples stay strictly 0
+    expect(Array.from(channelAfter.subarray(0, 8))).toEqual(new Array(8).fill(0));
+    // copyFromChannel subarray matches getChannelData subarray 100%
+    expect(Array.from(copySlice)).toEqual(Array.from(channelAfter.subarray(16, 48)));
+
+    // AnalyserNode perturbs finite non-zero values deterministically while preserving 0 and -Infinity
+    const analyser = new topRealm.RealmAnalyserNode();
+    const freqArr = new Float32Array(4);
+    analyser.getFloatFrequencyData(freqArr);
+    expect(freqArr[0]).toBe(-Infinity);
+    expect(freqArr[1]).toBe(0);
+    expect(freqArr[2]).not.toBe(-52.5);
+    expect(Math.abs(freqArr[2]! - -52.5)).toBeLessThan(1e-4);
+
+    const timeArr = new Float32Array(4);
+    analyser.getFloatTimeDomainData(timeArr);
+    expect(timeArr[0]).toBe(0);
+    expect(timeArr[3]).toBe(0);
+    expect(timeArr[1]).not.toBe(0.5);
+
+    // 3. WebGL getParameter(0x9245) returns null BEFORE getExtension('WEBGL_debug_renderer_info') and spoofed string AFTER
+    const gl2 = new topRealm.RealmWebGL2();
+    expect(gl2.getParameter(0x9245)).toBeNull();
+    expect(gl2.getParameter(0x9246)).toBeNull();
+    expect(gl2.getExtension('WEBGL_debug_renderer_info')).toBeTruthy();
+    expect(gl2.getParameter(0x9245)).toBe('Google Inc. (Apple)');
+    expect(gl2.getParameter(0x9246)).toBe(
+      'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)',
+    );
+
+    // WebGL2 PIXEL_PACK_BUFFER (0x88EB) matches readPixels 1-LSB noise, leaves ARRAY_BUFFER (0x8892) untouched, and zeroes under block-readback
+    const directPixels = new Uint8Array(16);
+    gl2.readPixels(0, 0, 2, 2, 0x1908, 0x1401, directPixels);
+    gl2.readPixels(0, 0, 2, 2, 0x1908, 0x1401, 0);
+    const pboPixels = new Uint8Array(16);
+    gl2.getBufferSubData(0x88eb, 0, pboPixels);
+    expect(Array.from(pboPixels)).toEqual(Array.from(directPixels));
+
+    const arrayBufData = new Uint8Array(8);
+    gl2.getBufferSubData(0x8892, 0, arrayBufData);
+    expect(Array.from(arrayBufData)).toEqual([77, 77, 77, 255, 77, 77, 77, 255]);
+
+    const blockedScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0x13579bdf,
+    });
+    const blockedRealm = makeRealmSandbox();
+    vm.runInContext(blockedScript!, blockedRealm.vmCtx);
+    const blockedGl2 = new blockedRealm.RealmWebGL2();
+    const blockedPbo = new Uint8Array(16).fill(0xee);
+    blockedGl2.getBufferSubData(0x88eb, 0, blockedPbo);
+    expect(Array.from(blockedPbo)).toEqual(new Array(16).fill(0));
+
+    // 4. BatteryManager inheritance, non-frozen instance, writable on* handlers, WebIDL Illegal invocation, devicePixelRatio data property, & screenX/Y
+    const battery = (await vm.runInContext('navigator.getBattery()', topRealm.vmCtx)) as {
+      charging: boolean;
+      level: number;
+      onlevelchange: unknown;
+      onchargingchange: unknown;
+    };
+    expect(battery instanceof topRealm.RealmBatteryManager).toBe(true);
+    expect(Object.isFrozen(battery)).toBe(false);
+    expect(Object.getOwnPropertyNames(battery)).toEqual([]);
+    expect(battery.onlevelchange).toBeNull();
+    const onLevelFn = () => {};
+    expect(
+      await vm.runInContext(
+        `(() => { 'use strict'; return navigator.getBattery().then((b) => { b.onlevelchange = fn; return b.onlevelchange === fn; }); })()`,
+        Object.assign(topRealm.vmCtx, { fn: onLevelFn }),
+      ),
+    ).toBe(true);
+    battery.onlevelchange = 42;
+    expect(battery.onlevelchange).toBeNull();
+
+    // WebIDL Illegal invocation on prototype / plain object receivers
+    expect(
+      vm.runInContext(
+        `(() => {
+          const results = [];
+          for (const fn of [
+            () => Navigator.prototype.webdriver,
+            () => Object.getOwnPropertyDescriptor(Navigator.prototype, 'language').get.call({}),
+            () => Screen.prototype.width,
+            () => Object.getOwnPropertyDescriptor(Screen.prototype, 'height').get.call({}),
+            () => Object.getOwnPropertyDescriptor(window, 'screenX').get.call({}),
+          ]) {
+            try {
+              fn();
+              results.push(false);
+            } catch (e) {
+              results.push(e instanceof TypeError);
+            }
+          }
+          return results;
+        })()`,
+        topRealm.vmCtx,
+      ),
+    ).toEqual([true, true, true, true, true]);
+
+    // window.devicePixelRatio writable data descriptor & spoofed window.screenX/Y/Left/Top
+    const winProps = vm.runInContext(
+      `({
+        dprDesc: Object.getOwnPropertyDescriptor(window, 'devicePixelRatio'),
+        screenX: window.screenX,
+        screenLeft: window.screenLeft,
+        screenY: window.screenY,
+        screenTop: window.screenTop,
+      })`,
+      topRealm.vmCtx,
+    ) as Record<string, unknown>;
+    expect(winProps).toEqual({
+      dprDesc: {
+        value: 2,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      },
+      screenX: 0,
+      screenLeft: 0,
+      screenY: 25,
+      screenTop: 25,
     });
   });
 });

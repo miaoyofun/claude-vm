@@ -48,6 +48,20 @@ interface ActiveLocalBridge {
   close: () => Promise<void>;
 }
 
+interface ActiveMihomoInstance {
+  key: string;
+  profileId: string;
+  listenHost: string;
+  mixedPort: number;
+  dnsPort: number;
+  fingerprint: string;
+  configPath: string;
+  dataDir: string;
+  childProcess: ChildProcess;
+  isAlive: () => boolean;
+  stop: () => Promise<void>;
+}
+
 function computeFallbackBridgeFingerprint(
   kind: 'mixed' | 'dns',
   listenAddress: string,
@@ -225,7 +239,7 @@ async function ensureSecurePrivateDir(dirPath: string): Promise<void> {
   await fsp.chmod(dirPath, 0o700);
 }
 
-class SocketByteReader {
+export class SocketByteReader {
   private chunks: Buffer[] = [];
   private totalBytes = 0;
   private ended = false;
@@ -338,17 +352,36 @@ class SocketByteReader {
     }
   }
 
+  detachOnly(): void {
+    this.socket.off('data', this.onData);
+    this.socket.off('end', this.onEnd);
+    this.socket.off('close', this.onEnd);
+    this.socket.off('error', this.onError);
+    this.chunks = [];
+    this.totalBytes = 0;
+    this.waiter = null;
+  }
+
   detachAndUnshiftRemainder(): void {
     this.socket.off('data', this.onData);
     this.socket.off('end', this.onEnd);
     this.socket.off('close', this.onEnd);
     this.socket.off('error', this.onError);
+    this.waiter = null;
 
-    if (this.totalBytes > 0) {
+    if (
+      this.totalBytes > 0 &&
+      !this.ended &&
+      !this.socket.readableEnded &&
+      !this.socket.destroyed
+    ) {
       const remainder = Buffer.concat(this.chunks, this.totalBytes);
       this.chunks = [];
       this.totalBytes = 0;
       this.socket.unshift(remainder);
+    } else {
+      this.chunks = [];
+      this.totalBytes = 0;
     }
   }
 }
@@ -557,10 +590,18 @@ async function performHttpConnectHandshake(
     reader.detachAndUnshiftRemainder();
     return socket;
   } catch (err) {
-    reader.detachAndUnshiftRemainder();
+    reader.detachOnly();
     socket.destroy();
     throw err;
   }
+}
+
+function remainingChainBudgetMs(deadlineMs: number): number {
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    throw new Error('Timed out connecting through upstream proxy chain.');
+  }
+  return remaining;
 }
 
 async function connectTunnelViaHttpUpstream(
@@ -577,8 +618,15 @@ async function connectTunnelViaHttpUpstream(
   ) {
     throw new Error('Invalid proxy CONNECT target host or port.');
   }
-  const socket = await openRawUpstreamSocket(node, timeoutMs);
-  return performHttpConnectHandshake(socket, node, targetHost, targetPort, timeoutMs);
+  const deadlineMs = Date.now() + timeoutMs;
+  const socket = await openRawUpstreamSocket(node, remainingChainBudgetMs(deadlineMs));
+  return performHttpConnectHandshake(
+    socket,
+    node,
+    targetHost,
+    targetPort,
+    remainingChainBudgetMs(deadlineMs),
+  );
 }
 
 export function encodeIpv6Bytes(ipv6: string): Buffer {
@@ -732,7 +780,7 @@ async function performSocks5ConnectHandshake(
     reader.detachAndUnshiftRemainder();
     return socket;
   } catch (err) {
-    reader.detachAndUnshiftRemainder();
+    reader.detachOnly();
     socket.destroy();
     throw err;
   }
@@ -753,8 +801,15 @@ async function connectTunnelViaSocks5Upstream(
   ) {
     throw new Error('Invalid proxy SOCKS5 target host or port.');
   }
-  const socket = await openRawUpstreamSocket(node, timeoutMs, onSocket);
-  return performSocks5ConnectHandshake(socket, node, targetHost, targetPort, timeoutMs);
+  const deadlineMs = Date.now() + timeoutMs;
+  const socket = await openRawUpstreamSocket(node, remainingChainBudgetMs(deadlineMs), onSocket);
+  return performSocks5ConnectHandshake(
+    socket,
+    node,
+    targetHost,
+    targetPort,
+    remainingChainBudgetMs(deadlineMs),
+  );
 }
 
 async function connectViaUpstreamNode(
@@ -778,8 +833,14 @@ async function connectViaUpstreamHops(
   if (hops.length === 0) {
     throw new Error('Cannot dial empty proxy hop list.');
   }
+  const deadlineMs = Date.now() + timeoutMs;
   if (hops.length === 1) {
-    return connectViaUpstreamNode(hops[0]!, targetHost, targetPort, timeoutMs);
+    return connectViaUpstreamNode(
+      hops[0]!,
+      targetHost,
+      targetPort,
+      remainingChainBudgetMs(deadlineMs),
+    );
   }
 
   const firstHop = hops[0]!;
@@ -788,14 +849,18 @@ async function connectViaUpstreamHops(
     firstHop,
     stripHostBrackets(secondHop.server),
     secondHop.port,
-    timeoutMs,
+    remainingChainBudgetMs(deadlineMs),
   );
 
   try {
     for (let k = 1; k < hops.length; k++) {
       const currentHop = hops[k]!;
       if (currentHop.tls) {
-        sock = await upgradeTunneledSocketToTls(sock, currentHop, timeoutMs);
+        sock = await upgradeTunneledSocketToTls(
+          sock,
+          currentHop,
+          remainingChainBudgetMs(deadlineMs),
+        );
       }
       const nextHost =
         k === hops.length - 1 ? targetHost : stripHostBrackets(hops[k + 1]!.server);
@@ -806,7 +871,7 @@ async function connectViaUpstreamHops(
           currentHop,
           nextHost,
           nextPort,
-          timeoutMs,
+          remainingChainBudgetMs(deadlineMs),
         );
       } else {
         sock = await performHttpConnectHandshake(
@@ -814,7 +879,7 @@ async function connectViaUpstreamHops(
           currentHop,
           nextHost,
           nextPort,
-          timeoutMs,
+          remainingChainBudgetMs(deadlineMs),
         );
       }
     }
@@ -1068,6 +1133,7 @@ async function handleInboundSocks5Client(
   try {
     const greetHead = await reader.readExact(2, handshakeTimeoutMs);
     if (greetHead[0] !== 0x05) {
+      reader.detachOnly();
       clientSocket.destroy();
       return;
     }
@@ -1081,6 +1147,7 @@ async function handleInboundSocks5Client(
     const reqHead = await reader.readExact(4, handshakeTimeoutMs);
     if (reqHead[0] !== 0x05 || reqHead[1] !== 0x01) {
       // Only CONNECT (0x01) supported
+      reader.detachOnly();
       clientSocket.write(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
       clientSocket.end();
       return;
@@ -1103,6 +1170,7 @@ async function handleInboundSocks5Client(
       }
       targetHost = parts.join(':');
     } else {
+      reader.detachOnly();
       clientSocket.write(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
       clientSocket.end();
       return;
@@ -1113,7 +1181,7 @@ async function handleInboundSocks5Client(
 
     if (!isSafeProxyTargetHost(targetHost) || targetPort < 1 || targetPort > 65535) {
       clearTimeout(handshakeTimer);
-      reader.detachAndUnshiftRemainder();
+      reader.detachOnly();
       if (!clientSocket.destroyed) {
         clientSocket.write(Buffer.from([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
         clientSocket.end();
@@ -1130,6 +1198,7 @@ async function handleInboundSocks5Client(
 
     clearTimeout(handshakeTimer);
     if (clientSocket.destroyed) {
+      reader.detachOnly();
       upstreamSocket.destroy();
       return;
     }
@@ -1137,7 +1206,7 @@ async function handleInboundSocks5Client(
     clientSocket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
     pipeBidirectional(clientSocket, upstreamSocket, activeSockets);
   } catch {
-    reader.detachAndUnshiftRemainder();
+    reader.detachOnly();
     if (!clientSocket.destroyed) {
       try {
         clientSocket.write(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
@@ -1589,7 +1658,7 @@ function startLocalDnsBridge(
         } catch {
           // Fail closed: drop packet on proxy error or timeout
         } finally {
-          reader?.detachAndUnshiftRemainder();
+          reader?.detachOnly();
           upstreamSocket?.destroy();
         }
       })();
@@ -1807,7 +1876,7 @@ export class MihomoSidecarManager {
   private readonly onUnexpectedExit:
     | ((code: number | null, signal: NodeJS.Signals | null) => void)
     | undefined;
-  private childProcess: ChildProcess | null = null;
+  private mihomoInstances: ActiveMihomoInstance[] = [];
   private fallbackBridges: ActiveLocalBridge[] = [];
   private fallbackDnsBridges: ActiveLocalBridge[] = [];
   private mutexChain: Promise<void> = Promise.resolve();
@@ -1850,6 +1919,11 @@ export class MihomoSidecarManager {
     return this.recentStderr;
   }
 
+  getPid(): number | null {
+    const alive = this.mihomoInstances.find((inst) => inst.isAlive());
+    return alive?.childProcess.pid ?? null;
+  }
+
   findBinaryPath(platform: NodeJS.Platform = process.platform): string | null {
     if (this.explicitBinaryPath !== undefined) {
       if (!this.explicitBinaryPath) return null;
@@ -1878,11 +1952,17 @@ export class MihomoSidecarManager {
     return null;
   }
 
-  private isChildProcessAlive(): boolean {
+  private isAnyMihomoInstanceAlive(): boolean {
+    return this.mihomoInstances.some((inst) => inst.isAlive());
+  }
+
+  private areAllMihomoInstancesHealthy(expectedCount: number): boolean {
     return (
-      this.childProcess !== null &&
-      this.childProcess.exitCode === null &&
-      !this.childProcess.killed
+      expectedCount > 0 &&
+      this.mihomoInstances.length === expectedCount &&
+      this.mihomoInstances.every(
+        (inst) => inst.isAlive() && fs.existsSync(inst.configPath),
+      )
     );
   }
 
@@ -1904,7 +1984,182 @@ export class MihomoSidecarManager {
   }
 
   isRunning(): boolean {
-    return this.isChildProcessAlive() || this.areFallbackBridgesHealthy();
+    return this.isAnyMihomoInstanceAlive() || this.areFallbackBridgesHealthy();
+  }
+
+  private appendRecentStderr(text: string): void {
+    if (!text) return;
+    if (this.recentStderr.length + text.length > MAX_STDERR_RING_BYTES) {
+      this.recentStderr = (this.recentStderr + text).slice(-MAX_STDERR_RING_BYTES);
+    } else {
+      this.recentStderr += text;
+    }
+  }
+
+  private async spawnIsolatedMihomoInstance(spec: {
+    key: string;
+    slug: string;
+    profileId: string;
+    listenHost: string;
+    mixedPort: number;
+    dnsPort: number;
+    fingerprint: string;
+    yaml: string;
+    binaryPath: string;
+    isolatedEnv: Record<string, string>;
+  }): Promise<
+    | { ok: true; instance: ActiveMihomoInstance }
+    | { ok: false; configPath: string; instanceStderr: string }
+  > {
+    const dataDir = path.join(this.volatileRuntimeDir, `instance-${spec.slug}`);
+    await ensureSecurePrivateDir(dataDir);
+
+    const configPath = path.join(this.volatileRuntimeDir, `mihomo-${spec.slug}.yaml`);
+    const tempConfigPath = path.join(
+      this.volatileRuntimeDir,
+      `.mihomo-${process.pid}-${randomBytes(8).toString('hex')}.tmp.yaml`,
+    );
+    try {
+      await fsp.writeFile(tempConfigPath, spec.yaml, {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      await fsp.chmod(tempConfigPath, 0o600);
+      await fsp.rename(tempConfigPath, configPath);
+    } catch (err) {
+      await secureZeroAndUnlink(tempConfigPath);
+      throw err;
+    }
+
+    let instanceStderr = '';
+    const proc = spawn(spec.binaryPath, ['-d', dataDir, '-f', configPath], {
+      cwd: this.workDir,
+      env: spec.isolatedEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    // Drain stdout and bound stderr in a ring buffer so pipe backpressure NEVER deadlocks Mihomo
+    proc.stdout?.resume();
+    proc.stdout?.on('error', () => {});
+    proc.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (instanceStderr.length + text.length > MAX_STDERR_RING_BYTES) {
+        instanceStderr = (instanceStderr + text).slice(-MAX_STDERR_RING_BYTES);
+      } else {
+        instanceStderr += text;
+      }
+      this.appendRecentStderr(text);
+    });
+    proc.stderr?.on('error', () => {});
+
+    let stoppingIntentionally = false;
+    let activated = false;
+    let notifiedUnexpectedExit = false;
+
+    const isProcAlive = () => proc.exitCode === null && !proc.killed;
+
+    const stopInstance = async (): Promise<void> => {
+      stoppingIntentionally = true;
+      if (proc.exitCode === null && !proc.killed) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(killTimer);
+            if (postKillTimer !== undefined) {
+              clearTimeout(postKillTimer);
+            }
+            resolve();
+          };
+          proc.once('exit', finish);
+          proc.once('close', finish);
+          proc.once('error', finish);
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            finish();
+            return;
+          }
+          const killTimer = setTimeout(() => {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              finish();
+              return;
+            }
+            postKillTimer = setTimeout(finish, 500);
+          }, 1500);
+        });
+      }
+      await secureZeroAndUnlink(configPath);
+      await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    const instance: ActiveMihomoInstance = {
+      key: spec.key,
+      profileId: spec.profileId,
+      listenHost: spec.listenHost,
+      mixedPort: spec.mixedPort,
+      dnsPort: spec.dnsPort,
+      fingerprint: spec.fingerprint,
+      configPath,
+      dataDir,
+      childProcess: proc,
+      isAlive: isProcAlive,
+      stop: stopInstance,
+    };
+
+    const handleUnexpectedDeath = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+    ) => {
+      if (stoppingIntentionally || !activated) {
+        return;
+      }
+      const idx = this.mihomoInstances.indexOf(instance);
+      if (idx === -1) {
+        return;
+      }
+      this.mihomoInstances.splice(idx, 1);
+      this.lastAppliedHash = null;
+      if (this.mihomoInstances.length === 0) {
+        this.activeBinaryPath = null;
+      }
+      void secureZeroAndUnlink(configPath);
+      if (!notifiedUnexpectedExit) {
+        notifiedUnexpectedExit = true;
+        try {
+          this.onUnexpectedExit?.(code, signal);
+        } catch {
+          // Protect sidecar manager against throwing user callbacks
+        }
+      }
+    };
+
+    proc.once('exit', (code, signal) => {
+      handleUnexpectedDeath(code, signal);
+    });
+    proc.once('error', () => {
+      handleUnexpectedDeath(null, null);
+    });
+
+    const portsReady = await waitForPortsReady(
+      [{ host: spec.listenHost, port: spec.mixedPort }],
+      isProcAlive,
+      this.portReadyTimeoutMs,
+    );
+
+    if (!portsReady || !isProcAlive()) {
+      await stopInstance();
+      return { ok: false, configPath, instanceStderr };
+    }
+
+    activated = true;
+    return { ok: true, instance };
   }
 
   async applyConfig(params: CompileMihomoParams): Promise<ApplyMihomoResult> {
@@ -1945,53 +2200,173 @@ export class MihomoSidecarManager {
       binaryPath === null
         ? this.activeBinaryPath === null && this.areAllFallbackListenersHealthy()
         : this.activeBinaryPath === binaryPath &&
-          this.isChildProcessAlive() &&
-          fs.existsSync(configPath);
+          this.areAllMihomoInstancesHealthy(params.profileBindings.length);
     if (this.lastAppliedHash === configHash && alreadyLiveForMode) {
       return {
         running: this.isRunning(),
         binaryPath: this.activeBinaryPath,
-        configPath,
+        configPath: this.mihomoInstances[0]?.configPath ?? configPath,
         fallbackBridgePorts: this.fallbackBridges.map((b) => b.port),
       };
     }
 
     if (binaryPath !== null) {
-      await this.stopUnlocked();
-
-      // Probe all newly requested dedicatedMixedPort & dedicatedDnsPort endpoints to fail fast
-      // if a foreign host process is already occupying any target TCP port.
-      const allRequestedEndpoints: Array<{ host: string; port: number }> = [];
-      for (const pb of params.profileBindings) {
-        const effectiveHost = pb.listenAddress?.trim() || defaultListenHost;
-        allRequestedEndpoints.push(
-          { host: effectiveHost, port: pb.binding.dedicatedMixedPort },
-          { host: effectiveHost, port: pb.binding.dedicatedDnsPort },
-        );
-      }
-      await assertNoForeignListeners(allRequestedEndpoints);
-
       const runtimeParentDir = path.dirname(this.volatileRuntimeDir);
       await ensureSecurePrivateDir(runtimeParentDir);
       await ensureSecurePrivateDir(this.volatileRuntimeDir);
       await ensureSecurePrivateDir(this.workDir);
 
-      const tempConfigPath = path.join(
-        this.volatileRuntimeDir,
-        `.mihomo-${process.pid}-${randomBytes(8).toString('hex')}.tmp.yaml`,
-      );
-      try {
-        await fsp.writeFile(tempConfigPath, compiled.yaml, {
-          encoding: 'utf8',
-          mode: 0o600,
-          flag: 'wx',
-        });
-        await fsp.chmod(tempConfigPath, 0o600);
-        await fsp.rename(tempConfigPath, configPath);
-      } catch (err) {
-        await secureZeroAndUnlink(tempConfigPath);
-        throw err;
+      // If switching from JS fallback mode to binary mode, release our own fallback bridges first
+      if (this.fallbackBridges.length > 0 || this.fallbackDnsBridges.length > 0) {
+        const mixedToClose = this.fallbackBridges.splice(0, this.fallbackBridges.length);
+        const dnsToClose = this.fallbackDnsBridges.splice(0, this.fallbackDnsBridges.length);
+        await Promise.allSettled([
+          ...mixedToClose.map((b) => b.close()),
+          ...dnsToClose.map((b) => b.close()),
+        ]);
       }
+
+      if (params.profileBindings.length === 0) {
+        await this.stopUnlocked();
+        return {
+          running: false,
+          binaryPath,
+          configPath,
+          fallbackBridgePorts: [],
+        };
+      }
+
+      // Build per-binding isolated Mihomo specs so updating/adding/removing one profile
+      // NEVER restarts or drops active connections on other healthy profiles!
+      const desiredInstanceSpecs = new Map<
+        string,
+        {
+          key: string;
+          slug: string;
+          profileId: string;
+          listenHost: string;
+          mixedPort: number;
+          dnsPort: number;
+          fingerprint: string;
+          yaml: string;
+        }
+      >();
+
+      for (let i = 0; i < params.profileBindings.length; i++) {
+        const pb = params.profileBindings[i]!;
+        const effectiveHost =
+          stripHostBrackets(pb.listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
+        const key = `${effectiveHost}:${pb.binding.dedicatedMixedPort}:${pb.binding.dedicatedDnsPort}`;
+        const sanitizedProfileId =
+          pb.profileId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || `p${i + 1}`;
+        const slug = `${sanitizedProfileId}-${pb.binding.dedicatedMixedPort}`;
+
+        let relevantNodes: readonly ProxyNode[] = [];
+        let relevantChains: readonly ProxyChain[] = [];
+        if (pb.binding.targetId) {
+          if (pb.binding.mode === 'chain') {
+            const chain = params.chains.find((c) => c.id === pb.binding.targetId);
+            if (chain) {
+              const hopIdSet = new Set(chain.hopNodeIds);
+              relevantNodes = params.nodes.filter((n) => hopIdSet.has(n.id));
+              relevantChains = [chain];
+            }
+          } else {
+            relevantNodes = params.nodes.filter((n) => n.id === pb.binding.targetId);
+          }
+        }
+
+        const includeController = i === 0 && params.controlPort !== undefined;
+        const singleCompiled = compileMihomoConfig({
+          nodes: relevantNodes,
+          chains: relevantChains,
+          profileBindings: [pb],
+          listenAddress: params.listenAddress,
+          ...(includeController ? { controlPort: params.controlPort } : {}),
+          ...(includeController && params.secret !== undefined ? { secret: params.secret } : {}),
+        });
+
+        const fingerprint = createHash('sha256')
+          .update(`${binaryIdentity}::${effectiveHost}::${singleCompiled.yaml}`)
+          .digest('hex');
+
+        desiredInstanceSpecs.set(key, {
+          key,
+          slug,
+          profileId: pb.profileId,
+          listenHost: effectiveHost,
+          mixedPort: pb.binding.dedicatedMixedPort,
+          dnsPort: pb.binding.dedicatedDnsPort,
+          fingerprint,
+          yaml: singleCompiled.yaml,
+        });
+      }
+
+      const retainedInstances = new Map<string, ActiveMihomoInstance>();
+      const obsoleteInstances: ActiveMihomoInstance[] = [];
+      const currentlyOwnedEndpointKeys = new Set<string>();
+
+      for (const existing of this.mihomoInstances) {
+        if (existing.isAlive()) {
+          const probeHost = normalizeProbeHost(existing.listenHost);
+          currentlyOwnedEndpointKeys.add(`${probeHost}:${existing.mixedPort}`);
+          currentlyOwnedEndpointKeys.add(`${probeHost}:${existing.dnsPort}`);
+        }
+        const desired = desiredInstanceSpecs.get(existing.key);
+        if (
+          desired &&
+          desired.fingerprint === existing.fingerprint &&
+          existing.isAlive() &&
+          fs.existsSync(existing.configPath)
+        ) {
+          retainedInstances.set(existing.key, existing);
+        } else {
+          obsoleteInstances.push(existing);
+        }
+      }
+
+      // BEFORE stopping any existing Mihomo process, probe ONLY ports NOT already owned
+      // by our currently running Mihomo instances so a foreign port collision on Profile B
+      // NEVER kills running Profile A!
+      const preStopEndpointsToProbe: Array<{ host: string; port: number }> = [];
+      for (const spec of desiredInstanceSpecs.values()) {
+        if (retainedInstances.has(spec.key)) continue;
+        const probeHost = normalizeProbeHost(spec.listenHost);
+        if (!currentlyOwnedEndpointKeys.has(`${probeHost}:${spec.mixedPort}`)) {
+          preStopEndpointsToProbe.push({ host: spec.listenHost, port: spec.mixedPort });
+        }
+        if (!currentlyOwnedEndpointKeys.has(`${probeHost}:${spec.dnsPort}`)) {
+          preStopEndpointsToProbe.push({ host: spec.listenHost, port: spec.dnsPort });
+        }
+      }
+      await assertNoForeignListeners(preStopEndpointsToProbe);
+
+      // Now stop only obsolete instances while keeping retained healthy instances untouched
+      if (obsoleteInstances.length > 0) {
+        this.mihomoInstances = Array.from(retainedInstances.values());
+        this.lastAppliedHash = null;
+        await Promise.allSettled(obsoleteInstances.map((inst) => inst.stop()));
+      }
+
+      // Probe any desired ports that were just vacated by obsoleteInstances
+      const postStopEndpointsToProbe: Array<{ host: string; port: number }> = [];
+      const retainedEndpointKeys = new Set<string>();
+      for (const retained of retainedInstances.values()) {
+        const probeHost = normalizeProbeHost(retained.listenHost);
+        retainedEndpointKeys.add(`${probeHost}:${retained.mixedPort}`);
+        retainedEndpointKeys.add(`${probeHost}:${retained.dnsPort}`);
+      }
+      for (const spec of desiredInstanceSpecs.values()) {
+        if (retainedInstances.has(spec.key)) continue;
+        const probeHost = normalizeProbeHost(spec.listenHost);
+        if (!retainedEndpointKeys.has(`${probeHost}:${spec.mixedPort}`)) {
+          postStopEndpointsToProbe.push({ host: spec.listenHost, port: spec.mixedPort });
+        }
+        if (!retainedEndpointKeys.has(`${probeHost}:${spec.dnsPort}`)) {
+          postStopEndpointsToProbe.push({ host: spec.listenHost, port: spec.dnsPort });
+        }
+      }
+      await assertNoForeignListeners(postStopEndpointsToProbe);
 
       // Keep Mihomo's scratch HOME/TMPDIR strictly under per-UID os.tmpdir(), never under workDir/$HOME
       const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
@@ -2006,86 +2381,62 @@ export class MihomoSidecarManager {
         scratchHomeDir,
       });
 
-      this.recentStderr = '';
-      const proc = spawn(binaryPath, ['-d', this.workDir, '-f', configPath], {
-        cwd: this.workDir,
-        env: isolatedEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      // Drain stdout and bound stderr in a ring buffer so pipe backpressure NEVER deadlocks Mihomo
-      proc.stdout?.resume();
-      proc.stdout?.on('error', () => {});
-      proc.stderr?.on('data', (chunk: Buffer | string) => {
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        if (this.recentStderr.length + text.length > MAX_STDERR_RING_BYTES) {
-          this.recentStderr = (this.recentStderr + text).slice(-MAX_STDERR_RING_BYTES);
-        } else {
-          this.recentStderr += text;
-        }
-      });
-      proc.stderr?.on('error', () => {});
-
-      this.childProcess = proc;
-      let notifiedUnexpectedExit = false;
-      const handleUnexpectedDeath = (
-        code: number | null,
-        signal: NodeJS.Signals | null,
-      ) => {
-        if (this.childProcess !== proc) {
-          return;
-        }
-        this.childProcess = null;
-        this.lastAppliedHash = null;
-        this.activeBinaryPath = null;
-        if (!notifiedUnexpectedExit) {
-          notifiedUnexpectedExit = true;
-          try {
-            this.onUnexpectedExit?.(code, signal);
-          } catch {
-            // Protect sidecar manager against throwing user callbacks
-          }
-        }
-      };
-
-      proc.once('exit', (code, signal) => {
-        handleUnexpectedDeath(code, signal);
-      });
-      proc.once('error', () => {
-        handleUnexpectedDeath(null, null);
-      });
-
-      const boundMixedTargets = params.profileBindings.map((pb) => ({
-        host: pb.listenAddress?.trim() || defaultListenHost,
-        port: pb.binding.dedicatedMixedPort,
-      }));
-      const portsReady = await waitForPortsReady(
-        boundMixedTargets,
-        () =>
-          this.childProcess === proc &&
-          proc.exitCode === null &&
-          !proc.killed,
-        this.portReadyTimeoutMs,
-      );
-
-      const running = portsReady && this.isRunning();
-      if (!running) {
-        await this.stopUnlocked();
-        return {
-          running: false,
-          binaryPath,
-          configPath,
-          fallbackBridgePorts: [],
-        };
+      if (retainedInstances.size === 0) {
+        this.recentStderr = '';
       }
 
+      const newlyStartedInstances: ActiveMihomoInstance[] = [];
+      const finalInstances: ActiveMihomoInstance[] = [];
+
+      for (const [key, spec] of desiredInstanceSpecs.entries()) {
+        const retained = retainedInstances.get(key);
+        if (retained) {
+          finalInstances.push(retained);
+          continue;
+        }
+
+        const spawnResult = await this.spawnIsolatedMihomoInstance({
+          ...spec,
+          binaryPath,
+          isolatedEnv,
+        });
+
+        if (!spawnResult.ok) {
+          await Promise.allSettled(newlyStartedInstances.map((inst) => inst.stop()));
+          this.mihomoInstances = Array.from(retainedInstances.values());
+          this.lastAppliedHash = null;
+
+          if (retainedInstances.size > 0) {
+            this.activeBinaryPath = binaryPath;
+            const detail = spawnResult.instanceStderr.trim() || this.recentStderr.trim();
+            throw new Error(
+              `Mihomo sidecar failed to start listener for profile "${spec.profileId}" on ${spec.listenHost}:${spec.mixedPort}${detail ? `: ${detail}` : ''}`,
+            );
+          }
+
+          this.activeBinaryPath = null;
+          await sweepDirectoryYamlFiles(this.workDir);
+          await sweepDirectoryYamlFiles(this.volatileRuntimeDir);
+          return {
+            running: false,
+            binaryPath,
+            configPath: spawnResult.configPath,
+            fallbackBridgePorts: [],
+          };
+        }
+
+        newlyStartedInstances.push(spawnResult.instance);
+        finalInstances.push(spawnResult.instance);
+      }
+
+      this.mihomoInstances = finalInstances;
       this.activeBinaryPath = binaryPath;
       this.lastAppliedHash = configHash;
 
       return {
         running: true,
         binaryPath,
-        configPath,
+        configPath: finalInstances[0]?.configPath ?? configPath,
         fallbackBridgePorts: [],
       };
     }
@@ -2093,7 +2444,7 @@ export class MihomoSidecarManager {
     // Fallback mode when Mihomo binary is absent:
     // Reconcile per-port JS bridges incrementally so adding/updating one profile NEVER drops
     // active TCP/HTTP/DNS sockets on unrelated running profiles.
-    if (this.childProcess || this.activeBinaryPath !== null) {
+    if (this.mihomoInstances.length > 0 || this.activeBinaryPath !== null) {
       await this.stopUnlocked();
     }
     // Never write plaintext credentials to mihomo.yaml on disk (and clean up any stale files).
@@ -2180,18 +2531,16 @@ export class MihomoSidecarManager {
       await Promise.allSettled(bridgesToClose.map((b) => b.close()));
     }
 
-    // Probe ONLY endpoints that are NOT already held by our own retained healthy bridges
+    // Probe ONLY desired fallback endpoints that are NOT already held by our own retained healthy bridges
     const endpointsToProbe: Array<{ host: string; port: number }> = [];
-    for (const pb of params.profileBindings) {
-      const effectiveHost =
-        stripHostBrackets(pb.listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
-      const mixedKey = `${effectiveHost}:${pb.binding.dedicatedMixedPort}`;
+    for (const [mixedKey, spec] of desiredMixedSpecs.entries()) {
       if (!retainedMixedBridges.has(mixedKey)) {
-        endpointsToProbe.push({ host: effectiveHost, port: pb.binding.dedicatedMixedPort });
+        endpointsToProbe.push({ host: spec.listenAddress, port: spec.port });
       }
-      const dnsKey = `${effectiveHost}:${pb.binding.dedicatedDnsPort}`;
+    }
+    for (const [dnsKey, spec] of desiredDnsSpecs.entries()) {
       if (!retainedDnsBridges.has(dnsKey)) {
-        endpointsToProbe.push({ host: effectiveHost, port: pb.binding.dedicatedDnsPort });
+        endpointsToProbe.push({ host: spec.listenAddress, port: spec.port });
       }
     }
     try {
@@ -2284,41 +2633,9 @@ export class MihomoSidecarManager {
     const dnsToClose = this.fallbackDnsBridges.splice(0, this.fallbackDnsBridges.length);
     await Promise.all([...mixedToClose.map((b) => b.close()), ...dnsToClose.map((b) => b.close())]);
 
-    const proc = this.childProcess;
-    this.childProcess = null;
-    if (proc && proc.exitCode === null && !proc.killed) {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(killTimer);
-          if (postKillTimer !== undefined) {
-            clearTimeout(postKillTimer);
-          }
-          resolve();
-        };
-        proc.once('exit', finish);
-        proc.once('close', finish);
-        proc.once('error', finish);
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          finish();
-          return;
-        }
-        const killTimer = setTimeout(() => {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            finish();
-            return;
-          }
-          // Wait briefly after SIGKILL for the kernel to reap the process before resolving
-          postKillTimer = setTimeout(finish, 500);
-        }, 1500);
-      });
+    const instancesToStop = this.mihomoInstances.splice(0, this.mihomoInstances.length);
+    if (instancesToStop.length > 0) {
+      await Promise.allSettled(instancesToStop.map((inst) => inst.stop()));
     }
 
     // Zero-overwrite and unlink any mihomo/*.yaml files in workDir and volatileRuntimeDir

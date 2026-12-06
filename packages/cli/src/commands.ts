@@ -48,7 +48,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export const CLI_VERSION = '0.1.1';
+export const CLI_VERSION = '0.1.2';
 export const DEFAULT_VERIFY_CONCURRENCY = 3;
 export const MIN_VERIFY_CONCURRENCY = 1;
 export const MAX_VERIFY_CONCURRENCY = 6;
@@ -109,11 +109,25 @@ function getHomePrefixesToRedact(hostHomeDir: string): string[] {
   return Array.from(prefixes).sort((a, b) => b.length - a.length);
 }
 
-function replaceLiteralAll(haystack: string, needle: string, replacement: string): string {
-  if (!needle || needle === '/' || !haystack.includes(needle)) {
+export function replaceLiteralAll(haystack: string, needle: string, replacement: string): string {
+  if (!haystack || !needle || /^[\\/]+$/.test(needle) || /^[A-Za-z]:[\\/]*$/.test(needle)) {
     return haystack;
   }
-  return haystack.split(needle).join(replacement);
+  const parts = needle.split(/([\\/]+)/);
+  const patternBody = parts
+    .map((part) => {
+      if (!part) return '';
+      if (/^[\\/]+$/.test(part)) {
+        return part.length >= 2 ? '[/\\\\]{2,}' : '(?:\\\\\\\\|\\\\/|[/\\\\])';
+      }
+      return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('');
+  if (!patternBody) {
+    return haystack;
+  }
+  const regex = new RegExp(patternBody, 'gi');
+  return haystack.replace(regex, () => replacement);
 }
 
 function safeGuestMountDisplayPath(guestAlias: string): string {
@@ -124,7 +138,7 @@ function safeGuestMountDisplayPath(guestAlias: string): string {
   }
 }
 
-function redactHostHome(text: string, hostHomeDir: string): string {
+export function redactHostHome(text: string, hostHomeDir: string): string {
   if (!text) return text;
   const prefixes = getHomePrefixesToRedact(hostHomeDir);
   let output = text;
@@ -134,7 +148,7 @@ function redactHostHome(text: string, hostHomeDir: string): string {
   return output;
 }
 
-function redactHostPaths(
+export function redactHostPaths(
   text: string,
   hostHomeDir: string,
   mounts: readonly Pick<AuthorizedMount, 'hostPath' | 'guestAlias'>[] = [],
@@ -805,14 +819,17 @@ async function probeOptionalHostTools(params: {
   platform: NodeJS.Platform;
   effectiveHomeDir: string;
 }): Promise<HostToolProbeResult[]> {
-  const scratchHomeDir = path.join(os.tmpdir(), 'claudedeck-doctor-scratch');
-  const toolEnv = buildIsolatedHostToolEnv({ scratchHomeDir });
-  const hostUsername = getSafeHostUsername();
-  if (params.platform !== 'win32') {
-    assertZeroHostEnvLeak(toolEnv, { hostHomeDir: params.effectiveHomeDir, hostUsername });
-  }
-
   const isWin = params.platform === 'win32';
+  const scratchHomeDir =
+    isWin && process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(params.effectiveHomeDir)
+      ? `${params.effectiveHomeDir.replace(/[\\/]+$/, '')}\\AppData\\Local\\Temp\\claudedeck-doctor-scratch`
+      : path.join(os.tmpdir(), 'claudedeck-doctor-scratch');
+  const toolEnv = buildIsolatedHostToolEnv({
+    scratchHomeDir,
+    platform: params.platform,
+  });
+  const hostUsername = getSafeHostUsername();
+  assertZeroHostEnvLeak(toolEnv, { hostHomeDir: params.effectiveHomeDir, hostUsername });
   const exeSuffix = isWin ? '.exe' : '';
   const standardDirs = isWin
     ? WINDOWS_DOCTOR_BIN_DIRS
@@ -1489,18 +1506,25 @@ function formatAsciiTable(headers: readonly string[], rows: readonly (readonly s
   return [formatRow(headers), separator, ...rows.map(formatRow)].join('\n');
 }
 
-function renderLimaPreviewYaml(params: {
+export function renderLimaPreviewYaml(params: {
   proxyGatewayIp: string;
   mounts: readonly InspectedMountEntry[];
   platform: NodeJS.Platform;
   arch: string;
 }): string {
-  const useVz = params.platform === 'darwin' && params.arch === 'arm64';
+  const isArm64 = params.arch === 'arm64' || params.arch === 'aarch64';
+  const limaArch = isArm64 ? 'aarch64' : 'x86_64';
+  const useVz = params.platform === 'darwin' && isArm64;
   const validMounts = params.mounts.filter((m) => m.valid);
   const lines: string[] = [
     `vmType: ${useVz ? 'vz' : 'qemu'}`,
     'os: Linux',
-    `arch: ${params.arch === 'arm64' ? 'aarch64' : 'x86_64'}`,
+    `arch: ${limaArch}`,
+    'images:',
+    '  - location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2',
+    '    arch: aarch64',
+    '  - location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2',
+    '    arch: x86_64',
     'cpus: 4',
     'memory: 6GiB',
     'disk: 32GiB',
@@ -1810,6 +1834,28 @@ async function verifySingleProfileForBatch(params: {
       egress: failedEgress,
     };
   }
+  if (observedCc !== null && !/^[A-Z]{2}$/.test(observedCc)) {
+    const invalidCcMsg = `Invalid ISO-3166-1 alpha-2 country code from GeoIP endpoint: "${observedCc}".`;
+    const failedEgress: EgressCheckResult = {
+      ...egress,
+      ok: false,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      error: invalidCcMsg,
+    };
+    return {
+      ...baseEntry,
+      status: 'failed',
+      exitIp: failedEgress.exitIp,
+      countryCode: null,
+      timezone: failedEgress.timezone,
+      alignedLocale: null,
+      alignedBrowserLang: null,
+      latencyMs: failedEgress.latencyMs,
+      reason: invalidCcMsg,
+      egress: failedEgress,
+    };
+  }
 
   try {
     const aligned = resolveAlignedGeoLocale(
@@ -1867,7 +1913,7 @@ async function verifySingleProfileForBatch(params: {
   }
 }
 
-interface VerifiedProfileGeoPatch {
+export interface VerifiedProfileGeoPatch {
   resolvedExitIp: string | null;
   resolvedCountryCode: string | null;
   resolvedCity: string | null;
@@ -1878,7 +1924,37 @@ interface VerifiedProfileGeoPatch {
   lastVerifiedAt: string;
 }
 
-async function persistVerifiedGeoPatchesToStateFile(
+async function writeStateFileAtomic0600(targetPath: string, serialized: string): Promise<void> {
+  const assertRegularOrMissing = async () => {
+    try {
+      const existingStat = await fs.promises.lstat(targetPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new Error('Refusing to write state file to symlink or non-regular file.');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  };
+
+  await assertRegularOrMissing();
+
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await fs.promises.writeFile(tmpPath, serialized, { mode: 0o600 });
+    if (process.platform !== 'win32') {
+      await fs.promises.chmod(tmpPath, 0o600);
+    }
+    await assertRegularOrMissing();
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function persistVerifiedGeoPatchesToStateFile(
   stateFilePath: string,
   patchesByProfileId: ReadonlyMap<string, VerifiedProfileGeoPatch>,
 ): Promise<void> {
@@ -1937,16 +2013,15 @@ async function persistVerifiedGeoPatchesToStateFile(
     return;
   }
 
-  const tmpPath = `${stateFilePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  const serialized = `${JSON.stringify(stateObj, null, 2)}\n`;
-  try {
-    await fs.promises.writeFile(tmpPath, serialized, { mode: 0o600 });
-    await fs.promises.chmod(tmpPath, 0o600);
-    await fs.promises.rename(tmpPath, stateFilePath);
-  } catch (err) {
-    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
-    throw err;
+  const validatedState = DeckStateSchema.parse(stateObj);
+  const serialized = `${JSON.stringify(validatedState, null, 2)}\n`;
+  const backupFilePath = `${stateFilePath}.bak`;
+
+  if (DeckStateSchema.safeParse(parsed).success) {
+    await writeStateFileAtomic0600(backupFilePath, rawText);
   }
+  await writeStateFileAtomic0600(stateFilePath, serialized);
+  await writeStateFileAtomic0600(backupFilePath, serialized);
 }
 
 async function handleVerifyAllCommand(
@@ -2108,7 +2183,7 @@ async function handleVerifyCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Cannot combine --all with a profile selector.\nUsage: claudedeck verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
+        'Cannot combine --all with a profile selector.\nUsage: claude-vm verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
     };
   }
 
@@ -2122,7 +2197,7 @@ async function handleVerifyCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Usage: claudedeck verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
+        'Usage: claude-vm verify (<profileIdOrName> | --all [--concurrency 1..6]) [--endpoint <url>] [--json]\n',
     };
   }
 
@@ -2305,7 +2380,7 @@ async function handleInspectCommand(
     return {
       exitCode: 2,
       stdout: '',
-      stderr: 'Usage: claudedeck inspect <profileIdOrName> [--write-bundle [--force]] [--json]\n',
+      stderr: 'Usage: claude-vm inspect <profileIdOrName> [--write-bundle [--force]] [--json]\n',
     };
   }
 
@@ -3119,7 +3194,7 @@ function handleBackupExportCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Usage: claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+        'Usage: claude-vm backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
     };
   }
   if (!args.outFile) {
@@ -3127,7 +3202,7 @@ function handleBackupExportCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Missing required flag --out <file>.\nUsage: claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+        'Missing required flag --out <file>.\nUsage: claude-vm backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
     };
   }
 
@@ -3243,7 +3318,7 @@ function handleBackupVerifyCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Usage: claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+        'Usage: claude-vm backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
     };
   }
   if (!args.inFile) {
@@ -3251,7 +3326,7 @@ function handleBackupVerifyCommand(
       exitCode: 2,
       stdout: '',
       stderr:
-        'Missing required flag --in <file>.\nUsage: claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
+        'Missing required flag --in <file>.\nUsage: claude-vm backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]\n',
     };
   }
 
@@ -3381,8 +3456,8 @@ function handleBackupCommand(
     stderr: [
       subcommand ? `Unknown backup subcommand "${subcommand}".` : 'Missing backup subcommand (expected "export" or "verify").',
       'Usage:',
-      '  claudedeck backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
-      '  claudedeck backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+      '  claude-vm backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
+      '  claude-vm backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
       '',
     ].join('\n'),
   };

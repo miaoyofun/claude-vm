@@ -267,4 +267,6 @@ if [[ "${PREPARE_TEMPLATE}" -eq 1 ]]; then
   prepare_golden_template
 fi
 
+install -d -m 0755 /etc/claude-vm && printf 'v1\n' > /etc/claude-vm/guest-provisioned && chmod 0644 /etc/claude-vm/guest-provisioned
+
 echo "[claudedeck-guest] Provisioning complete."

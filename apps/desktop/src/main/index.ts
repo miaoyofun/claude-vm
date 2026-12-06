@@ -50,6 +50,7 @@ import {
 } from './csp.js';
 import { DeckService } from './deck-service.js';
 import { IsolatedWindowManager } from './isolated-window-manager.js';
+import { filterLegacySecretsEnvelopeForDarwin } from './secret-vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DISPLAY_NAME = 'Claude-VM';
@@ -138,8 +139,19 @@ function migrateLegacyDesktopDataIfNeeded(targetDataDir: string): void {
       if (fs.existsSync(src) && !fs.existsSync(dst)) {
         const stat = fs.lstatSync(src);
         if (stat.isFile()) {
-          fs.copyFileSync(src, dst);
-          fs.chmodSync(dst, 0o600);
+          if (fileName === 'secrets.enc.json' && process.platform === 'darwin') {
+            try {
+              const rawSecrets = fs.readFileSync(src, 'utf8');
+              const filteredSecrets = filterLegacySecretsEnvelopeForDarwin(rawSecrets);
+              fs.writeFileSync(dst, filteredSecrets, { encoding: 'utf8', mode: 0o600 });
+              fs.chmodSync(dst, 0o600);
+            } catch {
+              // Skip unreadable or malformed legacy secrets envelope on darwin
+            }
+          } else {
+            fs.copyFileSync(src, dst);
+            fs.chmodSync(dst, 0o600);
+          }
         }
       }
     }
@@ -192,11 +204,18 @@ function broadcastStateChanged(reason: string): void {
   }
 }
 
-function hasFocusedConsoleOrPopoutWindow(): boolean {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) {
-    return true;
+function isSenderBrowserWindowFocused(event: IpcMainInvokeEvent): boolean {
+  if (!event.sender || event.sender.isDestroyed()) {
+    return false;
   }
-  return Array.from(vncPopoutWindows.values()).some((w) => !w.isDestroyed() && w.isFocused());
+  const senderWin = BrowserWindow.fromWebContents(event.sender);
+  if (!senderWin || senderWin.isDestroyed()) {
+    return false;
+  }
+  if (senderWin !== mainWindow && !isVncPopoutWindow(senderWin)) {
+    return false;
+  }
+  return senderWin.isFocused();
 }
 
 function isVncPopoutWindow(win: BrowserWindow): boolean {
@@ -536,8 +555,8 @@ function registerIpcHandlers(service: DeckService): void {
           `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.CLIPBOARD_READ_TEXT}".`,
         );
       }
-      const hasFocusedWindow = hasFocusedConsoleOrPopoutWindow();
-      if (!isSmokeTest && !hasFocusedWindow) {
+      const senderFocused = isSenderBrowserWindowFocused(event);
+      if (!isSmokeTest && !senderFocused) {
         return '';
       }
       const originKey = resolveClipboardOriginKey(event, rawOptions);
@@ -548,7 +567,7 @@ function registerIpcHandlers(service: DeckService): void {
         boundedText: bounded,
         senderId: event.sender.id,
         originKey,
-        hasFocusedWindow,
+        hasFocusedWindow: senderFocused,
         isSmokeTest,
         lastGuestClipWrite,
         rawOptions,
@@ -565,6 +584,10 @@ function registerIpcHandlers(service: DeckService): void {
       }
       if (typeof rawText !== 'string') {
         throw new Error('Clipboard write text payload must be a string.');
+      }
+      const senderFocused = isSenderBrowserWindowFocused(event);
+      if (!isSmokeTest && !senderFocused) {
+        return;
       }
       const originKey = resolveClipboardOriginKey(event, rawOptions);
       const bounded =
@@ -1296,12 +1319,13 @@ function createMainWindow(options?: {
           return;
         }
       } else {
-        const normalizeHref = (href: string): string =>
-          process.platform === 'win32'
-            ? href.replace(/^file:\/\/\/([A-Z]):/, (_m, d: string) => `file:///${d.toLowerCase()}:`)
-            : href;
-        if (normalizeHref(targetUrl) === normalizeHref(allowedIndexFileHref)) {
-          return;
+        const parsedTarget = new URL(targetUrl);
+        if (parsedTarget.protocol === 'file:') {
+          const normalizeHref = (href: string): string =>
+            process.platform === 'win32' ? href.toLowerCase() : href;
+          if (normalizeHref(parsedTarget.href) === normalizeHref(allowedIndexFileHref)) {
+            return;
+          }
         }
       }
     } catch {
@@ -1441,14 +1465,23 @@ async function openVncPopoutWindowForProfile(
 function registerDefaultSessionNetworkGuards(
   trustedDev: { href: string; origin: string } | null,
 ): void {
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(permission === 'fullscreen');
+  });
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+    return permission === 'fullscreen';
+  });
+
   // Enforce strict dynamic Content-Security-Policy and dist-renderer jail on non-dev file:// responses
   if (!trustedDev) {
     const distRendererDir = path.resolve(__dirname, '..', '..', 'dist-renderer');
     const indexHtmlPath = path.join(distRendererDir, 'index.html');
     const normalizeFsPath = (fsPath: string): string =>
-      process.platform === 'win32' ? fsPath.toLowerCase() : fsPath;
-    const distRendererRealDir = fs.realpathSync(distRendererDir);
-    const indexHtmlRealPath = fs.realpathSync(indexHtmlPath);
+      process.platform === 'win32' || process.platform === 'darwin'
+        ? fsPath.toLowerCase()
+        : fsPath;
+    const distRendererRealDir = fs.realpathSync.native(distRendererDir);
+    const indexHtmlRealPath = fs.realpathSync.native(indexHtmlPath);
     const normalizedIndexRealPath = normalizeFsPath(indexHtmlRealPath);
     const cspMetaRegex = /<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*"\s*\/?>/i;
 
@@ -1514,7 +1547,7 @@ function registerDefaultSessionNetworkGuards(
           .replace(/"/g, '&quot;');
         const rewrittenHtml = rawHtml.replace(
           cspMetaRegex,
-          `<meta http-equiv="Content-Security-Policy" content="${metaSafeCsp}" />`,
+          () => `<meta http-equiv="Content-Security-Policy" content="${metaSafeCsp}" />`,
         );
         return new Response(rewrittenHtml, {
           status: 200,

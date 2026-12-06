@@ -9,12 +9,20 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   AccountDispatchDecisionSchema,
+  DeckStateSchema,
   FleetAuditReportSchema,
   type Profile,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
 } from '@claudedeck/shared';
+import {
+  persistVerifiedGeoPatchesToStateFile,
+  redactHostHome,
+  redactHostPaths,
+  renderLimaPreviewYaml,
+  replaceLiteralAll,
+} from './commands.js';
 import {
   readDeckState,
   resolveDataDir,
@@ -2466,6 +2474,324 @@ describe('@claudedeck/cli', () => {
       const rewrittenBootstrap = await fsp.readFile(bootstrapPath, 'utf8');
       expect(rewrittenBootstrap).not.toContain('# LIVE_CANARY');
       expect(rewrittenBootstrap).toContain('HOST_PROXY_UPSTREAM=192.168.5.2');
+    });
+
+    it('validates DeckStateSchema before persisting geo patches, refreshes state.json.bak cleanly, and rejects invalid country codes without corrupting state.json', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-geo-schema-guard-');
+      const profile = makeProfile({
+        id: '98989898-1212-4343-8585-969696969696',
+        name: 'Schema-Guarded-Profile',
+        mixedPort: 24260,
+        dnsPort: 34260,
+        expectedCountryCode: null,
+        exitIp: null,
+        countryCode: null,
+        timezone: null,
+        lastVerifiedAt: null,
+      });
+      await writeStateFixture(dataDir, { profiles: [profile] });
+
+      const stateFilePath = path.join(dataDir, 'state.json');
+      const backupFilePath = `${stateFilePath}.bak`;
+      const initialStateRaw = await fsp.readFile(stateFilePath, 'utf8');
+      await fsp.writeFile(backupFilePath, initialStateRaw, { mode: 0o600 });
+
+      // 1. Direct persistVerifiedGeoPatchesToStateFile call with malformed country codes MUST throw via DeckStateSchema
+      for (const badCountryCode of ['USA', '12', 'invalid', 'U$']) {
+        await expect(
+          persistVerifiedGeoPatchesToStateFile(
+            stateFilePath,
+            new Map([
+              [
+                profile.id,
+                {
+                  resolvedExitIp: '198.51.100.88',
+                  resolvedCountryCode: badCountryCode,
+                  resolvedCity: 'Nowhere',
+                  resolvedAsn: 'AS64500',
+                  resolvedTimezone: 'America/New_York',
+                  resolvedLocale: 'en_US.UTF-8',
+                  resolvedBrowserLang: 'en-US',
+                  lastVerifiedAt: new Date().toISOString(),
+                },
+              ],
+            ]),
+          ),
+        ).rejects.toThrow();
+
+        // Both state.json and state.json.bak MUST remain completely unmodified
+        expect(await fsp.readFile(stateFilePath, 'utf8')).toBe(initialStateRaw);
+        expect(await fsp.readFile(backupFilePath, 'utf8')).toBe(initialStateRaw);
+      }
+
+      // 2. CLI `verify` and `verify --all` fail closed on malformed GeoIP countryCode without corrupting state.json
+      const badSingleRes = await runCliCommand(['verify', 'Schema-Guarded-Profile', '--json'], {
+        dataDir,
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.89',
+          countryCode: 'INVALID_CC',
+          countryName: 'Unknown',
+          city: 'Unknown',
+          asn: 'AS64500',
+          timezone: 'America/New_York',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 19,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        }),
+      });
+      expect(badSingleRes.exitCode).toBe(1);
+      expect(await fsp.readFile(stateFilePath, 'utf8')).toBe(initialStateRaw);
+
+      const badBatchRes = await runCliCommand(['verify', '--all', '--json'], {
+        dataDir,
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.89',
+          countryCode: 'USA',
+          countryName: 'United States',
+          city: 'New York',
+          asn: 'AS64500',
+          timezone: 'America/New_York',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 19,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        }),
+      });
+      expect(badBatchRes.exitCode).toBe(1);
+      expect(await fsp.readFile(stateFilePath, 'utf8')).toBe(initialStateRaw);
+
+      // 3. Valid geo verification updates BOTH state.json and state.json.bak cleanly with schema-valid payload
+      const checkedAt = new Date().toISOString();
+      const goodRes = await runCliCommand(['verify', 'Schema-Guarded-Profile', '--json'], {
+        dataDir,
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.90',
+          countryCode: 'CA',
+          countryName: 'Canada',
+          city: 'Toronto',
+          asn: 'AS64501',
+          timezone: 'America/Toronto',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 24,
+          checkedAt,
+          error: null,
+        }),
+      });
+      expect(goodRes.exitCode).toBe(0);
+
+      const updatedStateRaw = await fsp.readFile(stateFilePath, 'utf8');
+      const updatedBakRaw = await fsp.readFile(backupFilePath, 'utf8');
+      expect(updatedBakRaw).toBe(updatedStateRaw);
+      const parsedDeckState = DeckStateSchema.parse(JSON.parse(updatedStateRaw));
+      expect(parsedDeckState.profiles[0]?.geo.resolvedCountryCode).toBe('CA');
+      expect(parsedDeckState.profiles[0]?.geo.resolvedTimezone).toBe('America/Toronto');
+      if (process.platform !== 'win32') {
+        expect((await fsp.stat(stateFilePath)).mode & 0o777).toBe(0o600);
+        expect((await fsp.stat(backupFilePath)).mode & 0o777).toBe(0o600);
+      }
+    });
+  });
+
+  describe('legacy dataDir fallback, path redaction, Lima YAML preview, win32 doctor & claude-vm usage', () => {
+    it('falls back to legacy claudedeck-desktop/claudedeck-data when Claude-VM/claude-vm-data exists empty without state.json', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-legacy-fallback-');
+
+      // 1. macOS: primary Claude-VM/claude-vm-data exists WITHOUT state.json, legacy has state.json -> returns legacy
+      const darwinPrimary = path.join(
+        fakeHome,
+        'Library',
+        'Application Support',
+        'Claude-VM',
+        'claude-vm-data',
+      );
+      const darwinLegacy = path.join(
+        fakeHome,
+        'Library',
+        'Application Support',
+        'claudedeck-desktop',
+        'claudedeck-data',
+      );
+      await fsp.mkdir(darwinPrimary, { recursive: true });
+      await writeStateFixture(darwinLegacy, { profiles: [] });
+
+      expect(
+        resolveDataDir({
+          env: {},
+          platform: 'darwin',
+          homeDir: fakeHome,
+        }),
+      ).toBe(darwinLegacy);
+
+      // Once primary state.json exists, primary Claude-VM/claude-vm-data takes precedence
+      await writeStateFixture(darwinPrimary, { profiles: [] });
+      expect(
+        resolveDataDir({
+          env: {},
+          platform: 'darwin',
+          homeDir: fakeHome,
+        }),
+      ).toBe(darwinPrimary);
+
+      // 2. Windows & Linux also fall back cleanly when primary dir exists empty without state.json
+      const winAppData = path.join(fakeHome, 'WinRoaming');
+      const winPrimary = path.join(winAppData, 'Claude-VM', 'claude-vm-data');
+      const winLegacy = path.join(winAppData, 'claudedeck-desktop', 'claudedeck-data');
+      await fsp.mkdir(winPrimary, { recursive: true });
+      await writeStateFixture(winLegacy, { profiles: [] });
+      expect(
+        resolveDataDir({
+          env: { APPDATA: winAppData },
+          platform: 'win32',
+          homeDir: fakeHome,
+        }),
+      ).toBe(winLegacy);
+
+      const linuxXdg = path.join(fakeHome, 'xdg-config');
+      const linuxPrimary = path.join(linuxXdg, 'Claude-VM', 'claude-vm-data');
+      const linuxLegacy = path.join(linuxXdg, 'claudedeck-desktop', 'claudedeck-data');
+      await fsp.mkdir(linuxPrimary, { recursive: true });
+      await writeStateFixture(linuxLegacy, { profiles: [] });
+      expect(
+        resolveDataDir({
+          env: { XDG_CONFIG_HOME: linuxXdg },
+          platform: 'linux',
+          homeDir: fakeHome,
+        }),
+      ).toBe(linuxLegacy);
+    });
+
+    it('performs case-insensitive and slash-normalized path redaction without regex or dollar-sign replacement bugs', () => {
+      // 1. Windows mixed-case, forward-slash, backslash, and JSON double-backslash redaction
+      const winHome = 'C:\\Users\\Alice.Dev+1 (Corp)';
+      const winMount = 'C:\\Users\\Alice.Dev+1 (Corp)\\Projects\\Secret[App]$1';
+      const rawLog = [
+        'mount1=c:/users/alice.dev+1 (corp)/projects/secret[app]$1/src/index.ts',
+        'mount2=C:\\USERS\\ALICE.DEV+1 (CORP)\\PROJECTS\\SECRET[APP]$1\\env',
+        `json=${JSON.stringify({ path: `${winMount}\\config.json`, home: `${winHome}\\state.json` })}`,
+        'homeSlash=c:/USERS/alice.dev+1 (corp)/AppData/Roaming/Claude-VM',
+      ].join('\n');
+
+      const redacted = redactHostPaths(rawLog, winHome, [
+        { hostPath: winMount, guestAlias: 'secret-app' },
+      ]);
+      expect(redacted).not.toMatch(/alice\.dev/i);
+      expect(redacted).not.toMatch(/secret\[app\]/i);
+      expect(redacted).toContain('mount1=/workspace/projects/secret-app/src/index.ts');
+      expect(redacted).toContain('mount2=/workspace/projects/secret-app\\env');
+      expect(redacted).toContain('homeSlash=<redacted-home>/AppData/Roaming/Claude-VM');
+      // Verify embedded JSON remains valid JSON after redacting JSON-escaped Windows backslashes
+      const jsonLine = redacted.split('\n').find((line) => line.startsWith('json='))!;
+      const parsedEmbedded = JSON.parse(jsonLine.slice('json='.length)) as {
+        path: string;
+        home: string;
+      };
+      expect(parsedEmbedded.path).toBe('/workspace/projects/secret-app\\config.json');
+      expect(parsedEmbedded.home).toBe('<redacted-home>\\state.json');
+
+      // 2. macOS case-insensitive $HOME redaction
+      const macRedacted = redactHostHome(
+        'Found at /users/alice/Library/Application Support and /USERS/ALICE/.ssh',
+        '/Users/Alice',
+      );
+      expect(macRedacted).toBe(
+        'Found at <redacted-home>/Library/Application Support and <redacted-home>/.ssh',
+      );
+
+      // 3. Dollar-sign replacement patterns ($&, $$, $', $`, $1) are NEVER expanded
+      const trickyReplacement = '/workspace/projects/$&$$$\'$`$1';
+      const dollarOut = replaceLiteralAll(
+        'prefix C:/Users/Bob$2/repo suffix',
+        'c:\\users\\bob$2\\repo',
+        trickyReplacement,
+      );
+      expect(dollarOut).toBe(`prefix ${trickyReplacement} suffix`);
+    });
+
+    it('renders valid Lima preview YAML with aarch64/x86_64 arch and Debian 13 images block', async () => {
+      const armYaml = renderLimaPreviewYaml({
+        proxyGatewayIp: '10.200.1.1',
+        mounts: [],
+        platform: 'darwin',
+        arch: 'arm64',
+      });
+      expect(armYaml).toContain('vmType: vz\n');
+      expect(armYaml).toContain('\narch: aarch64\n');
+      expect(armYaml).not.toContain('arch: arm64');
+      expect(armYaml).toContain('\nimages:\n');
+      expect(armYaml).toContain(
+        'location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2',
+      );
+      expect(armYaml).toContain(
+        'location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2',
+      );
+      expect(armYaml).toContain('mountType: virtiofs\n');
+
+      const x64Yaml = renderLimaPreviewYaml({
+        proxyGatewayIp: '10.200.2.1',
+        mounts: [],
+        platform: 'linux',
+        arch: 'x64',
+      });
+      expect(x64Yaml).toContain('vmType: qemu\n');
+      expect(x64Yaml).toContain('\narch: x86_64\n');
+      expect(x64Yaml).not.toContain('arch: x64');
+      expect(x64Yaml).toContain('\nimages:\n');
+      expect(x64Yaml).toContain('mountType: 9p\n');
+
+      // Also verify `claude-vm inspect` preview output includes `images:` and valid Lima arch
+      const dataDir = await makeTempDir('claudedeck-cli-lima-preview-');
+      const pPreview = makeProfile({
+        name: 'Lima-Preview-Check',
+        mixedPort: 24270,
+        dnsPort: 34270,
+      });
+      await writeStateFixture(dataDir, { profiles: [pPreview] });
+      const inspectRes = await runCliCommand(['inspect', 'Lima-Preview-Check', '--json'], {
+        dataDir,
+      });
+      expect(inspectRes.exitCode).toBe(0);
+      const report = JSON.parse(inspectRes.stdout) as ProfileInspectionReport;
+      expect(report.artifacts['lima-base.yaml']).toContain('\nimages:\n');
+      expect(report.artifacts['lima-base.yaml']).toMatch(/\narch: (?:aarch64|x86_64)\n/);
+      expect(report.artifacts['lima-base.yaml']).not.toMatch(/\narch: (?:arm64|x64)\n/);
+    });
+
+    it('runs doctor assertZeroHostEnvLeak cleanly on win32 and emits claude-vm in all CLI usage errors', async () => {
+      const tempDir = await makeTempDir('claudedeck-cli-win32-doctor-');
+      const winDoctorRes = await runCliCommand(['doctor', '--json', '--data-dir', tempDir], {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\Alice',
+      });
+      expect(winDoctorRes.exitCode).toBe(0);
+      const winDoctorReport = JSON.parse(winDoctorRes.stdout) as DoctorReport;
+      expect(winDoctorReport.ok).toBe(true);
+      expect(winDoctorReport.platform).toBe('win32');
+
+      // Check all CLI usage strings emit `claude-vm` instead of `claudedeck`
+      const usageInvocations: string[][] = [
+        ['verify'],
+        ['verify', 'some-profile', '--all'],
+        ['inspect'],
+        ['backup'],
+        ['backup', 'unknown-sub'],
+        ['backup', 'export'],
+        ['backup', 'export', 'extra-arg', '--out', 'a.cdeck'],
+        ['backup', 'verify'],
+        ['backup', 'verify', 'extra-arg', '--in', 'a.cdeck'],
+      ];
+      for (const argv of usageInvocations) {
+        const res = await runCliCommand(argv, { dataDir: tempDir });
+        expect(res.exitCode).toBe(2);
+        expect(res.stderr).toContain('claude-vm ');
+        expect(res.stderr).not.toContain('claudedeck ');
+      }
     });
   });
 });

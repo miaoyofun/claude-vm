@@ -52,6 +52,8 @@ export interface GenerateFingerprintOptions {
   graphicsBackend?: GraphicsBackend;
   screenWidth?: number;
   screenHeight?: number;
+  pixelRatio?: 1 | 2;
+  customDisplay?: boolean;
   now?: Date;
   existingFingerprints?: ReadonlyArray<FingerprintIdentity>;
 }
@@ -335,6 +337,7 @@ interface GenerateDisplayOptions {
   screenWidth?: number;
   screenHeight?: number;
   pixelRatio?: 1 | 2;
+  customDisplay?: boolean;
   excludeResolution?: { screenWidth: number; screenHeight: number };
 }
 
@@ -367,6 +370,7 @@ export function generateDisplayIdentity(options?: GenerateDisplayOptions): Displ
       windowWidth,
       windowHeight,
       pixelRatio: options?.pixelRatio ?? preset.pixelRatio,
+      ...(options?.customDisplay ? { customConfigured: true } : {}),
     });
   }
 
@@ -396,7 +400,7 @@ export function generateDisplayIdentity(options?: GenerateDisplayOptions): Displ
   const pixelRatio: 1 | 2 =
     options.pixelRatio ??
     matchedPreset?.pixelRatio ??
-    (resolvedScreenWidth >= 2880 || resolvedScreenHeight >= 1600 ? 2 : 1);
+    (resolvedScreenWidth >= 2000 || resolvedScreenHeight >= 1400 ? 2 : 1);
 
   return DisplayIdentitySchema.parse({
     screenWidth: resolvedScreenWidth,
@@ -404,6 +408,7 @@ export function generateDisplayIdentity(options?: GenerateDisplayOptions): Displ
     windowWidth,
     windowHeight,
     pixelRatio,
+    ...(options.customDisplay ? { customConfigured: true } : {}),
   });
 }
 
@@ -496,6 +501,8 @@ export function generateFingerprint(
   const display = generateDisplayIdentity({
     screenWidth: options?.screenWidth,
     screenHeight: options?.screenHeight,
+    pixelRatio: options?.pixelRatio,
+    customDisplay: options?.customDisplay,
   });
   const browserPolicy = generateBrowserPolicy({
     webgl: options?.webgl,

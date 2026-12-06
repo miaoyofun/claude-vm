@@ -7,12 +7,16 @@ import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  FALLBACK_MIHOMO_VERSION,
   MAX_MIHOMO_DECOMPRESSED_BYTES,
   MAX_MIHOMO_DOWNLOAD_BYTES,
   assertAllowedMihomoDownloadUrl,
+  buildVersionedMihomoAssetName,
+  extractExecutableFromZipBuffer,
   getMihomoInstallInfo,
   installMihomoBinary,
   isValidNativeExecutableMagic,
+  resolveLatestMihomoReleaseTag,
 } from './index.js';
 
 function listenOnRandomLocalPort(server: http.Server): Promise<number> {
@@ -37,6 +41,106 @@ function closeServer(server: http.Server): Promise<void> {
 
 function sha256Hex(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+const TEST_CRC32_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function testCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = TEST_CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+interface SyntheticZipEntryInput {
+  name: string;
+  data: Buffer;
+  method?: number; // 0 = stored, 8 = deflate (default 8)
+  flags?: number;
+  versionMadeBy?: number;
+  externalAttrs?: number;
+  declaredUncompressedSize?: number;
+  declaredCrc32?: number;
+}
+
+function buildSyntheticZip(entries: readonly SyntheticZipEntryInput[]): Buffer {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let localOffset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const method = entry.method ?? 8;
+    const flags = entry.flags ?? 0;
+    const versionMadeBy = entry.versionMadeBy ?? 0x0314;
+    const externalAttrs = entry.externalAttrs ?? 0;
+    const compressed =
+      method === 8
+        ? zlib.deflateRawSync(entry.data)
+        : Buffer.from(entry.data);
+    const crc = entry.declaredCrc32 ?? testCrc32(entry.data);
+    const uncompressedSize = entry.declaredUncompressedSize ?? entry.data.length;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(flags, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc >>> 0, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(uncompressedSize, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    const cdHeader = Buffer.alloc(46);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt16LE(versionMadeBy, 4);
+    cdHeader.writeUInt16LE(20, 6);
+    cdHeader.writeUInt16LE(flags, 8);
+    cdHeader.writeUInt16LE(method, 10);
+    cdHeader.writeUInt16LE(0, 12);
+    cdHeader.writeUInt16LE(0, 14);
+    cdHeader.writeUInt32LE(crc >>> 0, 16);
+    cdHeader.writeUInt32LE(compressed.length, 20);
+    cdHeader.writeUInt32LE(uncompressedSize, 24);
+    cdHeader.writeUInt16LE(nameBuf.length, 28);
+    cdHeader.writeUInt16LE(0, 30);
+    cdHeader.writeUInt16LE(0, 32);
+    cdHeader.writeUInt16LE(0, 34);
+    cdHeader.writeUInt16LE(0, 36);
+    cdHeader.writeUInt32LE(externalAttrs >>> 0, 38);
+    cdHeader.writeUInt32LE(localOffset, 42);
+
+    localParts.push(localHeader, nameBuf, compressed);
+    cdParts.push(cdHeader, nameBuf);
+    localOffset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
 describe('@claudedeck/proxy-core — installMihomoBinary', () => {
@@ -241,30 +345,42 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       serversToClose.push(server);
       const port = await listenOnRandomLocalPort(server);
 
-      // 1. Initial .zip URL rejected BEFORE any HTTP request is issued
+      // 1. Initial .zip URL rejected on POSIX (darwin/linux) BEFORE any HTTP request is issued
       await expect(
         installMihomoBinary({
           workDir,
           downloadUrl: `http://127.0.0.1:${port}/mihomo-windows-amd64.zip`,
+          platform: 'darwin',
           allowInsecureTestUrl: true,
         }),
       ).rejects.toThrow(/ZIP archives are not supported/i);
       expect(requestCount).toBe(0);
 
-      // 2. Default win32 asset (.zip) rejected BEFORE any network call
+      // 2. Default win32 asset without expectedSha256 MUST fail closed BEFORE any network call,
+      //    while .zip URL on linux is still rejected BEFORE any network call
       await expect(
         installMihomoBinary({
           workDir,
           platform: 'win32',
           arch: 'x64',
         }),
+      ).rejects.toThrow(/expectedSha256/i);
+      await expect(
+        installMihomoBinary({
+          workDir,
+          downloadUrl: `http://127.0.0.1:${port}/mihomo-windows-amd64.zip`,
+          platform: 'linux',
+          allowInsecureTestUrl: true,
+        }),
       ).rejects.toThrow(/ZIP archives are not supported/i);
+      expect(requestCount).toBe(0);
 
-      // 3. Redirect target ending in .zip rejected BEFORE fetching the .zip URL
+      // 3. Redirect target ending in .zip rejected on POSIX BEFORE fetching the .zip URL
       await expect(
         installMihomoBinary({
           workDir,
           downloadUrl: `http://127.0.0.1:${port}/to-zip`,
+          platform: 'darwin',
           allowInsecureTestUrl: true,
         }),
       ).rejects.toThrow(/ZIP archives are not supported/i);
@@ -622,6 +738,181 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       ).rejects.toThrow(/Failed to decompress Mihomo \.gz archive/i);
 
       expect(fs.existsSync(path.join(workDir, 'bin', 'mihomo'))).toBe(false);
+    });
+
+    it('extracts Windows .zip archives safely (Deflate + Stored + LICENSE), resolves versioned GitHub release URLs, and blocks zip-slip/symlinks/bombs', async () => {
+      const workDir = await makeTempDir('claudedeck-mihomo-winzip-');
+      const peExePayload = Buffer.concat([
+        Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+        Buffer.from('mihomo-windows-amd64-compatible-v1.19.21-pe-payload', 'utf8'),
+      ]);
+      const validWinZip = buildSyntheticZip([
+        { name: 'mihomo-windows-amd64-compatible.exe', data: peExePayload, method: 8 },
+        { name: 'LICENSE', data: Buffer.from('GPL-3.0', 'utf8'), method: 0 },
+      ]);
+      const storedWinZip = buildSyntheticZip([
+        { name: 'mihomo-windows-arm64.exe', data: peExePayload, method: 0 },
+      ]);
+
+      // Verify getMihomoInstallInfo keeps clean unversioned recommendedAssetName contract
+      expect(
+        getMihomoInstallInfo({ workDir, platform: 'darwin', arch: 'arm64' }).recommendedAssetName,
+      ).toBe('mihomo-darwin-arm64.gz');
+      expect(
+        getMihomoInstallInfo({ workDir, platform: 'win32', arch: 'x64' }).recommendedAssetName,
+      ).toBe('mihomo-windows-amd64-compatible.zip');
+      expect(
+        buildVersionedMihomoAssetName('mihomo-darwin-arm64.gz', 'v1.19.21'),
+      ).toBe('mihomo-darwin-arm64-v1.19.21.gz');
+      expect(
+        buildVersionedMihomoAssetName('mihomo-windows-amd64-compatible.zip', 'v1.19.21'),
+      ).toBe('mihomo-windows-amd64-compatible-v1.19.21.zip');
+
+      const requestedPaths: string[] = [];
+      const server = http.createServer((req, res) => {
+        requestedPaths.push(`${req.method}:${req.url}`);
+        if (req.url === '/MetaCubeX/mihomo/releases/latest') {
+          res.writeHead(302, {
+            Location: 'https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.21',
+          });
+          res.end();
+          return;
+        }
+        if (req.url === '/MetaCubeX/mihomo/releases/unredirected-latest') {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        if (
+          req.url ===
+          '/MetaCubeX/mihomo/releases/download/v1.19.21/mihomo-windows-amd64-compatible-v1.19.21.zip'
+        ) {
+          res.writeHead(200, { 'Content-Type': 'application/zip' });
+          res.end(validWinZip);
+          return;
+        }
+        if (
+          req.url ===
+          `/MetaCubeX/mihomo/releases/download/${FALLBACK_MIHOMO_VERSION}/mihomo-windows-arm64-${FALLBACK_MIHOMO_VERSION}.zip`
+        ) {
+          res.writeHead(200, { 'Content-Type': 'application/zip' });
+          res.end(storedWinZip);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      serversToClose.push(server);
+      const port = await listenOnRandomLocalPort(server);
+
+      // 1. Default downloadUrl omitted on win32 -> resolves v1.19.21 tag via HEAD redirect and extracts .zip -> mihomo.exe
+      const resWinX64 = await installMihomoBinary({
+        workDir,
+        releasesLatestUrl: `http://127.0.0.1:${port}/MetaCubeX/mihomo/releases/latest`,
+        expectedSha256: sha256Hex(validWinZip),
+        platform: 'win32',
+        arch: 'x64',
+        allowInsecureTestUrl: true,
+      });
+      expect(resWinX64.installed).toBe(true);
+      expect(resWinX64.binaryPath).toBe(path.join(workDir, 'bin', 'mihomo.exe'));
+      expect((await fsp.readFile(resWinX64.binaryPath)).equals(peExePayload)).toBe(true);
+      expect(requestedPaths).toContain('HEAD:/MetaCubeX/mihomo/releases/latest');
+      expect(requestedPaths).toContain(
+        'GET:/MetaCubeX/mihomo/releases/download/v1.19.21/mihomo-windows-amd64-compatible-v1.19.21.zip',
+      );
+      expect(getMihomoInstallInfo({ workDir, platform: 'win32', arch: 'x64' }).installed).toBe(true);
+
+      // 2. Fallback to FALLBACK_MIHOMO_VERSION when latest redirect endpoint is unreachable/503 + Stored (method=0) .zip
+      const fallbackTag = await resolveLatestMihomoReleaseTag({
+        releasesUrl: `http://127.0.0.1:${port}/MetaCubeX/mihomo/releases/unredirected-latest`,
+        allowInsecureTestUrl: true,
+      });
+      expect(fallbackTag).toBe(FALLBACK_MIHOMO_VERSION);
+
+      const workDirArm = await makeTempDir('claudedeck-mihomo-winarm-');
+      const resWinArm = await installMihomoBinary({
+        workDir: workDirArm,
+        releasesLatestUrl: `http://127.0.0.1:${port}/MetaCubeX/mihomo/releases/unredirected-latest`,
+        expectedSha256: sha256Hex(storedWinZip),
+        platform: 'win32',
+        arch: 'arm64',
+        allowInsecureTestUrl: true,
+      });
+      expect(resWinArm.installed).toBe(true);
+      expect((await fsp.readFile(resWinArm.binaryPath)).equals(peExePayload)).toBe(true);
+
+      // 3. Reject zip-slip traversal, backslashes, drive colons, symlinks, encrypted entries, >4 entries, multiple .exe, and zip bombs
+      for (const badPath of [
+        '../mihomo.exe',
+        'sub/../../mihomo.exe',
+        '/mihomo.exe',
+        'bin\\mihomo.exe',
+        'C:mihomo.exe',
+      ]) {
+        const badZip = buildSyntheticZip([{ name: badPath, data: peExePayload }]);
+        expect(() => extractExecutableFromZipBuffer(badZip)).toThrow(/path|traversal/i);
+      }
+
+      // Symlink entry (POSIX S_IFLNK = 0o120000)
+      const symlinkZip = buildSyntheticZip([
+        {
+          name: 'mihomo.exe',
+          data: peExePayload,
+          versionMadeBy: 0x0314,
+          externalAttrs: (0o120777 << 16) >>> 0,
+        },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(symlinkZip)).toThrow(/symbolic link/i);
+
+      // Encrypted entry (bit 0)
+      const encryptedZip = buildSyntheticZip([
+        { name: 'mihomo.exe', data: peExePayload, flags: 0x0001 },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(encryptedZip)).toThrow(/encrypted/i);
+
+      // Unsupported compression method
+      const bzipZip = buildSyntheticZip([
+        { name: 'mihomo.exe', data: peExePayload, method: 12 },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(bzipZip)).toThrow(/compression method/i);
+
+      // More than 4 entries
+      const tooManyEntriesZip = buildSyntheticZip([
+        { name: 'mihomo.exe', data: peExePayload },
+        { name: 'LICENSE', data: Buffer.from('a') },
+        { name: 'README.md', data: Buffer.from('b') },
+        { name: 'NOTICE', data: Buffer.from('c') },
+        { name: 'COPYING', data: Buffer.from('d') },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(tooManyEntriesZip)).toThrow(/entries/i);
+
+      // Multiple .exe entries & unexpected .bat script
+      const multiExeZip = buildSyntheticZip([
+        { name: 'mihomo.exe', data: peExePayload },
+        { name: 'helper.exe', data: peExePayload },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(multiExeZip)).toThrow(/1 \.exe entry/i);
+
+      const unexpectedScriptZip = buildSyntheticZip([
+        { name: 'mihomo.exe', data: peExePayload },
+        { name: 'autorun.bat', data: Buffer.from('@echo off') },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(unexpectedScriptZip)).toThrow(/unexpected/i);
+
+      // Zip bomb: 130 MiB of zeroes inflated via deflateRaw exceeds 128 MiB cap (even if CD lies about uncompressedSize!)
+      const rawBombPayload = Buffer.alloc(MAX_MIHOMO_DECOMPRESSED_BYTES + 2 * 1024 * 1024, 0);
+      const spoofedBombZip = buildSyntheticZip([
+        {
+          name: 'mihomo.exe',
+          data: rawBombPayload,
+          method: 8,
+          declaredUncompressedSize: 64,
+        },
+      ]);
+      expect(() => extractExecutableFromZipBuffer(spoofedBombZip)).toThrow(
+        /Failed to decompress Mihomo \.zip|exceeds/i,
+      );
     });
   });
 });

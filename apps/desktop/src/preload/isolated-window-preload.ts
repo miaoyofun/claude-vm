@@ -246,6 +246,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     'use strict';
     const cfg = Object.freeze(${safeConfigLiteral});
     const REALM_GUARD_SYM = Symbol.for(cfg.realmGuardToken);
+    const SHARED_WM_SYM = Symbol.for('__cd_wm_' + cfg.realmGuardToken);
     let realmAlreadyPatched = false;
     try {
       const probeFn = function () {};
@@ -258,7 +259,40 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       return;
     }
 
-    const maskedNativeFns = new WeakMap();
+    const tryAcquireSharedWeakMap = (winCandidate) => {
+      try {
+        if (!winCandidate || winCandidate === window) return null;
+        const candidateToString =
+          winCandidate.Function &&
+          winCandidate.Function.prototype &&
+          winCandidate.Function.prototype.toString;
+        if (typeof candidateToString !== 'function') return null;
+        const probe = function () {};
+        probe[SHARED_WM_SYM] = cfg.realmGuardToken;
+        const shared = candidateToString.call(probe);
+        if (
+          shared instanceof WeakMap ||
+          (shared &&
+            typeof shared === 'object' &&
+            typeof shared.get === 'function' &&
+            typeof shared.set === 'function' &&
+            typeof shared.has === 'function')
+        ) {
+          return shared;
+        }
+      } catch {}
+      return null;
+    };
+
+    let sharedMaskedNativeFns = null;
+    if (typeof window !== 'undefined' && window) {
+      sharedMaskedNativeFns =
+        tryAcquireSharedWeakMap(window.top) || tryAcquireSharedWeakMap(window.parent);
+    }
+    const maskedNativeFns = sharedMaskedNativeFns || new WeakMap();
+    const wmHas = Function.prototype.call.bind(maskedNativeFns.has);
+    const wmGet = Function.prototype.call.bind(maskedNativeFns.get);
+    const wmSet = Function.prototype.call.bind(maskedNativeFns.set);
     const markAsNative = (fn, name, expectedLength) => {
       if (typeof fn !== 'function') return fn;
       const safeName = typeof name === 'string' ? name : '';
@@ -280,7 +314,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           });
         } catch {}
       }
-      maskedNativeFns.set(fn, 'function ' + safeName + '() { [native code] }');
+      wmSet(maskedNativeFns, fn, 'function ' + safeName + '() { [native code] }');
       return fn;
     };
 
@@ -290,14 +324,21 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         if (typeof this !== 'function') {
           return Reflect.apply(origFnToString, this, args);
         }
-        const guardDesc = Reflect.getOwnPropertyDescriptor(this, REALM_GUARD_SYM);
-        if (guardDesc && guardDesc.value === true) {
-          return cfg.realmGuardToken;
+        if (wmHas(maskedNativeFns, this)) {
+          return wmGet(maskedNativeFns, this);
         }
-        if (maskedNativeFns.has(this)) {
-          return maskedNativeFns.get(this);
+        const nativeSource = Reflect.apply(origFnToString, this, args);
+        if (nativeSource === 'function () {}') {
+          const guardDesc = Reflect.getOwnPropertyDescriptor(this, REALM_GUARD_SYM);
+          if (guardDesc && guardDesc.value === true) {
+            return cfg.realmGuardToken;
+          }
+          const wmDesc = Reflect.getOwnPropertyDescriptor(this, SHARED_WM_SYM);
+          if (wmDesc && wmDesc.value === cfg.realmGuardToken) {
+            return maskedNativeFns;
+          }
         }
-        return Reflect.apply(origFnToString, this, args);
+        return nativeSource;
       },
     }.toString;
     markAsNative(patchedFnToString, 'toString', 0);
@@ -310,11 +351,28 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       });
     } catch {}
 
-    const safeDefine = (target, prop, getter) => {
+    const protoIsPrototypeOf = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
+    const safeDefine = (target, prop, getter, brandCheckCtor) => {
       if (!target) return;
       try {
+        const enforceReceiverCheck =
+          typeof brandCheckCtor === 'function' ||
+          (Boolean(brandCheckCtor) &&
+            (typeof window === 'undefined' || target !== window) &&
+            typeof target === 'object');
         const nativeGetter = {
           [prop]() {
+            if (enforceReceiverCheck) {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                this === target ||
+                !protoIsPrototypeOf(target, this) ||
+                (typeof brandCheckCtor === 'function' && !(this instanceof brandCheckCtor))
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+            }
             return getter.call(this);
           },
         }[prop];
@@ -335,6 +393,11 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           Object.getPrototypeOf(rawScreenProto) !== null,
       );
       const screenTarget = hasDedicatedScreenProto ? rawScreenProto : window.screen;
+      const screenBrandCheck = hasDedicatedScreenProto
+        ? typeof Screen === 'function' && window.screen instanceof Screen
+          ? Screen
+          : true
+        : false;
       const isMacUserAgent = () => {
         try {
           const nav =
@@ -345,13 +408,16 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           return false;
         }
       };
-      safeDefine(screenTarget, 'width', () => cfg.screenWidth);
-      safeDefine(screenTarget, 'height', () => cfg.screenHeight);
-      safeDefine(screenTarget, 'availLeft', () => 0);
-      safeDefine(screenTarget, 'availTop', () => (isMacUserAgent() ? 25 : 0));
-      safeDefine(screenTarget, 'availWidth', () => cfg.screenWidth);
-      safeDefine(screenTarget, 'availHeight', () =>
-        isMacUserAgent() ? Math.max(200, cfg.screenHeight - 25) : cfg.screenHeight,
+      safeDefine(screenTarget, 'width', () => cfg.screenWidth, screenBrandCheck);
+      safeDefine(screenTarget, 'height', () => cfg.screenHeight, screenBrandCheck);
+      safeDefine(screenTarget, 'availLeft', () => 0, screenBrandCheck);
+      safeDefine(screenTarget, 'availTop', () => (isMacUserAgent() ? 25 : 0), screenBrandCheck);
+      safeDefine(screenTarget, 'availWidth', () => cfg.screenWidth, screenBrandCheck);
+      safeDefine(
+        screenTarget,
+        'availHeight',
+        () => (isMacUserAgent() ? Math.max(200, cfg.screenHeight - 25) : cfg.screenHeight),
+        screenBrandCheck,
       );
       if (hasDedicatedScreenProto) {
         for (const key of ['width', 'height', 'availLeft', 'availTop', 'availWidth', 'availHeight']) {
@@ -362,57 +428,265 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           } catch {}
         }
       }
-      safeDefine(window, 'devicePixelRatio', () => cfg.pixelRatio);
+      try {
+        const dprDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+        if (!dprDesc || dprDesc.configurable !== false) {
+          Object.defineProperty(window, 'devicePixelRatio', {
+            value: cfg.pixelRatio,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      } catch {}
+      const defineWindowCoord = (prop, calcVal) => {
+        try {
+          const existingDesc = Object.getOwnPropertyDescriptor(window, prop);
+          if (existingDesc && existingDesc.configurable === false) return;
+          const coordGetter = {
+            [prop]() {
+              if (
+                this == null ||
+                (this !== window &&
+                  (typeof Window === 'function' ? !(this instanceof Window) : true))
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+              return calcVal();
+            },
+          }[prop];
+          const coordSetter = {
+            [prop](val) {
+              if (
+                this == null ||
+                (this !== window &&
+                  (typeof Window === 'function' ? !(this instanceof Window) : true))
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+              Object.defineProperty(this, prop, {
+                value: val,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            },
+          }[prop];
+          markAsNative(coordGetter, 'get ' + prop, 0);
+          markAsNative(coordSetter, 'set ' + prop, 1);
+          Object.defineProperty(window, prop, {
+            get: coordGetter,
+            set: coordSetter,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {}
+      };
+      defineWindowCoord('screenX', () => 0);
+      defineWindowCoord('screenLeft', () => 0);
+      defineWindowCoord('screenY', () => (isMacUserAgent() ? 25 : 0));
+      defineWindowCoord('screenTop', () => (isMacUserAgent() ? 25 : 0));
     }
 
     const frozenLangs = Object.freeze(cfg.languages.slice());
     const primaryLang = frozenLangs[0] || 'en-US';
-    const patchNavigatorLikeProto = (navProto) => {
+    const patchNavigatorLikeProto = (navProto, includeWebdriver, brandCtor) => {
       if (!navProto) return;
-      safeDefine(navProto, 'language', () => primaryLang);
-      safeDefine(navProto, 'languages', () => frozenLangs);
-      safeDefine(navProto, 'webdriver', () => false);
-      safeDefine(navProto, 'hardwareConcurrency', () => cfg.hardwareConcurrency);
-      safeDefine(navProto, 'deviceMemory', () => cfg.deviceMemory);
+      safeDefine(navProto, 'language', () => primaryLang, brandCtor);
+      safeDefine(navProto, 'languages', () => frozenLangs, brandCtor);
+      if (includeWebdriver) {
+        safeDefine(navProto, 'webdriver', () => false, brandCtor);
+      } else if (Object.prototype.hasOwnProperty.call(navProto, 'webdriver')) {
+        try {
+          delete navProto.webdriver;
+        } catch {}
+      }
+      safeDefine(navProto, 'hardwareConcurrency', () => cfg.hardwareConcurrency, brandCtor);
+      safeDefine(navProto, 'deviceMemory', () => cfg.deviceMemory, brandCtor);
     };
 
     if (typeof Navigator !== 'undefined' && Navigator.prototype) {
-      patchNavigatorLikeProto(Navigator.prototype);
+      const navBrand =
+        typeof navigator !== 'undefined' && navigator instanceof Navigator ? Navigator : true;
+      patchNavigatorLikeProto(Navigator.prototype, true, navBrand);
       if (typeof Navigator.prototype.getBattery === 'function') {
+        const hasBatteryCtor =
+          typeof BatteryManager === 'function' && Boolean(BatteryManager.prototype);
+        const backingEventTarget =
+          typeof EventTarget === 'function'
+            ? (() => {
+                try {
+                  return new EventTarget();
+                } catch {
+                  return null;
+                }
+              })()
+            : null;
+        const eventTargetProto =
+          typeof EventTarget === 'function' && EventTarget.prototype
+            ? EventTarget.prototype
+            : Object.prototype;
+        const batteryProto = hasBatteryCtor
+          ? BatteryManager.prototype
+          : Object.create(eventTargetProto);
+        const syntheticBattery = Object.create(batteryProto);
+        const batteryBrand = hasBatteryCtor ? BatteryManager : true;
+
+        safeDefine(batteryProto, 'charging', () => true, batteryBrand);
+        safeDefine(batteryProto, 'chargingTime', () => 0, batteryBrand);
+        safeDefine(batteryProto, 'dischargingTime', () => Infinity, batteryBrand);
+        safeDefine(batteryProto, 'level', () => 1, batteryBrand);
+
+        const handlerStore = new WeakMap();
+        const getHandlerMap = (inst) => {
+          let map = handlerStore.get(inst);
+          if (!map) {
+            map = Object.create(null);
+            handlerStore.set(inst, map);
+          }
+          return map;
+        };
+        for (const evProp of [
+          'onchargingchange',
+          'onchargingtimechange',
+          'ondischargingtimechange',
+          'onlevelchange',
+        ]) {
+          try {
+            const evGetter = {
+              [evProp]() {
+                if (
+                  typeof this !== 'object' ||
+                  this === null ||
+                  this === batteryProto ||
+                  !protoIsPrototypeOf(batteryProto, this) ||
+                  (hasBatteryCtor && !(this instanceof BatteryManager))
+                ) {
+                  throw new TypeError('Illegal invocation');
+                }
+                const map = handlerStore.get(this);
+                return map && evProp in map ? map[evProp] : null;
+              },
+            }[evProp];
+            const evSetter = {
+              [evProp](val) {
+                if (
+                  typeof this !== 'object' ||
+                  this === null ||
+                  this === batteryProto ||
+                  !protoIsPrototypeOf(batteryProto, this) ||
+                  (hasBatteryCtor && !(this instanceof BatteryManager))
+                ) {
+                  throw new TypeError('Illegal invocation');
+                }
+                const map = getHandlerMap(this);
+                map[evProp] =
+                  typeof val === 'function' || (typeof val === 'object' && val !== null)
+                    ? val
+                    : null;
+              },
+            }[evProp];
+            markAsNative(evGetter, 'get ' + evProp, 0);
+            markAsNative(evSetter, 'set ' + evProp, 1);
+            Object.defineProperty(batteryProto, evProp, {
+              get: evGetter,
+              set: evSetter,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        }
+
         const addEv = markAsNative(
-          { addEventListener() {} }.addEventListener,
+          {
+            addEventListener(type, listener, options) {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                this === batteryProto ||
+                !protoIsPrototypeOf(batteryProto, this)
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+              if (backingEventTarget && typeof type === 'string') {
+                try {
+                  return backingEventTarget.addEventListener(type, listener, options);
+                } catch {}
+              }
+            },
+          }.addEventListener,
           'addEventListener',
           2,
         );
         const remEv = markAsNative(
-          { removeEventListener() {} }.removeEventListener,
+          {
+            removeEventListener(type, listener, options) {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                this === batteryProto ||
+                !protoIsPrototypeOf(batteryProto, this)
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+              if (backingEventTarget && typeof type === 'string') {
+                try {
+                  return backingEventTarget.removeEventListener(type, listener, options);
+                } catch {}
+              }
+            },
+          }.removeEventListener,
           'removeEventListener',
           2,
         );
         const dispEv = markAsNative(
           {
-            dispatchEvent() {
+            dispatchEvent(event) {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                this === batteryProto ||
+                !protoIsPrototypeOf(batteryProto, this)
+              ) {
+                throw new TypeError('Illegal invocation');
+              }
+              if (backingEventTarget && event && typeof event === 'object') {
+                try {
+                  return backingEventTarget.dispatchEvent(event);
+                } catch {}
+              }
               return false;
             },
           }.dispatchEvent,
           'dispatchEvent',
           1,
         );
-        const syntheticBattery = Object.freeze({
-          charging: true,
-          chargingTime: 0,
-          dischargingTime: Infinity,
-          level: 1,
-          onchargingchange: null,
-          onchargingtimechange: null,
-          ondischargingtimechange: null,
-          onlevelchange: null,
-          addEventListener: addEv,
-          removeEventListener: remEv,
-          dispatchEvent: dispEv,
-        });
+
+        for (const [fnName, fnImpl] of [
+          ['addEventListener', addEv],
+          ['removeEventListener', remEv],
+          ['dispatchEvent', dispEv],
+        ]) {
+          try {
+            Object.defineProperty(batteryProto, fnName, {
+              value: fnImpl,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        }
+
         const patchedGetBattery = {
           getBattery() {
+            if (
+              typeof this !== 'object' ||
+              this === null ||
+              this === Navigator.prototype ||
+              !protoIsPrototypeOf(Navigator.prototype, this)
+            ) {
+              return Promise.reject(new TypeError('Illegal invocation'));
+            }
             return Promise.resolve(syntheticBattery);
           },
         }.getBattery;
@@ -422,19 +696,32 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     }
 
     if (typeof WorkerNavigator !== 'undefined' && WorkerNavigator.prototype) {
-      patchNavigatorLikeProto(WorkerNavigator.prototype);
+      const workerNavBrand =
+        typeof navigator !== 'undefined' && navigator instanceof WorkerNavigator
+          ? WorkerNavigator
+          : true;
+      patchNavigatorLikeProto(WorkerNavigator.prototype, false, workerNavBrand);
     } else if (
       typeof Navigator === 'undefined' &&
       typeof navigator !== 'undefined' &&
       navigator
     ) {
+      const isWorkerGlobal =
+        typeof DedicatedWorkerGlobalScope !== 'undefined' ||
+        typeof SharedWorkerGlobalScope !== 'undefined' ||
+        typeof ServiceWorkerGlobalScope !== 'undefined' ||
+        (typeof window === 'undefined' && typeof importScripts === 'function');
       const fallbackNavProto = Object.getPrototypeOf(navigator);
       const hasDedicatedNavProto = Boolean(
         fallbackNavProto &&
           fallbackNavProto !== Object.prototype &&
           Object.getPrototypeOf(fallbackNavProto) !== null,
       );
-      patchNavigatorLikeProto(hasDedicatedNavProto ? fallbackNavProto : navigator);
+      patchNavigatorLikeProto(
+        hasDedicatedNavProto ? fallbackNavProto : navigator,
+        !isWorkerGlobal,
+        hasDedicatedNavProto,
+      );
     }
 
     const deriveWebGpuAdapterInfo = () => {
@@ -482,13 +769,14 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       const infoProto = hasGpuInfoProto ? GPUAdapterInfo.prototype : Object.prototype;
       const infoObj = Object.create(infoProto);
       const infoTarget = hasGpuInfoProto ? GPUAdapterInfo.prototype : infoObj;
-      safeDefine(infoTarget, 'vendor', () => vendor);
-      safeDefine(infoTarget, 'architecture', () => architecture);
-      safeDefine(infoTarget, 'device', () => '');
-      safeDefine(infoTarget, 'description', () => '');
-      safeDefine(infoTarget, 'subgroupMinSize', () => subgroupMinSize);
-      safeDefine(infoTarget, 'subgroupMaxSize', () => subgroupMaxSize);
-      safeDefine(infoTarget, 'isFallbackAdapter', () => isFallbackAdapter);
+      const infoBrand = hasGpuInfoProto ? GPUAdapterInfo : false;
+      safeDefine(infoTarget, 'vendor', () => vendor, infoBrand);
+      safeDefine(infoTarget, 'architecture', () => architecture, infoBrand);
+      safeDefine(infoTarget, 'device', () => '', infoBrand);
+      safeDefine(infoTarget, 'description', () => '', infoBrand);
+      safeDefine(infoTarget, 'subgroupMinSize', () => subgroupMinSize, infoBrand);
+      safeDefine(infoTarget, 'subgroupMaxSize', () => subgroupMaxSize, infoBrand);
+      safeDefine(infoTarget, 'isFallbackAdapter', () => isFallbackAdapter, infoBrand);
       return Object.freeze(infoObj);
     };
 
@@ -528,7 +816,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     };
 
     if (!cfg.disableWebgl && spoofedGpuInfo && typeof GPUAdapter !== 'undefined' && GPUAdapter.prototype) {
-      safeDefine(GPUAdapter.prototype, 'info', () => spoofedGpuInfo);
+      safeDefine(GPUAdapter.prototype, 'info', () => spoofedGpuInfo, GPUAdapter);
       if (typeof GPUAdapter.prototype.requestAdapterInfo === 'function') {
         const protoReqInfo = {
           requestAdapterInfo() {
@@ -543,7 +831,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     }
 
     if (!cfg.disableWebgl && spoofedGpuInfo && typeof GPUDevice !== 'undefined' && GPUDevice.prototype) {
-      safeDefine(GPUDevice.prototype, 'adapterInfo', () => spoofedGpuInfo);
+      safeDefine(GPUDevice.prototype, 'adapterInfo', () => spoofedGpuInfo, GPUDevice);
     }
 
     let gpuPrototypePatched = false;
@@ -605,30 +893,35 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       return gpuObj;
     };
 
-    const wrapNavigatorGpuProperty = (targetObj) => {
+    const wrapNavigatorGpuProperty = (targetObj, isProtoTarget = false) => {
       if (!targetObj || !('gpu' in targetObj)) return;
       const desc = Object.getOwnPropertyDescriptor(targetObj, 'gpu');
       if (!desc) return;
       if (typeof desc.get === 'function') {
         const origGpuGetter = desc.get;
-        safeDefine(targetObj, 'gpu', function () {
-          const rawGpu = origGpuGetter.call(this);
-          return wrapGpuInstance(rawGpu);
-        });
+        safeDefine(
+          targetObj,
+          'gpu',
+          function () {
+            const rawGpu = origGpuGetter.call(this);
+            return wrapGpuInstance(rawGpu);
+          },
+          isProtoTarget,
+        );
       } else if (desc.value && typeof desc.value === 'object') {
         wrapGpuInstance(desc.value);
       }
     };
 
     if (typeof Navigator !== 'undefined' && Navigator.prototype) {
-      wrapNavigatorGpuProperty(Navigator.prototype);
+      wrapNavigatorGpuProperty(Navigator.prototype, true);
     }
     if (typeof WorkerNavigator !== 'undefined' && WorkerNavigator.prototype) {
-      wrapNavigatorGpuProperty(WorkerNavigator.prototype);
+      wrapNavigatorGpuProperty(WorkerNavigator.prototype, true);
     }
     if (typeof navigator !== 'undefined' && navigator) {
       if (Object.prototype.hasOwnProperty.call(navigator, 'gpu')) {
-        wrapNavigatorGpuProperty(navigator);
+        wrapNavigatorGpuProperty(navigator, false);
       } else {
         const navProto = Object.getPrototypeOf(navigator);
         if (
@@ -638,7 +931,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           (typeof Navigator === 'undefined' || navProto !== Navigator.prototype) &&
           (typeof WorkerNavigator === 'undefined' || navProto !== WorkerNavigator.prototype)
         ) {
-          wrapNavigatorGpuProperty(navProto);
+          wrapNavigatorGpuProperty(navProto, true);
         }
       }
     }
@@ -771,10 +1064,16 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         if (!ctor || !ctor.prototype || typeof ctor.prototype.getParameter !== 'function') return;
         const origGetParameter = ctor.prototype.getParameter;
         const patchedGetParameter = {
-          getParameter(pname) {
-            if (pname === 0x9245) return cfg.webglVendor;
-            if (pname === 0x9246) return cfg.webglRenderer;
-            return origGetParameter.call(this, pname);
+          getParameter(...args) {
+            const nativeVal = Reflect.apply(origGetParameter, this, args);
+            const pname = args[0];
+            if (pname === 0x9245 && nativeVal !== null && nativeVal !== undefined) {
+              return cfg.webglVendor;
+            }
+            if (pname === 0x9246 && nativeVal !== null && nativeVal !== undefined) {
+              return cfg.webglRenderer;
+            }
+            return nativeVal;
           },
         }.getParameter;
         markAsNative(patchedGetParameter, 'getParameter', 1);
@@ -824,6 +1123,71 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       }
     };
 
+    const lastPboReadParams = new WeakMap();
+    const viewTagOf = Function.prototype.call.bind(Object.prototype.toString);
+    const isDataViewObj = (v) => Boolean(v && ArrayBuffer.isView(v) && viewTagOf(v) === '[object DataView]');
+    const perturbWebglPixelView = (pixels, dstOffset, ox, oy, w, h, fmt, maxElemCount) => {
+      if (
+        !pixels ||
+        !ArrayBuffer.isView(pixels) ||
+        isDataViewObj(pixels) ||
+        typeof pixels.length !== 'number' ||
+        pixels.length === 0
+      ) {
+        return;
+      }
+      const safeOffset = Math.max(0, dstOffset | 0);
+      const totalAvail = pixels.length - safeOffset;
+      const avail =
+        typeof maxElemCount === 'number' && maxElemCount > 0
+          ? Math.min(totalAvail, maxElemCount | 0)
+          : totalAvail;
+      if (avail <= 0 || fmt === 0x1906) return;
+      const channels =
+        fmt === 0x1908
+          ? 4
+          : fmt === 0x1907
+            ? 3
+            : avail >= w * h * 4
+              ? 4
+              : avail >= w * h * 3
+                ? 3
+                : avail % 4 === 0 && avail >= 4
+                  ? 4
+                  : avail >= 3
+                    ? 3
+                    : 0;
+      if (channels < 3) return;
+      const pTag = viewTagOf(pixels);
+      const isFloat = pTag === '[object Float32Array]' || pTag === '[object Float64Array]';
+      const maxPixels = Math.min(w * h, Math.floor(avail / channels));
+      let pIdx = 0;
+      for (let y = 0; y < h && pIdx < maxPixels; y += 1) {
+        const gy = (oy + y) | 0;
+        for (let x = 0; x < w && pIdx < maxPixels; x += 1, pIdx += 1) {
+          const base = safeOffset + pIdx * channels;
+          if (channels === 4 && pixels[base + 3] === 0) {
+            continue;
+          }
+          const hv = hashPixelCoord((ox + x) | 0, gy, cfg.noiseSeed);
+          if ((hv & 3) !== 0) {
+            continue;
+          }
+          const mask = ((hv >>> 2) % 7) + 1;
+          if (isFloat) {
+            const delta = ((hv & 4) === 0 ? 1 : -1) * 1e-6;
+            if (mask & 1) pixels[base] = pixels[base] + delta;
+            if (mask & 2) pixels[base + 1] = pixels[base + 1] + delta;
+            if (mask & 4) pixels[base + 2] = pixels[base + 2] + delta;
+          } else {
+            if (mask & 1) pixels[base] = pixels[base] ^ 1;
+            if (mask & 2) pixels[base + 1] = pixels[base + 1] ^ 1;
+            if (mask & 4) pixels[base + 2] = pixels[base + 2] ^ 1;
+          }
+        }
+      }
+    };
+
     const wrapWebglReadPixels = (ctor) => {
       if (!ctor || !ctor.prototype || typeof ctor.prototype.readPixels !== 'function') return;
       const origReadPixels = ctor.prototype.readPixels;
@@ -840,57 +1204,23 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           }.readPixels
         : {
             readPixels(...args) {
-              const ret = origReadPixels.apply(this, args);
+              const ret = Reflect.apply(origReadPixels, this, args);
               if (cfg.noiseSeed <= 0) return ret;
-              const pixels = args[6];
-              if (
-                !pixels ||
-                !ArrayBuffer.isView(pixels) ||
-                pixels instanceof DataView ||
-                typeof pixels.length !== 'number' ||
-                pixels.length === 0
-              ) {
-                return ret;
-              }
               const ox = args[0] | 0;
               const oy = args[1] | 0;
               const w = Math.max(1, args[2] | 0);
               const h = Math.max(1, args[3] | 0);
               const fmt = args[4] | 0;
+              const pixels = args[6];
+              if (typeof pixels === 'number') {
+                if (this && typeof this === 'object') {
+                  lastPboReadParams.set(this, { ox, oy, w, h, fmt });
+                }
+                return ret;
+              }
               const dstOffset =
                 args.length >= 8 && typeof args[7] === 'number' ? Math.max(0, args[7] | 0) : 0;
-              const avail = pixels.length - dstOffset;
-              if (avail <= 0 || fmt === 0x1906) return ret;
-              const channels =
-                fmt === 0x1908 ? 4 : fmt === 0x1907 ? 3 : avail >= w * h * 4 ? 4 : avail >= w * h * 3 ? 3 : 0;
-              if (channels < 3) return ret;
-              const isFloat = pixels instanceof Float32Array || pixels instanceof Float64Array;
-              const maxPixels = Math.min(w * h, Math.floor(avail / channels));
-              let pIdx = 0;
-              for (let y = 0; y < h && pIdx < maxPixels; y += 1) {
-                const gy = (oy + y) | 0;
-                for (let x = 0; x < w && pIdx < maxPixels; x += 1, pIdx += 1) {
-                  const base = dstOffset + pIdx * channels;
-                  if (channels === 4 && pixels[base + 3] === 0) {
-                    continue;
-                  }
-                  const hv = hashPixelCoord((ox + x) | 0, gy, cfg.noiseSeed);
-                  if ((hv & 3) !== 0) {
-                    continue;
-                  }
-                  const mask = ((hv >>> 2) % 7) + 1;
-                  if (isFloat) {
-                    const delta = ((hv & 4) === 0 ? 1 : -1) * 1e-6;
-                    if (mask & 1) pixels[base] = pixels[base] + delta;
-                    if (mask & 2) pixels[base + 1] = pixels[base + 1] + delta;
-                    if (mask & 4) pixels[base + 2] = pixels[base + 2] + delta;
-                  } else {
-                    if (mask & 1) pixels[base] = pixels[base] ^ 1;
-                    if (mask & 2) pixels[base + 1] = pixels[base + 1] ^ 1;
-                    if (mask & 4) pixels[base + 2] = pixels[base + 2] ^ 1;
-                  }
-                }
-              }
+              perturbWebglPixelView(pixels, dstOffset, ox, oy, w, h, fmt, 0);
               return ret;
             },
           }.readPixels;
@@ -898,11 +1228,91 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       ctor.prototype.readPixels = patchedReadPixels;
     };
 
+    const wrapWebgl2GetBufferSubData = (ctor) => {
+      if (!ctor || !ctor.prototype || typeof ctor.prototype.getBufferSubData !== 'function') return;
+      const origGetBufferSubData = ctor.prototype.getBufferSubData;
+      const patchedGetBufferSubData = {
+        getBufferSubData(...args) {
+          const target = args[0] | 0;
+          if (target !== 0x88eb) {
+            return Reflect.apply(origGetBufferSubData, this, args);
+          }
+          if (cfg.blockCanvasReadback) {
+            const dstData = args[2];
+            if (dstData && ArrayBuffer.isView(dstData)) {
+              if (isDataViewObj(dstData)) {
+                new Uint8Array(dstData.buffer, dstData.byteOffset, dstData.byteLength).fill(0);
+              } else if (typeof dstData.fill === 'function') {
+                const dstOffset =
+                  args.length >= 4 && typeof args[3] === 'number' ? Math.max(0, args[3] >>> 0) : 0;
+                const reqLen =
+                  args.length >= 5 && typeof args[4] === 'number' && args[4] >>> 0 > 0
+                    ? args[4] >>> 0
+                    : dstData.length - dstOffset;
+                const end = Math.min(dstData.length, dstOffset + Math.max(0, reqLen));
+                if (dstOffset < end) {
+                  dstData.fill(0, dstOffset, end);
+                }
+              }
+            }
+            return;
+          }
+          const ret = Reflect.apply(origGetBufferSubData, this, args);
+          if (cfg.noiseSeed <= 0) return ret;
+          const dstData = args[2];
+          if (!dstData || !ArrayBuffer.isView(dstData)) return ret;
+          const dstOffset =
+            args.length >= 4 && typeof args[3] === 'number' ? Math.max(0, args[3] >>> 0) : 0;
+          const reqLen =
+            args.length >= 5 && typeof args[4] === 'number' && args[4] >>> 0 > 0
+              ? args[4] >>> 0
+              : 0;
+          const pboMeta = this && typeof this === 'object' ? lastPboReadParams.get(this) : null;
+          if (isDataViewObj(dstData)) {
+            const byteView = new Uint8Array(dstData.buffer, dstData.byteOffset, dstData.byteLength);
+            const fallbackPixels = Math.max(1, byteView.length >>> 2);
+            perturbWebglPixelView(
+              byteView,
+              0,
+              pboMeta ? pboMeta.ox : 0,
+              pboMeta ? pboMeta.oy : 0,
+              pboMeta ? pboMeta.w : fallbackPixels,
+              pboMeta ? pboMeta.h : 1,
+              pboMeta ? pboMeta.fmt : 0x1908,
+              0,
+            );
+          } else {
+            const availElems =
+              reqLen > 0
+                ? Math.min(dstData.length - dstOffset, reqLen)
+                : dstData.length - dstOffset;
+            const fallbackPixels = Math.max(1, Math.floor(Math.max(0, availElems) / 4));
+            perturbWebglPixelView(
+              dstData,
+              dstOffset,
+              pboMeta ? pboMeta.ox : 0,
+              pboMeta ? pboMeta.oy : 0,
+              pboMeta ? pboMeta.w : fallbackPixels,
+              pboMeta ? pboMeta.h : 1,
+              pboMeta ? pboMeta.fmt : 0x1908,
+              reqLen,
+            );
+          }
+          return ret;
+        },
+      }.getBufferSubData;
+      markAsNative(patchedGetBufferSubData, 'getBufferSubData', 3);
+      ctor.prototype.getBufferSubData = patchedGetBufferSubData;
+    };
+
     if (cfg.blockCanvasReadback || cfg.noiseSeed > 0) {
       wrapWebglReadPixels(
         typeof WebGLRenderingContext !== 'undefined' ? WebGLRenderingContext : null,
       );
       wrapWebglReadPixels(
+        typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext : null,
+      );
+      wrapWebgl2GetBufferSubData(
         typeof WebGL2RenderingContext !== 'undefined' ? WebGL2RenderingContext : null,
       );
     }
@@ -1123,58 +1533,76 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     }
 
     if (cfg.noiseSeed > 0) {
+      const objToString = Function.prototype.call.bind(Object.prototype.toString);
+      const isFloat32View = (v) =>
+        Boolean(v && ArrayBuffer.isView(v) && objToString(v) === '[object Float32Array]');
       if (
         typeof AudioBuffer !== 'undefined' &&
         AudioBuffer.prototype &&
         typeof AudioBuffer.prototype.getChannelData === 'function'
       ) {
         const origGetChannelData = AudioBuffer.prototype.getChannelData;
+        const origCopyFromChannel =
+          typeof AudioBuffer.prototype.copyFromChannel === 'function'
+            ? AudioBuffer.prototype.copyFromChannel
+            : null;
         const perturbedAudioBuffers = new WeakSet();
         const patchedGetChannelData = {
-          getChannelData(channel) {
-            const channelData = origGetChannelData.call(this, channel);
+          getChannelData(...args) {
+            const channelData = Reflect.apply(origGetChannelData, this, args);
             if (
               channelData &&
               typeof channelData.length === 'number' &&
               channelData.length > 0 &&
               !perturbedAudioBuffers.has(channelData)
             ) {
-              perturbedAudioBuffers.add(channelData);
               const len = channelData.length;
-              let s =
-                ((cfg.noiseSeed | 0) ^
-                  Math.imul((channel | 0) + 1, 2654435761) ^
-                  Math.imul(len | 0, 2246822519)) >>>
-                0;
-              if (s === 0) {
-                s = 0x9e3779b9;
-              }
-              const nextRand = () => {
-                s = (s ^ (s << 13)) >>> 0;
-                s = (s ^ (s >>> 17)) >>> 0;
-                s = (s ^ (s << 5)) >>> 0;
-                return s;
-              };
-              const maxSamples = Math.min(len, 64);
-              const stride = Math.max(1, Math.floor(len / maxSamples));
-              let idx = 0;
-              let count = 0;
-              while (idx < len && count < maxSamples) {
-                const sample = channelData[idx];
-                if (Number.isFinite(sample)) {
-                  const r = nextRand();
-                  const sign = (r & 1) === 0 ? 1 : -1;
-                  const mag = (2 + ((r >>> 1) % 8)) * 1e-7;
-                  const nextSample = sample + sign * mag;
-                  channelData[idx] =
-                    nextSample > 1
-                      ? sample - mag
-                      : nextSample < -1
-                        ? sample + mag
-                        : nextSample;
+              let hasNonZeroSample = false;
+              for (let i = 0; i < len; i += 1) {
+                const v = channelData[i];
+                if (v !== 0 && Number.isFinite(v)) {
+                  hasNonZeroSample = true;
+                  break;
                 }
-                count += 1;
-                idx += stride;
+              }
+              if (hasNonZeroSample) {
+                perturbedAudioBuffers.add(channelData);
+                const channel = args[0] | 0;
+                let s =
+                  ((cfg.noiseSeed | 0) ^
+                    Math.imul(channel + 1, 2654435761) ^
+                    Math.imul(len | 0, 2246822519)) >>>
+                  0;
+                if (s === 0) {
+                  s = 0x9e3779b9;
+                }
+                const nextRand = () => {
+                  s = (s ^ (s << 13)) >>> 0;
+                  s = (s ^ (s >>> 17)) >>> 0;
+                  s = (s ^ (s << 5)) >>> 0;
+                  return s;
+                };
+                const maxSamples = Math.min(len, 64);
+                const stride = Math.max(1, Math.floor(len / maxSamples));
+                let idx = 0;
+                let count = 0;
+                while (idx < len && count < maxSamples) {
+                  const sample = channelData[idx];
+                  if (sample !== 0 && Number.isFinite(sample)) {
+                    const r = nextRand();
+                    const sign = (r & 1) === 0 ? 1 : -1;
+                    const mag = (2 + ((r >>> 1) % 8)) * 1e-7;
+                    const nextSample = sample + sign * mag;
+                    channelData[idx] =
+                      nextSample > 1
+                        ? sample - mag
+                        : nextSample < -1
+                          ? sample + mag
+                          : nextSample;
+                  }
+                  count += 1;
+                  idx += stride;
+                }
               }
             }
             return channelData;
@@ -1182,6 +1610,95 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         }.getChannelData;
         markAsNative(patchedGetChannelData, 'getChannelData', 1);
         AudioBuffer.prototype.getChannelData = patchedGetChannelData;
+
+        if (origCopyFromChannel) {
+          const patchedCopyFromChannel = {
+            copyFromChannel(...args) {
+              const ret = Reflect.apply(origCopyFromChannel, this, args);
+              const destination = args[0];
+              const channelNumber = args[1];
+              const rawOffset =
+                args.length >= 3 && args[2] !== undefined ? Number(args[2]) >>> 0 : 0;
+              if (isFloat32View(destination) && destination.length > 0) {
+                try {
+                  const chData = patchedGetChannelData.call(this, channelNumber);
+                  if (chData && rawOffset < chData.length) {
+                    const copyCount = Math.min(destination.length, chData.length - rawOffset);
+                    if (copyCount > 0) {
+                      destination.set(chData.subarray(rawOffset, rawOffset + copyCount), 0);
+                    }
+                  }
+                } catch {}
+              }
+              return ret;
+            },
+          }.copyFromChannel;
+          markAsNative(patchedCopyFromChannel, 'copyFromChannel', 2);
+          AudioBuffer.prototype.copyFromChannel = patchedCopyFromChannel;
+        }
+      }
+
+      if (typeof AnalyserNode !== 'undefined' && AnalyserNode.prototype) {
+        const perturbAnalyserArray = (arr, modeSalt) => {
+          if (!isFloat32View(arr) || arr.length === 0) return;
+          const len = arr.length;
+          let s =
+            ((cfg.noiseSeed | 0) ^
+              Math.imul(modeSalt | 0, 2654435761) ^
+              Math.imul(len | 0, 2246822519)) >>>
+            0;
+          if (s === 0) {
+            s = 0x9e3779b9;
+          }
+          const nextRand = () => {
+            s = (s ^ (s << 13)) >>> 0;
+            s = (s ^ (s >>> 17)) >>> 0;
+            s = (s ^ (s << 5)) >>> 0;
+            return s;
+          };
+          const maxSamples = Math.min(len, 64);
+          const stride = Math.max(1, Math.floor(len / maxSamples));
+          let idx = 0;
+          let count = 0;
+          while (idx < len && count < maxSamples) {
+            const sample = arr[idx];
+            if (sample !== 0 && sample !== -Infinity && Number.isFinite(sample)) {
+              const r = nextRand();
+              const sign = (r & 1) === 0 ? 1 : -1;
+              const scale = Math.abs(sample) > 1 ? Math.abs(sample) : 1;
+              const mag = (2 + ((r >>> 1) % 8)) * 1e-7 * scale;
+              arr[idx] = sample + sign * mag;
+            }
+            count += 1;
+            idx += stride;
+          }
+        };
+
+        if (typeof AnalyserNode.prototype.getFloatFrequencyData === 'function') {
+          const origGetFloatFreq = AnalyserNode.prototype.getFloatFrequencyData;
+          const patchedGetFloatFreq = {
+            getFloatFrequencyData(...args) {
+              const ret = Reflect.apply(origGetFloatFreq, this, args);
+              perturbAnalyserArray(args[0], 11);
+              return ret;
+            },
+          }.getFloatFrequencyData;
+          markAsNative(patchedGetFloatFreq, 'getFloatFrequencyData', 1);
+          AnalyserNode.prototype.getFloatFrequencyData = patchedGetFloatFreq;
+        }
+
+        if (typeof AnalyserNode.prototype.getFloatTimeDomainData === 'function') {
+          const origGetFloatTime = AnalyserNode.prototype.getFloatTimeDomainData;
+          const patchedGetFloatTime = {
+            getFloatTimeDomainData(...args) {
+              const ret = Reflect.apply(origGetFloatTime, this, args);
+              perturbAnalyserArray(args[0], 23);
+              return ret;
+            },
+          }.getFloatTimeDomainData;
+          markAsNative(patchedGetFloatTime, 'getFloatTimeDomainData', 1);
+          AnalyserNode.prototype.getFloatTimeDomainData = patchedGetFloatTime;
+        }
       }
     }
   })();`;

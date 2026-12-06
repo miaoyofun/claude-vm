@@ -120,7 +120,7 @@ export function resolveDataDir(options: ResolveDataDirOptions = {}): string {
     homeDir,
     env,
   );
-  if (!fs.existsSync(primaryPath)) {
+  if (!fs.existsSync(path.join(primaryPath, 'state.json'))) {
     const legacyPath = resolvePlatformDataPath(
       LEGACY_APP_DIR_NAME,
       LEGACY_DATA_SUBDIR_NAME,
