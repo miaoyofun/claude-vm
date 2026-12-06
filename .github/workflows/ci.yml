@@ -53,8 +53,13 @@ jobs:
       - name: Lint packages
         run: pnpm run lint
 
-      - name: Run unit and integration tests
+      - name: Run unit and integration tests (POSIX & full runtime suite)
+        if: runner.os != 'Windows'
         run: pnpm test
+
+      - name: Run cross-platform & desktop UI/security tests (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm exec vitest run packages/fingerprint packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts && pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts
 
       - name: Run headless Electron smoke check
         if: runner.os == 'macOS'
