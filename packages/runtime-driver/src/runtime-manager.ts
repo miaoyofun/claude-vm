@@ -34,11 +34,15 @@ import {
   type MaterializedProfileBundle,
 } from './bundle-generator.js';
 import {
+  buildClaudeCodeLaunchCommand,
   buildReadVncAuthSecretCommand,
   buildStageBundleToLimaCommand,
   buildStartProfileNamespaceCommand,
   buildStopProfileNamespaceCommand,
+  launchHostTerminalForProfile,
   type HostCommandSpec,
+  type HostTerminalExecFileFn,
+  type LaunchHostTerminalForProfileResult,
 } from './platform-drivers.js';
 import { PreflightGateError, runProfilePreflightGate } from './preflight.js';
 
@@ -182,6 +186,13 @@ export interface VmStoragePruneOptions {
   limaDownloadCache?: boolean;
   guestVmCaches?: boolean;
   knownProfileIds?: readonly string[];
+  /**
+   * Explicit allowlist of stopped profile IDs whose regenerate-on-demand Chromium/Electron
+   * cache subdirs (`Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`, `DawnWebGPUCache`)
+   * inside `/var/lib/claudedeck/<stoppedProfileId>/homes/{ws,br}` should also be cleared
+   * without touching cookies, storage, IndexedDB, `.claude`, or keyrings.
+   */
+  stoppedProfileIds?: readonly string[];
 }
 
 export interface VmStoragePruneSummary {
@@ -220,6 +231,10 @@ export interface ProfileRuntimeManagerOptions {
   maxHotStageMountBytes?: number;
   /** Explicitly enable/disable Lima guest state cleanup in `removeProfileArtifacts`. */
   enableLimaGuestCleanup?: boolean;
+  /** Invoked when a running profile's guest VNC target refuses connections twice in a row or `claudedeck-base` stops unexpectedly. */
+  onRuntimeUnexpectedExit?: (profileId: string, reason: string) => void;
+  /** Poll interval in ms for live VNC & Lima health checks when `onRuntimeUnexpectedExit` is configured (default: 5000; <= 0 disables background timer). */
+  healthMonitorIntervalMs?: number;
 }
 
 export const DEFAULT_REMOTE_TUNNEL_RESILIENCE = {
@@ -238,6 +253,8 @@ interface ActiveManagedRuntime {
   tunnelClient: TunnelClient | null;
   vncBridge: WsVncBridge | null;
   limaVmName: string | null;
+  vncTargetPort: number | null;
+  consecutiveVncProbeFailures: number;
   validatedMounts: AuthorizedMount[];
 }
 
@@ -250,6 +267,7 @@ interface LimaMountSpec {
 const DEFAULT_LIMA_VM_NAME = 'claudedeck-base';
 const LIMA_HOST_PROXY_UPSTREAM = '192.168.5.2';
 const DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES = 500 * 1024 * 1024;
+const DEFAULT_HEALTH_MONITOR_INTERVAL_MS = 5_000;
 const SAFE_UUID_LIKE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
 const SAFE_PURGE_PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_GUEST_ACCOUNT_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
@@ -716,17 +734,23 @@ export class ProfileRuntimeManager {
   private readonly limaCommandRunner?: LimaExecCommandFn;
   private readonly maxHotStageMountBytes: number;
   private readonly enableLimaGuestCleanup?: boolean;
+  private onRuntimeUnexpectedExit?: (profileId: string, reason: string) => void;
+  private readonly healthMonitorIntervalMs?: number;
 
   private readonly runtimes = new Map<string, ActiveManagedRuntime>();
   private readonly inFlightLimaStarts = new Map<
     string,
     { vmName: string; mounts: readonly AuthorizedMount[] }
   >();
+  private readonly stoppingProfileIds = new Set<string>();
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
   private readonly profileMutexes = new Map<string, Promise<void>>();
   private readonly pendingPurgeProfileIds = new Set<string>();
   private pendingPurgesLoaded = false;
   private limaLifecycleMutex: Promise<void> = Promise.resolve();
+  private activeLimaLifecycleOps = 0;
+  private healthMonitorTimer: NodeJS.Timeout | null = null;
+  private isReconcilingRuntimes = false;
 
   constructor(options: ProfileRuntimeManagerOptions) {
     if (!options.workRootDir || options.workRootDir.trim() === '') {
@@ -753,6 +777,15 @@ export class ProfileRuntimeManager {
       options.maxHotStageMountBytes ?? DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES,
     );
     this.enableLimaGuestCleanup = options.enableLimaGuestCleanup;
+    this.onRuntimeUnexpectedExit = options.onRuntimeUnexpectedExit;
+    this.healthMonitorIntervalMs = options.healthMonitorIntervalMs;
+  }
+
+  public setOnRuntimeUnexpectedExit(
+    handler: ((profileId: string, reason: string) => void) | undefined,
+  ): void {
+    this.onRuntimeUnexpectedExit = handler;
+    this.syncHealthMonitorTimer();
   }
 
   private resolveLimactlBinary(): string | null {
@@ -791,9 +824,11 @@ export class ProfileRuntimeManager {
     });
     this.limaLifecycleMutex = previous.then(() => currentDone);
     await previous;
+    this.activeLimaLifecycleOps += 1;
     try {
       return await fn();
     } finally {
+      this.activeLimaLifecycleOps = Math.max(0, this.activeLimaLifecycleOps - 1);
       release();
     }
   }
@@ -1245,6 +1280,7 @@ export class ProfileRuntimeManager {
       }
 
       // Verify guest runtime binaries are provisioned; auto-provision once if missing,
+      // re-verify claude-desktop/procps/libglib2.0-bin once per VM boot if transient APT failed earlier,
       // and auto-remediate ~2.05 GB v0.1.2 guest cache bloat when /etc/claude-vm/guest-cache-compacted is absent.
       const probeRes = await this.execLimaRaw(
         limactlBin,
@@ -1256,7 +1292,7 @@ export class ProfileRuntimeManager {
           '--',
           'bash',
           '-c',
-          'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; else echo READY; fi; else echo MISSING; fi',
+          'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; elif [[ -f /etc/claude-vm/guest-provisioned && ! -f /run/claudedeck/.claude-desktop-ensured ]] && (! command -v claude-desktop >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1); then echo READY_NEEDS_DESKTOP; else echo READY; fi; else echo MISSING; fi',
         ],
         limaEnv,
         20_000,
@@ -1279,6 +1315,40 @@ export class ProfileRuntimeManager {
           ],
           limaEnv,
           120_000,
+        ).catch(() => undefined);
+        await this.execLimaRaw(
+          limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            vmName,
+            '--',
+            'sudo',
+            '-n',
+            '/opt/claudedeck/guest/install-claude-guest.sh',
+            '--ensure-claude-desktop',
+          ],
+          limaEnv,
+          300_000,
+        ).catch(() => undefined);
+        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
+      } else if (probeState === 'READY_NEEDS_DESKTOP') {
+        await this.execLimaRaw(
+          limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            vmName,
+            '--',
+            'sudo',
+            '-n',
+            '/opt/claudedeck/guest/install-claude-guest.sh',
+            '--ensure-claude-desktop',
+          ],
+          limaEnv,
+          300_000,
         ).catch(() => undefined);
         await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
       } else if (probeState !== 'READY') {
@@ -1621,6 +1691,7 @@ export class ProfileRuntimeManager {
     let vncWsToken: string | null = null;
     let vncAuthPassword: string | null = null;
     let activeLimaVmName: string | null = null;
+    let resolvedVncTargetPort: number | null = null;
     let claudeCodeLaunchCmd: string | null = null;
     let defaultSurface: WorkbenchSurface = 'claude-desktop';
 
@@ -1769,7 +1840,12 @@ export class ProfileRuntimeManager {
 
           vncEndpoint = `vnc://127.0.0.1:${bundle.vncPort}`;
           vncTargetPort = bundle.vncPort;
-          claudeCodeLaunchCmd = `LIMA_HOME=${limaHome} ${limactlBin} shell --workdir / ${this.limaVmName} -- sudo -n ${bundle.profileStateDir}/bin/claudedeck-code-shell`;
+          claudeCodeLaunchCmd = buildClaudeCodeLaunchCommand({
+            limaHomeDir: limaHome,
+            limactlPath: limactlBin,
+            vmName: this.limaVmName,
+            profileStateDir: bundle.profileStateDir,
+          });
         }
 
         if (this.vncTargetPortOverride) {
@@ -1779,6 +1855,7 @@ export class ProfileRuntimeManager {
             vncEndpoint = `vnc://127.0.0.1:${overriddenPort}`;
           }
         }
+        resolvedVncTargetPort = vncTargetPort;
 
         if (this.enableWsVncBridge && vncTargetPort !== null) {
           const wsBridge = new WsVncBridge({
@@ -1824,8 +1901,11 @@ export class ProfileRuntimeManager {
         tunnelClient,
         vncBridge,
         limaVmName: activeLimaVmName,
+        vncTargetPort: resolvedVncTargetPort,
+        consecutiveVncProbeFailures: 0,
         validatedMounts: preflight.validatedMounts,
       });
+      this.syncHealthMonitorTimer();
 
       return cloneRuntimeInfo(info);
     } catch (err) {
@@ -1864,10 +1944,18 @@ export class ProfileRuntimeManager {
   }
 
   public async stop(profileId: string): Promise<RuntimeInstanceInfo> {
-    return this.runExclusiveForProfile(profileId, () => this.stopUnlocked(profileId));
+    this.stoppingProfileIds.add(profileId);
+    try {
+      return await this.runExclusiveForProfile(profileId, () => this.stopUnlocked(profileId));
+    } finally {
+      this.stoppingProfileIds.delete(profileId);
+      this.syncHealthMonitorTimer();
+    }
   }
 
   private async stopUnlocked(profileId: string): Promise<RuntimeInstanceInfo> {
+    this.stoppingProfileIds.add(profileId);
+    try {
     const existing = this.runtimes.get(profileId);
     let stopError: unknown = null;
     let limaStopFailed = false;
@@ -1960,6 +2048,8 @@ export class ProfileRuntimeManager {
         tunnelClient: null,
         vncBridge: null,
         limaVmName: preservedLimaVmName,
+        vncTargetPort: null,
+        consecutiveVncProbeFailures: 0,
         validatedMounts: preservedLimaVmName ? existing.validatedMounts : [],
       });
 
@@ -1990,13 +2080,23 @@ export class ProfileRuntimeManager {
       tunnelClient: null,
       vncBridge: null,
       limaVmName: null,
+      vncTargetPort: null,
+      consecutiveVncProbeFailures: 0,
       validatedMounts: [],
     });
 
     return cloneRuntimeInfo(stoppedInfo);
+    } finally {
+      this.stoppingProfileIds.delete(profileId);
+      this.syncHealthMonitorTimer();
+    }
   }
 
   public async stopAll(options?: StopAllRuntimeOptions): Promise<void> {
+    if (this.healthMonitorTimer !== null) {
+      clearInterval(this.healthMonitorTimer);
+      this.healthMonitorTimer = null;
+    }
     const profileIds = Array.from(
       new Set([...this.runtimes.keys(), ...this.profileMutexes.keys()]),
     );
@@ -2410,6 +2510,294 @@ export class ProfileRuntimeManager {
     return this.lastEgressByProfile.get(profileId) ?? null;
   }
 
+  public async launchHostTerminal(
+    profileId: string,
+    options?: {
+      profileName?: string;
+      platform?: NodeJS.Platform;
+      execFileImpl?: HostTerminalExecFileFn;
+    },
+  ): Promise<LaunchHostTerminalForProfileResult> {
+    const active = this.runtimes.get(profileId);
+    if (!active || active.info.status !== 'running' || !active.info.claudeCodeLaunchCmd) {
+      throw new Error(
+        `Cannot launch host terminal: profile "${profileId}" does not have a running local Claude Code command.`,
+      );
+    }
+    const runtimeScratchDir =
+      active.bundle?.bundleDir ?? path.join(this.workRootDir, 'runtimes', profileId);
+    return await launchHostTerminalForProfile({
+      profileId,
+      profileName: options?.profileName ?? profileId,
+      claudeCodeLaunchCmd: active.info.claudeCodeLaunchCmd,
+      runtimeScratchDir,
+      platform: options?.platform,
+      execFileImpl: options?.execFileImpl,
+    });
+  }
+
+  private hasMonitorableRunningRuntime(): boolean {
+    for (const active of this.runtimes.values()) {
+      if (active.info.status !== 'running') {
+        continue;
+      }
+      if (
+        active.vncTargetPort !== null ||
+        (this.autoExecLima && active.limaVmName !== null)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private syncHealthMonitorTimer(): void {
+    const configuredInterval =
+      this.healthMonitorIntervalMs ?? DEFAULT_HEALTH_MONITOR_INTERVAL_MS;
+    const monitorEnabled =
+      configuredInterval > 0 &&
+      (this.onRuntimeUnexpectedExit !== undefined ||
+        (this.healthMonitorIntervalMs !== undefined && this.healthMonitorIntervalMs > 0)) &&
+      this.hasMonitorableRunningRuntime();
+
+    if (!monitorEnabled) {
+      if (this.healthMonitorTimer !== null) {
+        clearInterval(this.healthMonitorTimer);
+        this.healthMonitorTimer = null;
+      }
+      return;
+    }
+
+    if (this.healthMonitorTimer === null) {
+      const safeInterval = Math.max(25, configuredInterval);
+      this.healthMonitorTimer = setInterval(() => {
+        void this.reconcileRunningRuntimesOnce();
+      }, safeInterval);
+      this.healthMonitorTimer.unref?.();
+    }
+  }
+
+  private async handleDetectedUnexpectedExit(
+    profileId: string,
+    active: ActiveManagedRuntime,
+    reason: string,
+    opts: { vmStillRunning: boolean },
+  ): Promise<boolean> {
+    if (
+      this.runtimes.get(profileId) !== active ||
+      active.info.status !== 'running' ||
+      this.stoppingProfileIds.has(profileId) ||
+      this.inFlightLimaStarts.has(profileId)
+    ) {
+      return false;
+    }
+
+    this.stoppingProfileIds.add(profileId);
+    try {
+      const prevVmName = active.limaVmName;
+      if (active.tunnelClient) {
+        await active.tunnelClient.close().catch(() => undefined);
+        active.tunnelClient = null;
+      }
+      if (active.vncBridge) {
+        await active.vncBridge.stop().catch(() => undefined);
+        active.vncBridge = null;
+      }
+      if (opts.vmStillRunning && this.autoExecLima && prevVmName) {
+        const limactlBin = this.resolveLimactlBinary();
+        if (limactlBin) {
+          try {
+            const { rootDir, limaHome } = this.peekLimaDirectories();
+            const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+            const stopSpec = buildStopProfileNamespaceCommand(prevVmName, profileId, limactlBin);
+            await this.execLimaSpec(stopSpec, limaEnv, 15_000).catch(() => undefined);
+          } catch {
+            // ignore best-effort cleanup failure after unexpected guest crash
+          }
+        }
+      }
+
+      const crashedInfo: RuntimeInstanceInfo = {
+        ...active.info,
+        status: 'error',
+        activeSurfaces: [],
+        vncEndpoint: null,
+        vncWsEndpoint: null,
+        vncWsToken: null,
+        vncAuthPassword: null,
+        limaVmName: null,
+        claudeCodeLaunchCmd: null,
+        codeSessionId: null,
+        tunnelConnected: false,
+        appliedEnv: {},
+        mountedPaths: [],
+        startedAt: null,
+      };
+
+      this.runtimes.set(profileId, {
+        info: crashedInfo,
+        bundle: active.bundle,
+        bridge: null,
+        tunnelClient: null,
+        vncBridge: null,
+        limaVmName: null,
+        vncTargetPort: null,
+        consecutiveVncProbeFailures: 0,
+        validatedMounts: [],
+      });
+    } finally {
+      this.stoppingProfileIds.delete(profileId);
+      this.syncHealthMonitorTimer();
+    }
+
+    try {
+      this.onRuntimeUnexpectedExit?.(profileId, reason);
+    } catch {
+      // Never allow callback exceptions to crash health reconciliation
+    }
+    return true;
+  }
+
+  /**
+   * Non-blocking health check across currently running local runtimes:
+   *   1. When `autoExecLima === true`, checks `limactl list --json` (unless a Lima lifecycle op is in-flight)
+   *      and transitions any running profile whose `claudedeck-base` VM became `Stopped` unexpectedly.
+   *   2. Probes each running profile's local VNC TCP socket (`127.0.0.1:<vncPort>`) and transitions the
+   *      runtime if connections are refused twice in a row outside `provisioning`/`stopping`.
+   */
+  public async reconcileRunningRuntimesOnce(): Promise<string[]> {
+    if (this.isReconcilingRuntimes) {
+      return [];
+    }
+    this.isReconcilingRuntimes = true;
+    const exitedIds: string[] = [];
+
+    try {
+      const candidates = Array.from(this.runtimes.entries()).filter(
+        ([id, active]) =>
+          active.info.status === 'running' &&
+          !this.inFlightLimaStarts.has(id) &&
+          !this.stoppingProfileIds.has(id) &&
+          !this.profileMutexes.has(id),
+      );
+      if (candidates.length === 0) {
+        return [];
+      }
+
+      // 1. Non-blocking Lima VM status reconciliation strictly when autoExecLima === true
+      if (
+        this.autoExecLima &&
+        this.activeLimaLifecycleOps === 0 &&
+        candidates.some(([, active]) => active.limaVmName !== null)
+      ) {
+        const limactlBin = this.resolveLimactlBinary();
+        if (limactlBin) {
+          const { rootDir, limaHome } = this.peekLimaDirectories();
+          const vmInstanceDir = path.join(limaHome, this.limaVmName);
+          if (fs.existsSync(vmInstanceDir) || Boolean(this.limaCommandRunner)) {
+            let statuses: Map<string, string> | null = null;
+            try {
+              const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+              const listRes = await this.execLimaRaw(
+                limactlBin,
+                ['list', '--json'],
+                limaEnv,
+                5_000,
+              );
+              statuses = parseLimaListStatuses(String(listRes.stdout));
+            } catch {
+              statuses = null;
+            }
+
+            if (statuses !== null) {
+              for (const [profileId, active] of candidates) {
+                if (!active.limaVmName) continue;
+                if (
+                  this.runtimes.get(profileId) !== active ||
+                  active.info.status !== 'running' ||
+                  this.stoppingProfileIds.has(profileId) ||
+                  this.inFlightLimaStarts.has(profileId) ||
+                  this.profileMutexes.has(profileId)
+                ) {
+                  continue;
+                }
+                const vmState = statuses.get(active.limaVmName);
+                if (!vmState || vmState.toLowerCase() !== 'running') {
+                  const transitioned = await this.handleDetectedUnexpectedExit(
+                    profileId,
+                    active,
+                    `Shared Lima VM "${active.limaVmName}" transitioned to ${vmState ?? 'Stopped'} unexpectedly while profile was running.`,
+                    { vmStillRunning: false },
+                  );
+                  if (transitioned) {
+                    exitedIds.push(profileId);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Two-strike TCP reachability probe on guest VNC socket
+      for (const [profileId, active] of candidates) {
+        if (exitedIds.includes(profileId) || active.vncTargetPort === null) {
+          continue;
+        }
+        if (
+          this.runtimes.get(profileId) !== active ||
+          active.info.status !== 'running' ||
+          this.stoppingProfileIds.has(profileId) ||
+          this.inFlightLimaStarts.has(profileId) ||
+          this.profileMutexes.has(profileId)
+        ) {
+          active.consecutiveVncProbeFailures = 0;
+          continue;
+        }
+
+        if (active.vncBridge !== null && active.vncBridge.getActiveConnectionCount() > 0) {
+          active.consecutiveVncProbeFailures = 0;
+          continue;
+        }
+
+        const accepting = await isLocalTcpPortAccepting('127.0.0.1', active.vncTargetPort, 400);
+
+        if (
+          this.runtimes.get(profileId) !== active ||
+          active.info.status !== 'running' ||
+          this.stoppingProfileIds.has(profileId) ||
+          this.inFlightLimaStarts.has(profileId) ||
+          this.profileMutexes.has(profileId)
+        ) {
+          active.consecutiveVncProbeFailures = 0;
+          continue;
+        }
+
+        if (accepting) {
+          active.consecutiveVncProbeFailures = 0;
+        } else {
+          active.consecutiveVncProbeFailures += 1;
+          if (active.consecutiveVncProbeFailures >= 2) {
+            const transitioned = await this.handleDetectedUnexpectedExit(
+              profileId,
+              active,
+              `Guest VNC socket 127.0.0.1:${active.vncTargetPort} refused connections twice in a row.`,
+              { vmStillRunning: Boolean(this.autoExecLima && active.limaVmName !== null) },
+            );
+            if (transitioned) {
+              exitedIds.push(profileId);
+            }
+          }
+        }
+      }
+
+      return exitedIds;
+    } finally {
+      this.isReconcilingRuntimes = false;
+      this.syncHealthMonitorTimer();
+    }
+  }
+
   private shouldPurgeLimaGuestState(): boolean {
     if (this.enableLimaGuestCleanup !== undefined) {
       return this.enableLimaGuestCleanup;
@@ -2611,10 +2999,35 @@ export class ProfileRuntimeManager {
     };
   }
 
+  private collectSafeStoppedCachePruneProfileIds(
+    stoppedProfileIds?: readonly string[],
+  ): string[] {
+    if (!stoppedProfileIds || stoppedProfileIds.length === 0) {
+      return [];
+    }
+    const safeSet = new Set<string>();
+    for (const rawId of stoppedProfileIds) {
+      const trimmed = rawId.trim();
+      if (!SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(trimmed)) {
+        continue;
+      }
+      const active = this.runtimes.get(trimmed);
+      if (active?.info.status === 'running') {
+        continue;
+      }
+      if (this.inFlightLimaStarts.has(trimmed) || this.profileMutexes.has(trimmed)) {
+        continue;
+      }
+      safeSet.add(trimmed);
+    }
+    return Array.from(safeSet).sort();
+  }
+
   private async probeRunningGuestStorage(
     limactlBin: string,
     limaEnv: Record<string, string>,
     knownProfileIds?: readonly string[],
+    stoppedProfileIds?: readonly string[],
   ): Promise<{
     usedBytes: number | null;
     totalBytes: number | null;
@@ -2623,6 +3036,7 @@ export class ProfileRuntimeManager {
     await this.loadPendingPurgesFromDisk();
     const { enforceKnownFilter, protectedIds, pendingIds } =
       this.collectProtectedGuestProfileIds(knownProfileIds);
+    const safeStoppedIds = this.collectSafeStoppedCachePruneProfileIds(stoppedProfileIds);
 
     const res = await this.execLimaRaw(
       limactlBin,
@@ -2643,7 +3057,8 @@ export class ProfileRuntimeManager {
           'set -euo pipefail',
           'ENFORCE_KNOWN="$1"',
           'PENDING_CSV="$2"',
-          'shift 2',
+          'STOPPED_CSV="$3"',
+          'shift 3',
           'NL=$\'\\n\'',
           'PROTECTED_IDS="${NL}"',
           'for pid in "$@"; do',
@@ -2672,6 +3087,34 @@ export class ProfileRuntimeManager {
           '    b="$(du -sk -- "${target}" 2>/dev/null | awk \'{print $1 * 1024}\' || true)"',
           '  fi',
           '  [[ "${b}" =~ ^[0-9]+$ ]] && echo "${b}" || echo 0',
+          '}',
+          'measure_app_cache_subdirs() {',
+          '  local app_dir="$1"',
+          '  [[ -d "${app_dir}" && ! -L "${app_dir}" ]] || return 0',
+          '  local cname sub_profile part_dir',
+          '  for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+          '    if [[ -d "${app_dir}/${cname}" && ! -L "${app_dir}/${cname}" ]]; then',
+          '      RECLAIM=$(( RECLAIM + $(dir_bytes "${app_dir}/${cname}") ))',
+          '    fi',
+          '  done',
+          '  for sub_profile in "${app_dir}/Default" "${app_dir}"/Profile\\ *; do',
+          '    [[ -d "${sub_profile}" && ! -L "${sub_profile}" ]] || continue',
+          '    for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+          '      if [[ -d "${sub_profile}/${cname}" && ! -L "${sub_profile}/${cname}" ]]; then',
+          '        RECLAIM=$(( RECLAIM + $(dir_bytes "${sub_profile}/${cname}") ))',
+          '      fi',
+          '    done',
+          '  done',
+          '  if [[ -d "${app_dir}/Partitions" && ! -L "${app_dir}/Partitions" ]]; then',
+          '    for part_dir in "${app_dir}/Partitions"/*; do',
+          '      [[ -d "${part_dir}" && ! -L "${part_dir}" ]] || continue',
+          '      for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+          '        if [[ -d "${part_dir}/${cname}" && ! -L "${part_dir}/${cname}" ]]; then',
+          '          RECLAIM=$(( RECLAIM + $(dir_bytes "${part_dir}/${cname}") ))',
+          '        fi',
+          '      done',
+          '    done',
+          '  fi',
           '}',
           'RECLAIM=0',
           'shopt -s nullglob dotglob',
@@ -2710,12 +3153,30 @@ export class ProfileRuntimeManager {
           '      RECLAIM=$(( RECLAIM + $(dir_bytes "${prof_dir}") ))',
           '    fi',
           '  done',
+          '  if [[ -n "${STOPPED_CSV}" ]]; then',
+          '    IFS=\',\' read -r -a stopped_arr <<< "${STOPPED_CSV}"',
+          '    for spid in "${stopped_arr[@]}"; do',
+          '      [[ "${spid}" =~ ^[0-9a-fA-F-]{8,64}$ ]] || continue',
+          '      [[ ! -e "/run/claudedeck/${spid}" ]] || continue',
+          '      sp_dir="/var/lib/claudedeck/${spid}"',
+          '      [[ -d "${sp_dir}" && ! -L "${sp_dir}" ]] || continue',
+          '      [[ -d "${sp_dir}/homes" && ! -L "${sp_dir}/homes" ]] || continue',
+          '      if [[ -d "${sp_dir}/homes/ws" && ! -L "${sp_dir}/homes/ws" && -d "${sp_dir}/homes/ws/.config" && ! -L "${sp_dir}/homes/ws/.config" ]]; then',
+          '        measure_app_cache_subdirs "${sp_dir}/homes/ws/.config/Claude"',
+          '        measure_app_cache_subdirs "${sp_dir}/homes/ws/.config/chromium-oauth"',
+          '      fi',
+          '      if [[ -d "${sp_dir}/homes/br" && ! -L "${sp_dir}/homes/br" && -d "${sp_dir}/homes/br/.config" && ! -L "${sp_dir}/homes/br/.config" ]]; then',
+          '        measure_app_cache_subdirs "${sp_dir}/homes/br/.config/chromium"',
+          '      fi',
+          '    done',
+          '  fi',
           'fi',
           'printf \'CLAUDEVM_STORAGE\\t%s\\t%s\\t%s\\n\' "${ROOT_USED}" "${ROOT_TOTAL}" "${RECLAIM}"',
         ].join('\n'),
         '--',
         enforceKnownFilter ? '1' : '0',
         pendingIds.join(','),
+        safeStoppedIds.join(','),
         ...protectedIds,
       ],
       limaEnv,
@@ -2932,6 +3393,7 @@ export class ProfileRuntimeManager {
     const pruneLima = options?.limaDownloadCache ?? true;
     const pruneGuest = options?.guestVmCaches ?? true;
     const knownProfileIds = options?.knownProfileIds;
+    const stoppedProfileIds = options?.stoppedProfileIds;
 
     return await this.runExclusiveLimaLifecycle(async () => {
       const { rootDir, limaHome } = this.peekLimaDirectories();
@@ -3025,6 +3487,7 @@ export class ProfileRuntimeManager {
                 limactlBin,
                 limaEnv,
                 knownProfileIds,
+                stoppedProfileIds,
               ).catch(() => ({ usedBytes: null, totalBytes: null, reclaimableBytes: 0 }));
 
               if (knownProfileIds !== undefined) {
@@ -3082,6 +3545,8 @@ export class ProfileRuntimeManager {
 
               const { protectedIds: stageKeepIds } =
                 this.collectProtectedGuestProfileIds(knownProfileIds);
+              const safeStoppedIds =
+                this.collectSafeStoppedCachePruneProfileIds(stoppedProfileIds);
               await this.execLimaRaw(
                 limactlBin,
                 [
@@ -3099,6 +3564,8 @@ export class ProfileRuntimeManager {
                   '-c',
                   [
                     'set -euo pipefail',
+                    'STOPPED_PRUNE_CSV="$1"',
+                    'shift',
                     'NL=$\'\\n\'',
                     'KEEP_STAGE="${NL}"',
                     'for pid in "$@"; do',
@@ -3122,9 +3589,61 @@ export class ProfileRuntimeManager {
                     '    rm -rf --one-file-system -- "${stage_d}"',
                     '  fi',
                     'done',
+                    'purge_app_regenerate_caches() {',
+                    '  local app_dir="$1"',
+                    '  [[ -d "${app_dir}" && ! -L "${app_dir}" ]] || return 0',
+                    '  local cname sub_profile part_dir',
+                    '  for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+                    '    if [[ -d "${app_dir}/${cname}" && ! -L "${app_dir}/${cname}" ]]; then',
+                    '      rm -rf --one-file-system -- "${app_dir}/${cname}"',
+                    '    fi',
+                    '  done',
+                    '  for sub_profile in "${app_dir}/Default" "${app_dir}"/Profile\\ *; do',
+                    '    [[ -d "${sub_profile}" && ! -L "${sub_profile}" ]] || continue',
+                    '    for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+                    '      if [[ -d "${sub_profile}/${cname}" && ! -L "${sub_profile}/${cname}" ]]; then',
+                    '        rm -rf --one-file-system -- "${sub_profile}/${cname}"',
+                    '      fi',
+                    '    done',
+                    '  done',
+                    '  if [[ -d "${app_dir}/Partitions" && ! -L "${app_dir}/Partitions" ]]; then',
+                    '    for part_dir in "${app_dir}/Partitions"/*; do',
+                    '      [[ -d "${part_dir}" && ! -L "${part_dir}" ]] || continue',
+                    '      for cname in "Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache"; do',
+                    '        if [[ -d "${part_dir}/${cname}" && ! -L "${part_dir}/${cname}" ]]; then',
+                    '          rm -rf --one-file-system -- "${part_dir}/${cname}"',
+                    '        fi',
+                    '      done',
+                    '    done',
+                    '  fi',
+                    '}',
+                    'if [[ -n "${STOPPED_PRUNE_CSV}" && -d /var/lib/claudedeck && ! -L /var/lib/claudedeck ]]; then',
+                    '  ACTIVE_NETNS="$(ip netns list 2>/dev/null | awk \'{print $1}\' || true)"',
+                    '  IFS=\',\' read -r -a sp_arr <<< "${STOPPED_PRUNE_CSV}"',
+                    '  for spid in "${sp_arr[@]}"; do',
+                    '    [[ "${spid}" =~ ^[0-9a-fA-F-]{8,64}$ ]] || continue',
+                    '    [[ ! -e "/run/claudedeck/${spid}" ]] || continue',
+                    '    short_spid="${spid//-/}"',
+                    '    short_spid="${short_spid:0:8}"',
+                    '    if [[ -n "${ACTIVE_NETNS}" ]] && printf \'%s\\n\' "${ACTIVE_NETNS}" | grep -Fxq "cd_prof_${short_spid}"; then',
+                    '      continue',
+                    '    fi',
+                    '    sp_dir="/var/lib/claudedeck/${spid}"',
+                    '    [[ -d "${sp_dir}" && ! -L "${sp_dir}" ]] || continue',
+                    '    [[ -d "${sp_dir}/homes" && ! -L "${sp_dir}/homes" ]] || continue',
+                    '    if [[ -d "${sp_dir}/homes/ws" && ! -L "${sp_dir}/homes/ws" && -d "${sp_dir}/homes/ws/.config" && ! -L "${sp_dir}/homes/ws/.config" ]]; then',
+                    '      purge_app_regenerate_caches "${sp_dir}/homes/ws/.config/Claude"',
+                    '      purge_app_regenerate_caches "${sp_dir}/homes/ws/.config/chromium-oauth"',
+                    '    fi',
+                    '    if [[ -d "${sp_dir}/homes/br" && ! -L "${sp_dir}/homes/br" && -d "${sp_dir}/homes/br/.config" && ! -L "${sp_dir}/homes/br/.config" ]]; then',
+                    '      purge_app_regenerate_caches "${sp_dir}/homes/br/.config/chromium"',
+                    '    fi',
+                    '  done',
+                    'fi',
                     'fstrim / 2>/dev/null || true',
                   ].join('\n'),
                   '--',
+                  safeStoppedIds.join(','),
                   ...stageKeepIds,
                 ],
                 limaEnv,
@@ -3135,6 +3654,7 @@ export class ProfileRuntimeManager {
                 limactlBin,
                 limaEnv,
                 knownProfileIds,
+                stoppedProfileIds,
               ).catch(() => ({ usedBytes: null, totalBytes: null, reclaimableBytes: 0 }));
 
               const usedDelta =
@@ -3167,6 +3687,24 @@ export class ProfileRuntimeManager {
         guestStatus,
         guestDetail,
       };
+    });
+  }
+
+  /**
+   * Compacts guest APT/npm/journal caches inside a running `claudedeck-base` VM and, ONLY for
+   * profile IDs explicitly passed in `stoppedProfileIds`, clears safe regenerate-on-demand
+   * Chromium/Electron cache subdirs (`Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`,
+   * `DawnWebGPUCache`) under `/var/lib/claudedeck/<stoppedProfileId>/homes/{ws,br}`.
+   */
+  public async pruneLimaGuestCaches(options?: {
+    knownProfileIds?: readonly string[];
+    stoppedProfileIds?: readonly string[];
+  }): Promise<VmStoragePruneSummary> {
+    return await this.pruneStorageCaches({
+      limaDownloadCache: false,
+      guestVmCaches: true,
+      knownProfileIds: options?.knownProfileIds,
+      stoppedProfileIds: options?.stoppedProfileIds,
     });
   }
 

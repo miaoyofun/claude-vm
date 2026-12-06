@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
   TunnelServer,
@@ -149,35 +150,144 @@ export function validatePublicHost(rawPublicHost: string): string {
   return rawPublicHost;
 }
 
+function normalizeDirForCompare(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  const stripped =
+    resolved === path.parse(resolved).root ? resolved : resolved.replace(/[\\/]+$/, '');
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? stripped.toLowerCase()
+    : stripped;
+}
+
+function canonicalizeDirForCompare(dirPath: string): string {
+  try {
+    return normalizeDirForCompare(fs.realpathSync(dirPath));
+  } catch {
+    return normalizeDirForCompare(dirPath);
+  }
+}
+
+function isMacOsSystemRootAlias(candidateAbsPath: string): boolean {
+  if (process.platform !== 'darwin') {
+    return false;
+  }
+  if (
+    candidateAbsPath !== '/var' &&
+    candidateAbsPath !== '/tmp' &&
+    candidateAbsPath !== '/etc'
+  ) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(candidateAbsPath) === `/private${candidateAbsPath}`;
+  } catch {
+    return false;
+  }
+}
+
+function assertNoSymlinksAlongDataDir(resolved: string, rawDataDir: string): void {
+  const parsed = path.parse(resolved);
+  const relSegments = resolved
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  let current = parsed.root;
+
+  for (const segment of relSegments) {
+    current = path.join(current, segment);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      if (current !== resolved && isMacOsSystemRootAlias(current)) {
+        continue;
+      }
+      throw new Error(
+        `Refusing to use symlinked dataDir or ancestor symlink ("${current}"): "${rawDataDir}".`,
+      );
+    }
+
+    if (!st.isDirectory()) {
+      if (current === resolved) {
+        throw new Error(`dataDir "${rawDataDir}" exists and is not a directory.`);
+      }
+      throw new Error(
+        `Ancestor component "${current}" of dataDir "${rawDataDir}" is not a directory.`,
+      );
+    }
+  }
+}
+
+function assertNotBroadSharedDir(targetPath: string, rawDataDir: string): void {
+  const normTarget = normalizeDirForCompare(targetPath);
+  const canonTarget = canonicalizeDirForCompare(targetPath);
+
+  const rawTmp = os.tmpdir();
+  const rawHome = os.homedir();
+  const forbiddenExact = new Set<string>([
+    normalizeDirForCompare(rawTmp),
+    canonicalizeDirForCompare(rawTmp),
+    normalizeDirForCompare(rawHome),
+    canonicalizeDirForCompare(rawHome),
+  ]);
+
+  if (process.platform !== 'win32') {
+    for (const posixShared of ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/Users', '/home']) {
+      forbiddenExact.add(normalizeDirForCompare(posixShared));
+      forbiddenExact.add(canonicalizeDirForCompare(posixShared));
+    }
+  }
+
+  if (forbiddenExact.has(normTarget) || forbiddenExact.has(canonTarget)) {
+    throw new Error(
+      `Refusing to use raw os.tmpdir() or os.homedir() directly as dataDir: "${rawDataDir}". Use a dedicated subdirectory instead.`,
+    );
+  }
+}
+
 async function ensureSafeDataDir(rawDataDir: string): Promise<string> {
+  if (rawDataDir.includes('\0')) {
+    throw new Error('Invalid dataDir path (contains null byte).');
+  }
   const trimmed = rawDataDir.trim();
-  if (!trimmed || trimmed === '/') {
+  if (!trimmed || trimmed === '/' || trimmed === '\\') {
     throw new Error(`Invalid dataDir path: "${rawDataDir}".`);
   }
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    throw new Error(
+      `Refusing to use Windows UNC or device path as dataDir: "${rawDataDir}".`,
+    );
+  }
+
   const resolved = path.resolve(trimmed);
+  if (resolved.startsWith('\\\\')) {
+    throw new Error(
+      `Refusing to use Windows UNC or device path as dataDir: "${rawDataDir}".`,
+    );
+  }
   if (resolved === path.parse(resolved).root) {
     throw new Error(`Refusing to use filesystem root as dataDir: "${rawDataDir}".`);
   }
 
-  try {
-    const preStat = await fs.promises.lstat(resolved);
-    if (preStat.isSymbolicLink()) {
-      throw new Error(`Refusing to use symlinked dataDir: "${rawDataDir}".`);
-    }
-    if (!preStat.isDirectory()) {
-      throw new Error(`dataDir "${rawDataDir}" exists and is not a directory.`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw err;
-    }
-  }
+  assertNotBroadSharedDir(resolved, rawDataDir);
+  assertNoSymlinksAlongDataDir(resolved, rawDataDir);
 
   await fs.promises.mkdir(resolved, { recursive: true, mode: 0o700 });
+
+  assertNoSymlinksAlongDataDir(resolved, rawDataDir);
   const postStat = await fs.promises.lstat(resolved);
   if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
     throw new Error(`Refusing to use symlinked or non-directory dataDir: "${rawDataDir}".`);
   }
+  assertNotBroadSharedDir(resolved, rawDataDir);
+
   if (process.platform !== 'win32') {
     await fs.promises.chmod(resolved, 0o700);
   }

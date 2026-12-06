@@ -21,6 +21,7 @@ import {
   probeNodeTcpLatency,
   validateProxyChainCompatibility,
   verifyExitThroughProxy,
+  withWindowsFileLockRetry,
   type MihomoUnexpectedExitContext,
 } from './index.js';
 import {
@@ -771,7 +772,7 @@ proxies:
       expect(parsed['allow-lan']).toBe(false);
       expect(parsed['bind-address']).toBe('127.0.0.1');
       expect(parsed.ipv6).toBe(false);
-      expect(parsed.rules).toEqual(['MATCH,REJECT']);
+      expect(parsed.rules).toEqual(['DST-PORT,53,REJECT', 'MATCH,REJECT']);
 
       // Verify DIRECT never appears in rules or listener proxy targets
       expect(JSON.stringify(parsed.rules)).not.toContain('DIRECT');
@@ -795,7 +796,7 @@ proxies:
         port: 34100,
         network: ['tcp', 'udp'],
         target: '1.1.1.1:53',
-        proxy: 'chain-chain-3hop-exit',
+        proxy: '__dns-hijack__',
       });
       expect(dnsListeners[1]).toMatchObject({
         type: 'tunnel',
@@ -2422,9 +2423,13 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
       });
 
       const parsedGw = YAML.parse(compiledGw.yaml) as Record<string, unknown>;
-      expect(parsedGw.rules).toEqual(['MATCH,REJECT']);
+      expect(parsedGw.rules).toEqual(['DST-PORT,53,REJECT', 'MATCH,REJECT']);
       expect(JSON.stringify(parsedGw.rules)).not.toContain('DIRECT');
       expect((parsedGw.dns as Record<string, unknown>).listen).toBeUndefined();
+      expect((parsedGw.dns as Record<string, unknown>).nameserver).toEqual([
+        'https://1.1.1.1/dns-query#US-Gateway-Node',
+        'https://8.8.8.8/dns-query#US-Gateway-Node',
+      ]);
 
       const gwListeners = parsedGw.listeners as Array<Record<string, unknown>>;
       const slot12Mixed = gwListeners.find(
@@ -3897,10 +3902,8 @@ setInterval(() => {}, 10000);
       for (const l of badChainDoc.listeners as Array<Record<string, unknown>>) {
         expect(l.proxy).toBe('REJECT');
       }
-      expect((badChainDoc.dns as Record<string, unknown>).nameserver).toEqual([
-        'https://1.1.1.1/dns-query',
-        'https://8.8.8.8/dns-query',
-      ]);
+      expect((badChainDoc.dns as Record<string, unknown>).enable).toBe(false);
+      expect((badChainDoc.dns as Record<string, unknown>).nameserver).toEqual(['127.0.0.1']);
     });
 
     it('passes scoped MihomoUnexpectedExitContext and wipes per-instance dataDir on unexpected crash', async () => {
@@ -4453,6 +4456,188 @@ proxies:
       });
       expect(authSocksBad.ok).toBe(false);
       expect(authSocksBad.error).toMatch(/authentication rejected/i);
+    });
+
+    it('enforces multi-binding DoH #__dns-egress__ routing, REJECT-only DoH disable, atomic mihomo.pid lifecycle, and win32 EBUSY/EPERM retry', async () => {
+      // 1. bindings.length === 0 disables external DoH completely
+      const emptyCompiled = compileMihomoConfig({
+        nodes: [],
+        chains: [],
+        profileBindings: [],
+      });
+      const emptyDoc = YAML.parse(emptyCompiled.yaml) as Record<string, unknown>;
+      expect((emptyDoc.dns as Record<string, unknown>).enable).toBe(false);
+      expect((emptyDoc.dns as Record<string, unknown>).nameserver).toEqual(['127.0.0.1']);
+      expect(emptyCompiled.yaml).not.toContain('https://1.1.1.1/dns-query\n');
+      expect(emptyDoc.rules).toEqual(['DST-PORT,53,REJECT', 'MATCH,REJECT']);
+
+      // 2. Multi-binding (>= 2 distinct upstreams, mixing TCP-only HTTP & UDP SOCKS5) emits #__dns-egress__ + __dns-hijack__
+      const nodeHttp = createManualProxyNode('manual', {
+        name: 'Multi-HTTP',
+        protocol: 'http',
+        server: '198.51.100.20',
+        port: 8080,
+        tls: false,
+      });
+      const nodeSocks = createManualProxyNode('manual', {
+        name: 'Multi-SOCKS5',
+        protocol: 'socks5',
+        server: '198.51.100.21',
+        port: 1080,
+        tls: false,
+      });
+      const multiCompiled = compileMihomoConfig({
+        nodes: [nodeHttp, nodeSocks],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: '10101010-1111-4111-8111-000000000001',
+            binding: {
+              mode: 'node',
+              targetId: nodeHttp.id,
+              expectedCountryCode: 'US',
+              dedicatedMixedPort: 24130,
+              dedicatedDnsPort: 34130,
+            },
+          },
+          {
+            profileId: '20202020-2222-4222-8222-000000000002',
+            binding: {
+              mode: 'node',
+              targetId: nodeSocks.id,
+              expectedCountryCode: 'GB',
+              dedicatedMixedPort: 24131,
+              dedicatedDnsPort: 34131,
+            },
+          },
+        ],
+      });
+      const multiDoc = YAML.parse(multiCompiled.yaml) as Record<string, unknown>;
+      const multiDns = multiDoc.dns as Record<string, unknown>;
+      expect(multiDns.enable).toBe(true);
+      expect(multiDns.nameserver).toEqual([
+        'https://1.1.1.1/dns-query#__dns-egress__',
+        'https://8.8.8.8/dns-query#__dns-egress__',
+      ]);
+      expect(multiDoc['proxy-groups']).toEqual([
+        {
+          name: '__dns-egress__',
+          type: 'fallback',
+          proxies: ['Multi-HTTP', 'Multi-SOCKS5'],
+          url: 'https://cp.cloudflare.com/generate_204',
+          interval: 300,
+        },
+      ]);
+      const multiListeners = multiDoc.listeners as Array<Record<string, unknown>>;
+      expect(multiListeners.find((l) => l.port === 34130)?.proxy).toBe('__dns-hijack__');
+      expect(multiListeners.find((l) => l.port === 34131)?.proxy).toBe('Multi-SOCKS5');
+      expect(multiDoc.rules).toEqual(['DST-PORT,53,REJECT', 'MATCH,REJECT']);
+
+      // 3. Atomic <workDir>/mihomo.pid creation on spawn and removal on stop()
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-pidfile-test-'));
+      tempDirs.push(workDir);
+      const binDir = path.join(workDir, 'bin');
+      await fsp.mkdir(binDir, { recursive: true });
+      const fakeBin = path.join(binDir, 'mihomo');
+      const mixedPort1 = await getUnusedHighPort();
+      const dnsPort1 = await getUnusedHighPort();
+      const mixedPort2 = await getUnusedHighPort();
+      const dnsPort2 = await getUnusedHighPort();
+
+      const pidScript = `#!${process.execPath}
+const fs = require('node:fs');
+const net = require('node:net');
+const fIdx = process.argv.indexOf('-f');
+const cfgPath = fIdx !== -1 ? process.argv[fIdx + 1] : '';
+const content = cfgPath ? fs.readFileSync(cfgPath, 'utf8') : '';
+const ports = [...content.matchAll(/^\\s*port:\\s*(\\d+)\\s*$/gm)].map((m) => Number(m[1]));
+for (const p of ports) {
+  const srv = net.createServer((s) => s.end());
+  srv.listen(p, '127.0.0.1');
+}
+setInterval(() => {}, 10000);
+`;
+      await fsp.writeFile(fakeBin, pidScript, { mode: 0o755 });
+      await fsp.chmod(fakeBin, 0o755);
+
+      const sidecar = new MihomoSidecarManager({ workDir });
+      sidecarsToStop.push(sidecar);
+      const pidFilePath = path.join(workDir, 'mihomo.pid');
+      expect(fs.existsSync(pidFilePath)).toBe(false);
+
+      await sidecar.applyConfig({
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'aaaa5555-5555-4555-8555-000000000001',
+            binding: {
+              mode: 'node',
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: mixedPort1,
+              dedicatedDnsPort: dnsPort1,
+            },
+          },
+          {
+            profileId: 'bbbb6666-6666-4666-8666-000000000002',
+            binding: {
+              mode: 'node',
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: mixedPort2,
+              dedicatedDnsPort: dnsPort2,
+            },
+          },
+        ],
+      });
+
+      expect(fs.existsSync(pidFilePath)).toBe(true);
+      const pidStat = await fsp.lstat(pidFilePath);
+      expect(pidStat.isSymbolicLink()).toBe(false);
+      const pidLines = (await fsp.readFile(pidFilePath, 'utf8'))
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => Number(line));
+      expect(pidLines).toHaveLength(2);
+      expect(pidLines[0]).toBe(sidecar.getPid());
+      for (const pid of pidLines) {
+        expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      }
+
+      await sidecar.stop();
+      expect(fs.existsSync(pidFilePath)).toBe(false);
+
+      // 4. withWindowsFileLockRetry retries EBUSY/EPERM up to 3 attempts on win32
+      let winAttempts = 0;
+      const winResult = await withWindowsFileLockRetry(
+        async () => {
+          winAttempts += 1;
+          if (winAttempts < 3) {
+            const err = new Error('resource busy or locked') as NodeJS.ErrnoException;
+            err.code = winAttempts === 1 ? 'EBUSY' : 'EPERM';
+            throw err;
+          }
+          return 'ok-on-3rd';
+        },
+        { platform: 'win32', maxAttempts: 3, delayMs: 10 },
+      );
+      expect(winResult).toBe('ok-on-3rd');
+      expect(winAttempts).toBe(3);
+
+      let posixAttempts = 0;
+      await expect(
+        withWindowsFileLockRetry(
+          async () => {
+            posixAttempts += 1;
+            const err = new Error('not retried on darwin') as NodeJS.ErrnoException;
+            err.code = 'EBUSY';
+            throw err;
+          },
+          { platform: 'darwin', maxAttempts: 3, delayMs: 10 },
+        ),
+      ).rejects.toThrow('not retried on darwin');
+      expect(posixAttempts).toBe(1);
     });
   });
 });

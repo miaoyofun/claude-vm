@@ -5126,4 +5126,417 @@ describe('Claude-VM Desktop Console UI', () => {
       delete (window as unknown as { claudedeck?: unknown }).claudedeck;
     }
   });
+
+  it('supports v0.1.5 1-click Open in Terminal, Workbench TranslationDrawer zh->en preview, Jailed Explorer filter/copy, and translator-companion route', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    stubNavigatorClipboard(writeTextMock);
+
+    const api = getBridgeApi({ DEV: false, MODE: 'test' });
+    const openHostTerminalSpy = vi.spyOn(api, 'openHostTerminal');
+
+    const proxies = await api.importProxyContent({
+      sourceName: 'v0.1.5 Workbench Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Exit',
+    });
+    const prof = await api.createProfile({
+      name: 'Claude-v015-Workbench',
+      group: 'Prod',
+      tags: ['v0.1.5'],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-vm',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [
+        {
+          hostPath: '/workspace-host/acme-v015',
+          guestAlias: 'acme-v015',
+          readOnly: true,
+        },
+      ],
+    });
+    await api.startProfileRuntime(prof.id);
+
+    const { unmount } = render(<App />);
+
+    // 1. ProfilesView renders compact 1-click 终端 (Open CLI) button for running local-vm profile
+    const openCliBtn = await screen.findByTestId(`open-cli-btn-${prof.id}`);
+    fireEvent.click(openCliBtn);
+    await waitFor(() => {
+      expect(openHostTerminalSpy).toHaveBeenCalledWith(prof.id);
+      expect(screen.getByTestId('app-notice-banner').textContent).toContain(
+        '已在宿主机终端启动 "Claude-v015-Workbench" 的净室 Claude Code 会话',
+      );
+    });
+
+    // 2. Enter Workbench -> toggle header 双向翻译助手 -> switch to Claude Code 终端 tab
+    fireEvent.click(screen.getByRole('button', { name: /隔离工作台/i }));
+    const headerToggleBtn = await screen.findByTestId('workbench-translation-toggle-btn');
+    expect(headerToggleBtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(headerToggleBtn);
+    expect(headerToggleBtn.getAttribute('aria-pressed')).toBe('true');
+    expect((await screen.findByTestId('translation-surface-badge')).textContent).toContain(
+      'claude.ai',
+    );
+    fireEvent.click(headerToggleBtn);
+    expect(headerToggleBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Switch to Claude Code 终端 tab
+    fireEvent.click(screen.getByRole('tab', { name: /Claude Code 终端/i }));
+    expect(
+      await screen.findByText(/交互式 TUI 保持零标准输出注入（保护 ANSI 光标与 diff 布局）/i),
+    ).toBeTruthy();
+
+    // 3. Click 在终端打开 (Open in Terminal) -> shows green confirmation banner with redacted ~ path
+    const openTermBtn = await screen.findByTestId('open-host-terminal-btn');
+    fireEvent.click(openTermBtn);
+    const termBanner = await screen.findByTestId('host-terminal-feedback');
+    expect(termBanner.className).toContain('alert--ok');
+    expect(termBanner.textContent).toContain('已在宿主机终端启动净室 Claude Code 会话');
+    expect(termBanner.textContent).toContain('~/Library/Application Support/Claude-VM');
+
+    // Also verify sanitized error when openHostTerminal fails with a host home path
+    openHostTerminalSpy.mockRejectedValueOnce(
+      new Error('Failed to chmod /Users/leakedhostuser/Library/secret/launch.command'),
+    );
+    fireEvent.click(openTermBtn);
+    await waitFor(() => {
+      const errBanner = screen.getByTestId('host-terminal-feedback');
+      expect(errBanner.className).toContain('alert--error');
+      expect(errBanner.textContent).not.toContain('leakedhostuser');
+    });
+
+    // 4. Test TranslationDrawer zh -> en preview flow preserving /workspace/projects/... and inline code
+    expect(screen.getByTestId('translation-surface-badge').textContent).toContain('Claude Code');
+    const composer = screen.getByTestId('translation-composer-input') as HTMLTextAreaElement;
+    fireEvent.change(composer, {
+      target: {
+        value:
+          '请检查 /workspace/projects/acme-v015/src/index.ts 并运行 `pnpm test` --bail',
+      },
+    });
+    fireEvent.click(screen.getByTestId('translation-zh-to-en-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('translation-staged-preview-banner')).toBeTruthy();
+      expect(composer.value).toContain('/workspace/projects/acme-v015/src/index.ts');
+      expect(composer.value).toContain('`pnpm test`');
+      expect(composer.value).toContain('--bail');
+      expect(composer.value).not.toContain('请检查');
+      expect(screen.getAllByTestId('translation-stream-card').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Second click copies staged English prompt to clipboard
+    fireEvent.click(screen.getByTestId('translation-zh-to-en-btn'));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(
+        expect.stringContaining('/workspace/projects/acme-v015/src/index.ts'),
+      );
+    });
+
+    // Open Engine & Quota Settings modal from Workbench drawer
+    fireEvent.click(screen.getByTestId('translation-open-settings-btn'));
+    const settingsDialog = await screen.findByRole('dialog', {
+      name: /双向翻译引擎与额度设置/i,
+    });
+    fireEvent.click(within(settingsDialog).getByRole('button', { name: /取消/i }));
+
+    // 5. Switch to Jailed Project Explorer -> test filename quick-filter, Copy Guest Path, and Copy Content
+    fireEvent.click(screen.getByRole('tab', { name: /项目挂载隧道/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /\/workspace\/projects\/acme-v015/i }));
+    await screen.findByRole('button', { name: /README\.md/i });
+
+    const filterInput = screen.getByTestId('explorer-filter-input');
+    fireEvent.change(filterInput, { target: { value: 'package' } });
+    expect(screen.getByRole('button', { name: /package\.json/i })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /README\.md/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /package\.json/i }));
+    await screen.findByText('/workspace/projects/acme-v015/package.json');
+
+    writeTextMock.mockClear();
+    fireEvent.click(screen.getByTestId('explorer-copy-guest-path-btn'));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith('/workspace/projects/acme-v015/package.json');
+    });
+
+    writeTextMock.mockClear();
+    fireEvent.click(screen.getByTestId('explorer-copy-file-content-btn'));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining('"acme-v015"'));
+    });
+
+    unmount();
+
+    // 6. Verify ?view=translator-companion&profileId=<id> standalone route in App.tsx
+    window.history.replaceState(
+      {},
+      '',
+      `/?view=translator-companion&profileId=${encodeURIComponent(prof.id)}`,
+    );
+    try {
+      render(<App />);
+      await waitFor(() => {
+        const companionShell = screen.getByTestId('translator-companion-shell');
+        expect(within(companionShell).getByTestId('translation-drawer')).toBeTruthy();
+        expect(within(companionShell).queryByTestId('translation-open-settings-btn')).toBeNull();
+      });
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
+  });
+
+  it('filters proxy nodes by health pills and retries only failed nodes in ProxyPoolView, and sorts accounts + formats reset countdown in AccountPoolView', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const nowIso = new Date().toISOString();
+
+    const mixedProxies: ProxiesStateSnapshot = {
+      sources: [
+        {
+          id: 'src_health_mix',
+          name: 'Health Test Pool',
+          kind: 'uri-list',
+          nodeCount: 4,
+          secretRefId: null,
+          updatedAt: nowIso,
+        },
+      ],
+      nodes: [
+        {
+          id: 'node_ok_fast',
+          name: 'US-Fast-Healthy',
+          sourceId: 'src_health_mix',
+          protocol: 'socks5',
+          server: '198.51.100.11',
+          port: 1080,
+          tls: false,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'socks5' },
+          secretRefId: null,
+          latencyMs: 48,
+          lastError: null,
+        },
+        {
+          id: 'node_err_timeout',
+          name: 'JP-Timeout-Failed',
+          sourceId: 'src_health_mix',
+          protocol: 'vless',
+          server: '198.51.100.22',
+          port: 443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'vless' },
+          secretRefId: null,
+          latencyMs: null,
+          lastError: 'ETIMEDOUT after 4000ms',
+        },
+        {
+          id: 'node_unprobed_new',
+          name: 'SG-Unprobed-Fresh',
+          sourceId: 'src_health_mix',
+          protocol: 'trojan',
+          server: '198.51.100.33',
+          port: 443,
+          tls: true,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'trojan' },
+          secretRefId: null,
+          latencyMs: null,
+          lastError: null,
+        },
+        {
+          id: 'node_chain_hop_skip',
+          name: 'UK-Chain-Hop-Skip',
+          sourceId: 'src_health_mix',
+          protocol: 'socks5',
+          server: '198.51.100.44',
+          port: 1080,
+          tls: false,
+          skipCertVerify: false,
+          transport: 'tcp',
+          outboundConfig: { type: 'socks5' },
+          secretRefId: null,
+          latencyMs: null,
+          lastError: 'Skipped direct TCP probe (non-entry hop in proxy chain)',
+        },
+      ],
+      chains: [],
+      mihomoRunning: true,
+      mihomoBinaryPath: null,
+    };
+
+    const probeSpy = vi.fn(async (_ids?: string[]) => mixedProxies);
+    const onProxiesUpdatedSpy = vi.fn();
+
+    const { unmount: unmountProxy } = render(
+      <LocaleProvider>
+        <ProxyPoolView
+          proxiesState={mixedProxies}
+          api={{ ...baseApi, probeNodesLatency: probeSpy }}
+          onProxiesUpdated={onProxiesUpdatedSpy}
+        />
+      </LocaleProvider>,
+    );
+
+    const healthBar = screen.getByTestId('proxy-health-filter-bar');
+    fireEvent.click(within(healthBar).getByRole('button', { name: /健康 \(<800ms\)/i }));
+    expect(screen.getByText('US-Fast-Healthy')).toBeTruthy();
+    expect(screen.queryByText('JP-Timeout-Failed')).toBeNull();
+    expect(screen.queryByText('SG-Unprobed-Fresh')).toBeNull();
+
+    fireEvent.click(within(healthBar).getByRole('button', { name: /异常\/超时/i }));
+    expect(screen.getByText('JP-Timeout-Failed')).toBeTruthy();
+    expect(screen.queryByText('US-Fast-Healthy')).toBeNull();
+    expect(screen.queryByText('UK-Chain-Hop-Skip')).toBeNull();
+
+    fireEvent.click(within(healthBar).getByRole('button', { name: /未测速/i }));
+    expect(screen.getByText('SG-Unprobed-Fresh')).toBeTruthy();
+    expect(screen.getByText('UK-Chain-Hop-Skip')).toBeTruthy();
+    expect(screen.queryByText('JP-Timeout-Failed')).toBeNull();
+
+    const retryFailedBtn = screen.getByTestId('retry-failed-nodes-btn');
+    fireEvent.click(retryFailedBtn);
+    await waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledWith(['node_err_timeout']);
+    });
+
+    unmountProxy();
+
+    // AccountPoolView sorting + relative quotaResetAt countdown
+    const p1 = await baseApi.createProfile({
+      name: 'Acct-Heavy-Load',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#ef4444',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    const p2 = await baseApi.createProfile({
+      name: 'Acct-Light-Load',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+    const p3 = await baseApi.createProfile({
+      name: 'Acct-Reset-Soonest',
+      group: 'Pool',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: null,
+      expectedCountryCode: null,
+      initialMounts: [],
+    });
+
+    const baseNow = Date.now();
+    await baseApi.updateClaudeAccountMeta({
+      profileId: p1.id,
+      fiveHourUsagePercent: 85,
+      sevenDayUsagePercent: 60,
+      activeSessionCount: 3,
+      priority: 50,
+      quotaResetAt: new Date(baseNow + (2 * 60 + 30) * 60_000).toISOString(),
+    });
+    await baseApi.updateClaudeAccountMeta({
+      profileId: p2.id,
+      fiveHourUsagePercent: 10,
+      sevenDayUsagePercent: 5,
+      activeSessionCount: 0,
+      priority: 10,
+      quotaResetAt: null,
+    });
+    await baseApi.updateClaudeAccountMeta({
+      profileId: p3.id,
+      fiveHourUsagePercent: 50,
+      sevenDayUsagePercent: 30,
+      activeSessionCount: 1,
+      priority: 30,
+      quotaResetAt: new Date(baseNow + 45 * 60_000).toISOString(),
+    });
+
+    const accountProfiles = await baseApi.listProfiles();
+    render(
+      <LocaleProvider>
+        <AccountPoolView
+          profiles={accountProfiles}
+          busyProfileIds={new Set()}
+          api={baseApi}
+          onProfilesChanged={vi.fn()}
+          onOpenIsolatedWindow={vi.fn()}
+          onOpenWorkbench={vi.fn()}
+          onVerifyEgress={vi.fn()}
+        />
+      </LocaleProvider>,
+    );
+
+    // Verify human-friendly relative reset countdown badges
+    expect(screen.getByTestId(`quota-reset-countdown-${p1.id}`).textContent).toMatch(
+      /^2 小时 (?:29|30) 分后重置$/,
+    );
+    expect(screen.getByTestId(`quota-reset-countdown-${p3.id}`).textContent).toMatch(
+      /^0 小时 (?:44|45) 分后重置$/,
+    );
+    expect(screen.queryByTestId(`quota-reset-countdown-${p2.id}`)).toBeNull();
+
+    const getRowOrder = () => {
+      const table = within(screen.getByRole('region', { name: 'Claude Account Pool' })).getByRole(
+        'table',
+      );
+      return Array.from(table.querySelectorAll('tbody tr th[scope="row"]')).map((th) => {
+        if (th.textContent?.includes('Acct-Heavy-Load')) return 'Acct-Heavy-Load';
+        if (th.textContent?.includes('Acct-Light-Load')) return 'Acct-Light-Load';
+        return 'Acct-Reset-Soonest';
+      });
+    };
+
+    expect(getRowOrder()).toEqual([
+      'Acct-Heavy-Load',
+      'Acct-Light-Load',
+      'Acct-Reset-Soonest',
+    ]);
+
+    const sortSelect = screen.getByTestId('account-sort-select');
+
+    fireEvent.change(sortSelect, { target: { value: 'balanced-score' } });
+    expect(getRowOrder()).toEqual([
+      'Acct-Light-Load',
+      'Acct-Reset-Soonest',
+      'Acct-Heavy-Load',
+    ]);
+
+    fireEvent.change(sortSelect, { target: { value: 'remaining-5h' } });
+    expect(getRowOrder()).toEqual([
+      'Acct-Light-Load',
+      'Acct-Reset-Soonest',
+      'Acct-Heavy-Load',
+    ]);
+
+    fireEvent.change(sortSelect, { target: { value: 'reset-soonest' } });
+    expect(getRowOrder()).toEqual([
+      'Acct-Reset-Soonest',
+      'Acct-Heavy-Load',
+      'Acct-Light-Load',
+    ]);
+  });
 });

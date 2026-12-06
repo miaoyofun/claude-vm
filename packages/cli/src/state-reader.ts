@@ -6,10 +6,12 @@ import {
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxySourceSchema,
+  TranslationSettingsSchema,
   type Profile,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
+  type TranslationSettings,
 } from '@claudedeck/shared';
 
 export interface ResolveDataDirOptions {
@@ -62,6 +64,7 @@ export interface CliDeckState {
   proxySources: SanitizedProxySource[];
   proxyNodes: SanitizedProxyNode[];
   proxyChains: ProxyChain[];
+  translationSettings?: TranslationSettings;
 }
 
 export interface BoundProxySummary {
@@ -168,6 +171,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function readOptionalTranslationSettingsSidecar(dataDir: string): TranslationSettings | undefined {
+  const candidatePath = path.join(dataDir, 'translation-settings.json');
+  try {
+    const st = fs.lstatSync(candidatePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 256 * 1024) {
+      return undefined;
+    }
+    const raw = fs.readFileSync(candidatePath, 'utf8');
+    const parsedJson: unknown = JSON.parse(raw);
+    const validated = TranslationSettingsSchema.safeParse(parsedJson);
+    return validated.success ? validated.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Reads and validates `<dataDir>/state.json` cleanly, stripping all raw proxy secrets
  * (`outboundConfig`, `secretRefId`) immediately at load time.
@@ -177,6 +196,7 @@ export function readDeckState(options: ReadDeckStateOptions = {}): CliDeckState 
   const stateFilePath = path.join(dataDir, 'state.json');
 
   if (!fs.existsSync(stateFilePath)) {
+    const sidecarTranslationSettings = readOptionalTranslationSettingsSidecar(dataDir);
     return {
       version: 1,
       dataDir,
@@ -186,6 +206,9 @@ export function readDeckState(options: ReadDeckStateOptions = {}): CliDeckState 
       proxySources: [],
       proxyNodes: [],
       proxyChains: [],
+      ...(sidecarTranslationSettings !== undefined
+        ? { translationSettings: sidecarTranslationSettings }
+        : {}),
     };
   }
 
@@ -261,6 +284,21 @@ export function readDeckState(options: ReadDeckStateOptions = {}): CliDeckState 
     return result.data;
   });
 
+  let translationSettings: TranslationSettings | undefined;
+  if (parsed.translationSettings !== undefined && parsed.translationSettings !== null) {
+    const settingsResult = TranslationSettingsSchema.safeParse(parsed.translationSettings);
+    if (!settingsResult.success) {
+      const issue = settingsResult.error.issues[0];
+      const fieldPath = issue ? issue.path.join('.') : 'unknown';
+      throw new Error(
+        `Invalid translationSettings in "${stateFilePath}" (${fieldPath}: ${issue?.message ?? 'validation failed'}).`,
+      );
+    }
+    translationSettings = settingsResult.data;
+  } else {
+    translationSettings = readOptionalTranslationSettingsSidecar(dataDir);
+  }
+
   return {
     version: 1,
     dataDir,
@@ -270,6 +308,7 @@ export function readDeckState(options: ReadDeckStateOptions = {}): CliDeckState 
     proxySources,
     proxyNodes,
     proxyChains,
+    ...(translationSettings !== undefined ? { translationSettings } : {}),
   };
 }
 

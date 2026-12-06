@@ -1,4 +1,14 @@
 import {
+  OpenHostTerminalResultSchema,
+  ProfileTranslationStreamSnapshotSchema,
+  TranslateTextInputSchema,
+  TranslateTextResultSchema,
+  TranslatedStreamBlockSchema,
+  TranslationSettingsSchema,
+  TranslationStateSnapshotSchema,
+  UpdateTranslationSettingsInputSchema,
+  VncTranslatorControlCommandSchema,
+  VncTranslatorControlResultSchema,
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
   getDefaultLocaleForMode,
@@ -11,6 +21,7 @@ import {
   type BatchProfileEgressEntry,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
+  type CustomTranslationChannel,
   type DispatchAccountInput,
   type EgressCheckResult,
   type ExportProfilesBackupInput,
@@ -28,9 +39,11 @@ import {
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
+  type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
+  type ProfileTranslationStreamSnapshot,
   type ProxiesStateSnapshot,
   type ProxyChain,
   type ProxyNode,
@@ -44,10 +57,18 @@ import {
   type SaveProxyChainInput,
   type StorageCategoryEntry,
   type StorageDiagnosticsReport,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslatedStreamBlock,
+  type TranslationSettings,
+  type TranslationStateSnapshot,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type UpdateTranslationSettingsInput,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import {
@@ -512,6 +533,287 @@ function computeMockBalancedLoadScore(profile: Profile, nowMs: number = Date.now
   return Math.round(rawScore * 10_000) / 10_000;
 }
 
+const MAX_MOCK_STREAM_BLOCKS_PER_PROFILE = 80;
+const MOCK_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function getMockLocalDateKey(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function getMockLocalMonthKey(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function redactMockHomeForDisplay(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/^\/Users\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/i, '~');
+}
+
+function parseMockGlossaryEntries(
+  glossaryText: string,
+): Array<{ source: string; target: string }> {
+  const entries: Array<{ source: string; target: string }> = [];
+  for (const rawLine of glossaryText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const arrowIdx = line.indexOf('->');
+    const eqIdx = line.indexOf('=');
+    const tabIdx = line.indexOf('\t');
+    let src = '';
+    let dst = '';
+    if (arrowIdx > 0) {
+      src = line.slice(0, arrowIdx).trim();
+      dst = line.slice(arrowIdx + 2).trim();
+    } else if (eqIdx > 0) {
+      src = line.slice(0, eqIdx).trim();
+      dst = line.slice(eqIdx + 1).trim();
+    } else if (tabIdx > 0) {
+      src = line.slice(0, tabIdx).trim();
+      dst = line.slice(tabIdx + 1).trim();
+    }
+    if (src && dst) {
+      entries.push({ source: src, target: dst });
+    }
+  }
+  entries.sort((a, b) => b.source.length - a.source.length);
+  return entries;
+}
+
+function protectMockTechnicalText(rawText: string): {
+  masked: string;
+  placeholders: string[];
+} {
+  // Strip any accidental private-use sentinel collision before masking
+  let masked = rawText.replace(/[\uE000\uE001]/g, '');
+  const placeholders: string[] = [];
+
+  const pushPlaceholder = (token: string): string => {
+    const idx = placeholders.length;
+    placeholders.push(token);
+    return `\uE000${idx}\uE001`;
+  };
+
+  // 1. Fenced code blocks (```...``` or ~~~...~~~)
+  masked = masked.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, (m) => pushPlaceholder(m));
+  // 2. Inline code spans (`...`)
+  masked = masked.replace(/`[^`\r\n]+`/g, (m) => pushPlaceholder(m));
+  // 3. ANSI escape sequences
+  // eslint-disable-next-line no-control-regex
+  masked = masked.replace(/\x1b\[[0-9;]*[A-Za-z]/g, (m) => pushPlaceholder(m));
+  // 4. URLs
+  masked = masked.replace(/https?:\/\/[^\s<>)"'`\uE000\uE001]+/g, (m) => pushPlaceholder(m));
+  // 5. Jailed /workspace/projects/... and Unix/home paths
+  masked = masked.replace(
+    /(?:~|\.\.?|\/workspace\/projects|\/(?:Users|home|etc|usr|var|opt|tmp|dev|proc|sys))\/[A-Za-z0-9._~/-]+|(?:^|(?<=[\s([{"'`:=,;，。（）【】]))\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/gm,
+    (m) => pushPlaceholder(m),
+  );
+  // 6. CLI flags (--flag, --key=val, -f)
+  masked = masked.replace(
+    /(?:^|(?<=[\s([{"'`,;，。（）【】]))--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[^\s,;)\uE000\uE001]+)?|(?:^|(?<=\s))-[A-Za-z](?=\s|$)/gm,
+    (m) => pushPlaceholder(m),
+  );
+  // 7. Environment variables ($VAR or UPPER_SNAKE=value)
+  masked = masked.replace(
+    /\b[A-Z][A-Z0-9_]{2,}=[^\s,;)\uE000\uE001]+|\$[A-Z_][A-Z0-9_]*\b/g,
+    (m) => pushPlaceholder(m),
+  );
+
+  return { masked, placeholders };
+}
+
+function restoreMockTechnicalText(masked: string, placeholders: readonly string[]): string {
+  return masked.replace(/\uE000(\d+)\uE001/g, (_, rawIdx: string) => {
+    const idx = Number(rawIdx);
+    return placeholders[idx] ?? '';
+  });
+}
+
+const MOCK_ZH_TO_EN_PHRASES: ReadonlyArray<readonly [string, string]> = [
+  ['请帮我检查', 'Please inspect'],
+  ['请帮我修复', 'Please fix'],
+  ['请帮我重构', 'Please refactor'],
+  ['请帮我分析', 'Please analyze'],
+  ['请帮我', 'Please'],
+  ['请协助', 'Please'],
+  ['并保留', 'and preserve'],
+  ['并运行', 'and run'],
+  ['并执行', 'and execute'],
+  ['并更新', 'and update'],
+  ['类型错误', 'type errors'],
+  ['单元测试', 'unit tests'],
+  ['集成测试', 'integration tests'],
+  ['环境变量', 'environment variables'],
+  ['代理配置', 'proxy configuration'],
+  ['工作区', 'workspace'],
+  ['时间复杂度', 'time complexity'],
+  ['空间复杂度', 'space complexity'],
+  ['请', 'Please'],
+  ['检查', 'inspect'],
+  ['查看', 'view'],
+  ['重构', 'refactor'],
+  ['修复', 'fix'],
+  ['优化', 'optimize'],
+  ['分析', 'analyze'],
+  ['解释', 'explain'],
+  ['更新', 'update'],
+  ['添加', 'add'],
+  ['删除', 'remove'],
+  ['创建', 'create'],
+  ['运行', 'run'],
+  ['执行', 'execute'],
+  ['验证', 'verify'],
+  ['测试', 'tests'],
+  ['代码', 'code'],
+  ['文件', 'file'],
+  ['目录', 'directory'],
+  ['路径', 'path'],
+  ['函数', 'function'],
+  ['组件', 'component'],
+  ['模块', 'module'],
+  ['接口', 'interface'],
+  ['参数', 'options'],
+  ['选项', 'options'],
+  ['错误', 'errors'],
+  ['告警', 'warnings'],
+  ['问题', 'issues'],
+  ['性能', 'performance'],
+  ['安全', 'security'],
+  ['翻译', 'translate'],
+  ['输出', 'output'],
+  ['输入', 'input'],
+  ['中的', 'in'],
+  ['以及', 'and'],
+  ['并且', 'and'],
+  ['使用', 'with'],
+  ['通过', 'via'],
+  ['你好', 'Hello'],
+  ['谢谢', 'Thanks'],
+  ['并', 'and'],
+  ['的', ''],
+];
+
+const MOCK_EN_TO_ZH_PHRASES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\ball unit tests passed\b/gi, '全部单元测试已通过'],
+  [/\ball tests passed\b/gi, '全部测试已通过'],
+  [/\bno issues found\b/gi, '未发现问题'],
+  [/\bbuild succeeded\b/gi, '构建成功'],
+  [/\bcompilation succeeded\b/gi, '编译成功'],
+  [/\banalyzed\b/gi, '已分析'],
+  [/\brefactored\b/gi, '已重构'],
+  [/\bupdated\b/gi, '已更新'],
+  [/\bfixed\b/gi, '已修复'],
+  [/\bcreated\b/gi, '已创建'],
+  [/\bverified\b/gi, '已验证'],
+  [/\binspected\b/gi, '已检查'],
+  [/\bcompleted\b/gi, '已完成'],
+  [/\brunning\b/gi, '正在运行'],
+  [/\bpassed\b/gi, '已通过'],
+  [/\bfailed\b/gi, '失败'],
+  [/\berrors?\b/gi, '错误'],
+  [/\bwarnings?\b/gi, '警告'],
+  [/\bfiles?\b/gi, '文件'],
+  [/\bdirectory\b/gi, '目录'],
+  [/\bfunctions?\b/gi, '函数'],
+  [/\bcomponents?\b/gi, '组件'],
+  [/\btests?\b/gi, '测试'],
+  [/\bplease\b/gi, '请'],
+  [/\bcheck\b/gi, '检查'],
+  [/\bwith\b/gi, '配合'],
+  [/\band\b/gi, '并'],
+  [/\bin\b/gi, '位于'],
+  [/\bhello\b/gi, '你好'],
+  [/\bworld\b/gi, '世界'],
+];
+
+function simulateMockMaskedTranslation(
+  masked: string,
+  direction: 'input' | 'output',
+  glossaryEntries: ReadonlyArray<{ source: string; target: string }>,
+): string {
+  const parts = masked.split(/(\uE000\d+\uE001|\r?\n)/g);
+
+  if (direction === 'input') {
+    const mapped = parts
+      .map((part) => {
+        if (!part || /^\uE000\d+\uE001$/.test(part) || /^\r?\n$/.test(part)) {
+          return part;
+        }
+        let seg = part;
+        for (const g of glossaryEntries) {
+          if (seg.includes(g.source)) {
+            seg = seg.split(g.source).join(` ${g.target} `);
+          }
+        }
+        for (const [zh, en] of MOCK_ZH_TO_EN_PHRASES) {
+          if (seg.includes(zh)) {
+            seg = seg.split(zh).join(en ? ` ${en} ` : ' ');
+          }
+        }
+        seg = seg
+          .replace(/，/g, ', ')
+          .replace(/。/g, '. ')
+          .replace(/：/g, ': ')
+          .replace(/；/g, '; ')
+          .replace(/？/g, '? ')
+          .replace(/！/g, '! ')
+          .replace(/、/g, ', ')
+          .replace(/（/g, ' (')
+          .replace(/）/g, ') ')
+          .replace(/[\u3400-\u9FFF\uF900-\uFAFF]+/g, ' requested changes ');
+        return seg;
+      })
+      .join('');
+
+    return mapped
+      .split(/\r?\n/)
+      .map((line) =>
+        line
+          .replace(/[ \t]+/g, ' ')
+          .replace(/\s+([,.:;?!])/g, '$1')
+          .trim(),
+      )
+      .join('\n');
+  }
+
+  // direction === 'output' (en -> zh-CN), preserving paragraph breaks
+  const paragraphs = masked.split(/(\r?\n\r?\n)/g);
+  return paragraphs
+    .map((para) => {
+      if (!para || /^\r?\n\r?\n$/.test(para)) {
+        return para;
+      }
+      const subParts = para.split(/(\uE000\d+\uE001|\r?\n)/g);
+      const translatedPara = subParts
+        .map((part) => {
+          if (!part || /^\uE000\d+\uE001$/.test(part) || /^\r?\n$/.test(part)) {
+            return part;
+          }
+          let seg = part;
+          for (const g of glossaryEntries) {
+            if (seg.includes(g.source)) {
+              seg = seg.split(g.source).join(g.target);
+            }
+          }
+          for (const [pattern, zh] of MOCK_EN_TO_ZH_PHRASES) {
+            seg = seg.replace(pattern, zh);
+          }
+          seg = seg.replace(/\.\s*$/g, '。').replace(/,\s+/g, '，');
+          return seg;
+        })
+        .join('');
+
+      const proseCheck = translatedPara.replace(/\uE000\d+\uE001/g, '').trim();
+      if (proseCheck.length > 0 && !/[\u3400-\u9FFF]/.test(proseCheck)) {
+        return `译文：${translatedPara}`;
+      }
+      return translatedPara;
+    })
+    .join('');
+}
+
 function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let sources: ProxySource[] = [];
   let nodes: ProxyNode[] = [];
@@ -528,6 +830,71 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let mockMihomoScratchBytes = 44_040_192; // 42 MiB
   let mockLimaDownloadCacheBytes = 641_728_512; // 612 MiB
   let mockGuestVmCacheBytes = 293_601_280; // 280 MiB
+
+  // v0.1.5 Mock Translation & Stream State
+  let mockTranslationSettings: TranslationSettings = TranslationSettingsSchema.parse({});
+  const mockSecretPresence = {
+    hasDeepseekApiKey: false,
+    hasDeeplApiKey: false,
+    hasAzureApiKey: false,
+    hasOllamaApiKey: false,
+  };
+  const mockChannelApiKeys = new Set<string>();
+  let mockCoreLoadedAt = new Date().toISOString();
+  let mockDailyAiChars = 0;
+  let mockDailyAiTokens = 0;
+  let mockMonthlyAzureChars = 0;
+  const mockStreamByProfile = new Map<
+    string,
+    { blocks: TranslatedStreamBlock[]; updatedAt: string }
+  >();
+  const stateListeners = new Set<() => void>();
+  const vncControlListeners = new Set<(cmd: VncTranslatorControlCommand) => void>();
+
+  const notifyMockStateChanged = (): void => {
+    for (const listener of stateListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener error
+      }
+    }
+  };
+
+  const buildMockTranslationStateSnapshot = (): TranslationStateSnapshot => {
+    const hydratedSettings: TranslationSettings = TranslationSettingsSchema.parse({
+      ...mockTranslationSettings,
+      customChannels: mockTranslationSettings.customChannels.map((ch) => ({
+        ...ch,
+        hasApiKey: mockChannelApiKeys.has(ch.id),
+      })),
+    });
+    const hasExtCore = Boolean(
+      hydratedSettings.externalCorePath && hydratedSettings.externalCorePath.trim().length > 0,
+    );
+    return TranslationStateSnapshotSchema.parse({
+      settings: hydratedSettings,
+      secretPresence: { ...mockSecretPresence },
+      coreInfo: {
+        source: hasExtCore ? 'external-dynamic' : 'bundled-fallback',
+        displayPath: hasExtCore
+          ? redactMockHomeForDisplay(hydratedSettings.externalCorePath!)
+          : 'translator-core/core/index.mjs',
+        loadedAt: mockCoreLoadedAt,
+      },
+      usage: {
+        dailyAi: {
+          date: getMockLocalDateKey(),
+          characters: mockDailyAiChars,
+          tokens: mockDailyAiTokens,
+        },
+        monthlyAzure: {
+          month: getMockLocalMonthKey(),
+          characters: mockMonthlyAzureChars,
+        },
+      },
+    });
+  };
 
   const buildMockStorageDiagnostics = (): StorageDiagnosticsReport => {
     const anyRunning = profiles.some(
@@ -893,6 +1260,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       runtimes.delete(profileId);
       isolatedWindows.delete(profileId);
       lastEgressMap.delete(profileId);
+      mockStreamByProfile.delete(profileId);
       profiles = profiles.filter((p) => p.id !== profileId);
     },
 
@@ -1003,6 +1371,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         lastError: null,
         updatedAt: new Date().toISOString(),
       };
+      if (mode === 'full') {
+        mockStreamByProfile.delete(profileId);
+      }
       profiles[idx] = updated;
       return structuredClone(updated);
     },
@@ -2124,6 +2495,29 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       return { opened: true };
     },
 
+    async openHostTerminal(profileId: string): Promise<OpenHostTerminalResult> {
+      const profile = profiles.find((p) => p.id === profileId);
+      if (!profile) {
+        throw new Error(`Profile "${profileId}" not found.`);
+      }
+      const runtimeInfo = runtimes.get(profileId);
+      if (
+        !runtimeInfo ||
+        runtimeInfo.status !== 'running' ||
+        profile.status !== 'running'
+      ) {
+        throw new Error(
+          `Cannot open host terminal: profile "${profile.name}" runtime is not running.`,
+        );
+      }
+      return OpenHostTerminalResultSchema.parse({
+        profileId,
+        launched: true,
+        launcherPath: `~/Library/Application Support/Claude-VM/claude-vm-data/runtimes/${profileId}/launch-claude-code.command`,
+        commandPreview: runtimeInfo.claudeCodeLaunchCmd ?? '',
+      });
+    },
+
     async readClipboardText(): Promise<string> {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
         try {
@@ -3166,6 +3560,290 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         reclaimedLogicalBytes: reclaimedAllocatedBytes,
         steps,
         diagnostics: buildMockStorageDiagnostics(),
+      };
+    },
+
+    async getTranslationState(): Promise<TranslationStateSnapshot> {
+      return buildMockTranslationStateSnapshot();
+    },
+
+    async updateTranslationSettings(
+      rawInput: UpdateTranslationSettingsInput,
+    ): Promise<TranslationStateSnapshot> {
+      const input = UpdateTranslationSettingsInputSchema.parse(rawInput);
+
+      const applySecretFlag = (
+        current: boolean,
+        val: string | null | undefined,
+      ): boolean => {
+        if (val === undefined) return current;
+        if (val === null || val.trim().length === 0) return false;
+        return true;
+      };
+
+      mockSecretPresence.hasDeepseekApiKey = applySecretFlag(
+        mockSecretPresence.hasDeepseekApiKey,
+        input.deepseekApiKey,
+      );
+      mockSecretPresence.hasDeeplApiKey = applySecretFlag(
+        mockSecretPresence.hasDeeplApiKey,
+        input.deeplApiKey,
+      );
+      mockSecretPresence.hasAzureApiKey = applySecretFlag(
+        mockSecretPresence.hasAzureApiKey,
+        input.azureApiKey,
+      );
+      mockSecretPresence.hasOllamaApiKey = applySecretFlag(
+        mockSecretPresence.hasOllamaApiKey,
+        input.ollamaApiKey,
+      );
+
+      const explicitlyUpdatedChannels = new Set<string>();
+      if (input.customChannelApiKeys !== undefined) {
+        for (const [channelId, rawKey] of Object.entries(input.customChannelApiKeys)) {
+          const cleanId = channelId.trim();
+          if (!cleanId) continue;
+          explicitlyUpdatedChannels.add(cleanId);
+          if (rawKey === null || rawKey.trim().length === 0) {
+            mockChannelApiKeys.delete(cleanId);
+          } else {
+            mockChannelApiKeys.add(cleanId);
+          }
+        }
+      }
+
+      const rawNextChannels =
+        input.customChannels !== undefined
+          ? input.customChannels
+          : mockTranslationSettings.customChannels;
+      const nextChannelIdSet = new Set(rawNextChannels.map((ch) => ch.id.trim()));
+      if (input.customChannels !== undefined) {
+        for (const prevCh of mockTranslationSettings.customChannels) {
+          if (
+            !nextChannelIdSet.has(prevCh.id) &&
+            !explicitlyUpdatedChannels.has(prevCh.id)
+          ) {
+            mockChannelApiKeys.delete(prevCh.id);
+          }
+        }
+      }
+
+      const hydratedChannels: CustomTranslationChannel[] = rawNextChannels.map((ch) => {
+        const cleanId = ch.id.trim();
+        return {
+          ...ch,
+          id: cleanId,
+          hasApiKey: mockChannelApiKeys.has(cleanId),
+        };
+      });
+
+      const nextExternalCorePath =
+        input.externalCorePath !== undefined
+          ? input.externalCorePath && input.externalCorePath.trim().length > 0
+            ? input.externalCorePath.trim()
+            : null
+          : mockTranslationSettings.externalCorePath;
+
+      if (nextExternalCorePath !== mockTranslationSettings.externalCorePath) {
+        mockCoreLoadedAt = new Date().toISOString();
+      }
+
+      mockTranslationSettings = TranslationSettingsSchema.parse({
+        enabled: input.enabled ?? mockTranslationSettings.enabled,
+        inputEnabled: input.inputEnabled ?? mockTranslationSettings.inputEnabled,
+        outputEnabled: input.outputEnabled ?? mockTranslationSettings.outputEnabled,
+        engine: input.engine ?? mockTranslationSettings.engine,
+        autoSendAfterTranslate:
+          input.autoSendAfterTranslate ?? mockTranslationSettings.autoSendAfterTranslate,
+        isolatedSidePanelOpen:
+          input.isolatedSidePanelOpen ?? mockTranslationSettings.isolatedSidePanelOpen,
+        allowLocalOllama:
+          input.allowLocalOllama ?? mockTranslationSettings.allowLocalOllama,
+        deepseekApiHost:
+          input.deepseekApiHost ?? mockTranslationSettings.deepseekApiHost,
+        deepseekModel: input.deepseekModel ?? mockTranslationSettings.deepseekModel,
+        deepseekCustomPrompt:
+          input.deepseekCustomPrompt ?? mockTranslationSettings.deepseekCustomPrompt,
+        ollamaApiHost: input.ollamaApiHost ?? mockTranslationSettings.ollamaApiHost,
+        ollamaModel: input.ollamaModel ?? mockTranslationSettings.ollamaModel,
+        deeplApiHost: input.deeplApiHost ?? mockTranslationSettings.deeplApiHost,
+        azureRegion: input.azureRegion ?? mockTranslationSettings.azureRegion,
+        azureMonthlyCharLimit:
+          input.azureMonthlyCharLimit ?? mockTranslationSettings.azureMonthlyCharLimit,
+        dailyUsageEnabled:
+          input.dailyUsageEnabled ?? mockTranslationSettings.dailyUsageEnabled,
+        dailyCharLimit: input.dailyCharLimit ?? mockTranslationSettings.dailyCharLimit,
+        dailyTokenLimit:
+          input.dailyTokenLimit ?? mockTranslationSettings.dailyTokenLimit,
+        glossaryText: input.glossaryText ?? mockTranslationSettings.glossaryText,
+        customChannels: hydratedChannels,
+        externalCorePath: nextExternalCorePath,
+      });
+
+      const nextSnap = buildMockTranslationStateSnapshot();
+      notifyMockStateChanged();
+      return nextSnap;
+    },
+
+    async translateText(rawInput: TranslateTextInput): Promise<TranslateTextResult> {
+      const input = TranslateTextInputSchema.parse(rawInput);
+      const effectiveEngine = input.engine ?? mockTranslationSettings.engine;
+      const directionEnabled =
+        mockTranslationSettings.enabled &&
+        (input.direction === 'input'
+          ? mockTranslationSettings.inputEnabled
+          : mockTranslationSettings.outputEnabled);
+
+      if (!directionEnabled || input.text.trim().length === 0) {
+        return TranslateTextResultSchema.parse({
+          text: input.text,
+          originalText: input.text,
+          translated: false,
+          skipped: true,
+          protectedCount: 0,
+          engine: 'none',
+          direction: input.direction,
+          warnings: [],
+        });
+      }
+
+      const { masked, placeholders } = protectMockTechnicalText(input.text);
+      const protectedCount = placeholders.length;
+      const proseOnly = masked.replace(/\uE000\d+\uE001/g, '').trim();
+
+      const shouldSkip =
+        proseOnly.length === 0 ||
+        (input.direction === 'input'
+          ? !/[^\x20-\x7E\r\n\t]/.test(proseOnly)
+          : !/[A-Za-z]/.test(proseOnly));
+
+      let outputText = input.text;
+      if (!shouldSkip) {
+        const glossaryEntries = parseMockGlossaryEntries(mockTranslationSettings.glossaryText);
+        const translatedMasked = simulateMockMaskedTranslation(
+          masked,
+          input.direction,
+          glossaryEntries,
+        );
+        outputText = restoreMockTechnicalText(translatedMasked, placeholders);
+
+        if (
+          effectiveEngine === 'deepseek' ||
+          effectiveEngine === 'ollama' ||
+          effectiveEngine.startsWith('custom:')
+        ) {
+          mockDailyAiChars += input.text.length;
+          mockDailyAiTokens += Math.max(1, Math.ceil(input.text.length / 4));
+        } else if (effectiveEngine === 'azure') {
+          mockMonthlyAzureChars += input.text.length;
+        }
+      }
+
+      const result = TranslateTextResultSchema.parse({
+        text: outputText,
+        originalText: input.text,
+        translated: !shouldSkip && outputText !== input.text,
+        skipped: shouldSkip,
+        protectedCount,
+        engine: effectiveEngine,
+        direction: input.direction,
+        warnings: [],
+      });
+
+      if (input.recordInStream !== false) {
+        const nowIso = new Date().toISOString();
+        const block = TranslatedStreamBlockSchema.parse({
+          id: `tx:${globalThis.crypto.randomUUID()}`,
+          profileId: input.profileId,
+          surface: input.surface,
+          direction: input.direction,
+          originalText: input.text,
+          translatedText: result.text,
+          engine: result.engine,
+          status: result.skipped ? 'skipped' : 'done',
+          error: null,
+          updatedAt: nowIso,
+        });
+
+        const prevStream = mockStreamByProfile.get(input.profileId);
+        const nextBlocks = [...(prevStream?.blocks ?? []), block].slice(
+          -MAX_MOCK_STREAM_BLOCKS_PER_PROFILE,
+        );
+        mockStreamByProfile.set(input.profileId, {
+          blocks: nextBlocks,
+          updatedAt: nowIso,
+        });
+        notifyMockStateChanged();
+      }
+
+      return result;
+    },
+
+    async getProfileTranslationStream(
+      profileId: string,
+    ): Promise<ProfileTranslationStreamSnapshot> {
+      if (!MOCK_UUID_REGEX.test(profileId)) {
+        throw new Error(`Invalid profile UUID "${profileId}".`);
+      }
+      const existing = mockStreamByProfile.get(profileId);
+      return ProfileTranslationStreamSnapshotSchema.parse({
+        profileId,
+        blocks: existing ? structuredClone(existing.blocks) : [],
+        updatedAt: existing?.updatedAt ?? new Date().toISOString(),
+      });
+    },
+
+    async clearProfileTranslationStream(
+      profileId: string,
+      _clearCache?: boolean,
+    ): Promise<void> {
+      if (!MOCK_UUID_REGEX.test(profileId)) {
+        throw new Error(`Invalid profile UUID "${profileId}".`);
+      }
+      mockStreamByProfile.set(profileId, {
+        blocks: [],
+        updatedAt: new Date().toISOString(),
+      });
+      notifyMockStateChanged();
+    },
+
+    async controlVncDesktop(
+      rawInput: VncTranslatorControlCommand,
+    ): Promise<VncTranslatorControlResult> {
+      const cmd = VncTranslatorControlCommandSchema.parse(rawInput);
+      for (const listener of vncControlListeners) {
+        try {
+          listener(cmd);
+        } catch {
+          // Ignore listener error
+        }
+      }
+      return VncTranslatorControlResultSchema.parse({
+        ok: true,
+        deliveredToPopout: false,
+        companionOpened: true,
+      });
+    },
+
+    onVncControlCommand(
+      listener: (command: VncTranslatorControlCommand) => void,
+    ): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      vncControlListeners.add(listener);
+      return () => {
+        vncControlListeners.delete(listener);
+      };
+    },
+
+    onStateChanged(listener: () => void): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
       };
     },
   };

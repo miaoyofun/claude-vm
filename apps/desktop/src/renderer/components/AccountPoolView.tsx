@@ -156,6 +156,12 @@ interface AccountEditFormState {
   activeSessionCount: string;
 }
 
+export type AccountPoolSortOrder =
+  | 'default'
+  | 'balanced-score'
+  | 'remaining-5h'
+  | 'reset-soonest';
+
 export function getEffectiveFiveHourUsagePercent(
   profile: Profile,
   nowMs: number = Date.now(),
@@ -168,6 +174,41 @@ export function getEffectiveFiveHourUsagePercent(
     }
   }
   return fiveHourUsagePercent;
+}
+
+export function computeAccountBalancedLoadScore(
+  profile: Profile,
+  nowMs: number = Date.now(),
+): number {
+  const effectiveFiveHour = getEffectiveFiveHourUsagePercent(profile, nowMs);
+  const { sevenDayUsagePercent, activeSessionCount, priority } = profile.claudeAccount;
+  const rawScore =
+    effectiveFiveHour * 1.0 +
+    sevenDayUsagePercent * 0.4 +
+    activeSessionCount * 12 +
+    (priority - 100) * 0.05;
+  return Math.round(rawScore * 10_000) / 10_000;
+}
+
+export function formatRelativeQuotaResetCountdown(
+  quotaResetAt: string | null | undefined,
+  isEn: boolean,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!quotaResetAt) {
+    return null;
+  }
+  const resetMs = Date.parse(quotaResetAt);
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) {
+    return null;
+  }
+  const totalMinutes = Math.max(1, Math.ceil((resetMs - nowMs) / 60_000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (isEn) {
+    return `Resets in ${hours}h ${minutes}m`;
+  }
+  return `${hours} 小时 ${minutes} 分后重置`;
 }
 
 function profileToFormState(profile: Profile): AccountEditFormState {
@@ -197,6 +238,8 @@ export function AccountPoolView({
   const { isEn, t } = useUiLanguage();
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyAutoDispatch, setOnlyAutoDispatch] = useState(false);
+  const [sortOrder, setSortOrder] = useState<AccountPoolSortOrder>('default');
+  const [sortAnnouncement, setSortAnnouncement] = useState('');
 
   // Smart Account Dispatcher state
   const [strategy, setStrategy] = useState<AccountDispatchStrategy>('balanced');
@@ -243,6 +286,7 @@ export function AccountPoolView({
   const max7dInputId = useId();
   const requireEgressId = useId();
   const searchInputId = useId();
+  const sortSelectId = useId();
   const emailInputId = useId();
   const planSelectId = useId();
   const priorityInputId = useId();
@@ -268,7 +312,7 @@ export function AccountPoolView({
 
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return profiles.filter((p) => {
+    const matched = profiles.filter((p) => {
       if (onlyAutoDispatch && !p.claudeAccount.autoDispatch) {
         return false;
       }
@@ -286,7 +330,49 @@ export function AccountPoolView({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [profiles, searchQuery, onlyAutoDispatch]);
+
+    if (sortOrder === 'default') {
+      return matched;
+    }
+
+    const nowMs = Date.now();
+    return [...matched].sort((a, b) => {
+      if (sortOrder === 'balanced-score') {
+        const scoreDiff =
+          computeAccountBalancedLoadScore(a, nowMs) -
+          computeAccountBalancedLoadScore(b, nowMs);
+        if (scoreDiff !== 0) return scoreDiff;
+        return a.name.localeCompare(b.name);
+      }
+
+      if (sortOrder === 'remaining-5h') {
+        const usageDiff =
+          getEffectiveFiveHourUsagePercent(a, nowMs) -
+          getEffectiveFiveHourUsagePercent(b, nowMs);
+        if (usageDiff !== 0) return usageDiff;
+        const sevenDayDiff =
+          a.claudeAccount.sevenDayUsagePercent - b.claudeAccount.sevenDayUsagePercent;
+        if (sevenDayDiff !== 0) return sevenDayDiff;
+        return a.claudeAccount.priority - b.claudeAccount.priority;
+      }
+
+      // sortOrder === 'reset-soonest'
+      const rawResetA = a.claudeAccount.quotaResetAt
+        ? Date.parse(a.claudeAccount.quotaResetAt)
+        : Number.NaN;
+      const rawResetB = b.claudeAccount.quotaResetAt
+        ? Date.parse(b.claudeAccount.quotaResetAt)
+        : Number.NaN;
+      const aFuture = Number.isFinite(rawResetA) && rawResetA > nowMs;
+      const bFuture = Number.isFinite(rawResetB) && rawResetB > nowMs;
+      if (aFuture && bFuture) {
+        return rawResetA - rawResetB;
+      }
+      if (aFuture) return -1;
+      if (bFuture) return 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [profiles, searchQuery, onlyAutoDispatch, sortOrder]);
 
   const winnerProfile = useMemo(() => {
     if (!dispatchDecision?.selectedProfileId) return null;
@@ -933,6 +1019,44 @@ export function AccountPoolView({
               )}
             </button>
           </div>
+          <label htmlFor={sortSelectId} className="sr-only">
+            {t('账号排序方式', 'Sort accounts by')}
+          </label>
+          <select
+            id={sortSelectId}
+            aria-label={t('账号排序方式', 'Sort accounts by')}
+            data-testid="account-sort-select"
+            className="select select--compact"
+            value={sortOrder}
+            onChange={(e) => {
+              const nextOrder = e.target.value as AccountPoolSortOrder;
+              setSortOrder(nextOrder);
+              const orderLabel =
+                nextOrder === 'balanced-score'
+                  ? t('智能负载分优先', 'Smart Load Score')
+                  : nextOrder === 'remaining-5h'
+                    ? t('5h 剩余额度优先', 'Most 5h Quota Remaining')
+                    : nextOrder === 'reset-soonest'
+                      ? t('重置时间最近', 'Resetting Soonest')
+                      : t('默认顺序', 'Default Order');
+              setSortAnnouncement(
+                t(
+                  `已按「${orderLabel}」排序，共 ${filteredProfiles.length} 个账号`,
+                  `Sorted ${filteredProfiles.length} accounts by ${orderLabel}`,
+                ),
+              );
+            }}
+          >
+            <option value="default">{t('默认顺序', 'Default Order')}</option>
+            <option value="balanced-score">{t('智能负载分优先', 'Smart Load Score')}</option>
+            <option value="remaining-5h">
+              {t('5h 剩余额度优先', 'Most 5h Quota Remaining')}
+            </option>
+            <option value="reset-soonest">{t('重置时间最近', 'Resetting Soonest')}</option>
+          </select>
+          <p role="status" aria-live="polite" className="sr-only">
+            {sortAnnouncement}
+          </p>
         </div>
 
         <div className="badge-row">
@@ -978,6 +1102,7 @@ export function AccountPoolView({
             onClick={() => {
               setSearchQuery('');
               setOnlyAutoDispatch(false);
+              setSortOrder('default');
             }}
           >
             {isEn ? (
@@ -1161,6 +1286,21 @@ export function AccountPoolView({
                           percent={prof.claudeAccount.sevenDayUsagePercent}
                           profileName={prof.name}
                         />
+                        {(() => {
+                          const countdown = formatRelativeQuotaResetCountdown(
+                            prof.claudeAccount.quotaResetAt,
+                            isEn,
+                          );
+                          return countdown ? (
+                            <span
+                              className="badge badge--cyan mono"
+                              data-testid={`quota-reset-countdown-${prof.id}`}
+                              title={prof.claudeAccount.quotaResetAt ?? undefined}
+                            >
+                              {countdown}
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                     </td>
 

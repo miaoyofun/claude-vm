@@ -3,6 +3,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -32,8 +33,16 @@ import {
   SlidersHorizontal,
   Unplug,
 } from 'lucide-react';
-import type { RuntimeMode } from '@claudedeck/shared';
+import {
+  resolveEffectiveDisplayScale,
+  type ClaudeDeckBridgeApi,
+  type RuntimeMode,
+  type TranslationStateSnapshot,
+  type VncTranslatorControlCommand,
+} from '@claudedeck/shared';
+import { getBridgeApi } from '../bridge/mock-bridge.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
+import { TranslationDrawer } from './TranslationDrawer.js';
 import {
   RfbClient,
   encodeKeyEvent,
@@ -58,6 +67,10 @@ export interface VncCanvasViewerProps {
   runtimeMode: RuntimeMode;
   screenWidth: number;
   screenHeight: number;
+  /** Optional logical display scale (1 or 2) for Retina 1:1 viewport rendering. */
+  pixelRatio?: 1 | 2;
+  /** Optional bridge API override (falls back to window.claudedeck / getBridgeApi). */
+  api?: Partial<ClaudeDeckBridgeApi>;
   isRunning: boolean;
   /** Automatically connect on mount when wsEndpoint is ready (used by dedicated pop-out window). */
   autoConnect?: boolean;
@@ -210,6 +223,51 @@ const AUTO_RECONNECT_DELAYS_MS = [600, 1200, 2500, 5000] as const;
 const MAX_CLIPBOARD_PREVIEW_CHARS = 240;
 const MAX_CLIPBOARD_TITLE_CHARS = 512;
 const WHEEL_PIXEL_STEP = 24;
+const IME_SUBMIT_RACE_GUARD_MS = 40;
+const MAX_TRANSLATE_TEXT_CHARS = 64 * 1024;
+const CJK_INPUT_REGEX = /[\u3400-\u9fff]/;
+
+const CJK_PUNCT_TO_ASCII_MAP: Readonly<Record<string, string>> = {
+  '。': '. ',
+  '，': ', ',
+  '、': ', ',
+  '？': '? ',
+  '！': '! ',
+  '：': ': ',
+  '；': '; ',
+  '（': '(',
+  '）': ')',
+  '\u201c': '"',
+  '\u201d': '"',
+  '\u2018': "'",
+  '\u2019': "'",
+  '…': '...',
+};
+
+/**
+ * Maps standalone CJK punctuation (1–2 code points, e.g. `。`, `，`, `……`, `“”`)
+ * to ASCII English punctuation with zero network latency. Returns `null` if any
+ * non-punctuation character is present so full sentences go through translation.
+ */
+export function mapCjkPunctuationToAscii(text: string): string | null {
+  if (!text) return null;
+  const chars = Array.from(text);
+  if (chars.length < 1 || chars.length > 2) {
+    return null;
+  }
+  if (text === '……') {
+    return '...';
+  }
+  let out = '';
+  for (const ch of chars) {
+    const mapped = CJK_PUNCT_TO_ASCII_MAP[ch];
+    if (mapped === undefined) {
+      return null;
+    }
+    out += mapped;
+  }
+  return out;
+}
 const X11_KEYSYM_CONTROL_L = 0xffe3;
 const X11_KEYSYM_SHIFT_L = 0xffe1;
 const X11_KEYSYM_SPACE = 0x0020;
@@ -373,6 +431,8 @@ export function VncCanvasViewer({
   runtimeMode,
   screenWidth,
   screenHeight,
+  pixelRatio,
+  api: apiProp,
   isRunning,
   autoConnect = false,
   reconnectSignal,
@@ -429,6 +489,12 @@ export function VncCanvasViewer({
   const [showPopoutTools, setShowPopoutTools] = useState(false);
   const [showManualConnectionControls, setShowManualConnectionControls] = useState(false);
   const [cursorStyle, setCursorStyle] = useState<VncCursorStyle>('dot');
+  const [vncInputTranslateEnabled, setVncInputTranslateEnabled] = useState(true);
+  const [stagedVncEnglishPreview, setStagedVncEnglishPreview] = useState<string | null>(null);
+  const [vncTranslatingInput, setVncTranslatingInput] = useState(false);
+  const [showTranslationDrawer, setShowTranslationDrawer] = useState(false);
+  const [autoTranslateGuestCopy, setAutoTranslateGuestCopy] = useState(true);
+  const [translationState, setTranslationState] = useState<TranslationStateSnapshot | null>(null);
   const [reconnectingState, setReconnectingState] = useState<{
     attempt: number;
     maxAttempts: number;
@@ -442,6 +508,29 @@ export function VncCanvasViewer({
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
   } | null>(null);
+  const fbImageDataRef = useRef<ImageData | null>(null);
+  const dirtyBoxRef = useRef<{
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  } | null>(null);
+  const apiPropRef = useRef<Partial<ClaudeDeckBridgeApi> | undefined>(apiProp);
+  apiPropRef.current = apiProp;
+  const translationStateRef = useRef<TranslationStateSnapshot | null>(translationState);
+  translationStateRef.current = translationState;
+  const showTranslationDrawerRef = useRef(showTranslationDrawer);
+  showTranslationDrawerRef.current = showTranslationDrawer;
+  const autoTranslateGuestCopyRef = useRef(autoTranslateGuestCopy);
+  autoTranslateGuestCopyRef.current = autoTranslateGuestCopy;
+  const vncInputTranslateEnabledRef = useRef(vncInputTranslateEnabled);
+  vncInputTranslateEnabledRef.current = vncInputTranslateEnabled;
+  const imeTranslateChainRef = useRef<Promise<void>>(Promise.resolve());
+  const imeTranslateInFlightRef = useRef(0);
+  const vncInputComposingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(-Infinity);
+  const lastTranslatedGuestCutRef = useRef<string | null>(null);
+  const lastTranslatedGuestCutAtRef = useRef(0);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const autoConnectTriggeredRef = useRef<string | null>(null);
   const popoutOpeningRef = useRef(false);
@@ -660,6 +749,57 @@ export function VncCanvasViewer({
     return ctx;
   }, []);
 
+  const resolveLiveApi = useCallback((): Partial<ClaudeDeckBridgeApi> | null => {
+    if (apiPropRef.current) {
+      return apiPropRef.current;
+    }
+    if (typeof window !== 'undefined' && window.claudedeck) {
+      return window.claudedeck as Partial<ClaudeDeckBridgeApi>;
+    }
+    try {
+      return getBridgeApi();
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const ensureFramebufferImageData = useCallback((width: number, height: number) => {
+    dirtyBoxRef.current = null;
+    if (typeof ImageData !== 'function' || width <= 0 || height <= 0) {
+      fbImageDataRef.current = null;
+      return;
+    }
+    const existing = fbImageDataRef.current;
+    if (existing && existing.width === width && existing.height === height) {
+      return;
+    }
+    try {
+      fbImageDataRef.current = new ImageData(width, height);
+    } catch {
+      fbImageDataRef.current = null;
+    }
+  }, []);
+
+  const flushDirtyFramebuffer = useCallback(() => {
+    const dirty = dirtyBoxRef.current;
+    const fbImg = fbImageDataRef.current;
+    if (!dirty || !fbImg) {
+      dirtyBoxRef.current = null;
+      return;
+    }
+    dirtyBoxRef.current = null;
+    const dirtyW = dirty.maxX - dirty.minX;
+    const dirtyH = dirty.maxY - dirty.minY;
+    if (dirtyW <= 0 || dirtyH <= 0) {
+      return;
+    }
+    const ctx = getCachedCanvasContext();
+    if (!ctx) {
+      return;
+    }
+    ctx.putImageData(fbImg, 0, 0, dirty.minX, dirty.minY, dirtyW, dirtyH);
+  }, [getCachedCanvasContext]);
+
   const getRestorableClipboardSnapshot = useCallback((): string | null => {
     const candidate = autoClipboardSyncRef.current
       ? lastHostClipboardRef.current || guestClipboardRef.current
@@ -720,6 +860,10 @@ export function VncCanvasViewer({
     clearClipboardFeedbackTimer();
     clearClipboardTimers();
     recentTransientImeTextsRef.current.clear();
+    lastTranslatedGuestCutRef.current = null;
+    fbImageDataRef.current = null;
+    dirtyBoxRef.current = null;
+    vncInputComposingRef.current = false;
     autoConnectTriggeredRef.current = null;
     popoutOpeningRef.current = false;
     rfbReadyRef.current = false;
@@ -732,6 +876,8 @@ export function VncCanvasViewer({
     guestClipboardRef.current = '';
     pendingBlobCountRef.current = 0;
     blobQueueRef.current = Promise.resolve();
+    imeTranslateChainRef.current = Promise.resolve();
+    imeTranslateInFlightRef.current = 0;
 
     const rfb = rfbRef.current;
     rfbRef.current = null;
@@ -778,6 +924,8 @@ export function VncCanvasViewer({
     setVncPassword('');
     updateGuestClipboard('');
     setOutgoingClipboard('');
+    setStagedVncEnglishPreview(null);
+    setVncTranslatingInput(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -847,6 +995,96 @@ export function VncCanvasViewer({
 
   const activeWidth = fbSize?.width ?? screenWidth;
   const activeHeight = fbSize?.height ?? screenHeight;
+  const effectiveDisplayScale = useMemo(
+    () =>
+      resolveEffectiveDisplayScale({
+        screenWidth: activeWidth,
+        pixelRatio: pixelRatio ?? 1,
+        customConfigured: pixelRatio !== undefined,
+      }),
+    [activeWidth, pixelRatio],
+  );
+  const nativeCanvasStyle = useMemo(() => {
+    if (scaleMode !== '1:1') {
+      return undefined;
+    }
+    const hostRetina =
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? window.devicePixelRatio >= 2
+        : false;
+    if (pixelRatio === 2 || (effectiveDisplayScale === 2 && hostRetina)) {
+      return {
+        width: `${Math.max(1, Math.round(activeWidth / 2))}px`,
+        height: `${Math.max(1, Math.round(activeHeight / 2))}px`,
+      };
+    }
+    return undefined;
+  }, [activeHeight, activeWidth, effectiveDisplayScale, pixelRatio, scaleMode]);
+
+  const liveApiForRender = (() => {
+    if (apiProp) return apiProp;
+    if (typeof window !== 'undefined' && window.claudedeck) {
+      return window.claudedeck as Partial<ClaudeDeckBridgeApi>;
+    }
+    try {
+      return getBridgeApi();
+    } catch {
+      return null;
+    }
+  })();
+  const canUseTranslation = Boolean(
+    profileId && liveApiForRender && typeof liveApiForRender.translateText === 'function',
+  );
+
+  // Sync translation settings snapshot when translation bridge is active
+  useEffect(() => {
+    if (!canUseTranslation) {
+      setTranslationState(null);
+      return;
+    }
+    const liveApi = resolveLiveApi();
+    if (!liveApi || typeof liveApi.getTranslationState !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    const syncState = async () => {
+      try {
+        const snap = await liveApi.getTranslationState!();
+        if (!cancelled) {
+          setTranslationState(snap);
+        }
+      } catch {
+        // Non-fatal in VNC viewer
+      }
+    };
+    void syncState();
+
+    const subscribe = (
+      liveApi as { onStateChanged?: (cb: () => void) => (() => void) | void }
+    ).onStateChanged;
+    if (typeof subscribe !== 'function') {
+      return () => {
+        cancelled = true;
+      };
+    }
+    let scheduled = false;
+    const unsubscribe = subscribe(() => {
+      if (cancelled || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!cancelled) {
+          void syncState();
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [canUseTranslation, profileId, resolveLiveApi]);
 
   // Keep canvas backing store synced to profile display dimensions only while RFB is inactive;
   // when RFB is active, onFramebufferInit owns canvas.width/height imperatively so React re-renders
@@ -1008,6 +1246,8 @@ export function VncCanvasViewer({
     setDesktopName(null);
     updateGuestClipboard('');
     setOutgoingClipboard('');
+    setStagedVncEnglishPreview(null);
+    setVncTranslatingInput(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -1049,6 +1289,7 @@ export function VncCanvasViewer({
               canvas.height = height;
             }
           }
+          ensureFramebufferImageData(width, height);
           rfbReadyRef.current = true;
           everCompletedHandshakeRef.current = true;
           reconnectAttemptRef.current = 0;
@@ -1073,6 +1314,7 @@ export function VncCanvasViewer({
               canvas.height = height;
             }
           }
+          ensureFramebufferImageData(width, height);
           setFbSize((prev) =>
             prev && prev.width === width && prev.height === height ? prev : { width, height },
           );
@@ -1084,7 +1326,10 @@ export function VncCanvasViewer({
         onServerCutText: (text) => {
           if (wsRef.current !== ws) return;
           const normalized = normalizeClipboardLineEndings(text);
-          if (isRecentTransientImeText(normalized)) {
+          if (
+            isRecentTransientImeText(normalized) ||
+            isRecentTransientImeText(normalized.trim())
+          ) {
             return;
           }
           if (pasteDrainingRef.current && normalized === lastHostClipboardRef.current) {
@@ -1100,6 +1345,38 @@ export function VncCanvasViewer({
                 profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
               );
             }
+          }
+
+          const activeProfileId = profileIdRef.current;
+          const liveApi = resolveLiveApi();
+          const stateSnap = translationStateRef.current;
+          const outputAllowed =
+            (stateSnap?.settings.enabled ?? true) && (stateSnap?.settings.outputEnabled ?? true);
+          const trimmedCut = normalized.trim();
+          const nowMs = Date.now();
+          if (
+            activeProfileId &&
+            liveApi &&
+            typeof liveApi.translateText === 'function' &&
+            outputAllowed &&
+            (showTranslationDrawerRef.current || autoTranslateGuestCopyRef.current) &&
+            trimmedCut.length > 0 &&
+            trimmedCut.length <= MAX_TRANSLATE_TEXT_CHARS &&
+            (lastTranslatedGuestCutRef.current !== normalized ||
+              nowMs - lastTranslatedGuestCutAtRef.current > 3000)
+          ) {
+            lastTranslatedGuestCutRef.current = normalized;
+            lastTranslatedGuestCutAtRef.current = nowMs;
+            void liveApi
+              .translateText({
+                profileId: activeProfileId,
+                text: text.slice(0, MAX_TRANSLATE_TEXT_CHARS),
+                direction: 'output',
+                surface: 'vnc',
+              })
+              .catch(() => {
+                // Non-fatal background output translation error
+              });
           }
         },
         onClipboardProvided: () => {
@@ -1137,21 +1414,91 @@ export function VncCanvasViewer({
         },
         onRawRect: ({ x, y, width, height, rgba }) => {
           if (wsRef.current !== ws) return;
-          const ctx = getCachedCanvasContext();
-          if (ctx && width > 0 && height > 0) {
-            const imgData = createImageDataSafe(ctx, rgba, width, height, true);
-            if (imgData) {
-              ctx.putImageData(imgData, x, y);
+          if (width > 0 && height > 0) {
+            const fbImg = fbImageDataRef.current;
+            if (
+              fbImg &&
+              x >= 0 &&
+              y >= 0 &&
+              x + width <= fbImg.width &&
+              y + height <= fbImg.height
+            ) {
+              const dst = fbImg.data;
+              const fbW = fbImg.width;
+              if (x === 0 && width === fbW) {
+                dst.set(rgba, y * fbW * 4);
+              } else {
+                const rowBytes = width * 4;
+                for (let row = 0; row < height; row += 1) {
+                  const srcOffset = row * rowBytes;
+                  const dstOffset = ((y + row) * fbW + x) * 4;
+                  dst.set(rgba.subarray(srcOffset, srcOffset + rowBytes), dstOffset);
+                }
+              }
+              const prevDirty = dirtyBoxRef.current;
+              if (prevDirty) {
+                if (x < prevDirty.minX) prevDirty.minX = x;
+                if (y < prevDirty.minY) prevDirty.minY = y;
+                if (x + width > prevDirty.maxX) prevDirty.maxX = x + width;
+                if (y + height > prevDirty.maxY) prevDirty.maxY = y + height;
+              } else {
+                dirtyBoxRef.current = {
+                  minX: x,
+                  minY: y,
+                  maxX: x + width,
+                  maxY: y + height,
+                };
+              }
+            } else {
+              const ctx = getCachedCanvasContext();
+              if (ctx) {
+                const imgData = createImageDataSafe(ctx, rgba, width, height, true);
+                if (imgData) {
+                  ctx.putImageData(imgData, x, y);
+                }
+              }
             }
           }
           rectCountRef.current += 1;
         },
         onCopyRect: ({ srcX, srcY, dstX, dstY, width, height }) => {
           if (wsRef.current !== ws) return;
+          flushDirtyFramebuffer();
           const canvas = canvasRef.current;
           const ctx = getCachedCanvasContext();
           if (canvas && ctx && width > 0 && height > 0) {
             ctx.drawImage(canvas, srcX, srcY, width, height, dstX, dstY, width, height);
+          }
+          const fbImg = fbImageDataRef.current;
+          if (
+            fbImg &&
+            width > 0 &&
+            height > 0 &&
+            srcX >= 0 &&
+            srcY >= 0 &&
+            dstX >= 0 &&
+            dstY >= 0 &&
+            srcX + width <= fbImg.width &&
+            srcY + height <= fbImg.height &&
+            dstX + width <= fbImg.width &&
+            dstY + height <= fbImg.height
+          ) {
+            const data = fbImg.data;
+            const fbW = fbImg.width;
+            const rowBytes = width * 4;
+            if (dstY > srcY) {
+              for (let row = height - 1; row >= 0; row -= 1) {
+                const sOff = ((srcY + row) * fbW + srcX) * 4;
+                const dOff = ((dstY + row) * fbW + dstX) * 4;
+                data.copyWithin(dOff, sOff, sOff + rowBytes);
+              }
+            } else {
+              for (let row = 0; row < height; row += 1) {
+                const sOff = ((srcY + row) * fbW + srcX) * 4;
+                const dOff = ((dstY + row) * fbW + dstX) * 4;
+                data.copyWithin(dOff, sOff, sOff + rowBytes);
+              }
+            }
           }
           rectCountRef.current += 1;
         },
@@ -1199,6 +1546,7 @@ export function VncCanvasViewer({
                 if (wsRef.current !== ws || rfbRef.current !== rfb) return;
                 rfb.feed(queuedChunk);
                 if (wsRef.current === ws && rfbRef.current === rfb) {
+                  flushDirtyFramebuffer();
                   flushTelemetryThrottled(ws);
                 }
               })
@@ -1208,6 +1556,7 @@ export function VncCanvasViewer({
           } else {
             rfb.feed(chunk);
             if (wsRef.current === ws && rfbRef.current === rfb) {
+              flushDirtyFramebuffer();
               flushTelemetryThrottled(ws);
             }
           }
@@ -1220,6 +1569,7 @@ export function VncCanvasViewer({
               if (wsRef.current !== ws || rfbRef.current !== rfb) return;
               rfb.feed(new Uint8Array(buf));
               if (wsRef.current === ws && rfbRef.current === rfb) {
+                flushDirtyFramebuffer();
                 flushTelemetryThrottled(ws);
               }
             })
@@ -1360,6 +1710,8 @@ export function VncCanvasViewer({
     setDesktopName(null);
     updateGuestClipboard('');
     setOutgoingClipboard('');
+    setStagedVncEnglishPreview(null);
+    setVncTranslatingInput(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -1466,8 +1818,99 @@ export function VncCanvasViewer({
     );
   };
 
-  const handleSendClipboardToGuest = () => {
-    if (!rfbReady || !rfbRef.current || outgoingClipboard.length === 0) return;
+  const handleSendClipboardToGuest = async () => {
+    if (!rfbReady || !rfbRef.current || outgoingClipboard.length === 0 || vncTranslatingInput) {
+      return;
+    }
+
+    const liveApi = resolveLiveApi();
+    const stateSnap = translationStateRef.current;
+    const inputTakeoverAllowed =
+      Boolean(profileId) &&
+      vncInputTranslateEnabled &&
+      liveApi !== null &&
+      typeof liveApi.translateText === 'function' &&
+      (stateSnap?.settings.enabled ?? true) &&
+      (stateSnap?.settings.inputEnabled ?? true);
+
+    if (inputTakeoverAllowed && profileId && liveApi?.translateText) {
+      const rawPayload = outgoingClipboard;
+      const trimmedPayload = rawPayload.trim();
+      if (!trimmedPayload) {
+        return;
+      }
+      const autoSendAfterTranslate = Boolean(stateSnap?.settings.autoSendAfterTranslate);
+      const isAlreadyStaged =
+        stagedVncEnglishPreview !== null && trimmedPayload === stagedVncEnglishPreview;
+
+      if (!isAlreadyStaged && CJK_INPUT_REGEX.test(trimmedPayload)) {
+        setVncTranslatingInput(true);
+        try {
+          const res = await liveApi.translateText({
+            profileId,
+            text: rawPayload.slice(0, MAX_TRANSLATE_TEXT_CHARS),
+            direction: 'input',
+            surface: 'vnc',
+          });
+          if (!rfbReadyRef.current || !rfbRef.current) {
+            return;
+          }
+          const translatedText = res.text || rawPayload;
+          if (!autoSendAfterTranslate) {
+            setOutgoingClipboard(translatedText);
+            setStagedVncEnglishPreview(translatedText.trim());
+            announceClipboardFeedback(
+              t('英文预览就绪，再按 Enter 发送', 'English preview ready, press Enter again to send'),
+              false,
+            );
+            return;
+          }
+          const normalizedSent = normalizeClipboardLineEndings(translatedText);
+          recordTransientImeText(normalizedSent);
+          if (translatedText.trim() !== normalizedSent) {
+            recordTransientImeText(translatedText.trim());
+          }
+          pasteTextIntoGuest(translatedText, true);
+          setOutgoingClipboard('');
+          setStagedVncEnglishPreview(null);
+          announceClipboardFeedback(
+            t(
+              `已译为英文并发送到 Guest (${translatedText.length} 字符)`,
+              `Translated & sent to guest (${translatedText.length} chars)`,
+            ),
+            false,
+          );
+          return;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          announceClipboardFeedback(
+            t(`翻译失败：${reason}`, `Translation failed: ${reason}`),
+            false,
+          );
+          return;
+        } finally {
+          setVncTranslatingInput(false);
+        }
+      }
+
+      const normalizedSent = normalizeClipboardLineEndings(rawPayload);
+      recordTransientImeText(normalizedSent);
+      if (rawPayload.trim() !== normalizedSent) {
+        recordTransientImeText(rawPayload.trim());
+      }
+      pasteTextIntoGuest(rawPayload, true);
+      setOutgoingClipboard('');
+      setStagedVncEnglishPreview(null);
+      announceClipboardFeedback(
+        t(
+          `已发送 ${rawPayload.length} 字符到 Guest`,
+          `Sent ${rawPayload.length} chars to guest`,
+        ),
+        false,
+      );
+      return;
+    }
+
     cancelPendingClipboardRestore();
     const payload = outgoingClipboard;
     const normalized = normalizeClipboardLineEndings(payload);
@@ -1475,6 +1918,7 @@ export function VncCanvasViewer({
     recentTransientImeTextsRef.current.delete(normalized);
     rfbRef.current.sendCutText(payload);
     setOutgoingClipboard('');
+    setStagedVncEnglishPreview(null);
     announceClipboardFeedback(
       t(
         `已发送 ${payload.length} 字符到 Guest 剪贴板`,
@@ -2033,13 +2477,25 @@ export function VncCanvasViewer({
       releaseAllHeldKeys(true);
     };
 
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && (document.visibilityState === 'hidden' || document.hidden)) {
+        handleWindowBlur();
+      }
+    };
+
     window.addEventListener('mousemove', handleWindowMouseMove);
     window.addEventListener('mouseup', handleWindowMouseUp);
     window.addEventListener('blur', handleWindowBlur);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     return () => {
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
       window.removeEventListener('blur', handleWindowBlur);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [getCanvasCoords, releaseAllHeldKeys]);
 
@@ -2131,9 +2587,124 @@ export function VncCanvasViewer({
     }
   };
 
+  const shouldAutoTranslateCanvasIme = useCallback((): boolean => {
+    return Boolean(
+      profileIdRef.current &&
+        vncInputTranslateEnabledRef.current &&
+        (translationStateRef.current?.settings.enabled ?? true) &&
+        (translationStateRef.current?.settings.inputEnabled ?? true) &&
+        typeof resolveLiveApi()?.translateText === 'function',
+    );
+  }, [resolveLiveApi]);
+
+  const deliverAutoTranslatedCanvasText = useCallback(
+    (committedText: string): boolean => {
+      if (!shouldAutoTranslateCanvasIme()) {
+        return false;
+      }
+      const mappedPunct = mapCjkPunctuationToAscii(committedText);
+      if (mappedPunct !== null) {
+        const dispatchPunct = () => {
+          if (!rfbReadyRef.current || !rfbRef.current) return;
+          const normalizedPunct = normalizeClipboardLineEndings(mappedPunct);
+          recordTransientImeText(normalizedPunct);
+          if (mappedPunct.trim() !== normalizedPunct && mappedPunct.trim().length > 0) {
+            recordTransientImeText(mappedPunct.trim());
+          }
+          pasteTextIntoGuest(mappedPunct, true);
+        };
+        if (imeTranslateInFlightRef.current > 0) {
+          imeTranslateChainRef.current = imeTranslateChainRef.current
+            .catch(() => undefined)
+            .then(() => {
+              dispatchPunct();
+            });
+        } else {
+          dispatchPunct();
+        }
+        return true;
+      }
+
+      if (!CJK_INPUT_REGEX.test(committedText)) {
+        return false;
+      }
+
+      const activeProfileId = profileIdRef.current;
+      const liveApi = resolveLiveApi();
+      if (!activeProfileId || typeof liveApi?.translateText !== 'function') {
+        return false;
+      }
+
+      imeTranslateInFlightRef.current += 1;
+      imeTranslateChainRef.current = imeTranslateChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (!rfbReadyRef.current || !rfbRef.current) {
+            return;
+          }
+          try {
+            const res = await liveApi.translateText!({
+              profileId: activeProfileId,
+              text: committedText.slice(0, MAX_TRANSLATE_TEXT_CHARS),
+              direction: 'input',
+              surface: 'vnc',
+            });
+            if (!rfbReadyRef.current || !rfbRef.current) {
+              return;
+            }
+            const english = res.text || committedText;
+            const normalized = normalizeClipboardLineEndings(english);
+            recordTransientImeText(normalized);
+            if (english.trim() !== normalized && english.trim().length > 0) {
+              recordTransientImeText(english.trim());
+            }
+            pasteTextIntoGuest(english, true);
+            announceClipboardFeedback(
+              t(
+                `已自动译英输入：${truncateWithEllipsis(english, 42)}`,
+                `Auto-translated input: ${truncateWithEllipsis(english, 42)}`,
+              ),
+              false,
+            );
+          } catch {
+            if (!rfbReadyRef.current || !rfbRef.current) {
+              return;
+            }
+            const normalizedFallback = normalizeClipboardLineEndings(committedText);
+            recordTransientImeText(normalizedFallback);
+            if (committedText.trim() !== normalizedFallback && committedText.trim().length > 0) {
+              recordTransientImeText(committedText.trim());
+            }
+            pasteTextIntoGuest(committedText, true);
+            announceClipboardFeedback(
+              t(
+                '自动译英失败，已原样输入到桌面',
+                'Auto-translation failed; sent original text to desktop',
+              ),
+              false,
+            );
+          } finally {
+            imeTranslateInFlightRef.current = Math.max(0, imeTranslateInFlightRef.current - 1);
+          }
+        });
+      return true;
+    },
+    [
+      announceClipboardFeedback,
+      pasteTextIntoGuest,
+      recordTransientImeText,
+      resolveLiveApi,
+      shouldAutoTranslateCanvasIme,
+      t,
+    ],
+  );
+
   const deliverCommittedImeText = useCallback(
     (committedText: string) => {
       if (!rfbReadyRef.current || !rfbRef.current || committedText.length === 0) {
+        return;
+      }
+      if (deliverAutoTranslatedCanvasText(committedText)) {
         return;
       }
       // Multi-char or non-ASCII text from macOS IME / emoji picker / dictation:
@@ -2146,7 +2717,7 @@ export function VncCanvasViewer({
         sendUnicodeKeysymsToGuest(committedText);
       }
     },
-    [pasteTextIntoGuest, sendUnicodeKeysymsToGuest],
+    [deliverAutoTranslatedCanvasText, pasteTextIntoGuest, sendUnicodeKeysymsToGuest],
   );
 
   const handleImeCompositionStart = () => {
@@ -2194,7 +2765,7 @@ export function VncCanvasViewer({
       isComposingRef.current ||
       e.nativeEvent.isComposing ||
       e.key === 'Process' ||
-      e.key === 'Dead' ||
+      (e.key === 'Dead' && !e.altKey) ||
       e.keyCode === 229
     ) {
       return;
@@ -2243,26 +2814,32 @@ export function VncCanvasViewer({
     }
 
     // Direct non-ASCII single character (e.g. macOS Chinese punctuation ，。？！、；：（）《》
-    // typed outside composition) -> deliver losslessly via Extended Clipboard UTF-8 when active
+    // typed outside composition) -> auto-map/translate when enabled, or deliver via Extended Clipboard UTF-8
     if (
       !e.ctrlKey &&
       !e.metaKey &&
       !e.altKey &&
       e.key.length > 0 &&
       e.key.length <= 2 &&
-      rfbRef.current?.supportsExtendedClipboard()
+      (rfbRef.current?.supportsExtendedClipboard() ||
+        (shouldAutoTranslateCanvasIme() && mapCjkPunctuationToAscii(e.key) !== null))
     ) {
       const cp = e.key.codePointAt(0);
       const expectedLen = cp !== undefined && cp > 0xffff ? 2 : 1;
       if (cp !== undefined && cp > 0xff && e.key.length === expectedLen) {
         e.preventDefault();
         releaseHeldKeysOrdered();
-        pasteTextIntoGuest(e.key, true);
+        if (!deliverAutoTranslatedCanvasText(e.key)) {
+          pasteTextIntoGuest(e.key, true);
+        }
         return;
       }
     }
 
-    const keysym = mapDomKeyToX11Keysym(e.key);
+    const keysym = mapDomKeyToX11Keysym(e.key, e.code, {
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+    });
     if (keysym === null) return;
     e.preventDefault();
     const keyId = e.code || e.key;
@@ -2323,6 +2900,91 @@ export function VncCanvasViewer({
       imeInputRef.current?.focus({ preventScroll: true });
     }
   }, [popoutMode, rfbReady]);
+
+  // Subscribe to paired VNC translator companion control commands (`send-input`, `capture-selection`)
+  useEffect(() => {
+    if (!profileId) {
+      return;
+    }
+    const liveApi = resolveLiveApi();
+    const subscribe = (
+      liveApi as {
+        onVncControlCommand?: (
+          listener: (command: VncTranslatorControlCommand) => void,
+        ) => (() => void) | void;
+      } | null
+    )?.onVncControlCommand;
+    if (typeof subscribe !== 'function') {
+      return;
+    }
+
+    const unsubscribe = subscribe((cmd) => {
+      if (!cmd || cmd.profileId !== profileIdRef.current) {
+        return;
+      }
+      if (cmd.action === 'send-input') {
+        if (!rfbReadyRef.current || !rfbRef.current || !cmd.text) {
+          return;
+        }
+        const normalized = normalizeClipboardLineEndings(cmd.text);
+        recordTransientImeText(normalized);
+        if (cmd.text.trim() !== normalized && cmd.text.trim().length > 0) {
+          recordTransientImeText(cmd.text.trim());
+        }
+        pasteTextIntoGuest(cmd.text, true);
+        if (cmd.submit) {
+          inputQueueRef.current.push(
+            { kind: 'key', down: true, keysym: 0xff0d },
+            { kind: 'key', down: false, keysym: 0xff0d },
+          );
+          drainInputQueue();
+        }
+        announceClipboardFeedback(
+          cmd.submit
+            ? t(
+                '已接收右侧控制窗英文提示词并回车发送',
+                'Received English prompt from companion & submitted with Enter',
+              )
+            : t(
+                '已接收右侧控制窗英文提示词并填入',
+                'Received English prompt from companion & pasted',
+              ),
+          false,
+        );
+        return;
+      }
+      if (cmd.action === 'capture-selection') {
+        if (!rfbReadyRef.current || !rfbRef.current) {
+          return;
+        }
+        lastTranslatedGuestCutRef.current = null;
+        sendCtrlComboToGuest('c');
+        announceClipboardFeedback(
+          t(
+            '已向桌面发送复制指令 (Ctrl+C)，正在自动译为中文...',
+            'Sent Copy (Ctrl+C) to desktop; translating to Chinese...',
+          ),
+          false,
+        );
+      }
+    });
+
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [
+    announceClipboardFeedback,
+    apiProp,
+    drainInputQueue,
+    pasteTextIntoGuest,
+    profileId,
+    recordTransientImeText,
+    resolveLiveApi,
+    sendCtrlComboToGuest,
+    t,
+  ]);
 
   const handleConnectRef = useRef(handleConnect);
   handleConnectRef.current = handleConnect;
@@ -2432,6 +3094,16 @@ export function VncCanvasViewer({
               {t(`帧数: ${frameCount}`, `Frames: ${frameCount}`)}
             </span>
           ) : null}
+          {popoutMode && !showPopoutTools && clipboardFeedback ? (
+            <span
+              className="badge badge--cyan"
+              role="status"
+              aria-live="polite"
+              data-testid="vnc-clipboard-feedback"
+            >
+              {clipboardFeedback}
+            </span>
+          ) : null}
         </div>
 
         <div className="toolbar-group">
@@ -2483,6 +3155,28 @@ export function VncCanvasViewer({
             </button>
           ) : null}
 
+          {popoutMode && profileId && typeof liveApiForRender?.controlVncDesktop === 'function' ? (
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              data-testid="vnc-dock-companion-btn"
+              onClick={() => {
+                void liveApiForRender.controlVncDesktop!({
+                  profileId,
+                  action: 'dock-companion',
+                  maximizeWorkArea: true,
+                });
+              }}
+              title={t(
+                '缩小左侧 Claude Desktop 窗口并在右侧停靠弹出简洁的模型对话输出翻译窗口',
+                'Shrink Claude Desktop on the left and dock the minimalist Model Output Translation window on the right',
+              )}
+            >
+              <Languages size={12} aria-hidden="true" />{' '}
+              {t('分屏译文窗', 'Split Output')}
+            </button>
+          ) : null}
+
           {rfbReady && popoutMode ? (
             <button
               type="button"
@@ -2496,6 +3190,20 @@ export function VncCanvasViewer({
             >
               <SlidersHorizontal size={11} aria-hidden="true" />{' '}
               {t('工具栏', 'Tools')}
+            </button>
+          ) : null}
+
+          {canUseTranslation ? (
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={showTranslationDrawer}
+              data-testid="vnc-translation-drawer-toggle"
+              onClick={() => setShowTranslationDrawer((prev) => !prev)}
+              title={t('展开/收起双向翻译抽屉', 'Toggle bidirectional translation drawer')}
+            >
+              <Languages size={11} aria-hidden="true" />{' '}
+              {t('译文抽屉', 'Translator')}
             </button>
           ) : null}
 
@@ -2690,35 +3398,102 @@ export function VncCanvasViewer({
                 )}
                 {t('复制 Guest 剪贴板', 'Copy Guest Clipboard')}
               </button>
+              {canUseTranslation ? (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={autoTranslateGuestCopy}
+                  data-testid="vnc-auto-translate-copy-toggle"
+                  onClick={() => setAutoTranslateGuestCopy((prev) => !prev)}
+                  title={t(
+                    '在虚拟机中复制英文内容 (ServerCutText) 时自动在后台译为中文并同步到译文抽屉',
+                    'Automatically translate guest copied text (ServerCutText) to Chinese in background',
+                  )}
+                >
+                  <Languages size={11} aria-hidden="true" />{' '}
+                  {t('复制自动译中', 'Auto en→zh')}
+                </button>
+              ) : null}
             </div>
 
             <div className="vnc-clipboard__actions">
+              {canUseTranslation ? (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={vncInputTranslateEnabled}
+                  data-testid="vnc-zh-en-toggle"
+                  onClick={() => {
+                    setVncInputTranslateEnabled((prev) => !prev);
+                    setStagedVncEnglishPreview(null);
+                  }}
+                  title={t(
+                    '开启后输入中文按 Enter 生成英文预览，再按 Enter 自动粘贴到虚拟机',
+                    'Translate Chinese input to English preview on first Enter, then paste into guest on second Enter',
+                  )}
+                >
+                  <Languages size={11} aria-hidden="true" />{' '}
+                  {t('中→英', 'zh→en')}
+                </button>
+              ) : null}
               <label htmlFor={clipboardInputId} className="sr-only">
                 {t('发送到 Guest 剪贴板文本', 'Text to send to guest clipboard')}
               </label>
-              <input
+              <textarea
                 id={clipboardInputId}
-                type="text"
+                rows={1}
                 autoComplete="off"
+                data-testid="vnc-clipboard-input"
                 className="input input--mono vnc-clipboard__input"
                 placeholder={t(
                   '输入发送到 Guest 的文本 (ClientCutText)...',
                   'Type text to send to guest (ClientCutText)...',
                 )}
                 value={outgoingClipboard}
-                onChange={(e) => setOutgoingClipboard(e.target.value)}
+                onChange={(e) => {
+                  setOutgoingClipboard(e.target.value);
+                  setStagedVncEnglishPreview(null);
+                }}
+                onCompositionStart={() => {
+                  vncInputComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  vncInputComposingRef.current = false;
+                  lastCompositionEndAtRef.current = Date.now();
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter') {
+                    if (e.shiftKey) {
+                      return;
+                    }
                     e.preventDefault();
-                    handleSendClipboardToGuest();
+                    if (
+                      vncInputComposingRef.current ||
+                      e.nativeEvent.isComposing ||
+                      e.keyCode === 229 ||
+                      Date.now() - lastCompositionEndAtRef.current <= IME_SUBMIT_RACE_GUARD_MS
+                    ) {
+                      return;
+                    }
+                    void handleSendClipboardToGuest();
                   }
                 }}
+                style={{ resize: 'none', minBlockSize: '1.9rem', lineHeight: 1.35 }}
               />
+              {stagedVncEnglishPreview !== null &&
+              outgoingClipboard.trim() === stagedVncEnglishPreview ? (
+                <span
+                  className="badge badge--cyan"
+                  data-testid="vnc-english-preview-hint"
+                >
+                  {t('英文预览就绪，再按 Enter 发送', 'English preview ready, press Enter again to send')}
+                </span>
+              ) : null}
               <button
                 type="button"
                 className="btn btn--sm btn--primary"
-                disabled={outgoingClipboard.length === 0}
-                onClick={handleSendClipboardToGuest}
+                disabled={outgoingClipboard.length === 0 || vncTranslatingInput}
+                onClick={() => void handleSendClipboardToGuest()}
               >
                 <Send size={12} aria-hidden="true" />
                 {t('发送到 Guest', 'Send to Guest')}
@@ -2852,6 +3627,7 @@ export function VncCanvasViewer({
           tabIndex={rfbReady ? 0 : -1}
           data-vnc-surface="true"
           aria-label={`Isolated desktop canvas for ${hostname}`}
+          style={nativeCanvasStyle}
           onMouseMove={handleCanvasMouseMove}
           onMouseDown={handleCanvasMouseDown}
           onMouseUp={handleCanvasMouseUp}
@@ -2934,6 +3710,64 @@ export function VncCanvasViewer({
           </div>
         ) : null}
       </div>
+
+      {canUseTranslation && showTranslationDrawer && profileId && liveApiForRender ? (
+        <div
+          className="vnc-viewer__translation-drawer"
+          data-testid="vnc-translation-drawer-panel"
+          style={{ marginTop: '0.5rem' }}
+        >
+          <TranslationDrawer
+            profileId={profileId}
+            profileName={profileName}
+            surface="vnc"
+            api={liveApiForRender as ClaudeDeckBridgeApi}
+            compact={true}
+            allowSettingsModal={!popoutMode}
+            onSendTranslatedInput={
+              rfbReady
+                ? (englishText: string, submit?: boolean) => {
+                    const normalized = normalizeClipboardLineEndings(englishText);
+                    recordTransientImeText(normalized);
+                    if (englishText.trim() !== normalized) {
+                      recordTransientImeText(englishText.trim());
+                    }
+                    pasteTextIntoGuest(englishText, true);
+                    if (submit) {
+                      inputQueueRef.current.push(
+                        { kind: 'key', down: true, keysym: 0xff0d },
+                        { kind: 'key', down: false, keysym: 0xff0d },
+                      );
+                      drainInputQueue();
+                    }
+                    announceClipboardFeedback(
+                      t(
+                        `已从译文抽屉发送英文到 Guest (${englishText.length} 字符)`,
+                        `Sent translated English to guest (${englishText.length} chars)`,
+                      ),
+                      false,
+                    );
+                  }
+                : undefined
+            }
+            onCaptureVncSelection={
+              rfbReady
+                ? () => {
+                    lastTranslatedGuestCutRef.current = null;
+                    sendCtrlComboToGuest('c');
+                    announceClipboardFeedback(
+                      t(
+                        '已向桌面发送复制指令 (Ctrl+C)，正在自动译为中文...',
+                        'Sent Copy (Ctrl+C) to desktop; translating to Chinese...',
+                      ),
+                      false,
+                    );
+                  }
+                : undefined
+            }
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -8,12 +8,18 @@ import {
   type FleetAuditReport,
 } from './ipc.js';
 import { toGuestMountPath, validateAuthorizedMount } from './mount-guard.js';
-import { computeProfileSubnetSlot } from './network-guard.js';
-import type { AuthorizedMount, Profile } from './schemas.js';
+import {
+  canonicalizeEndpointHost,
+  computeProfileSubnetSlot,
+  normalizeHostnameForGuard,
+} from './network-guard.js';
+import type { AuthorizedMount, Profile, ProxyChain, ProxyNode } from './schemas.js';
 
 export interface FleetAuditOptions {
   homeDir?: string;
   platform?: NodeJS.Platform;
+  proxyNodes?: readonly ProxyNode[];
+  proxyChains?: readonly ProxyChain[];
 }
 
 interface CollisionOccurrence {
@@ -98,28 +104,60 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function escapeSegmentForPathRegex(segment: string): string {
+  return escapeRegExp(segment).replace(/ /g, '(?: |%20)');
+}
+
+function stripWindowsDevicePrefix(rawPath: string): string {
+  return rawPath.replace(/^[\\/]{2}[?.][\\/]+/, '');
+}
+
+const PATH_SEGMENT_BOUNDARY_LOOKAHEAD = '(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])';
+
 function buildHostPathRedactionRegex(needle: string): RegExp | null {
-  const trimmed = needle.trim().replace(/[\\/]+$/, '');
+  const withoutDevicePrefix = stripWindowsDevicePrefix(needle.trim());
+  const trimmed = withoutDevicePrefix.replace(/[\\/]+$/, '');
   if (!trimmed || trimmed.length <= 1 || /^[A-Za-z]:$/.test(trimmed)) {
     return null;
   }
 
-  const isWindowsPath = /^[A-Za-z]:(?:[\\/]|$)/.test(needle.trim()) || trimmed.includes('\\');
-  if (isWindowsPath) {
+  // Windows UNC path: \\server\share\... or //server/share/...
+  if (/^[\\/]{2}[^\\/?.]/.test(needle.trim())) {
     const segments = trimmed.split(/[\\/]+/).filter(Boolean);
     if (segments.length < 2) {
       return null;
     }
-    const pattern = segments.map((seg) => escapeRegExp(seg)).join('[\\\\/]+');
+    const pattern = `[\\\\/]{2,}${segments.map(escapeSegmentForPathRegex).join('[\\\\/]+')}${PATH_SEGMENT_BOUNDARY_LOOKAHEAD}`;
     return new RegExp(pattern, 'gi');
   }
 
-  if (trimmed.startsWith('/')) {
-    const segments = trimmed.split(/\/+/).filter(Boolean);
+  // Windows drive path: C:\Users\... or C:/Users/... (with optional \\?\ or file:/// prefix in haystack)
+  if (/^[A-Za-z]:(?:[\\/]|$)/.test(withoutDevicePrefix)) {
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+    if (segments.length < 2) {
+      return null;
+    }
+    const pattern = `(?:(?:[\\\\/]{2}[?.][\\\\/]+)|(?<=file:\\/\\/)\\/)?${segments.map(escapeSegmentForPathRegex).join('[\\\\/]+')}${PATH_SEGMENT_BOUNDARY_LOOKAHEAD}`;
+    return new RegExp(pattern, 'gi');
+  }
+
+  // POSIX / root-anchored path (/home/user/... or \home\user\...) matched across mixed slashes
+  if (/^[\\/]/.test(trimmed)) {
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean);
     if (segments.length === 0) {
       return null;
     }
-    const pattern = `/${segments.map((seg) => escapeRegExp(seg)).join('/+')}`;
+    const pattern = `[\\\\/]${segments.map(escapeSegmentForPathRegex).join('[\\\\/]+')}${PATH_SEGMENT_BOUNDARY_LOOKAHEAD}`;
+    return new RegExp(pattern, 'gi');
+  }
+
+  // Relative multi-segment path containing slashes/backslashes
+  if (/[\\/]/.test(trimmed)) {
+    const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+    if (segments.length < 2) {
+      return null;
+    }
+    const pattern = `${segments.map(escapeSegmentForPathRegex).join('[\\\\/]+')}${PATH_SEGMENT_BOUNDARY_LOOKAHEAD}`;
     return new RegExp(pattern, 'gi');
   }
 
@@ -137,36 +175,86 @@ export function replaceLiteralAll(haystack: string, needle: string, replacement:
   return haystack.replace(rx, () => replacement);
 }
 
-function collectPathVariants(rawPath: string): string[] {
+function resolveDeepestExistingPosixRealpath(resolvedPosix: string): string | null {
+  const trailingSegments: string[] = [];
+  let cursor = resolvedPosix;
+  while (cursor && cursor !== '/') {
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      return trailingSegments.length > 0
+        ? path.posix.join(realAncestor, ...trailingSegments)
+        : realAncestor;
+    } catch {
+      const base = path.posix.basename(cursor);
+      const parent = path.posix.dirname(cursor);
+      if (!base || parent === cursor) {
+        break;
+      }
+      trailingSegments.unshift(base);
+      cursor = parent;
+    }
+  }
+  return null;
+}
+
+function collectPathVariants(rawPath: string, homeVariants?: readonly string[]): string[] {
   const variants = new Set<string>();
   const addVariant = (candidate: string): void => {
-    const trimmed = candidate.trim().replace(/[\\/]+$/, '');
-    if (trimmed.length <= 1 || /^[A-Za-z]:$/.test(trimmed)) {
+    const stripped = stripWindowsDevicePrefix(candidate.trim()).replace(/[\\/]+$/, '');
+    if (stripped.length <= 1 || /^[A-Za-z]:$/.test(stripped)) {
       return;
     }
-    variants.add(trimmed);
+    variants.add(stripped);
   };
 
-  addVariant(rawPath);
-  const trimmedRaw = rawPath.trim();
-  const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmedRaw);
-  if (isWinAbs) {
-    const resolvedWin = path.win32.resolve(trimmedRaw);
+  const rawTrimmed = rawPath.trim();
+  if (!rawTrimmed) {
+    return [];
+  }
+
+  // Expand ~/ or ~\ against known home variants when present
+  if (/^~(?:[\\/]|$)/.test(rawTrimmed) && homeVariants && homeVariants.length > 0) {
+    const relAfterTilde = rawTrimmed.slice(1).replace(/^[\\/]+/, '');
+    for (const hv of homeVariants) {
+      const sep = hv.includes('\\') ? '\\' : '/';
+      const joined = relAfterTilde ? `${hv}${sep}${relAfterTilde}` : hv;
+      for (const expanded of collectPathVariants(joined)) {
+        variants.add(expanded);
+      }
+    }
+    return Array.from(variants);
+  }
+
+  addVariant(rawTrimmed);
+  const cleaned = stripWindowsDevicePrefix(rawTrimmed);
+  addVariant(cleaned);
+
+  const isWinDriveAbs = /^[A-Za-z]:[\\/]/.test(cleaned);
+  const isWinUnc = /^[\\/]{2}[^\\/?.]/.test(rawTrimmed);
+  if (isWinDriveAbs || isWinUnc) {
+    const resolvedWin = path.win32.resolve(isWinUnc ? rawTrimmed : cleaned);
     addVariant(resolvedWin);
+    addVariant(resolvedWin.replace(/\\/g, '/'));
     if (process.platform === 'win32') {
       try {
-        addVariant(fs.realpathSync(resolvedWin));
+        const realWin = fs.realpathSync(resolvedWin);
+        addVariant(realWin);
+        addVariant(realWin.replace(/\\/g, '/'));
       } catch {
         // Path may be virtual or non-existent during audit / unit tests
       }
     }
-  } else if (path.isAbsolute(trimmedRaw)) {
-    const resolved = path.resolve(trimmedRaw);
-    addVariant(resolved);
-    try {
-      addVariant(fs.realpathSync(resolved));
-    } catch {
-      // Path may be virtual or non-existent during audit / unit tests
+  } else if (/^[A-Za-z]:/.test(cleaned)) {
+    const normWin = path.win32.normalize(cleaned);
+    addVariant(normWin);
+    addVariant(normWin.replace(/\\/g, '/'));
+  } else if (cleaned.startsWith('/') || path.isAbsolute(cleaned)) {
+    const posixInput = cleaned.replace(/\\/g, '/');
+    const resolvedPosix = path.posix.resolve(posixInput);
+    addVariant(resolvedPosix);
+    const deepestReal = resolveDeepestExistingPosixRealpath(resolvedPosix);
+    if (deepestReal) {
+      addVariant(deepestReal);
     }
   }
   return Array.from(variants);
@@ -187,16 +275,39 @@ export function redactMountErrorDetail(
   homeDir?: string,
 ): string {
   const needles = new Set<string>();
-  for (const variant of collectPathVariants(mountHostPath)) {
-    needles.add(variant);
-  }
+  const homeVariants = new Set<string>();
 
   const homeCandidates = [homeDir, os.homedir()].filter(
     (dir): dir is string => typeof dir === 'string' && dir.trim().length > 0,
   );
   for (const home of homeCandidates) {
     for (const variant of collectPathVariants(home)) {
+      homeVariants.add(variant);
       needles.add(variant);
+    }
+  }
+
+  const homeVariantList = Array.from(homeVariants);
+  const mountVariants = collectPathVariants(mountHostPath, homeVariantList);
+  for (const variant of mountVariants) {
+    needles.add(variant);
+  }
+
+  // Cross-pollinate relative mount subpaths across all case/slash/realpath homeDir variants
+  for (const mv of mountVariants) {
+    const mvSlashLower = mv.replace(/[\\/]+/g, '/').toLowerCase();
+    for (const hv of homeVariantList) {
+      const hvSlash = hv.replace(/[\\/]+/g, '/');
+      const hvPrefixLower = `${hvSlash.toLowerCase()}/`;
+      if (mvSlashLower.startsWith(hvPrefixLower)) {
+        const relSuffix = mv.replace(/[\\/]+/g, '/').slice(hvPrefixLower.length);
+        if (relSuffix) {
+          for (const altHome of homeVariantList) {
+            const sep = altHome.includes('\\') ? '\\' : '/';
+            needles.add(`${altHome}${sep}${relSuffix.replace(/\//g, sep)}`);
+          }
+        }
+      }
     }
   }
 
@@ -256,6 +367,57 @@ export function runFleetIsolationAudit(
   const proxyTargetMap = new Map<string, CollisionOccurrence[]>();
   const accountEmailMap = new Map<string, CollisionOccurrence[]>();
   const profileById = new Map<string, Profile>();
+
+  const hasProxyNodesCatalog = options.proxyNodes !== undefined;
+  const hasProxyChainsCatalog = options.proxyChains !== undefined;
+  const proxyNodeById = new Map<string, ProxyNode>();
+  if (options.proxyNodes) {
+    for (const node of options.proxyNodes) {
+      proxyNodeById.set(node.id.trim(), node);
+    }
+  }
+  const proxyChainById = new Map<string, ProxyChain>();
+  if (options.proxyChains) {
+    for (const chain of options.proxyChains) {
+      proxyChainById.set(chain.id.trim(), chain);
+    }
+  }
+
+  interface UpstreamEndpointOccurrence {
+    profileId: string;
+    profileName: string;
+    bindingKey: string;
+    fieldLabel: string;
+    displayEndpoint: string;
+  }
+  const upstreamEndpointMap = new Map<string, UpstreamEndpointOccurrence[]>();
+
+  const recordUpstreamExitNode = (
+    profile: Profile,
+    bindingKey: string,
+    fieldLabel: string,
+    exitNode: ProxyNode,
+  ): void => {
+    const canonicalHost = canonicalizeEndpointHost(exitNode.server);
+    if (!canonicalHost) return;
+    const normDisplayHost = normalizeHostnameForGuard(exitNode.server);
+    const displayHost = normDisplayHost.includes(':') ? `[${normDisplayHost}]` : normDisplayHost;
+    const endpointKey = `${canonicalHost}:${exitNode.port}`;
+    const displayEndpoint = `${displayHost}:${exitNode.port}`;
+    const entry: UpstreamEndpointOccurrence = {
+      profileId: profile.id,
+      profileName: profile.name,
+      bindingKey,
+      fieldLabel,
+      displayEndpoint,
+    };
+    const existing = upstreamEndpointMap.get(endpointKey);
+    if (existing) {
+      existing.push(entry);
+    } else {
+      upstreamEndpointMap.set(endpointKey, [entry]);
+    }
+  };
 
   for (const profile of profiles) {
     profileById.set(profile.id, profile);
@@ -375,11 +537,40 @@ export function runFleetIsolationAudit(
     const proxyTargetId =
       typeof profile.proxy.targetId === 'string' ? profile.proxy.targetId.trim() : '';
     if (proxyMode.length > 0 && proxyMode !== 'none' && proxyTargetId.length > 0) {
-      addOccurrence(proxyTargetMap, `${proxyMode}:${proxyTargetId}`, {
+      const bindingKey = `${proxyMode}:${proxyTargetId}`;
+      addOccurrence(proxyTargetMap, bindingKey, {
         profileId: profile.id,
         profileName: profile.name,
         fieldLabel: `proxy.${proxyMode}`,
       });
+
+      if (hasProxyNodesCatalog) {
+        if (proxyMode === 'node') {
+          const matchedNode = proxyNodeById.get(proxyTargetId);
+          if (matchedNode) {
+            recordUpstreamExitNode(
+              profile,
+              bindingKey,
+              `proxy.node:${proxyTargetId}`,
+              matchedNode,
+            );
+          }
+        } else if (proxyMode === 'chain' && hasProxyChainsCatalog) {
+          const matchedChain = proxyChainById.get(proxyTargetId);
+          if (matchedChain && matchedChain.hopNodeIds.length > 0) {
+            const exitHopId = matchedChain.hopNodeIds[matchedChain.hopNodeIds.length - 1]!.trim();
+            const exitNode = proxyNodeById.get(exitHopId);
+            if (exitNode) {
+              recordUpstreamExitNode(
+                profile,
+                bindingKey,
+                `proxy.chain:${proxyTargetId}`,
+                exitNode,
+              );
+            }
+          }
+        }
+      }
     }
 
     const accountEmail =
@@ -578,6 +769,44 @@ export function runFleetIsolationAudit(
     }
   }
 
+  if (hasProxyNodesCatalog) {
+    totalChecks += 1;
+    let upstreamCollisionCounter = 0;
+    for (const occurrences of upstreamEndpointMap.values()) {
+      if (occurrences.length <= 1) {
+        continue;
+      }
+      const uniqueProfileIds: string[] = [];
+      const uniqueBindingKeys = new Set<string>();
+      for (const occ of occurrences) {
+        if (!uniqueProfileIds.includes(occ.profileId)) {
+          uniqueProfileIds.push(occ.profileId);
+        }
+        uniqueBindingKeys.add(occ.bindingKey);
+      }
+      if (uniqueProfileIds.length < 2 || uniqueBindingKeys.size < 2) {
+        continue;
+      }
+      upstreamCollisionCounter += 1;
+      const displayEndpoint = occurrences[0]!.displayEndpoint;
+      const participants = occurrences
+        .map((occ) => `${occ.profileName} (${occ.fieldLabel})`)
+        .join(', ');
+      findings.push({
+        id: `collision-proxy-upstream-${upstreamCollisionCounter}`,
+        severity: 'warning',
+        category: 'proxy-binding',
+        profileIds: uniqueProfileIds,
+        summary: `Shared upstream proxy endpoint "${displayEndpoint}" detected across distinct proxy bindings: ${participants}.`,
+        remediation:
+          'Bind each profile to a proxy node or chain backed by a distinct upstream server:port endpoint to prevent hidden exit IP correlation.',
+      });
+    }
+    if (upstreamCollisionCounter === 0) {
+      passedChecks += 1;
+    }
+  }
+
   // 2. Per-profile security posture checks
   for (const profile of profiles) {
     // 2a. Proxy binding check
@@ -593,6 +822,58 @@ export function runFleetIsolationAudit(
       });
     } else {
       passedChecks += 1;
+
+      // 2a-ii. Verify bound proxyTargetId exists in provided proxyNodes / proxyChains catalog
+      const boundTargetId = profile.proxy.targetId.trim();
+      if (profile.proxy.mode === 'node' && hasProxyNodesCatalog) {
+        totalChecks += 1;
+        if (!proxyNodeById.has(boundTargetId)) {
+          findings.push({
+            id: `proxy-missing-target-${profile.id}`,
+            severity: 'warning',
+            category: 'proxy-binding',
+            profileIds: [profile.id],
+            summary: `Profile "${profile.name}" binds proxy node "${boundTargetId}", which is missing or has been deleted.`,
+            remediation:
+              'Bind an existing proxy node or re-import the missing proxy source before launching this profile.',
+          });
+        } else {
+          passedChecks += 1;
+        }
+      } else if (profile.proxy.mode === 'chain' && hasProxyChainsCatalog) {
+        totalChecks += 1;
+        const matchedChain = proxyChainById.get(boundTargetId);
+        if (!matchedChain) {
+          findings.push({
+            id: `proxy-missing-target-${profile.id}`,
+            severity: 'warning',
+            category: 'proxy-binding',
+            profileIds: [profile.id],
+            summary: `Profile "${profile.name}" binds proxy chain "${boundTargetId}", which is missing or has been deleted.`,
+            remediation:
+              'Bind an existing proxy chain or recreate the deleted chain before launching this profile.',
+          });
+        } else if (hasProxyNodesCatalog) {
+          const missingHops = matchedChain.hopNodeIds
+            .map((hopId) => hopId.trim())
+            .filter((hopId) => !proxyNodeById.has(hopId));
+          if (missingHops.length > 0) {
+            findings.push({
+              id: `proxy-missing-target-${profile.id}`,
+              severity: 'warning',
+              category: 'proxy-binding',
+              profileIds: [profile.id],
+              summary: `Profile "${profile.name}" binds proxy chain "${boundTargetId}" referencing missing or deleted hop node(s): ${missingHops.join(', ')}.`,
+              remediation:
+                'Update the proxy chain to reference existing proxy nodes or bind another proxy target.',
+            });
+          } else {
+            passedChecks += 1;
+          }
+        } else {
+          passedChecks += 1;
+        }
+      }
     }
 
     // 2b. Verified IANA timezone + en_XX.UTF-8 locale check

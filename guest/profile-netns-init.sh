@@ -828,6 +828,9 @@ if [[ "${BROWSER_HOME}" != "/home/${BROWSER_USER}" ]]; then
   install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BROWSER_HOME}"
   mount --bind "${PROFILE_STATE_DIR}/homes/br" "${BROWSER_HOME}"
 fi
+if [[ ! -L "${WORKSPACE_HOME}/workspace" ]]; then
+  install -d -m 0755 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}/workspace"
+fi
 
 # Unconditionally mount private tmpfs on /workspace/projects and bind ONLY authorized mounts from mounts.manifest
 # Uses bindfs when available so guest workspaceUser owns the mounted project cleanly with zero host UID/username leak
@@ -917,12 +920,45 @@ chown root:root "${GUEST_HELPERS_DIR}/chromium-flags.json"
 chmod 0644 "${GUEST_HELPERS_DIR}/chromium-flags.json"
 
 CLEAN_GUEST_PATH="${GUEST_HELPERS_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+CLEAN_SYSTEM_FALLBACK_PATH="${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+WS_AUTH_DIR="${SESSION_RUN_DIR}/ws"
+BR_AUTH_DIR="${SESSION_RUN_DIR}/br"
+WS_XAUTH="${WS_AUTH_DIR}/Xauthority"
+BR_XAUTH="${BR_AUTH_DIR}/Xauthority"
+OPEN_URL_PATH="${GUEST_HELPERS_DIR}/open-url"
+OAUTH_BROWSER_PATH="${GUEST_HELPERS_DIR}/claude-oauth-browser"
+XDG_OPEN_WRAPPER_PATH="${GUEST_HELPERS_DIR}/xdg-open"
 
 # Install neutral in-namespace code-shell helper (invoked by rootfs claudedeck-code-shell via nsenter or by guest user)
+# Keeps interactive claude PTY streams 100% untouched and dynamically selects the starting working directory:
+#   - 1 mounted project subdir  -> /workspace/projects/<alias>
+#   - >=2 mounted project subdirs -> /workspace/projects
+#   - 0 mounted project subdirs -> ${WORKSPACE_HOME}/workspace (writable)
 INNER_CODE_SHELL="${GUEST_HELPERS_DIR}/code-shell"
 cat > "${INNER_CODE_SHELL}" <<INNER_WRAPPER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
+resolve_code_start_dir() {
+  local proj_dirs=()
+  local entry
+  if [[ -d /workspace/projects ]]; then
+    shopt -s nullglob
+    for entry in /workspace/projects/*; do
+      if [[ -d "\${entry}" && ! -L "\${entry}" ]]; then
+        proj_dirs+=("\${entry}")
+      fi
+    done
+    shopt -u nullglob
+  fi
+  if (( \${#proj_dirs[@]} == 1 )); then
+    printf '%s' "\${proj_dirs[0]}"
+  elif (( \${#proj_dirs[@]} >= 2 )); then
+    printf '%s' "/workspace/projects"
+  else
+    printf '%s' "${WORKSPACE_HOME}/workspace"
+  fi
+}
+START_DIR="\$(resolve_code_start_dir)"
 if [[ "\$(id -u)" -eq 0 ]]; then
   exec runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
@@ -931,6 +967,7 @@ if [[ "\$(id -u)" -eq 0 ]]; then
     SHELL="/bin/bash" \
     TERM="xterm-256color" \
     PATH="${CLEAN_GUEST_PATH}" \
+    BROWSER="${OPEN_URL_PATH}" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
@@ -942,9 +979,12 @@ if [[ "\$(id -u)" -eq 0 ]]; then
     all_proxy="${PROXY_SOCKS_URL}" \
     NO_PROXY="127.0.0.1,localhost" \
     no_proxy="127.0.0.1,localhost" \
-    bash -c 'cd /workspace/projects && exec claude "\$@"' -- "\$@"
+    bash -c 'if [[ ! -L "\${HOME}/workspace" ]]; then mkdir -p "\${HOME}/workspace" 2>/dev/null || true; fi; cd -- "\$1" && shift && exec claude "\$@"' -- "\${START_DIR}" "\$@"
 fi
-cd /workspace/projects
+if [[ ! -L "${WORKSPACE_HOME}/workspace" ]]; then
+  mkdir -p "${WORKSPACE_HOME}/workspace" 2>/dev/null || true
+fi
+cd -- "\${START_DIR}"
 exec env -i \
   HOME="${WORKSPACE_HOME}" \
   USER="${WORKSPACE_USER}" \
@@ -952,6 +992,7 @@ exec env -i \
   SHELL="/bin/bash" \
   TERM="xterm-256color" \
   PATH="${CLEAN_GUEST_PATH}" \
+  BROWSER="${OPEN_URL_PATH}" \
   TZ="${TZ_IANA}" \
   LANG="${POSIX_LOCALE}" \
   LC_ALL="${POSIX_LOCALE}" \
@@ -968,11 +1009,19 @@ INNER_WRAPPER_EOF
 chown root:root "${INNER_CODE_SHELL}"
 chmod 0755 "${INNER_CODE_SHELL}"
 
-# Install proxy & anti-detect-enforced Chromium helper for OAuth login links opened by Claude Desktop
-OAUTH_BROWSER_PATH="${GUEST_HELPERS_DIR}/claude-oauth-browser"
-cat > "${OAUTH_BROWSER_PATH}" <<BROWSER_EOF
+OAUTH_DIP_W=$(( (SCREEN_WIDTH / SCREEN_SCALE) - 120 ))
+OAUTH_DIP_H=$(( (SCREEN_HEIGHT / SCREEN_SCALE) - 80 ))
+if (( OAUTH_DIP_W < 900 )); then OAUTH_DIP_W=900; fi
+if (( OAUTH_DIP_H < 640 )); then OAUTH_DIP_H=640; fi
+
+# Install proxy & anti-detect-enforced Chromium helper (open-url) for OAuth login links opened by Claude Desktop / Claude Code
+cat > "${OPEN_URL_PATH}" <<BROWSER_EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="${CLEAN_GUEST_PATH}"
+export DISPLAY="\${DISPLAY:-${VNC_DISPLAY}}"
+export XAUTHORITY="\${XAUTHORITY:-${WS_XAUTH}}"
+export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/tmp/xdg-${WORKSPACE_USER}}"
 export XDG_CURRENT_DESKTOP="XFCE"
 export DESKTOP_SESSION="xfce"
 export XDG_SESSION_TYPE="x11"
@@ -988,14 +1037,14 @@ OAUTH_EXTRA_ARGS=()
 if [[ -r "\${FLAGS_JSON}" ]]; then
   if command -v jq >/dev/null 2>&1; then
     while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* ]]; then
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --proxy-bypass-list=* || "\${parsed_flag}" == --host-resolver-rules=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* || "\${parsed_flag}" == --window-size=* ]]; then
         continue
       fi
       OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
     done < <(jq -j '.args[] | ., "\u0000"' "\${FLAGS_JSON}")
   elif command -v python3 >/dev/null 2>&1; then
     while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* ]]; then
+      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --proxy-bypass-list=* || "\${parsed_flag}" == --host-resolver-rules=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* || "\${parsed_flag}" == --window-size=* ]]; then
         continue
       fi
       OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
@@ -1006,23 +1055,126 @@ exec /usr/bin/chromium \
   --no-sandbox \
   --disable-gpu \
   --disable-dev-shm-usage \
+  --password-store=basic \
+  --no-first-run \
+  --no-default-browser-check \
   --user-data-dir="${WORKSPACE_HOME}/.config/chromium-oauth" \
+  --window-size="${OAUTH_DIP_W},${OAUTH_DIP_H}" \
   --force-device-scale-factor="${SCREEN_SCALE}" \
   --proxy-server="socks5://${PROXY_GATEWAY_IP}:${PROXY_PORT}" \
-  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+  --proxy-bypass-list="<-loopback>" \
   --lang="${BROWSER_LANG}" \
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
   --enforce-webrtc-ip-permission-check \
   \${OAUTH_EXTRA_ARGS[@]+"\${OAUTH_EXTRA_ARGS[@]}"} \
   "\$@"
 BROWSER_EOF
+chown root:root "${OPEN_URL_PATH}"
+chmod 0755 "${OPEN_URL_PATH}"
+
+cat > "${OAUTH_BROWSER_PATH}" <<OAUTH_ALIAS_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${OPEN_URL_PATH}" "\$@"
+OAUTH_ALIAS_EOF
 chown root:root "${OAUTH_BROWSER_PATH}"
 chmod 0755 "${OAUTH_BROWSER_PATH}"
 
+# Install xdg-open guard ahead of /usr/bin on CLEAN_GUEST_PATH so XDG_CURRENT_DESKTOP=XFCE never escapes via exo-open:
+#   - http:// and https:// -> ${GUEST_HELPERS_DIR}/open-url (fingerprint-aligned Chromium wrapper)
+#   - claude:// deep-links -> claude-desktop (single-instance OAuth callback delivery)
+#   - local paths / file:// -> /usr/bin/xdg-open (with GUEST_HELPERS_DIR stripped from PATH)
+cat > "${XDG_OPEN_WRAPPER_PATH}" <<XDG_OPEN_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ \$# -eq 0 ]]; then
+  exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open
+fi
+TARGET_ARG="\$1"
+if [[ "\${TARGET_ARG}" == "--" && \$# -ge 2 ]]; then
+  shift
+  TARGET_ARG="\$1"
+fi
+case "\${TARGET_ARG}" in
+  http://*|https://*)
+    exec "${OPEN_URL_PATH}" "\${TARGET_ARG}"
+    ;;
+  claude://*)
+    export DISPLAY="\${DISPLAY:-${VNC_DISPLAY}}"
+    export XAUTHORITY="\${XAUTHORITY:-${WS_XAUTH}}"
+    export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/tmp/xdg-${WORKSPACE_USER}}"
+    if command -v claude-desktop >/dev/null 2>&1; then
+      nohup claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" "\${TARGET_ARG}" >/dev/null 2>&1 </dev/null &
+      exit 0
+    fi
+    echo "Error: claude-desktop is not installed to handle claude:// URI." >&2
+    exit 1
+    ;;
+  file:///*|/*|./*|../*)
+    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open "\$@"
+    ;;
+  *)
+    if [[ "\${TARGET_ARG}" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+      echo "Error: blocked unsupported URI scheme in xdg-open." >&2
+      exit 1
+    fi
+    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open "\$@"
+    ;;
+esac
+XDG_OPEN_EOF
+chown root:root "${XDG_OPEN_WRAPPER_PATH}"
+chmod 0755 "${XDG_OPEN_WRAPPER_PATH}"
+
+# Register desktop MIME handlers for workspaceUser so GLib gio / Chromium external protocol checks recognize http(s):// and claude://
+if [[ ! -L "${WORKSPACE_HOME}/.local" && ! -L "${WORKSPACE_HOME}/.local/share" && ! -L "${WORKSPACE_HOME}/.local/share/applications" && ! -L "${WORKSPACE_HOME}/.config" ]]; then
+  runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+    mkdir -p "${WORKSPACE_HOME}/.local/share/applications" "${WORKSPACE_HOME}/.config"
+  if [[ ! -L "${WORKSPACE_HOME}/.local/share/applications/open-url.desktop" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${WORKSPACE_HOME}/.local/share/applications/open-url.desktop" <<DESKTOP_HTTP_EOF
+[Desktop Entry]
+Type=Application
+Name=Web Browser
+Exec=${OPEN_URL_PATH} %u
+NoDisplay=true
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
+DESKTOP_HTTP_EOF
+  fi
+  if [[ ! -L "${WORKSPACE_HOME}/.local/share/applications/claude-url-handler.desktop" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${WORKSPACE_HOME}/.local/share/applications/claude-url-handler.desktop" <<DESKTOP_CLAUDE_EOF
+[Desktop Entry]
+Type=Application
+Name=Claude
+Exec=claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=${SCREEN_SCALE} %u
+NoDisplay=true
+MimeType=x-scheme-handler/claude;
+DESKTOP_CLAUDE_EOF
+  fi
+  if [[ ! -L "${WORKSPACE_HOME}/.config/mimeapps.list" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      bash -c 'cat > "$1"' -- "${WORKSPACE_HOME}/.config/mimeapps.list" <<'MIMEAPPS_EOF'
+[Default Applications]
+x-scheme-handler/http=open-url.desktop
+x-scheme-handler/https=open-url.desktop
+text/html=open-url.desktop
+x-scheme-handler/claude=claude-url-handler.desktop
+
+[Added Associations]
+x-scheme-handler/http=open-url.desktop;
+x-scheme-handler/https=open-url.desktop;
+text/html=open-url.desktop;
+x-scheme-handler/claude=claude-url-handler.desktop;
+MIMEAPPS_EOF
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      update-desktop-database "${WORKSPACE_HOME}/.local/share/applications" >/dev/null 2>&1 || true
+  fi
+fi
+
 # Prepare per-session auth directories inside /run/desktop-session so Xauthority and vncpasswd files
 # never reference /var/lib/claudedeck or PROFILE_ID
-WS_AUTH_DIR="${SESSION_RUN_DIR}/ws"
-BR_AUTH_DIR="${SESSION_RUN_DIR}/br"
 HOST_SYNC_AUTH_DIR="${SESSION_RUN_DIR}/ctl"
 install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_AUTH_DIR}"
 install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_AUTH_DIR}"
@@ -1032,20 +1184,30 @@ mount --bind "${PROFILE_AUTH_DIR}" "${HOST_SYNC_AUTH_DIR}"
 chmod 0700 "${HOST_SYNC_AUTH_DIR}"
 
 # Read Chromium anti-leak flags from copied chromium-flags.json BEFORE masking /var/lib/claudedeck
+# Omit --host-resolver-rules inside the nftables-locked Linux netns: socks5:// already performs remote ATYP=0x03
+# hostname resolution and kernel nftables drops all non-proxy egress, while --host-resolver-rules triggers
+# Chromium's unsupported kBadFlags infobar and breaks proxy gateway literals if unexcluded.
 HELPER_FLAGS_JSON="${GUEST_HELPERS_DIR}/chromium-flags.json"
 CHROMIUM_ARGS=()
 if command -v jq >/dev/null 2>&1; then
   while IFS= read -r -d '' flag_arg; do
+    if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
+      continue
+    fi
     CHROMIUM_ARGS+=("${flag_arg}")
   done < <(jq -j '.args[] | ., "\u0000"' "${HELPER_FLAGS_JSON}")
 elif command -v python3 >/dev/null 2>&1; then
   while IFS= read -r -d '' flag_arg; do
+    if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
+      continue
+    fi
     CHROMIUM_ARGS+=("${flag_arg}")
   done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "${HELPER_FLAGS_JSON}")
 else
   echo "Error: neither jq nor python3 installed to read '${HELPER_FLAGS_JSON}'" >&2
   exit 1
 fi
+CHROMIUM_ARGS+=("--proxy-bypass-list=<-loopback>" "--password-store=basic" "--no-first-run" "--no-default-browser-check")
 
 if [[ "${#CHROMIUM_ARGS[@]}" -eq 0 ]]; then
   echo "Error: empty Chromium argument list in '${HELPER_FLAGS_JSON}'" >&2
@@ -1106,6 +1268,7 @@ wait_for_x11_socket() {
 }
 
 # Start authenticated isolated Xvnc displays per user (VncAuth with distinct 0600 password files)
+XVNC_DPI="$((96 * SCREEN_SCALE))"
 XVNC_STARTED=0
 if command -v Xvnc >/dev/null 2>&1; then
   if ! command -v vncpasswd >/dev/null 2>&1; then
@@ -1142,7 +1305,6 @@ if command -v Xvnc >/dev/null 2>&1; then
   chown "${BROWSER_USER}:${BROWSER_USER}" "${BR_VNC_PASS}"
   chmod 0600 "${BR_VNC_PASS}"
 
-  XVNC_DPI="$((96 * SCREEN_SCALE))"
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
@@ -1158,6 +1320,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -depth 24 \
       -dpi "${XVNC_DPI}" \
       -AlwaysShared \
+      -UseBlacklist=0 \
       -SendPrimary=0 \
       -SetPrimary=0 \
       -interface "${GUEST_IP}" \
@@ -1180,6 +1343,7 @@ if command -v Xvnc >/dev/null 2>&1; then
       -depth 24 \
       -dpi "${XVNC_DPI}" \
       -AlwaysShared \
+      -UseBlacklist=0 \
       -SendPrimary=0 \
       -SetPrimary=0 \
       -interface "${GUEST_IP}" \
@@ -1299,51 +1463,23 @@ runuser -u "${BROWSER_USER}" -- env -i HOME="${BROWSER_HOME}" PATH="/usr/bin:/bi
     "${BROWSER_HOME}/.config/chromium/SingletonSocket" \
     "${BROWSER_HOME}/.config/chromium/SingletonCookie" 2>/dev/null || true
 
-# Launch Chromium under isolated browserUser after browser X11 socket is ready
-if command -v chromium >/dev/null 2>&1; then
-  if [[ "${XVNC_STARTED}" -eq 1 ]]; then
-    wait_for_x11_socket "${BROWSER_VNC_DISPLAY}" || true
+ensure_openbox_rc_v3() {
+  local target_user="$1"
+  local target_home="$2"
+  local include_claude_rules="$3"
+  local ob_dir="${target_home}/.config/openbox"
+  local ob_rc="${ob_dir}/rc.xml"
+  if [[ -L "${target_home}/.config" || -L "${ob_dir}" || -L "${ob_rc}" ]]; then
+    return 0
   fi
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    DISPLAY="${BROWSER_VNC_DISPLAY}" \
-    XAUTHORITY="${BR_XAUTH}" \
-    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    HTTP_PROXY="${PROXY_HTTP_URL}" \
-    HTTPS_PROXY="${PROXY_HTTP_URL}" \
-    ALL_PROXY="${PROXY_SOCKS_URL}" \
-    http_proxy="${PROXY_HTTP_URL}" \
-    https_proxy="${PROXY_HTTP_URL}" \
-    all_proxy="${PROXY_SOCKS_URL}" \
-    NO_PROXY="127.0.0.1,localhost" \
-    no_proxy="127.0.0.1,localhost" \
-    chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
-    > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
-fi
-
-# Launch lightweight Openbox WM + D-Bus + official Claude Desktop under isolated workspaceUser
-if [[ "${XVNC_STARTED}" -eq 1 ]]; then
-  wait_for_x11_socket "${VNC_DISPLAY}" || true
-  : > "${HOST_SYNC_AUTH_DIR}/vnc.ready"
-  chmod 0600 "${HOST_SYNC_AUTH_DIR}/vnc.ready"
-
-  # Ensure workspaceUser has a minimal Openbox config that maximizes Claude Desktop borderlessly (edge-to-edge)
-  OB_CONF_DIR="${WORKSPACE_HOME}/.config/openbox"
-  OB_RC_FILE="${OB_CONF_DIR}/rc.xml"
-  if [[ ! -f "${OB_RC_FILE}" ]] || grep -q "<decor>yes</decor>" "${OB_RC_FILE}" 2>/dev/null; then
-    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
-      mkdir -p "${OB_CONF_DIR}"
-    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
-      bash -c 'cat > "$1"' -- "${OB_RC_FILE}" <<'OB_EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<openbox_config xmlns="http://openbox.org/3.4/rc">
-  <applications>
+  if [[ -f "${ob_rc}" ]] && grep -Fq "<!-- claudedeck-openbox-v3 -->" "${ob_rc}" 2>/dev/null; then
+    return 0
+  fi
+  runuser -u "${target_user}" -- env -i HOME="${target_home}" PATH="/usr/bin:/bin" \
+    mkdir -p "${ob_dir}"
+  local apps_block=""
+  if [[ "${include_claude_rules}" == "1" ]]; then
+    apps_block='  <applications>
     <application class="com.anthropic.Claude">
       <maximized>true</maximized>
       <decor>no</decor>
@@ -1352,10 +1488,316 @@ if [[ "${XVNC_STARTED}" -eq 1 ]]; then
       <maximized>true</maximized>
       <decor>no</decor>
     </application>
-  </applications>
-</openbox_config>
-OB_EOF
+  </applications>'
+  else
+    apps_block='  <applications/>'
   fi
+  runuser -u "${target_user}" -- env -i HOME="${target_home}" PATH="/usr/bin:/bin" \
+    bash -c 'cat > "$1"' -- "${ob_rc}" <<OB_V3_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- claudedeck-openbox-v3 -->
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <focus>
+    <focusNew>yes</focusNew>
+    <followMouse>no</followMouse>
+    <focusLast>yes</focusLast>
+    <underMouse>no</underMouse>
+    <focusDelay>200</focusDelay>
+    <raiseOnFocus>no</raiseOnFocus>
+  </focus>
+  <placement>
+    <policy>Smart</policy>
+    <center>yes</center>
+  </placement>
+  <desktops>
+    <number>1</number>
+    <firstdesk>1</firstdesk>
+  </desktops>
+  <keyboard>
+    <keybind key="A-Tab">
+      <action name="NextWindow">
+        <finalactions>
+          <action name="Focus"/>
+          <action name="Raise"/>
+          <action name="Unshade"/>
+        </finalactions>
+      </action>
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow">
+        <finalactions>
+          <action name="Focus"/>
+          <action name="Raise"/>
+          <action name="Unshade"/>
+        </finalactions>
+      </action>
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="A-F10">
+      <action name="ToggleMaximize"/>
+    </keybind>
+  </keyboard>
+  <mouse>
+    <dragThreshold>8</dragThreshold>
+    <doubleClickTime>500</doubleClickTime>
+    <context name="Frame">
+      <mousebind button="A-Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="A-Left" action="Drag">
+        <action name="Move"/>
+      </mousebind>
+      <mousebind button="A-Right" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="A-Right" action="Drag">
+        <action name="Resize"/>
+      </mousebind>
+    </context>
+    <context name="Titlebar">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Move"/>
+      </mousebind>
+      <mousebind button="Left" action="DoubleClick">
+        <action name="ToggleMaximize"/>
+      </mousebind>
+    </context>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Middle" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Right" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+    </context>
+    <context name="Close">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+        <action name="Unshade"/>
+      </mousebind>
+      <mousebind button="Left" action="Click">
+        <action name="Close"/>
+      </mousebind>
+    </context>
+    <context name="Maximize">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+        <action name="Unshade"/>
+      </mousebind>
+      <mousebind button="Left" action="Click">
+        <action name="ToggleMaximize"/>
+      </mousebind>
+    </context>
+    <context name="Iconify">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Click">
+        <action name="Iconify"/>
+      </mousebind>
+    </context>
+    <context name="Top">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>top</edge></action>
+      </mousebind>
+    </context>
+    <context name="Bottom">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>bottom</edge></action>
+      </mousebind>
+    </context>
+    <context name="Left">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>left</edge></action>
+      </mousebind>
+    </context>
+    <context name="Right">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>right</edge></action>
+      </mousebind>
+    </context>
+    <context name="TLCorner">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>top-left</edge></action>
+      </mousebind>
+    </context>
+    <context name="TRCorner">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>top-right</edge></action>
+      </mousebind>
+    </context>
+    <context name="BLCorner">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>bottom-left</edge></action>
+      </mousebind>
+    </context>
+    <context name="BRCorner">
+      <mousebind button="Left" action="Press">
+        <action name="Focus"/>
+        <action name="Raise"/>
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Resize"><edge>bottom-right</edge></action>
+      </mousebind>
+    </context>
+  </mouse>
+${apps_block}
+</openbox_config>
+OB_V3_EOF
+}
+
+merge_xft_dpi() {
+  local target_user="$1"
+  local target_home="$2"
+  local target_display="$3"
+  local target_xauth="$4"
+  if command -v xrdb >/dev/null 2>&1; then
+    printf 'Xft.dpi: %s\n' "${XVNC_DPI}" | runuser -u "${target_user}" -- env -i \
+      HOME="${target_home}" \
+      USER="${target_user}" \
+      LOGNAME="${target_user}" \
+      DISPLAY="${target_display}" \
+      XAUTHORITY="${target_xauth}" \
+      PATH="/usr/bin:/bin" \
+      xrdb -merge >/dev/null 2>&1 || true
+  fi
+}
+
+# Prepare Openbox WM + Xft.dpi on isolated browser X11 display (:3) and launch Chromium under dbus-run-session
+if [[ "${XVNC_STARTED}" -eq 1 ]]; then
+  wait_for_x11_socket "${BROWSER_VNC_DISPLAY}" || true
+  merge_xft_dpi "${BROWSER_USER}" "${BROWSER_HOME}" "${BROWSER_VNC_DISPLAY}" "${BR_XAUTH}"
+  ensure_openbox_rc_v3 "${BROWSER_USER}" "${BROWSER_HOME}" "0"
+
+  if command -v xsetroot >/dev/null 2>&1; then
+    runuser -u "${BROWSER_USER}" -- env -i \
+      HOME="${BROWSER_HOME}" \
+      USER="${BROWSER_USER}" \
+      LOGNAME="${BROWSER_USER}" \
+      DISPLAY="${BROWSER_VNC_DISPLAY}" \
+      XAUTHORITY="${BR_XAUTH}" \
+      PATH="/usr/bin:/bin" \
+      xsetroot -solid '#1c1c1e' >/dev/null 2>&1 || true
+  fi
+
+  if command -v openbox >/dev/null 2>&1; then
+    runuser -u "${BROWSER_USER}" -- env -i \
+      HOME="${BROWSER_HOME}" \
+      USER="${BROWSER_USER}" \
+      LOGNAME="${BROWSER_USER}" \
+      DISPLAY="${BROWSER_VNC_DISPLAY}" \
+      XAUTHORITY="${BR_XAUTH}" \
+      PATH="/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      openbox >/dev/null 2>&1 &
+  fi
+fi
+
+if command -v chromium >/dev/null 2>&1; then
+  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/tmp/xdg-${BROWSER_USER}"
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    runuser -u "${BROWSER_USER}" -- env -i \
+      HOME="${BROWSER_HOME}" \
+      USER="${BROWSER_USER}" \
+      LOGNAME="${BROWSER_USER}" \
+      DISPLAY="${BROWSER_VNC_DISPLAY}" \
+      XAUTHORITY="${BR_XAUTH}" \
+      XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
+      PATH="/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      HTTP_PROXY="${PROXY_HTTP_URL}" \
+      HTTPS_PROXY="${PROXY_HTTP_URL}" \
+      ALL_PROXY="${PROXY_SOCKS_URL}" \
+      http_proxy="${PROXY_HTTP_URL}" \
+      https_proxy="${PROXY_HTTP_URL}" \
+      all_proxy="${PROXY_SOCKS_URL}" \
+      NO_PROXY="127.0.0.1,localhost" \
+      no_proxy="127.0.0.1,localhost" \
+      dbus-run-session -- chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
+      > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
+  else
+    runuser -u "${BROWSER_USER}" -- env -i \
+      HOME="${BROWSER_HOME}" \
+      USER="${BROWSER_USER}" \
+      LOGNAME="${BROWSER_USER}" \
+      DISPLAY="${BROWSER_VNC_DISPLAY}" \
+      XAUTHORITY="${BR_XAUTH}" \
+      XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
+      PATH="/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      HTTP_PROXY="${PROXY_HTTP_URL}" \
+      HTTPS_PROXY="${PROXY_HTTP_URL}" \
+      ALL_PROXY="${PROXY_SOCKS_URL}" \
+      http_proxy="${PROXY_HTTP_URL}" \
+      https_proxy="${PROXY_HTTP_URL}" \
+      all_proxy="${PROXY_SOCKS_URL}" \
+      NO_PROXY="127.0.0.1,localhost" \
+      no_proxy="127.0.0.1,localhost" \
+      chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
+      > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
+  fi
+fi
+
+# Launch lightweight Openbox WM + D-Bus + official Claude Desktop under isolated workspaceUser
+if [[ "${XVNC_STARTED}" -eq 1 ]]; then
+  wait_for_x11_socket "${VNC_DISPLAY}" || true
+  merge_xft_dpi "${WORKSPACE_USER}" "${WORKSPACE_HOME}" "${VNC_DISPLAY}" "${WS_XAUTH}"
+  : > "${HOST_SYNC_AUTH_DIR}/vnc.ready"
+  chmod 0600 "${HOST_SYNC_AUTH_DIR}/vnc.ready"
+
+  # Ensure workspaceUser has version-stamped claudedeck-openbox-v3 config (focus, Alt+Tab/F4/F10, Client click pass-through, borderless Claude)
+  ensure_openbox_rc_v3 "${WORKSPACE_USER}" "${WORKSPACE_HOME}" "1"
 
   # Pre-configure Fcitx5 + Chinese Pinyin IME (Ctrl+Space toggle) for workspaceUser without altering POSIX_LOCALE
   FCITX_CONF_DIR="${WORKSPACE_HOME}/.config/fcitx5"
@@ -1443,6 +1885,13 @@ if command -v claude-desktop >/dev/null 2>&1; then
 set -euo pipefail
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0700 "${XDG_RUNTIME_DIR}"
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment \
+    DISPLAY XAUTHORITY HOME USER LOGNAME PATH BROWSER \
+    XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_SESSION_TYPE XDG_RUNTIME_DIR \
+    GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE \
+    HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy >/dev/null 2>&1 || true
+fi
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   KR_DIR="${HOME}/.local/share/keyrings"
   KR_KEY_FILE="${KR_DIR}/.keyring-unlock"
@@ -1524,11 +1973,10 @@ LAUNCHER_EOF
       LOGNAME="${WORKSPACE_USER}" \
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
-      BROWSER="${OAUTH_BROWSER_PATH}" \
+      BROWSER="${OPEN_URL_PATH}" \
       XDG_CURRENT_DESKTOP="XFCE" \
       DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
-      GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \
       GTK_IM_MODULE="fcitx" \
       QT_IM_MODULE="fcitx" \
@@ -1557,11 +2005,10 @@ LAUNCHER_EOF
       LOGNAME="${WORKSPACE_USER}" \
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
-      BROWSER="${OAUTH_BROWSER_PATH}" \
+      BROWSER="${OPEN_URL_PATH}" \
       XDG_CURRENT_DESKTOP="XFCE" \
       DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
-      GDK_SCALE="${SCREEN_SCALE}" \
       SCREEN_SCALE="${SCREEN_SCALE}" \
       GTK_IM_MODULE="fcitx" \
       QT_IM_MODULE="fcitx" \

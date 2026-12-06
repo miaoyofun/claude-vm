@@ -12,6 +12,13 @@ export const SENSITIVE_OUTBOUND_KEYS = [
   'obfs-password',
   'auth',
   'auth-str',
+  'auth_str',
+  'psk',
+  'pre-shared-key',
+  'preshared-key',
+  'username',
+  'user',
+  'sec-websocket-protocol',
   'token',
   'plugin-raw',
   'secret',
@@ -24,6 +31,9 @@ export const SENSITIVE_OUTBOUND_KEYS = [
   'x-api-key',
   'short-id',
 ] as const;
+
+const QUERY_STRING_SECRET_PATH_REGEX =
+  /[?&](?:token|auth|key|password|secret|uuid|passphrase|credential)=/i;
 
 const SENSITIVE_OUTBOUND_KEY_LOWER_SET = new Set<string>(
   SENSITIVE_OUTBOUND_KEYS.map((key) => key.toLowerCase()),
@@ -39,9 +49,12 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return proto === Object.prototype || proto === null;
 }
 
-function isSensitiveOutboundKey(key: string): boolean {
+function isSensitiveOutboundKey(key: string, depth = 0): boolean {
   const lower = key.trim().toLowerCase();
   if (SENSITIVE_OUTBOUND_KEY_LOWER_SET.has(lower)) {
+    return true;
+  }
+  if (depth >= 1 && lower === 'key') {
     return true;
   }
   return (
@@ -50,12 +63,16 @@ function isSensitiveOutboundKey(key: string): boolean {
     lower.includes('private-key') ||
     lower.includes('private_key') ||
     lower.includes('privatekey') ||
+    lower.includes('preshared') ||
+    lower.includes('pre-shared') ||
     lower.includes('api-key') ||
     lower.includes('api_key') ||
     lower.includes('apikey') ||
     lower === 'x-api-key' ||
     lower === 'short_id' ||
     lower === 'auth' ||
+    lower.startsWith('auth_') ||
+    lower.startsWith('auth-') ||
     lower.endsWith('-auth') ||
     lower.endsWith('_auth') ||
     lower === 'secret' ||
@@ -65,6 +82,21 @@ function isSensitiveOutboundKey(key: string): boolean {
     lower.endsWith('-token') ||
     lower.endsWith('_token')
   );
+}
+
+function isSensitiveTransportPathValue(key: string, value: unknown): boolean {
+  if (key.trim().toLowerCase() !== 'path') {
+    return false;
+  }
+  if (typeof value === 'string') {
+    return QUERY_STRING_SECRET_PATH_REGEX.test(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(
+      (item) => typeof item === 'string' && QUERY_STRING_SECRET_PATH_REGEX.test(item),
+    );
+  }
+  return false;
 }
 
 function cloneSafeValue(value: unknown): unknown {
@@ -198,12 +230,17 @@ export function extractAndStripNodeSecrets(
       continue;
     }
 
-    if (isSensitiveOutboundKey(key)) {
+    if (isSensitiveOutboundKey(key, depth)) {
       if (hasNonEmptySecretValue(value)) {
         secretPayload[key] = cloneSafeValue(value);
       } else if (value === '' || Array.isArray(value) || isPlainRecord(value)) {
         sanitizedOutbound[key] = cloneSafeValue(value);
       }
+      continue;
+    }
+
+    if (isSensitiveTransportPathValue(key, value)) {
+      secretPayload[key] = cloneSafeValue(value);
       continue;
     }
 

@@ -260,4 +260,91 @@ describe('DeckStateStore', () => {
     expect(() => new DeckStateStore({ dataDir })).toThrow();
     expect(fs.readFileSync(statePath, 'utf8')).toBe(unrecoverableRaw);
   });
+
+  it('loads legacy state.json without translationSettings seamlessly with defaults and persists custom translationSettings', () => {
+    const dataDir = path.join(makeTempParent(), 'legacy-translation-state');
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const statePath = path.join(dataDir, 'state.json');
+
+    // Legacy state.json on disk lacking translationSettings
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify(
+        {
+          version: 1,
+          profiles: [],
+          proxySources: [],
+          proxyNodes: [],
+          proxyChains: [],
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+
+    const store = new DeckStateStore({ dataDir });
+    const loaded = store.getState();
+    expect(loaded.translationSettings).toBeDefined();
+    expect(loaded.translationSettings?.enabled).toBe(true);
+    expect(loaded.translationSettings?.engine).toBe('google');
+    expect(loaded.translationSettings?.isolatedSidePanelOpen).toBe(true);
+
+    store.mutate((draft) => {
+      draft.translationSettings = {
+        ...draft.translationSettings!,
+        engine: 'deepseek',
+        autoSendAfterTranslate: true,
+        glossaryText: 'Claude Code => Claude Code',
+      };
+    });
+
+    const reloaded = new DeckStateStore({ dataDir });
+    expect(reloaded.getState().translationSettings?.engine).toBe('deepseek');
+    expect(reloaded.getState().translationSettings?.autoSendAfterTranslate).toBe(true);
+    expect(reloaded.getState().translationSettings?.glossaryText).toBe('Claude Code => Claude Code');
+  });
+
+  it('rejects symbolic links on dataDir, state.json, and state.json.bak fail-closed without touching symlink targets', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const parent = makeTempParent();
+    const victimFile = path.join(parent, 'victim-outside.json');
+    fs.writeFileSync(victimFile, '{"untouched":true}', { mode: 0o600 });
+
+    // 1. Symlink dataDir
+    const realTargetDir = path.join(parent, 'real-dir');
+    fs.mkdirSync(realTargetDir, { mode: 0o700 });
+    const symlinkDataDir = path.join(parent, 'symlink-data-dir');
+    fs.symlinkSync(realTargetDir, symlinkDataDir);
+    expect(() => new DeckStateStore({ dataDir: symlinkDataDir })).toThrow(
+      /Refusing symbolic link dataDir/i,
+    );
+
+    // 2. Symlink state.json
+    const dirWithSymlinkState = path.join(parent, 'dir-symlink-state');
+    fs.mkdirSync(dirWithSymlinkState, { mode: 0o700 });
+    fs.symlinkSync(victimFile, path.join(dirWithSymlinkState, 'state.json'));
+    expect(() => new DeckStateStore({ dataDir: dirWithSymlinkState })).toThrow(
+      /Refusing symbolic link for state\.json/i,
+    );
+    expect(fs.readFileSync(victimFile, 'utf8')).toBe('{"untouched":true}');
+
+    // 3. Symlink state.json.bak (both on startup and on subsequent mutate)
+    const dirWithSymlinkBak = path.join(parent, 'dir-symlink-bak');
+    const cleanStore = new DeckStateStore({ dataDir: dirWithSymlinkBak });
+    fs.rmSync(path.join(dirWithSymlinkBak, 'state.json.bak'));
+    fs.symlinkSync(victimFile, path.join(dirWithSymlinkBak, 'state.json.bak'));
+
+    expect(() =>
+      cleanStore.mutate((draft) => {
+        draft.profiles.push(makeProfile({ name: 'Should-Reject-Bak-Symlink' }));
+      }),
+    ).toThrow(/Refusing symbolic link for state\.json\.bak/i);
+    expect(() => new DeckStateStore({ dataDir: dirWithSymlinkBak })).toThrow(
+      /Refusing symbolic link for state\.json\.bak/i,
+    );
+    expect(fs.readFileSync(victimFile, 'utf8')).toBe('{"untouched":true}');
+  });
 });

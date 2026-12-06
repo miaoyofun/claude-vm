@@ -520,10 +520,14 @@ export async function materializeProfileBundle(
     },
   );
   const proxyFlag = `--proxy-server=socks5://${proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
-  const resolverFlag = '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1';
+  const proxyBypassFlag = '--proxy-bypass-list=<-loopback>';
+  const passwordStoreFlag = '--password-store=basic';
+  const resolverFlag = `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ${proxyGatewayIp}`;
   const chromiumArgs = Array.from(
     new Set([
       proxyFlag,
+      proxyBypassFlag,
+      passwordStoreFlag,
       resolverFlag,
       ...baseChromiumArgs,
     ]),

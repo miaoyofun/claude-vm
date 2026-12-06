@@ -24,6 +24,7 @@ export {
   generateMachineId,
   generateSmbiosIdentity,
   rotateFingerprintIdentity,
+  selectCoherentHardwareForExplicitHostname,
   type FingerprintConfig,
   type FingerprintOverrides,
   type GenerateFingerprintOptions,

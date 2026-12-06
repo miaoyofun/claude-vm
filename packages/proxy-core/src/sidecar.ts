@@ -166,6 +166,40 @@ function secureZeroAndUnlinkSync(filePath: string): void {
   }
 }
 
+const WINDOWS_LOCK_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+export async function withWindowsFileLockRetry<T>(
+  operation: () => Promise<T>,
+  options?: {
+    platform?: NodeJS.Platform;
+    maxAttempts?: number;
+    delayMs?: number;
+  },
+): Promise<T> {
+  const platform = options?.platform ?? process.platform;
+  const maxAttempts = options?.maxAttempts ?? 3;
+  const delayMs = options?.delayMs ?? 40;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const shouldRetry =
+        platform === 'win32' &&
+        typeof code === 'string' &&
+        WINDOWS_LOCK_RETRY_CODES.has(code) &&
+        attempt < maxAttempts;
+      if (!shouldRetry) {
+        throw err;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 async function secureZeroAndUnlink(filePath: string): Promise<void> {
   try {
     const stat = await fsp.lstat(filePath);
@@ -173,7 +207,7 @@ async function secureZeroAndUnlink(filePath: string): Promise<void> {
       await fsp.chmod(filePath, 0o600).catch(() => {});
       let handle: fsp.FileHandle | null = null;
       try {
-        handle = await fsp.open(filePath, 'r+');
+        handle = await withWindowsFileLockRetry(() => fsp.open(filePath, 'r+'));
         const zeros = Buffer.alloc(stat.size, 0);
         await handle.write(zeros, 0, zeros.length, 0);
         await handle.sync().catch(() => {});
@@ -186,7 +220,7 @@ async function secureZeroAndUnlink(filePath: string): Promise<void> {
   } catch {
     // file does not exist or cannot stat
   }
-  await fsp.rm(filePath, { force: true }).catch(() => {});
+  await withWindowsFileLockRetry(() => fsp.rm(filePath, { force: true })).catch(() => {});
 }
 
 function isYamlFilename(name: string): boolean {
@@ -2048,7 +2082,7 @@ export class MihomoSidecarManager {
         flag: 'wx',
       });
       await fsp.chmod(tempConfigPath, 0o600);
-      await fsp.rename(tempConfigPath, configPath);
+      await withWindowsFileLockRetry(() => fsp.rename(tempConfigPath, configPath));
     } catch (err) {
       await secureZeroAndUnlink(tempConfigPath);
       throw err;
@@ -2118,7 +2152,9 @@ export class MihomoSidecarManager {
         });
       }
       await secureZeroAndUnlink(configPath);
-      await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+      await withWindowsFileLockRetry(() =>
+        fsp.rm(dataDir, { recursive: true, force: true }),
+      ).catch(() => {});
     };
 
     const instance: ActiveMihomoInstance = {
@@ -2151,8 +2187,11 @@ export class MihomoSidecarManager {
       if (this.mihomoInstances.length === 0) {
         this.activeBinaryPath = null;
       }
+      void this.syncPidFileFromActiveInstances();
       void secureZeroAndUnlink(configPath);
-      void fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+      void withWindowsFileLockRetry(() =>
+        fsp.rm(dataDir, { recursive: true, force: true }),
+      ).catch(() => {});
       if (!notifiedUnexpectedExit) {
         notifiedUnexpectedExit = true;
         const context: MihomoUnexpectedExitContext = {
@@ -2437,6 +2476,7 @@ export class MihomoSidecarManager {
 
           if (retainedInstances.size > 0) {
             this.activeBinaryPath = binaryPath;
+            await this.syncPidFileFromActiveInstances();
             const detail = spawnResult.instanceStderr.trim() || this.recentStderr.trim();
             throw new Error(
               `Mihomo sidecar failed to start listener for profile "${spec.profileId}" on ${spec.listenHost}:${spec.mixedPort}${detail ? `: ${detail}` : ''}`,
@@ -2444,6 +2484,7 @@ export class MihomoSidecarManager {
           }
 
           this.activeBinaryPath = null;
+          await this.removePidFile();
           await sweepDirectoryYamlFiles(this.workDir);
           await sweepDirectoryYamlFiles(this.volatileRuntimeDir);
           return {
@@ -2461,6 +2502,7 @@ export class MihomoSidecarManager {
       this.mihomoInstances = finalInstances;
       this.activeBinaryPath = binaryPath;
       this.lastAppliedHash = configHash;
+      await this.syncPidFileFromActiveInstances();
 
       return {
         running: true,
@@ -2475,6 +2517,8 @@ export class MihomoSidecarManager {
     // active TCP/HTTP/DNS sockets on unrelated running profiles.
     if (this.mihomoInstances.length > 0 || this.activeBinaryPath !== null) {
       await this.stopUnlocked();
+    } else {
+      await this.removePidFile();
     }
     // Never write plaintext credentials to mihomo.yaml on disk (and clean up any stale files).
     await sweepDirectoryYamlFiles(this.workDir);
@@ -2667,8 +2711,60 @@ export class MihomoSidecarManager {
       await Promise.allSettled(instancesToStop.map((inst) => inst.stop()));
     }
 
-    // Zero-overwrite and unlink any mihomo/*.yaml files in workDir and volatileRuntimeDir
+    // Zero-overwrite and unlink any mihomo/*.yaml files in workDir and volatileRuntimeDir, plus mihomo.pid
+    await this.removePidFile();
     await sweepDirectoryYamlFiles(this.workDir);
     await sweepDirectoryYamlFiles(this.volatileRuntimeDir);
+  }
+
+  private getPidFilePath(): string {
+    return path.join(this.workDir, 'mihomo.pid');
+  }
+
+  private async removePidFile(): Promise<void> {
+    const pidFilePath = this.getPidFilePath();
+    try {
+      await fsp.lstat(pidFilePath);
+    } catch {
+      return;
+    }
+    await withWindowsFileLockRetry(() => fsp.rm(pidFilePath, { force: true })).catch(() => {});
+  }
+
+  private async syncPidFileFromActiveInstances(): Promise<void> {
+    const alivePids = this.mihomoInstances
+      .filter((inst) => inst.isAlive())
+      .map((inst) => inst.childProcess.pid)
+      .filter((pid): pid is number => typeof pid === 'number' && Number.isInteger(pid) && pid > 0);
+
+    if (alivePids.length === 0) {
+      await this.removePidFile();
+      return;
+    }
+
+    const pidFilePath = this.getPidFilePath();
+    const existingStat = await fsp.lstat(pidFilePath).catch((err: NodeJS.ErrnoException) => {
+      if (err && err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (existingStat !== null && existingStat.isSymbolicLink()) {
+      await withWindowsFileLockRetry(() => fsp.rm(pidFilePath, { force: true })).catch(() => {});
+    }
+
+    const tmpPidPath = path.join(
+      this.workDir,
+      `.mihomo-${process.pid}-${randomBytes(8).toString('hex')}.pid.part`,
+    );
+    try {
+      await fsp.writeFile(tmpPidPath, `${alivePids.join('\n')}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      await fsp.chmod(tmpPidPath, 0o600).catch(() => {});
+      await withWindowsFileLockRetry(() => fsp.rename(tmpPidPath, pidFilePath));
+    } catch {
+      await withWindowsFileLockRetry(() => fsp.rm(tmpPidPath, { force: true })).catch(() => {});
+    }
   }
 }

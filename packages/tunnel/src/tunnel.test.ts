@@ -10,6 +10,8 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   JailedProjectBridge,
+  MAX_WRITE_FILE_BASE64_CHARS,
+  ProjectWriteFileParamsSchema,
   TunnelAuthError,
   TunnelClient,
   TunnelRpcError,
@@ -34,7 +36,21 @@ describe('@claudedeck/tunnel', () => {
   const activeClients: TunnelClient[] = [];
 
   beforeEach(async () => {
-    sandboxRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-tunnel-test-'));
+    if (process.platform === 'win32') {
+      // On Windows, os.tmpdir() lives under $HOME\AppData\Local\Temp, and validateAuthorizedMount
+      // blocks mounting $HOME\AppData. Use RUNNER_TEMP (e.g. D:\a\_temp) when outside $HOME, or a
+      // dedicated non-AppData directory under os.homedir().
+      const runnerTemp = process.env.RUNNER_TEMP?.trim();
+      const homeLower = os.homedir().toLowerCase();
+      const baseParent =
+        runnerTemp && !runnerTemp.toLowerCase().startsWith(homeLower)
+          ? runnerTemp
+          : path.join(os.homedir(), 'claudedeck-tunnel-test-sandboxes');
+      await fs.promises.mkdir(baseParent, { recursive: true });
+      sandboxRoot = await fs.promises.mkdtemp(path.join(baseParent, 'claudedeck-tunnel-test-'));
+    } else {
+      sandboxRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-tunnel-test-'));
+    }
     rwProjectDir = path.join(sandboxRoot, 'alpha-repo');
     roProjectDir = path.join(sandboxRoot, 'docs-readonly');
     outsideSecretDir = path.join(sandboxRoot, 'outside-secrets');
@@ -840,13 +856,19 @@ describe('@claudedeck/tunnel', () => {
     expect(envParsed.tmp.startsWith(os.homedir())).toBe(false);
     expect(envParsed.home).toContain('claudedeck-scratch');
 
-    const staleShimPath = path.join(envParsed.home, 'bin', 'node');
-    await fs.promises.rm(staleShimPath, { force: true });
-    await fs.promises.symlink('/nonexistent/stale-node-binary', staleShimPath);
-    const afterStaleShim = await bridge.execInProject('MyRepo', 'node', ['_probe_shim.cjs']);
-    expect(afterStaleShim.exitCode).toBe(0);
-    expect(afterStaleShim.stdout).toBe('SHIM_REFRESHED');
-    expect(await fs.promises.readlink(staleShimPath)).toBe(process.execPath);
+    if (process.platform !== 'win32') {
+      const staleShimPath = path.join(envParsed.home, 'bin', 'node');
+      await fs.promises.rm(staleShimPath, { force: true });
+      await fs.promises.symlink('/nonexistent/stale-node-binary', staleShimPath);
+      const afterStaleShim = await bridge.execInProject('MyRepo', 'node', ['_probe_shim.cjs']);
+      expect(afterStaleShim.exitCode).toBe(0);
+      expect(afterStaleShim.stdout).toBe('SHIM_REFRESHED');
+      expect(await fs.promises.readlink(staleShimPath)).toBe(process.execPath);
+    } else {
+      const afterWinShim = await bridge.execInProject('MyRepo', 'node', ['_probe_shim.cjs']);
+      expect(afterWinShim.exitCode).toBe(0);
+      expect(afterWinShim.stdout).toBe('SHIM_REFRESHED');
+    }
 
     // 5. Distinguish ERR_CHILD_PROCESS_STDIO_MAXBUFFER from command timeout
     await expect(
@@ -2430,6 +2452,15 @@ describe('@claudedeck/tunnel', () => {
       ['git', ['fetch', '--upload-pack=id']],
       ['git', ['rebase', '--exec', 'id']],
       ['git', ['rebase', '--exec=id']],
+      ['node', ['-r', './src/hello.ts']],
+      ['node', ['-r./src/hello.ts']],
+      ['node', ['--env-file=.env', 'src/hello.ts']],
+      ['node', ['--env-file', '.env', 'src/hello.ts']],
+      ['node', ['--env-file-if-exists=.env', 'src/hello.ts']],
+      ['node', ['--inspect', 'src/hello.ts']],
+      ['node', ['--inspect=0.0.0.0:9229', 'src/hello.ts']],
+      ['node', ['--inspect-brk', 'src/hello.ts']],
+      ['node', ['--inspect-brk=9229', 'src/hello.ts']],
     ];
 
     for (const [cmd, badArgs] of forbiddenFlagInvocations) {
@@ -2437,5 +2468,163 @@ describe('@claudedeck/tunnel', () => {
         MountSecurityError,
       );
     }
+
+    const rgBridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+      allowExec: true,
+      allowedCommands: ['rg'],
+    });
+    for (const rgBadArgs of [
+      ['--pre', 'sh', 'hello'],
+      ['--pre=sh', 'hello'],
+      ['--pre-glob', '*.ts', 'hello'],
+      ['--pre-glob=*.ts', 'hello'],
+    ]) {
+      await expect(rgBridge.execInProject('atomic-repo', 'rg', rgBadArgs)).rejects.toBeInstanceOf(
+        MountSecurityError,
+      );
+    }
+  });
+
+  it('generates pure-Node X.509 v3 ECDSA P-256 certs, protects active profileId sessions before hello auth, rejects pre-hello RPCs, caps write_file base64, and scrubs case/slash host path variants', async () => {
+    // 1. Pure-Node X.509 v3 certificate self-verifies and encodes DNS + IPv4 + IPv6 SANs
+    const generated = await generateSelfSignedTlsCert({
+      commonName: 'pure-node-x509.local',
+      days: 30,
+      sanDns: ['localhost', 'tunnel.claude-vm.internal'],
+      sanIps: ['127.0.0.1', '203.0.113.42', '::1'],
+    });
+    const x509 = new crypto.X509Certificate(generated.certPem);
+    expect(x509.verify(x509.publicKey)).toBe(true);
+    expect(x509.ca).toBe(false);
+    expect(x509.subject).toContain('CN=pure-node-x509.local');
+    expect(x509.subjectAltName).toContain('DNS:localhost');
+    expect(x509.subjectAltName).toContain('DNS:tunnel.claude-vm.internal');
+    expect(x509.subjectAltName).toContain('IP Address:127.0.0.1');
+    expect(x509.subjectAltName).toContain('IP Address:203.0.113.42');
+
+    // 2. Active authenticated profileId/sessionId session is NOT overwritten before hello token auth succeeds,
+    //    and pre-hello rpc_request frames are rejected immediately!
+    const token = 'pre-hello-session-guard-token-123456';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+    const info = await server.start();
+
+    const legitClient = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'protected-session-1',
+      profileId: 'protected-profile-alpha',
+    });
+    activeClients.push(legitClient);
+    await legitClient.connect();
+    expect(server.isClientConnected('protected-session-1')).toBe(true);
+
+    // Incoming WS claiming the same sessionId & profileId in upgrade headers, then sending a BAD hello token:
+    // legitClient MUST NOT be disconnected or superseded!
+    const badHelloWs = new WebSocket(info.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-claudedeck-session-id': 'protected-session-1',
+        'x-claudedeck-profile-id': 'protected-profile-alpha',
+      },
+    });
+    const badHelloCloseCode = await new Promise<number>((resolve, reject) => {
+      badHelloWs.once('open', () => {
+        // Verify legitClient is STILL alive and un-evicted right after upgrade before hello
+        expect(legitClient.isConnected()).toBe(true);
+        badHelloWs.send(
+          JSON.stringify({
+            type: 'hello',
+            sessionId: 'protected-session-1',
+            token: 'wrong-hello-frame-token-999999',
+            timestamp: new Date().toISOString(),
+          }),
+        );
+      });
+      badHelloWs.once('close', (code) => resolve(code));
+      badHelloWs.once('error', reject);
+    });
+    expect(badHelloCloseCode).toBe(4001);
+    expect(legitClient.isConnected()).toBe(true);
+    expect((await server.pingClient('protected-session-1')).pong).toBe(true);
+
+    // Pre-hello rpc_request frame is rejected with UNAUTHENTICATED and closes with 4001
+    const preHelloRpcWs = new WebSocket(info.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const preHelloRpcOutcome = await new Promise<{
+      response: Record<string, unknown> | null;
+      closeCode: number;
+    }>((resolve, reject) => {
+      let resp: Record<string, unknown> | null = null;
+      preHelloRpcWs.once('open', () => {
+        preHelloRpcWs.send(
+          JSON.stringify({
+            type: 'rpc_request',
+            id: 'unauthed-ping-1',
+            method: 'session.ping',
+            params: {},
+          }),
+        );
+      });
+      preHelloRpcWs.once('message', (raw) => {
+        resp = JSON.parse(decodeWsFrameUtf8(raw)) as Record<string, unknown>;
+      });
+      preHelloRpcWs.once('close', (code) => {
+        resolve({ response: resp, closeCode: code });
+      });
+      preHelloRpcWs.once('error', reject);
+    });
+    expect(preHelloRpcOutcome.closeCode).toBe(4001);
+    expect(preHelloRpcOutcome.response).toMatchObject({
+      type: 'rpc_response',
+      id: 'unauthed-ping-1',
+      ok: false,
+      error: { code: 'UNAUTHENTICATED' },
+    });
+
+    // 3. ProjectWriteFileParamsSchema caps contentBase64 at <= 16 MiB chars before Buffer.from
+    expect(MAX_WRITE_FILE_BASE64_CHARS).toBe(16 * 1024 * 1024);
+    expect(
+      ProjectWriteFileParamsSchema.safeParse({
+        guestAlias: 'alpha-repo',
+        relativePath: 'big.bin',
+        contentBase64: 'A'.repeat(MAX_WRITE_FILE_BASE64_CHARS + 1),
+      }).success,
+    ).toBe(false);
+
+    // 4. redactHostText normalizes slashes (/, \, \\) and case variants
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'scrub-repo',
+      readOnly: false,
+    });
+    const scrubBridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+    });
+    const canonicalRoot = fs.realpathSync(rwProjectDir).replace(/[\\/]+$/, '');
+    const upperForward = `${canonicalRoot.replace(/\\/g, '/').toUpperCase()}/src/secret.ts`;
+    const backslashVariant = `${canonicalRoot.replace(/\//g, '\\')}\\src\\secret.ts`;
+    const jsonEscapedVariant = JSON.stringify({
+      cwd: `${canonicalRoot.replace(/\//g, '\\')}\\src`,
+    });
+
+    expect(scrubBridge.redactHostText(upperForward, rwMount)).toBe(
+      '/workspace/projects/scrub-repo/src/secret.ts',
+    );
+    expect(scrubBridge.redactHostText(backslashVariant, rwMount)).toBe(
+      '/workspace/projects/scrub-repo/src/secret.ts',
+    );
+    expect(JSON.parse(scrubBridge.redactHostText(jsonEscapedVariant, rwMount))).toEqual({
+      cwd: '/workspace/projects/scrub-repo/src',
+    });
   });
 });

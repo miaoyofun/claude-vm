@@ -29,6 +29,7 @@ export interface WsVncBridgeOptions {
   maxFailedAuthAttempts?: number;
   authLockoutWindowMs?: number;
   connectTimeoutMs?: number;
+  onTargetUnreachable?: (err: Error) => void;
 }
 
 export interface WsVncBridgeEndpoint {
@@ -211,12 +212,14 @@ export class WsVncBridge {
   private readonly maxFailedAuthAttempts: number;
   private readonly authLockoutWindowMs: number;
   private readonly connectTimeoutMs: number;
+  private readonly onTargetUnreachable?: (err: Error) => void;
   private token: string | null;
 
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private endpoint: WsVncBridgeEndpoint | null = null;
   private inFlightStartPromise: Promise<WsVncBridgeEndpoint> | null = null;
+  private stopping = false;
   private pendingUpgrades = 0;
   private readonly activeRawSockets = new Set<Duplex>();
   private readonly activeSessions = new Set<ActiveBridgeSession>();
@@ -284,6 +287,7 @@ export class WsVncBridge {
       options.authLockoutWindowMs ?? DEFAULT_AUTH_LOCKOUT_WINDOW_MS,
     );
     this.connectTimeoutMs = connectTimeoutMs;
+    this.onTargetUnreachable = options.onTargetUnreachable;
   }
 
   private pruneFailedAuthMap(now: number): void {
@@ -343,6 +347,7 @@ export class WsVncBridge {
   }
 
   private async startInternal(): Promise<WsVncBridgeEndpoint> {
+    this.stopping = false;
     const activeToken = this.token ?? crypto.randomBytes(32).toString('base64url');
     this.token = activeToken;
 
@@ -381,16 +386,10 @@ export class WsVncBridge {
       noServer: true,
       maxPayload: MAX_WS_PAYLOAD_BYTES,
       handleProtocols: (protocols: Set<string>): string | false => {
-        for (const proto of protocols) {
-          if (proto === 'binary') {
-            return 'binary';
-          }
-          if (proto.startsWith(VNC_WS_AUTH_PROTOCOL_PREFIX)) {
-            const candidate = proto.slice(VNC_WS_AUTH_PROTOCOL_PREFIX.length);
-            if (candidate.length > 0 && verifyBearerTokenConstantTime(candidate, activeToken)) {
-              return proto;
-            }
-          }
+        // Never echo raw bearer auth subprotocols (claudedeck-vnc-v1.<token>) back in HTTP 101 headers;
+        // only select the standard non-secret 'binary' subprotocol when offered.
+        if (protocols.has('binary')) {
+          return 'binary';
         }
         return false;
       },
@@ -533,12 +532,26 @@ export class WsVncBridge {
     tcp.setNoDelay(true);
 
     let closed = false;
+    let tcpConnected = false;
+    let unreachableNotified = false;
     let tcpPaused = false;
     let wsPaused = false;
     let wsPausedForConnect = Boolean(tcp.connecting);
     let connectTimer: NodeJS.Timeout | null = null;
     let backpressureSafetyTimer: NodeJS.Timeout | null = null;
     let attachedDrainSocket: net.Socket | null = null;
+
+    const notifyTargetUnreachableOnce = (err: Error): void => {
+      if (unreachableNotified || tcpConnected || this.stopping) {
+        return;
+      }
+      unreachableNotified = true;
+      try {
+        this.onTargetUnreachable?.(err);
+      } catch {
+        // Never allow observer callbacks to disrupt session cleanup
+      }
+    };
 
     if (wsPausedForConnect) {
       try {
@@ -657,11 +670,21 @@ export class WsVncBridge {
 
     connectTimer = setTimeout(() => {
       connectTimer = null;
+      if (!closed && !tcpConnected) {
+        const timeoutErr = Object.assign(
+          new Error(
+            `Upstream VNC TCP connect to ${this.targetHost}:${this.targetPort} timed out after ${this.connectTimeoutMs}ms.`,
+          ),
+          { code: 'ETIMEDOUT' },
+        );
+        notifyTargetUnreachableOnce(timeoutErr);
+      }
       session.cleanup(true);
     }, this.connectTimeoutMs);
     connectTimer.unref?.();
 
     tcp.once('connect', () => {
+      tcpConnected = true;
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;
@@ -682,7 +705,10 @@ export class WsVncBridge {
     ws.on('error', () => {
       session.cleanup(true);
     });
-    tcp.on('error', () => {
+    tcp.on('error', (err: Error) => {
+      if (!closed && !tcpConnected) {
+        notifyTargetUnreachableOnce(err);
+      }
       session.cleanup(true);
     });
 
@@ -771,6 +797,7 @@ export class WsVncBridge {
   }
 
   public async stop(): Promise<void> {
+    this.stopping = true;
     if (this.inFlightStartPromise) {
       await this.inFlightStartPromise.catch(() => undefined);
     }

@@ -1,14 +1,24 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
-import { verifyExitThroughProxy } from '@claudedeck/proxy-core';
 import {
+  createProfileProxyFetch,
+  loadTranslatorCoreModule,
+  verifyExitThroughProxy,
+  type FetchLike,
+  type TranslatorCoreConfig,
+  type TranslatorCoreSource,
+} from '@claudedeck/proxy-core';
+import {
+  buildClaudeCodeLaunchCommand,
   deriveProfileNetworkAllocation,
+  detectLimactlBinary,
   materializeProfileBundle,
   renderFailClosedNftables,
   selectNextClaudeAccount,
@@ -18,12 +28,15 @@ import {
   DeckStateSchema,
   MAX_BACKUP_PAYLOAD_BYTES,
   SCRYPT_N_V3,
+  TranslationDirectionSchema,
+  TranslationSettingsSchema,
   assertZeroHostEnvLeak,
   buildIsolatedGuestEnv,
   buildIsolatedHostToolEnv,
   decryptProfileBackupEnvelope,
   encryptProfileBackupEnvelope,
   inspectProfileBackupEnvelope,
+  isAllowedPosixLocaleForMode,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
   resolveEffectiveDisplayScale,
@@ -37,7 +50,11 @@ import {
   type FleetAuditOptions,
   type FleetAuditReport,
   type Profile,
+  type ProxyChain,
+  type ProxyNode,
   type SupportedBackupVersion,
+  type TranslationDirection,
+  type TranslationSettings,
 } from '@claudedeck/shared';
 import {
   describeBoundProxy,
@@ -46,11 +63,12 @@ import {
   resolveProfileByIdOrName,
   type BoundProxySummary,
   type CliDeckState,
+  type SanitizedProxyNode,
 } from './state-reader.js';
 
 const execFileAsync = promisify(execFile);
 
-const FALLBACK_CLI_VERSION = '0.1.4';
+const FALLBACK_CLI_VERSION = '0.1.5';
 
 function resolveCliPackageVersion(): string {
   try {
@@ -227,6 +245,9 @@ function parseStringRecordEnv(raw: unknown): Record<string, string> {
 export interface ParsedCliArgs {
   command: string;
   positionals: string[];
+  preDoubleDashPositionals: string[];
+  passthroughArgs: string[];
+  hadDoubleDash: boolean;
   json: boolean;
   dataDir?: string;
   endpoint?: string;
@@ -249,6 +270,11 @@ export interface ParsedCliArgs {
   dryRun: boolean;
   yes: boolean;
   includeBrowserCache: boolean;
+  direction?: TranslationDirection;
+  engine?: string;
+  noTranslateInput: boolean;
+  noTranslateOutput: boolean;
+  bilingual: boolean;
   help: boolean;
   version: boolean;
   errors: string[];
@@ -260,6 +286,43 @@ export interface CliCommandResult {
   stderr: string;
 }
 
+export interface GuestClaudeExecRequest {
+  profile: Profile;
+  prompt: string;
+  binary: string;
+  args: readonly string[];
+  env: Record<string, string>;
+  timeoutMs: number;
+}
+
+export type CliExecGuestClaudeFn = (
+  request: GuestClaudeExecRequest,
+) => Promise<{ stdout: string; stderr?: string; exitCode?: number } | string>;
+
+export type CliExecFileFn = (
+  binary: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    timeout?: number;
+    windowsHide?: boolean;
+  },
+) => Promise<{ stdout: string; stderr: string; exitCode?: number }>;
+
+export type CliSpawnInteractiveFn = (
+  binary: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    stdio: 'inherit';
+    windowsHide?: boolean;
+  },
+) => Promise<{ exitCode: number }>;
+
 export interface CliRunOptions {
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -267,7 +330,20 @@ export interface CliRunOptions {
   homeDir?: string;
   tmpDir?: string;
   version?: string;
+  nodeVersion?: string;
+  limaHomeDir?: string;
+  limaVmName?: string;
+  limactlPath?: string;
+  doctorBinDirs?: readonly string[];
+  windowsSystem32Dir?: string;
   verifyExitFn?: typeof verifyExitThroughProxy;
+  probeProxyPortFn?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  translatorTlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
+  translatorFetchOverride?: FetchLike;
+  allowPrivateTestUpstream?: boolean;
+  execGuestClaudeImpl?: CliExecGuestClaudeFn;
+  execFileImpl?: CliExecFileFn;
+  spawnImpl?: CliSpawnInteractiveFn;
 }
 
 export interface InspectedDisplaySummary {
@@ -355,6 +431,7 @@ export interface ProfileInspectionReport {
   authorizedMounts: InspectedMountEntry[];
   bundleDir: string;
   bundleMaterialized: boolean;
+  claudeCodeLaunchCmd: string | null;
   artifacts: {
     'guest-env.json': Record<string, string> | null;
     'nftables.conf': string;
@@ -489,6 +566,54 @@ export interface PruneReport {
   error?: string;
 }
 
+export interface CliTranslateReport {
+  ok: boolean;
+  profileId: string;
+  profileName: string;
+  dedicatedMixedPort: number;
+  direction: TranslationDirection;
+  engine: string;
+  coreSource?: TranslatorCoreSource;
+  originalText: string;
+  text: string;
+  translated: boolean;
+  skipped: boolean;
+  protectedCount: number;
+  warnings: Array<{ engine: string; error: string }>;
+  error?: string;
+}
+
+export interface CliAskReport {
+  ok: boolean;
+  exitCode: number;
+  profileId: string;
+  profileName: string;
+  dedicatedMixedPort: number;
+  engine: string;
+  bilingual: boolean;
+  inputTranslated: boolean;
+  outputTranslated: boolean;
+  originalPrompt: string;
+  effectivePrompt: string;
+  rawOutput: string;
+  translatedOutput: string | null;
+  output: string;
+  stderr: string;
+  error?: string;
+}
+
+export interface CliExecReport {
+  ok: boolean;
+  exitCode: number;
+  profileId: string;
+  profileName: string;
+  dedicatedMixedPort: number;
+  command: string[];
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
 export function formatCliHelp(version = CLI_VERSION): string {
   return [
     `Claude-VM CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
@@ -504,6 +629,14 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '                                             Verify live egress through the profile dedicated mixed port (fail-closed)',
     '  verify --all [--concurrency 1..6] [--endpoint <url>] [--json]',
     '                                             Verify live egress across all bound profiles in parallel (default concurrency: 3)',
+    '  translate <profileIdOrName> [--direction input|output] [--engine <engine>] [--json] -- <text...>',
+    '                                             Translate text via profile dedicated proxy preserving code, paths, flags & ANSI',
+    '  ask <profileIdOrName> [--engine <engine>] [--no-translate-input] [--no-translate-output] [--bilingual] [--json] -- <prompt...>',
+    '                                             Non-TUI bidirectional Claude Code prompt wrapper inside isolated profile namespace',
+    '  shell <profileIdOrName> [-- <claudeArgs...>]',
+    '                                             Enter profile clean-room Claude Code shell (fail-closed proxy check, untouched PTY)',
+    '  exec <profileIdOrName> [--json] -- <cmd> [args...]',
+    '                                             Execute command inside profile clean-room namespace (shell: false, untouched PTY)',
     '  prune [--dry-run] [--yes] [--include-browser-cache] [--data-dir <path>] [--json]',
     '                                             Preview or reclaim orphaned runtimes, stale Mihomo/temp dirs & optional browser caches',
     '  backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
@@ -522,6 +655,13 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --json                                     Emit machine-readable JSON to stdout',
     '  -h, --help                                 Show help',
     '  -v, --version                              Show version',
+    '',
+    'Translation & Clean-Room Execution Options:',
+    '  --direction <input|output>                 Translation direction: input (zh->en) or output (en->zh-CN, default: output)',
+    '  --engine <engine>                          Translation engine override (e.g. google, deepseek, ollama, deepl, azure, channel:<id>)',
+    '  --no-translate-input                       Send prompt verbatim to guest Claude Code without host input translation',
+    '  --no-translate-output                      Return guest Claude Code stdout verbatim without host output translation',
+    '  --bilingual                                Print both English original and Chinese translation in claude-vm ask',
     '',
     'Prune Options:',
     '  --dry-run                                  Preview reclaimable bytes without deleting anything (default unless --yes is passed)',
@@ -572,6 +712,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const result: ParsedCliArgs = {
     command: '',
     positionals: [],
+    preDoubleDashPositionals: [],
+    passthroughArgs: [],
+    hadDoubleDash: false,
     json: false,
     all: false,
     profiles: [],
@@ -581,6 +724,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     dryRun: false,
     yes: false,
     includeBrowserCache: false,
+    noTranslateInput: false,
+    noTranslateOutput: false,
+    bilingual: false,
     help: false,
     version: false,
     errors: [],
@@ -619,12 +765,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         result.command = token;
       } else {
         result.positionals.push(token);
+        result.passthroughArgs.push(token);
       }
       continue;
     }
 
     if (token === '--') {
       afterDoubleDash = true;
+      result.hadDoubleDash = true;
       continue;
     }
 
@@ -633,6 +781,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         result.command = token.toLowerCase();
       } else {
         result.positionals.push(token);
+        result.preDoubleDashPositionals.push(token);
       }
       continue;
     }
@@ -675,6 +824,41 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       case '--include-browser-cache':
         result.includeBrowserCache = true;
         break;
+      case '--no-translate-input':
+        result.noTranslateInput = true;
+        break;
+      case '--no-translate-output':
+        result.noTranslateOutput = true;
+        break;
+      case '--bilingual':
+        result.bilingual = true;
+        break;
+      case '--direction': {
+        const val = readFlagValue('--direction', inlineValue, indexRef);
+        if (val !== undefined) {
+          const parsedDir = TranslationDirectionSchema.safeParse(val.trim().toLowerCase());
+          if (parsedDir.success) {
+            result.direction = parsedDir.data;
+          } else {
+            result.errors.push(
+              `Flag --direction must be "input" or "output", got "${val}".`,
+            );
+          }
+        }
+        break;
+      }
+      case '--engine': {
+        const val = readFlagValue('--engine', inlineValue, indexRef);
+        if (val !== undefined) {
+          const trimmedEngine = val.trim();
+          if (trimmedEngine.length === 0 || trimmedEngine.length > 80) {
+            result.errors.push('Flag --engine must be 1..80 characters.');
+          } else {
+            result.engine = trimmedEngine;
+          }
+        }
+        break;
+      }
       case '--concurrency': {
         const val = readFlagValue('--concurrency', inlineValue, indexRef);
         if (val !== undefined) {
@@ -823,12 +1007,36 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 // Fleet Anti-Correlation & Hard Invariant Audit (delegates to @claudedeck/shared)
 // ---------------------------------------------------------------------------
 
+function toAuditProxyNodes(nodes: readonly SanitizedProxyNode[]): ProxyNode[] {
+  return nodes.map((node) => ({
+    id: node.id,
+    name: node.name,
+    sourceId: node.sourceId,
+    protocol: node.protocol,
+    server: node.server,
+    port: node.port,
+    tls: node.tls,
+    ...(node.sni !== undefined ? { sni: node.sni } : {}),
+    skipCertVerify: node.skipCertVerify,
+    transport: node.transport,
+    outboundConfig: {},
+    secretRefId: null,
+    latencyMs: node.latencyMs,
+    lastError: node.lastError,
+  }));
+}
+
 export function runFleetAudit(
   profiles: readonly Profile[],
   options: FleetAuditOptions = {},
 ): FleetAuditReport {
   const effectiveHomeDir = options.homeDir ?? os.homedir();
-  const report = runFleetIsolationAudit(profiles, { homeDir: options.homeDir });
+  const report = runFleetIsolationAudit(profiles, {
+    homeDir: options.homeDir,
+    platform: options.platform,
+    proxyNodes: options.proxyNodes,
+    proxyChains: options.proxyChains,
+  });
   const allMounts = profiles.flatMap((profile) => profile.authorizedMounts);
 
   return {
@@ -899,28 +1107,137 @@ function isPosixGroupOrWorldWritable(dirPath: string): boolean {
   }
 }
 
+interface WslStatusProbeResult {
+  found: boolean;
+  ok: boolean;
+  binaryPath: string | null;
+  statusLine: string | null;
+}
+
+async function runDoctorToolExec(
+  binaryPath: string,
+  args: readonly string[],
+  toolEnv: Record<string, string>,
+  execFileOverride?: CliExecFileFn,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  if (execFileOverride) {
+    const res = await execFileOverride(binaryPath, args, {
+      cwd: os.tmpdir(),
+      env: toolEnv,
+      shell: false,
+      timeout: DOCTOR_TOOL_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    return {
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode ?? 0,
+    };
+  }
+  const { stdout, stderr } = await execFileAsync(binaryPath, [...args], {
+    cwd: os.tmpdir(),
+    env: toolEnv,
+    shell: false,
+    timeout: DOCTOR_TOOL_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return {
+    stdout: typeof stdout === 'string' ? stdout : String(stdout),
+    stderr: typeof stderr === 'string' ? stderr : String(stderr),
+    exitCode: 0,
+  };
+}
+
+function buildDoctorIsolatedToolEnv(
+  platform: NodeJS.Platform,
+  effectiveHomeDir: string,
+): Record<string, string> {
+  const isWin = platform === 'win32';
+  const scratchHomeDir =
+    isWin && process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(effectiveHomeDir)
+      ? `${effectiveHomeDir.replace(/[\\/]+$/, '')}\\AppData\\Local\\Temp\\claudedeck-doctor-scratch`
+      : path.join(os.tmpdir(), 'claudedeck-doctor-scratch');
+  const toolEnv = buildIsolatedHostToolEnv({
+    scratchHomeDir,
+    platform,
+  });
+  const hostUsername = getSafeHostUsername();
+  assertZeroHostEnvLeak(toolEnv, {
+    hostHomeDir: effectiveHomeDir,
+    hostUsername,
+    allowedScratchDirs: [scratchHomeDir],
+  });
+  return toolEnv;
+}
+
+async function probeWindowsWslStatus(params: {
+  platform: NodeJS.Platform;
+  effectiveHomeDir: string;
+  toolEnv: Record<string, string>;
+  windowsSystem32Dir?: string;
+  doctorBinDirs?: readonly string[];
+  execFileImpl?: CliExecFileFn;
+}): Promise<WslStatusProbeResult> {
+  const sys32Dir = params.windowsSystem32Dir ?? 'C:\\Windows\\System32';
+  const searchDirs = Array.from(
+    new Set([sys32Dir, ...(params.doctorBinDirs ?? []), ...WINDOWS_DOCTOR_BIN_DIRS]),
+  );
+  const wslPath = findExecutableInDirs('wsl.exe', searchDirs, params.platform);
+  if (!wslPath) {
+    return {
+      found: false,
+      ok: false,
+      binaryPath: null,
+      statusLine: null,
+    };
+  }
+
+  const displayBin = redactHostHome(wslPath, params.effectiveHomeDir);
+  try {
+    const res = await runDoctorToolExec(wslPath, ['--status'], params.toolEnv, params.execFileImpl);
+    const cleaned = `${res.stdout}\n${res.stderr}`.replace(/\0/g, '');
+    const firstLine = cleaned
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0);
+    const statusLine = firstLine
+      ? redactHostHome(firstLine.slice(0, 140), params.effectiveHomeDir)
+      : null;
+    return {
+      found: true,
+      ok: res.exitCode === 0,
+      binaryPath: displayBin,
+      statusLine,
+    };
+  } catch (err) {
+    const rawDetail = err instanceof Error ? err.message : String(err);
+    const cleaned = rawDetail.replace(/\0/g, '').trim();
+    return {
+      found: true,
+      ok: false,
+      binaryPath: displayBin,
+      statusLine: cleaned ? redactHostHome(cleaned.slice(0, 140), params.effectiveHomeDir) : null,
+    };
+  }
+}
+
 async function probeOptionalHostTools(params: {
   dataDir: string;
   platform: NodeJS.Platform;
   effectiveHomeDir: string;
+  toolEnv: Record<string, string>;
+  doctorBinDirs?: readonly string[];
+  execFileImpl?: CliExecFileFn;
 }): Promise<HostToolProbeResult[]> {
   const isWin = params.platform === 'win32';
-  const scratchHomeDir =
-    isWin && process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(params.effectiveHomeDir)
-      ? `${params.effectiveHomeDir.replace(/[\\/]+$/, '')}\\AppData\\Local\\Temp\\claudedeck-doctor-scratch`
-      : path.join(os.tmpdir(), 'claudedeck-doctor-scratch');
-  const toolEnv = buildIsolatedHostToolEnv({
-    scratchHomeDir,
-    platform: params.platform,
-  });
-  const hostUsername = getSafeHostUsername();
-  assertZeroHostEnvLeak(toolEnv, { hostHomeDir: params.effectiveHomeDir, hostUsername });
   const exeSuffix = isWin ? '.exe' : '';
-  const standardDirs = isWin
-    ? WINDOWS_DOCTOR_BIN_DIRS
-    : toolEnv.PATH
-      ? toolEnv.PATH.split(':').filter(Boolean)
-      : UNIX_DOCTOR_BIN_DIRS;
+  const standardDirs =
+    params.doctorBinDirs ??
+    (isWin
+      ? WINDOWS_DOCTOR_BIN_DIRS
+      : params.toolEnv.PATH
+        ? params.toolEnv.PATH.split(':').filter(Boolean)
+        : UNIX_DOCTOR_BIN_DIRS);
 
   const dataDirMihomoDirs: string[] = [];
   if (isWin || !isPosixGroupOrWorldWritable(params.dataDir)) {
@@ -984,14 +1301,14 @@ async function probeOptionalHostTools(params: {
 
       let versionLine: string | null = null;
       try {
-        const { stdout, stderr } = await execFileAsync(binaryPath, [...spec.versionArgs], {
-          cwd: os.tmpdir(),
-          env: toolEnv,
-          shell: false,
-          timeout: DOCTOR_TOOL_TIMEOUT_MS,
-          windowsHide: true,
-        });
+        const { stdout, stderr } = await runDoctorToolExec(
+          binaryPath,
+          spec.versionArgs,
+          params.toolEnv,
+          params.execFileImpl,
+        );
         const firstLine = `${stdout}\n${stderr}`
+          .replace(/\0/g, '')
           .split(/\r?\n/)
           .map((line) => line.trim())
           .find((line) => line.length > 0);
@@ -1020,7 +1337,8 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
   const checkedAt = new Date().toISOString();
   const platform = options.platform ?? process.platform;
   const arch = process.arch;
-  const nodeVersion = process.versions.node;
+  const rawNodeVersion = (options.nodeVersion ?? process.versions.node).trim().replace(/^v/i, '');
+  const nodeVersion = rawNodeVersion || process.versions.node;
   const effectiveHomeDir = options.homeDir ?? os.homedir();
   const dataDir = resolveDataDir({
     dataDir: options.dataDir,
@@ -1032,17 +1350,17 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
 
   const checks: DoctorCheck[] = [];
 
-  // 1. node-runtime: Node.js >= 20 + platform/arch
+  // 1. node-runtime: Node.js >= 22 + platform/arch
   const nodeMajor = Number.parseInt(nodeVersion.split('.')[0] ?? '0', 10);
-  const nodeVersionOk = Number.isFinite(nodeMajor) && nodeMajor >= 20;
+  const nodeVersionOk = Number.isFinite(nodeMajor) && nodeMajor >= 22;
   checks.push({
     id: 'node-runtime',
     category: 'runtime',
     status: nodeVersionOk ? 'pass' : 'fail',
     summary: nodeVersionOk
-      ? `Node.js v${nodeVersion} (${platform}/${arch}) satisfies >=20 requirement.`
-      : `Node.js v${nodeVersion} (${platform}/${arch}) is below required v20.0.0.`,
-    ...(!nodeVersionOk ? { detail: 'Upgrade to Node.js 20 LTS or newer.' } : {}),
+      ? `Node.js v${nodeVersion} (${platform}/${arch}) satisfies >=22 requirement.`
+      : `Node.js v${nodeVersion} (${platform}/${arch}) is below required v22.0.0.`,
+    ...(!nodeVersionOk ? { detail: 'Upgrade to Node.js 22 LTS or newer.' } : {}),
   });
 
   // 2. data-dir: existence & tight POSIX permissions ((mode & 0o077) === 0)
@@ -1109,6 +1427,8 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
   const stateFilePath = path.join(dataDir, 'state.json');
   const displayStatePath = redactHostHome(stateFilePath, effectiveHomeDir);
   let validatedProfiles: Profile[] | null = null;
+  let validatedProxyNodes: ProxyNode[] | undefined;
+  let validatedProxyChains: ProxyChain[] | undefined;
   let stateFileInvalid = false;
 
   if (!dataDirExists) {
@@ -1205,6 +1525,12 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
               });
             } else {
               validatedProfiles = schemaResult.data.profiles;
+              validatedProxyNodes = schemaResult.data.proxyNodes.map((n) => ({
+                ...n,
+                outboundConfig: {},
+                secretRefId: null,
+              }));
+              validatedProxyChains = schemaResult.data.proxyChains;
               const countsLabel = `${schemaResult.data.profiles.length} profiles, ${schemaResult.data.proxyNodes.length} proxy nodes, ${schemaResult.data.proxyChains.length} chains`;
               if (platform !== 'win32') {
                 const mode = stateStat.mode & 0o777;
@@ -1421,11 +1747,15 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
     });
   }
 
-  // 5. host-tools: isolated probe for optional mihomo, limactl, docker, openssl (never fails if missing)
+  // 5. host-tools (+ win32 wsl.exe --status): isolated probe for optional mihomo, limactl, docker, openssl (never fails if missing)
+  const doctorToolEnv = buildDoctorIsolatedToolEnv(platform, effectiveHomeDir);
   const toolProbes = await probeOptionalHostTools({
     dataDir,
     platform,
     effectiveHomeDir,
+    toolEnv: doctorToolEnv,
+    doctorBinDirs: options.doctorBinDirs,
+    execFileImpl: options.execFileImpl,
   });
   const foundTools = toolProbes.filter((t) => t.found);
   const missingTools = toolProbes.filter((t) => !t.found);
@@ -1450,6 +1780,42 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
     detail: toolDetail,
   });
 
+  if (platform === 'win32') {
+    const wslProbe = await probeWindowsWslStatus({
+      platform,
+      effectiveHomeDir,
+      toolEnv: doctorToolEnv,
+      windowsSystem32Dir: options.windowsSystem32Dir,
+      doctorBinDirs: options.doctorBinDirs,
+      execFileImpl: options.execFileImpl,
+    });
+    if (!wslProbe.found) {
+      checks.push({
+        id: 'wsl-runtime',
+        category: 'runtime',
+        status: 'warn',
+        summary: 'WSL2 (wsl.exe) not found in Windows System32 (optional until launching local-vm/WSL2 profiles).',
+        detail: 'Run "wsl --install" in an elevated PowerShell session to enable WSL2.',
+      });
+    } else if (wslProbe.ok) {
+      checks.push({
+        id: 'wsl-runtime',
+        category: 'runtime',
+        status: 'pass',
+        summary: `WSL2 status verified via ${wslProbe.binaryPath}.`,
+        ...(wslProbe.statusLine ? { detail: wslProbe.statusLine } : {}),
+      });
+    } else {
+      checks.push({
+        id: 'wsl-runtime',
+        category: 'runtime',
+        status: 'warn',
+        summary: `WSL2 binary present (${wslProbe.binaryPath}) but "wsl.exe --status" returned non-zero.`,
+        ...(wslProbe.statusLine ? { detail: wslProbe.statusLine } : {}),
+      });
+    }
+  }
+
   // 6. fleet-isolation: canonical runFleetIsolationAudit when profiles exist in state.json
   if (stateFileInvalid) {
     checks.push({
@@ -1466,7 +1832,12 @@ export async function runDoctor(options: CliRunOptions = {}): Promise<DoctorRepo
       summary: 'No profiles configured yet (0 profiles; audit score 100%, 0 critical findings).',
     });
   } else {
-    const auditReport = runFleetAudit(validatedProfiles, { homeDir: options.homeDir });
+    const auditReport = runFleetAudit(validatedProfiles, {
+      homeDir: options.homeDir,
+      platform,
+      proxyNodes: validatedProxyNodes,
+      proxyChains: validatedProxyChains,
+    });
     const criticalFindings = auditReport.findings.filter((f) => f.severity === 'critical');
     const warningFindings = auditReport.findings.filter((f) => f.severity === 'warning');
 
@@ -1765,9 +2136,14 @@ function handleListCommand(
 function handleAuditCommand(
   state: CliDeckState,
   json: boolean,
-  homeDir?: string,
+  options: Pick<CliRunOptions, 'homeDir' | 'platform'> = {},
 ): CliCommandResult {
-  const report = runFleetAudit(state.profiles, { homeDir });
+  const report = runFleetAudit(state.profiles, {
+    homeDir: options.homeDir,
+    platform: options.platform,
+    proxyNodes: toAuditProxyNodes(state.proxyNodes),
+    proxyChains: state.proxyChains,
+  });
   const criticalCount = report.findings.filter((f) => f.severity === 'critical').length;
   const warningCount = report.findings.filter((f) => f.severity === 'warning').length;
   const infoCount = report.findings.filter((f) => f.severity === 'info').length;
@@ -2855,15 +3231,46 @@ async function handleInspectCommand(
       browserLang: previewBrowserLang,
     });
     const proxyFlag = `--proxy-server=socks5://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
-    const resolverFlag = '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1';
+    const proxyBypassFlag = '--proxy-bypass-list=<-loopback>';
+    const passwordStoreFlag = '--password-store=basic';
+    const resolverFlag = `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ${netAlloc.proxyGatewayIp}`;
     chromiumFlagsObj = {
       executable: '/usr/bin/chromium',
       user: profile.fingerprint.guestUsers.browserUser,
       home: profile.fingerprint.guestUsers.browserHome,
       browserLang: previewBrowserLang,
       acceptLanguage: previewAcceptLanguage,
-      args: Array.from(new Set([proxyFlag, resolverFlag, ...baseArgs])),
+      args: Array.from(
+        new Set([proxyFlag, proxyBypassFlag, passwordStoreFlag, resolverFlag, ...baseArgs]),
+      ),
     };
+  }
+
+  let claudeCodeLaunchCmd: string | null = null;
+  if (profile.runtimeMode === 'local-vm' || profile.runtimeMode === 'local-container') {
+    try {
+      const limaDirs = resolveCliLimaDirectories(options, platform);
+      const limactlBin =
+        options.limactlPath ??
+        detectLimactlBinary({ platform }) ??
+        (platform === 'win32' ? 'limactl.exe' : 'limactl');
+      const vmName = options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME;
+      const rawLaunchCmd = buildClaudeCodeLaunchCommand({
+        limaHomeDir: limaDirs.limaHome,
+        limactlPath: limactlBin,
+        vmName,
+        profileStateDir: `/var/lib/claudedeck/${profile.id}`,
+      });
+      claudeCodeLaunchCmd = redactHostHome(rawLaunchCmd, hostHomeDir);
+    } catch (err) {
+      warnings.push(
+        redactHostPaths(
+          `Could not build claudeCodeLaunchCmd: ${err instanceof Error ? err.message : String(err)}`,
+          hostHomeDir,
+          allMountsForRedaction,
+        ),
+      );
+    }
   }
 
   const report: ProfileInspectionReport = {
@@ -2911,6 +3318,7 @@ async function handleInspectCommand(
     authorizedMounts: inspectedMounts,
     bundleDir: displayBundleDir,
     bundleMaterialized,
+    claudeCodeLaunchCmd,
     artifacts: {
       'guest-env.json': diskGuestEnv,
       'nftables.conf': nftablesConf,
@@ -2937,6 +3345,7 @@ async function handleInspectCommand(
     `Subnet /30:   slot=${netAlloc.slot} gateway=${netAlloc.gatewayCidr} guest=${netAlloc.guestCidr}`,
     `Geo / Locale: ip=${profile.geo.resolvedExitIp ?? 'unverified'} tz=${profile.geo.resolvedTimezone ?? 'UNVERIFIED'} locale=${profile.geo.resolvedLocale}`,
     `Bundle Dir:   ${displayBundleDir} (${bundleMaterialized ? 'materialized' : 'preview'})`,
+    `Claude Shell: ${claudeCodeLaunchCmd ?? `(not applicable for ${profile.runtimeMode})`}`,
     '',
     'Authorized Project Mounts:',
   ];
@@ -3656,6 +4065,81 @@ async function computePathBytesNoFollow(targetPath: string): Promise<number> {
   return total;
 }
 
+const PRUNE_PID_FILENAMES = ['mihomo.pid', 'runtime.pid', 'namespace.pid', 'lock.pid'] as const;
+
+async function hasLiveElectronSingletonLock(dirPath: string): Promise<boolean> {
+  const singletonLockPath = path.join(dirPath, 'SingletonLock');
+  let lockStat: fs.Stats;
+  try {
+    lockStat = await fs.promises.lstat(singletonLockPath);
+  } catch {
+    return false;
+  }
+
+  const matchesLiveLockToken = (rawToken: string): boolean => {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return false;
+    if (/^\d+$/.test(trimmed)) {
+      return isSameUserProcessAlive(Number.parseInt(trimmed, 10));
+    }
+    const dashIdx = trimmed.lastIndexOf('-');
+    if (dashIdx > 0) {
+      const lockHost = trimmed.slice(0, dashIdx);
+      const pidStr = trimmed.slice(dashIdx + 1);
+      if (/^\d+$/.test(pidStr)) {
+        const lockPid = Number.parseInt(pidStr, 10);
+        if (lockHost === os.hostname() && isSameUserProcessAlive(lockPid)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  try {
+    if (lockStat.isSymbolicLink()) {
+      const linkTarget = await fs.promises.readlink(singletonLockPath);
+      return matchesLiveLockToken(linkTarget);
+    }
+    if (lockStat.isFile() && lockStat.size > 0 && lockStat.size <= 256) {
+      const rawContent = await fs.promises.readFile(singletonLockPath, 'utf8');
+      return matchesLiveLockToken(rawContent);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function hasLiveDirectoryPidFile(dirPath: string): Promise<boolean> {
+  for (const pidFileName of PRUNE_PID_FILENAMES) {
+    const pidFilePath = path.join(dirPath, pidFileName);
+    try {
+      const pidStat = await fs.promises.lstat(pidFilePath);
+      if (!pidStat.isSymbolicLink() && pidStat.isFile() && pidStat.size > 0 && pidStat.size <= 64) {
+        const rawPid = (await fs.promises.readFile(pidFilePath, 'utf8')).trim();
+        const parsedPid = Number.parseInt(rawPid, 10);
+        if (/^\d+$/.test(rawPid) && isSameUserProcessAlive(parsedPid)) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore missing/unreadable pid file
+    }
+  }
+  return false;
+}
+
+async function isDirectoryLockedByLiveRuntime(dirPath: string): Promise<boolean> {
+  if (await hasLiveElectronSingletonLock(dirPath)) {
+    return true;
+  }
+  if (await hasLiveDirectoryPidFile(dirPath)) {
+    return true;
+  }
+  return false;
+}
+
 async function isTempEntryActive(
   entryPath: string,
   entryName: string,
@@ -3682,43 +4166,7 @@ async function isTempEntryActive(
     return false;
   }
 
-  // Check Chromium SingletonLock symlink (`<hostname>-<pid>`) without following it
-  const singletonLockPath = path.join(entryPath, 'SingletonLock');
-  try {
-    const lockStat = await fs.promises.lstat(singletonLockPath);
-    if (lockStat.isSymbolicLink()) {
-      const linkTarget = await fs.promises.readlink(singletonLockPath);
-      const dashIdx = linkTarget.lastIndexOf('-');
-      if (dashIdx > 0) {
-        const lockHost = linkTarget.slice(0, dashIdx);
-        const lockPid = Number.parseInt(linkTarget.slice(dashIdx + 1), 10);
-        if (lockHost === os.hostname() && isSameUserProcessAlive(lockPid)) {
-          return true;
-        }
-      }
-    }
-  } catch {
-    // No SingletonLock present
-  }
-
-  // Check explicit *.pid files inside the temp dir without following symlinks
-  for (const pidFileName of ['mihomo.pid', 'runtime.pid', 'lock.pid']) {
-    const pidFilePath = path.join(entryPath, pidFileName);
-    try {
-      const pidStat = await fs.promises.lstat(pidFilePath);
-      if (!pidStat.isSymbolicLink() && pidStat.isFile() && pidStat.size > 0 && pidStat.size <= 64) {
-        const rawPid = (await fs.promises.readFile(pidFilePath, 'utf8')).trim();
-        const parsedPid = Number.parseInt(rawPid, 10);
-        if (/^\d+$/.test(rawPid) && isSameUserProcessAlive(parsedPid)) {
-          return true;
-        }
-      }
-    } catch {
-      // Ignore missing/unreadable pid file
-    }
-  }
-
-  return false;
+  return isDirectoryLockedByLiveRuntime(entryPath);
 }
 
 export interface RunPruneOptions extends CliRunOptions {
@@ -3873,6 +4321,9 @@ export async function runPrune(options: RunPruneOptions = {}): Promise<PruneRepo
             skippedSymlinks.push(redactHostHome(entryPath, effectiveHomeDir));
             continue;
           }
+          if (entryStat.isDirectory() && (await isDirectoryLockedByLiveRuntime(entryPath))) {
+            continue;
+          }
           if (entryStat.isDirectory() || entryStat.isFile()) {
             await recordCandidate('orphaned-runtime', entryPath, entryStat);
           }
@@ -3897,12 +4348,14 @@ export async function runPrune(options: RunPruneOptions = {}): Promise<PruneRepo
       if (mihomoStat.isSymbolicLink()) {
         skippedSymlinks.push(redactHostHome(mihomoDir, effectiveHomeDir));
       } else if (mihomoStat.isDirectory()) {
+        const mihomoRootActive = await hasLiveDirectoryPidFile(mihomoDir);
         const entries = (await fs.promises.readdir(mihomoDir)).sort();
         for (const entry of entries) {
           const isTmp = entry.endsWith('.tmp');
           const isYaml = entry.endsWith('.yaml');
           const isInstance = entry.startsWith('instance-');
           if (!isTmp && !isYaml && !isInstance) continue;
+          if (mihomoRootActive && (isTmp || isYaml)) continue;
 
           const entryPath = path.join(mihomoDir, entry);
           let entryStat: fs.Stats;
@@ -3916,10 +4369,16 @@ export async function runPrune(options: RunPruneOptions = {}): Promise<PruneRepo
             continue;
           }
           if (isInstance && entryStat.isDirectory()) {
+            if (await isDirectoryLockedByLiveRuntime(entryPath)) {
+              continue;
+            }
             await recordCandidate('stale-mihomo', entryPath, entryStat);
           } else if (isYaml && entryStat.isFile()) {
             await recordCandidate('stale-mihomo', entryPath, entryStat);
           } else if (isTmp && (entryStat.isFile() || entryStat.isDirectory())) {
+            if (entryStat.isDirectory() && (await isDirectoryLockedByLiveRuntime(entryPath))) {
+              continue;
+            }
             await recordCandidate('stale-mihomo', entryPath, entryStat);
           }
         }
@@ -3985,7 +4444,11 @@ export async function runPrune(options: RunPruneOptions = {}): Promise<PruneRepo
     const resolvedDataDir = path.resolve(dataDir);
     const parentDir = path.dirname(resolvedDataDir);
     const rootDir = path.parse(resolvedDataDir).root;
-    if (parentDir !== resolvedDataDir && parentDir !== rootDir) {
+    const electronAppLocked =
+      parentDir !== resolvedDataDir &&
+      parentDir !== rootDir &&
+      (await hasLiveElectronSingletonLock(parentDir));
+    if (parentDir !== resolvedDataDir && parentDir !== rootDir && !electronAppLocked) {
       const partitionsDir = path.join(parentDir, 'Partitions');
       let partitionsStat: fs.Stats | null = null;
       try {
@@ -4016,6 +4479,7 @@ export async function runPrune(options: RunPruneOptions = {}): Promise<PruneRepo
               continue;
             }
             if (!partStat.isDirectory()) continue;
+            if (await isDirectoryLockedByLiveRuntime(partPath)) continue;
 
             if (!knownProfileIds.has(partitionProfileId)) {
               // Orphaned partition of a deleted profile
@@ -4208,6 +4672,1277 @@ async function handlePruneCommand(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Host Proxy Reachability, Translator Core & Clean-Room Guest Execution
+// (`claude-vm translate`, `claude-vm ask`, `claude-vm shell`, `claude-vm exec`)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_CLI_LIMA_VM_NAME = 'claudedeck-base';
+const DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS = 1500;
+const DEFAULT_GUEST_EXEC_TIMEOUT_MS = 180_000;
+const SAFE_CLI_VM_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
+const SAFE_CLI_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
+const SAFE_CLI_GUEST_USER_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
+const SAFE_CLI_GUEST_HOME_REGEX = /^\/home\/[a-zA-Z][a-zA-Z0-9._-]{0,62}$/;
+const SAFE_CLI_NETNS_REGEX = /^cd_prof_[0-9a-fA-F]{8}$/;
+
+const GUEST_NAMESPACE_EXEC_SCRIPT = [
+  'set -euo pipefail',
+  'PROFILE_ID="$1"',
+  'NETNS_NAME="$2"',
+  'WRAPPER_PATH="$3"',
+  'WS_USER="$4"',
+  'WS_HOME="$5"',
+  'TZ_IANA="$6"',
+  'POSIX_LOCALE="$7"',
+  'PROXY_HTTP_URL="$8"',
+  'PROXY_SOCKS_URL="$9"',
+  'shift 9',
+  'if [[ "${1:-}" == "--" ]]; then shift; fi',
+  'if [[ "$#" -eq 0 ]]; then',
+  '  echo "Error: Missing command to execute inside isolated profile namespace." >&2',
+  '  exit 2',
+  'fi',
+  'if [[ ! -x "${WRAPPER_PATH}" ]]; then',
+  '  echo "Error: Isolated profile clean-room wrapper not found (${WRAPPER_PATH}); start the profile first." >&2',
+  '  exit 1',
+  'fi',
+  'NS_PID_FILE="/run/claudedeck/${PROFILE_ID}/namespace.pid"',
+  'if [[ ! -f "${NS_PID_FILE}" && -f "/var/lib/claudedeck/${PROFILE_ID}/namespace.pid" ]]; then',
+  '  NS_PID_FILE="/var/lib/claudedeck/${PROFILE_ID}/namespace.pid"',
+  'fi',
+  'if [[ ! -f "${NS_PID_FILE}" ]]; then',
+  '  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2',
+  '  exit 1',
+  'fi',
+  'PARENT_PID="$(cat "${NS_PID_FILE}" 2>/dev/null || true)"',
+  'CHILD_PID=""',
+  'if [[ "${PARENT_PID}" =~ ^[0-9]+$ ]]; then',
+  '  CHILD_PID="$(ps -o pid= --ppid "${PARENT_PID}" 2>/dev/null | awk \'NR==1{print $1}\' || true)"',
+  'fi',
+  'if [[ ! "${CHILD_PID}" =~ ^[0-9]+$ ]] || ! kill -0 "${CHILD_PID}" 2>/dev/null; then',
+  '  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2',
+  '  exit 1',
+  'fi',
+  'EXPECTED_NETNS="$(stat -Lc \'%d:%i\' "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"',
+  'TARGET_NETNS="$(stat -Lc \'%d:%i\' "/proc/${CHILD_PID}/ns/net" 2>/dev/null || true)"',
+  'if [[ -z "${EXPECTED_NETNS}" || "${EXPECTED_NETNS}" != "${TARGET_NETNS}" ]]; then',
+  '  echo "Error: Isolated profile namespace netns verification failed; refusing fail-open execution in root namespace." >&2',
+  '  exit 1',
+  'fi',
+  'CLEAN_PATH="/usr/local/libexec/desktop-helpers:${WS_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"',
+  'exec nsenter --target "${CHILD_PID}" --ipc --mount --uts --net --pid -- \\',
+  '  runuser -u "${WS_USER}" -- env -i \\',
+  '    HOME="${WS_HOME}" \\',
+  '    USER="${WS_USER}" \\',
+  '    LOGNAME="${WS_USER}" \\',
+  '    SHELL="/bin/bash" \\',
+  '    TERM="xterm-256color" \\',
+  '    PATH="${CLEAN_PATH}" \\',
+  '    TZ="${TZ_IANA}" \\',
+  '    LANG="${POSIX_LOCALE}" \\',
+  '    LC_ALL="${POSIX_LOCALE}" \\',
+  '    HTTP_PROXY="${PROXY_HTTP_URL}" \\',
+  '    HTTPS_PROXY="${PROXY_HTTP_URL}" \\',
+  '    ALL_PROXY="${PROXY_SOCKS_URL}" \\',
+  '    http_proxy="${PROXY_HTTP_URL}" \\',
+  '    https_proxy="${PROXY_HTTP_URL}" \\',
+  '    all_proxy="${PROXY_SOCKS_URL}" \\',
+  '    NO_PROXY="127.0.0.1,localhost" \\',
+  '    no_proxy="127.0.0.1,localhost" \\',
+  '    bash -c \'START_DIR="${HOME}/workspace"; if [[ ! -L "${START_DIR}" ]]; then mkdir -p "${START_DIR}" 2>/dev/null || true; fi; if [[ -d /workspace/projects ]]; then shopt -s nullglob; proj_dirs=(); for entry in /workspace/projects/*; do if [[ -d "${entry}" && ! -L "${entry}" ]]; then proj_dirs+=("${entry}"); fi; done; shopt -u nullglob; if (( ${#proj_dirs[@]} == 1 )); then START_DIR="${proj_dirs[0]}"; elif (( ${#proj_dirs[@]} >= 2 )); then START_DIR="/workspace/projects"; fi; fi; cd -- "${START_DIR}" && exec "$@"\' -- "$@"',
+].join('\n');
+
+function defaultProbeTcpPortReachable(
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (reachable: boolean): void => {
+      if (settled) return;
+      settled = true;
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(reachable);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+
+function resolveCliLimaDirectories(
+  options: CliRunOptions,
+  platform: NodeJS.Platform,
+): { rootDir: string; limaHome: string } {
+  if (options.limaHomeDir && options.limaHomeDir.trim().length > 0) {
+    const resolved = path.resolve(options.limaHomeDir.trim());
+    const baseName = path.basename(resolved).toLowerCase();
+    if (baseName === 'lima') {
+      return {
+        rootDir: path.dirname(resolved),
+        limaHome: resolved,
+      };
+    }
+    return {
+      rootDir: resolved,
+      limaHome: path.join(resolved, 'lima'),
+    };
+  }
+  if (platform === 'darwin') {
+    const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    const rootDir = `/Users/Shared/.claude-vm-lima-${uid}`;
+    return {
+      rootDir,
+      limaHome: path.join(rootDir, 'lima'),
+    };
+  }
+  const rootDir = path.join(options.tmpDir ?? os.tmpdir(), 'claudedeck-lima-home');
+  return {
+    rootDir,
+    limaHome: path.join(rootDir, 'lima'),
+  };
+}
+
+function buildCleanLimaHostEnv(params: {
+  options: CliRunOptions;
+  platform: NodeJS.Platform;
+  effectiveHomeDir: string;
+  profile: Profile;
+}): { limaEnv: Record<string, string>; limaHome: string } {
+  const { rootDir, limaHome } = resolveCliLimaDirectories(params.options, params.platform);
+  const candidateTz =
+    params.profile.geo.resolvedTimezone && isValidIanaTimezone(params.profile.geo.resolvedTimezone)
+      ? params.profile.geo.resolvedTimezone
+      : 'UTC';
+  const candidateLocale = isAllowedPosixLocaleForMode(params.profile.geo.resolvedLocale, 'en_US')
+    ? params.profile.geo.resolvedLocale
+    : 'en_US.UTF-8';
+
+  const baseEnv = buildIsolatedHostToolEnv({
+    scratchHomeDir: rootDir,
+    tz: candidateTz,
+    posixLocale: candidateLocale,
+    platform: params.platform,
+  });
+  const limaEnv: Record<string, string> = {
+    ...baseEnv,
+    LIMA_HOME: limaHome,
+  };
+  const hostUsername = getSafeHostUsername();
+  assertZeroHostEnvLeak(limaEnv, {
+    hostHomeDir: params.effectiveHomeDir,
+    hostUsername,
+    allowedScratchDirs: [rootDir, limaHome],
+  });
+  return { limaEnv, limaHome };
+}
+
+function assertSafeCliGuestTargets(
+  profile: Profile,
+  vmName: string,
+): { safeProfileId: string; safeVmName: string } {
+  const safeProfileId = profile.id.trim();
+  if (!SAFE_CLI_PROFILE_ID_REGEX.test(safeProfileId)) {
+    throw new Error(`Invalid profile UUID "${profile.id}".`);
+  }
+  const safeVmName = vmName.trim();
+  if (!SAFE_CLI_VM_NAME_REGEX.test(safeVmName)) {
+    throw new Error(`Invalid Lima VM name "${vmName}".`);
+  }
+  return { safeProfileId, safeVmName };
+}
+
+function resolveLimactlBinaryOrFail(
+  options: CliRunOptions,
+  platform: NodeJS.Platform,
+  hasInjectedRunner: boolean,
+): string {
+  if (options.limactlPath && options.limactlPath.trim().length > 0) {
+    const trimmed = options.limactlPath.trim();
+    if (trimmed.startsWith('-') || trimmed.includes('\0') || trimmed.includes('\n')) {
+      throw new Error('Invalid limactl binary path.');
+    }
+    return trimmed;
+  }
+  const detected = detectLimactlBinary({ platform });
+  if (detected) {
+    return detected;
+  }
+  if (hasInjectedRunner) {
+    return platform === 'win32' ? 'limactl.exe' : 'limactl';
+  }
+  throw new Error(
+    'limactl binary not found in standard safe paths (/opt/homebrew/bin, /usr/local/bin, /usr/bin). Install Lima before running guest shell/exec/ask commands.',
+  );
+}
+
+function isLoopback11434OllamaEngine(engine: string, settings: TranslationSettings): boolean {
+  if (engine.trim().toLowerCase() !== 'ollama') {
+    return false;
+  }
+  if (!settings.allowLocalOllama) {
+    return false;
+  }
+  const rawHost = settings.ollamaApiHost.trim() || 'http://127.0.0.1:11434/v1';
+  try {
+    const parsed = new URL(rawHost);
+    if (parsed.protocol !== 'http:') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost') {
+      return false;
+    }
+    const port = parsed.port ? Number(parsed.port) : 80;
+    return port === 11434;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyProfileProxyReadyFailClosed(params: {
+  profile: Profile;
+  state: CliDeckState;
+  proxyHost: string;
+  probeTimeoutMs: number;
+  bypassTcpProbeForLoopbackOllama?: boolean;
+  options: CliRunOptions;
+}): Promise<{ ok: true; reachable: boolean } | { ok: false; error: string }> {
+  const { profile, state, proxyHost, probeTimeoutMs, options } = params;
+  const boundProxy = describeBoundProxy(profile, state);
+
+  if (!boundProxy.bound || profile.proxy.targetId === null) {
+    return {
+      ok: false,
+      error: `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) has no bound proxy node or chain. Direct host or guest network egress is forbidden.`,
+    };
+  }
+  if (boundProxy.missingTarget) {
+    return {
+      ok: false,
+      error: `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) references missing proxy ${boundProxy.mode} "${boundProxy.targetId ?? ''}". Re-bind a valid proxy first.`,
+    };
+  }
+  if (!Number.isInteger(profile.proxy.dedicatedMixedPort) || profile.proxy.dedicatedMixedPort <= 0) {
+    return {
+      ok: false,
+      error: `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) does not have a valid dedicatedMixedPort.`,
+    };
+  }
+
+  const probeFn = options.probeProxyPortFn ?? defaultProbeTcpPortReachable;
+  if (params.bypassTcpProbeForLoopbackOllama) {
+    const reachable = await probeFn(proxyHost, profile.proxy.dedicatedMixedPort, probeTimeoutMs);
+    return { ok: true, reachable };
+  }
+
+  const reachable = await probeFn(proxyHost, profile.proxy.dedicatedMixedPort, probeTimeoutMs);
+  if (!reachable) {
+    return {
+      ok: false,
+      error: `Fail-closed: Dedicated proxy listener ${proxyHost}:${profile.proxy.dedicatedMixedPort} for profile "${profile.name}" (${profile.id.slice(0, 8)}) is unreachable. Start the profile proxy before running this command.`,
+    };
+  }
+
+  return { ok: true, reachable: true };
+}
+
+function readOptionalHostTranslatorEnvKey(
+  env: NodeJS.ProcessEnv,
+  primaryKey: string,
+): string | undefined {
+  const raw = env[primaryKey];
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function scrubTranslatorSecretsFromError(
+  rawMessage: string,
+  secrets: ReadonlyArray<string | undefined>,
+  effectiveHomeDir: string,
+  mounts: readonly Pick<AuthorizedMount, 'hostPath' | 'guestAlias'>[] = [],
+): string {
+  let out = rawMessage;
+  for (const secret of secrets) {
+    if (secret && secret.length > 0) {
+      out = out.split(secret).join('<redacted-secret>');
+    }
+  }
+  return redactHostPaths(out, effectiveHomeDir, mounts);
+}
+
+async function createCliTranslatorRuntime(params: {
+  profile: Profile;
+  settings: TranslationSettings;
+  proxyHost: string;
+  proxyReachable: boolean;
+  effectiveEngine: string;
+  direction: TranslationDirection;
+  timeoutMs?: number;
+  effectiveHomeDir: string;
+  platform: NodeJS.Platform;
+  options: CliRunOptions;
+}) {
+  const env = params.options.env ?? process.env;
+  const deepseekApiKey = readOptionalHostTranslatorEnvKey(env, 'CLAUDE_VM_DEEPSEEK_API_KEY');
+  const deeplApiKey = readOptionalHostTranslatorEnvKey(env, 'CLAUDE_VM_DEEPL_API_KEY');
+  const azureApiKey = readOptionalHostTranslatorEnvKey(env, 'CLAUDE_VM_AZURE_API_KEY');
+  const ollamaApiKey = readOptionalHostTranslatorEnvKey(env, 'CLAUDE_VM_OLLAMA_API_KEY');
+
+  const loadedCore = await loadTranslatorCoreModule({
+    externalCorePath: params.settings.externalCorePath ?? undefined,
+    homeDir: params.effectiveHomeDir,
+    env: params.options.env,
+    platform: params.platform,
+  });
+
+  const parsedGlossary = loadedCore.exports.parseGlossary(params.settings.glossaryText);
+  const translatorConfig: TranslatorCoreConfig = {
+    defaultEngine: params.effectiveEngine,
+    targetLang: params.direction === 'input' ? 'en' : 'zh-CN',
+    deepseekApiHost: params.settings.deepseekApiHost,
+    deepseekModel: params.settings.deepseekModel,
+    deepseekCustomPrompt: params.settings.deepseekCustomPrompt,
+    ...(deepseekApiKey !== undefined ? { deepseekApiKey } : {}),
+    ollamaApiHost: params.settings.ollamaApiHost,
+    ollamaModel: params.settings.ollamaModel,
+    ...(ollamaApiKey !== undefined ? { ollamaApiKey } : {}),
+    azureRegion: params.settings.azureRegion,
+    azureMonthlyCharLimit: params.settings.azureMonthlyCharLimit,
+    ...(azureApiKey !== undefined ? { azureApiKey } : {}),
+    deeplApiHost: params.settings.deeplApiHost,
+    ...(deeplApiKey !== undefined ? { deeplApiKey } : {}),
+    dailyUsageEnabled: params.settings.dailyUsageEnabled,
+    dailyCharLimit: params.settings.dailyCharLimit,
+    dailyTokenLimit: params.settings.dailyTokenLimit,
+    glossary: parsedGlossary.entries,
+  };
+
+  const proxyFetch: FetchLike =
+    params.options.translatorFetchOverride ??
+    createProfileProxyFetch({
+      getMixedPort: () => (params.proxyReachable ? params.profile.proxy.dedicatedMixedPort : null),
+      proxyHost: params.proxyHost,
+      allowLocalOllama: params.settings.allowLocalOllama,
+      ollamaApiHost: params.settings.ollamaApiHost,
+      ...(params.timeoutMs !== undefined ? { requestTimeoutMs: params.timeoutMs } : {}),
+      allowPrivateTestUpstream: params.options.allowPrivateTestUpstream,
+      ca: params.options.translatorTlsCa,
+    });
+
+  const core = loadedCore.createTranslatorCore({
+    fetch: proxyFetch,
+    requireProxyFetch: true,
+    getConfig: () => translatorConfig,
+    ...(params.timeoutMs !== undefined
+      ? { requestTimeoutMs: params.timeoutMs, aiTimeoutMs: params.timeoutMs }
+      : {}),
+  });
+
+  return {
+    core,
+    coreSource: loadedCore.source,
+    secretsToScrub: [deepseekApiKey, deeplApiKey, azureApiKey, ollamaApiKey] as const,
+  };
+}
+
+async function runHostChildExecFile(
+  binary: string,
+  args: readonly string[],
+  execOpts: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    timeout: number;
+    windowsHide: boolean;
+  },
+  execFileOverride?: CliExecFileFn,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  if (execFileOverride) {
+    const res = await execFileOverride(binary, args, execOpts);
+    return {
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode ?? 0,
+    };
+  }
+  return new Promise((resolve, reject) => {
+    execFile(
+      binary,
+      [...args],
+      {
+        ...execOpts,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (!err) {
+          resolve({ stdout: outStr, stderr: errStr, exitCode: 0 });
+          return;
+        }
+        const execErr = err as NodeJS.ErrnoException & {
+          code?: string | number;
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+        };
+        if (typeof execErr.code === 'number') {
+          resolve({ stdout: outStr, stderr: errStr, exitCode: execErr.code });
+          return;
+        }
+        reject(err);
+      },
+    );
+  });
+}
+
+async function runHostInteractiveSpawn(
+  binary: string,
+  args: readonly string[],
+  spawnOpts: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    stdio: 'inherit';
+    windowsHide: boolean;
+  },
+  spawnOverride?: CliSpawnInteractiveFn,
+): Promise<{ exitCode: number }> {
+  if (spawnOverride) {
+    return spawnOverride(binary, args, spawnOpts);
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, [...args], spawnOpts);
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (typeof code === 'number') {
+        resolve({ exitCode: code });
+        return;
+      }
+      resolve({ exitCode: signal ? 1 : 0 });
+    });
+  });
+}
+
+async function handleTranslateCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm translate <profileIdOrName> [--direction input|output] [--engine <engine>] [--json] -- <text...>\n';
+  const selector = args.preDoubleDashPositionals[0];
+  const textTokens = [...args.preDoubleDashPositionals.slice(1), ...args.passthroughArgs];
+  const rawText = textTokens.join(' ');
+
+  if (!selector || textTokens.length === 0 || rawText.trim().length === 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const settings = state.translationSettings ?? TranslationSettingsSchema.parse({});
+  const direction: TranslationDirection =
+    args.direction ?? (/[\u3400-\u9fff]/u.test(rawText) ? 'input' : 'output');
+  const effectiveEngine = (args.engine ?? settings.engine ?? 'google').trim();
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(err instanceof Error ? err.message : String(err), effectiveHomeDir);
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  const probeTimeoutMs = Math.min(
+    Math.max(args.timeoutMs ?? DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS, 100),
+    10_000,
+  );
+  const bypassForOllama = isLoopback11434OllamaEngine(effectiveEngine, settings);
+  const proxyGate = await verifyProfileProxyReadyFailClosed({
+    profile,
+    state,
+    proxyHost,
+    probeTimeoutMs,
+    bypassTcpProbeForLoopbackOllama: bypassForOllama,
+    options,
+  });
+
+  if (!proxyGate.ok) {
+    const safeErr = redactHostPaths(proxyGate.error, effectiveHomeDir, profile.authorizedMounts);
+    if (args.json) {
+      const failReport: CliTranslateReport = {
+        ok: false,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+        direction,
+        engine: effectiveEngine,
+        originalText: rawText,
+        text: rawText,
+        translated: false,
+        skipped: false,
+        protectedCount: 0,
+        warnings: [],
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+
+  let secretsToScrub: ReadonlyArray<string | undefined> = [];
+  try {
+    const runtime = await createCliTranslatorRuntime({
+      profile,
+      settings,
+      proxyHost,
+      proxyReachable: proxyGate.reachable,
+      effectiveEngine,
+      direction,
+      timeoutMs: args.timeoutMs,
+      effectiveHomeDir,
+      platform,
+      options,
+    });
+    secretsToScrub = runtime.secretsToScrub;
+
+    const richRes = await runtime.core.translateRichText(rawText, {
+      direction,
+      engine: effectiveEngine,
+      protectCode: true,
+    });
+
+    const report: CliTranslateReport = {
+      ok: true,
+      profileId: profile.id,
+      profileName: profile.name,
+      dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+      direction,
+      engine: richRes.engine === 'none' ? effectiveEngine : richRes.engine,
+      coreSource: runtime.coreSource,
+      originalText: rawText,
+      text: richRes.text,
+      translated: richRes.translated,
+      skipped: richRes.skipped,
+      protectedCount: richRes.protectedCount,
+      warnings: (richRes.warnings ?? []).map((w) => ({
+        engine: w.engine,
+        error: scrubTranslatorSecretsFromError(
+          w.error,
+          secretsToScrub,
+          effectiveHomeDir,
+          profile.authorizedMounts,
+        ),
+      })),
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const formattedText = richRes.text.endsWith('\n') ? richRes.text : `${richRes.text}\n`;
+    return {
+      exitCode: 0,
+      stdout: formattedText,
+      stderr: '',
+    };
+  } catch (err) {
+    const safeErr = scrubTranslatorSecretsFromError(
+      err instanceof Error ? err.message : String(err),
+      secretsToScrub,
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliTranslateReport = {
+        ok: false,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+        direction,
+        engine: effectiveEngine,
+        originalText: rawText,
+        text: rawText,
+        translated: false,
+        skipped: false,
+        protectedCount: 0,
+        warnings: [],
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+}
+
+async function handleAskCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm ask <profileIdOrName> [--engine <engine>] [--no-translate-input] [--no-translate-output] [--bilingual] [--json] -- <prompt...>\n';
+  const selector = args.preDoubleDashPositionals[0];
+  const promptTokens = [...args.preDoubleDashPositionals.slice(1), ...args.passthroughArgs];
+  const originalPrompt = promptTokens.join(' ');
+
+  if (!selector || promptTokens.length === 0 || originalPrompt.trim().length === 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const settings = state.translationSettings ?? TranslationSettingsSchema.parse({});
+  const effectiveEngine = (args.engine ?? settings.engine ?? 'google').trim();
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(err instanceof Error ? err.message : String(err), effectiveHomeDir);
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  const emitAskFailure = (rawError: string, secrets: ReadonlyArray<string | undefined> = []): CliCommandResult => {
+    const safeErr = scrubTranslatorSecretsFromError(
+      rawError,
+      secrets,
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliAskReport = {
+        ok: false,
+        exitCode: 1,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+        engine: effectiveEngine,
+        bilingual: args.bilingual,
+        inputTranslated: false,
+        outputTranslated: false,
+        originalPrompt,
+        effectivePrompt: originalPrompt,
+        rawOutput: '',
+        translatedOutput: null,
+        output: '',
+        stderr: '',
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  };
+
+  // Strictly enforce fail-closed TCP reachability on 127.0.0.1:<dedicatedMixedPort> before touching guest VM!
+  const probeTimeoutMs = Math.min(
+    Math.max(args.timeoutMs ?? DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS, 100),
+    10_000,
+  );
+  const proxyGate = await verifyProfileProxyReadyFailClosed({
+    profile,
+    state,
+    proxyHost,
+    probeTimeoutMs,
+    bypassTcpProbeForLoopbackOllama: false,
+    options,
+  });
+  if (!proxyGate.ok) {
+    return emitAskFailure(proxyGate.error);
+  }
+
+  let secretsToScrub: ReadonlyArray<string | undefined> = [];
+  try {
+    const needTranslator = !args.noTranslateInput || !args.noTranslateOutput;
+    const translatorRuntime = needTranslator
+      ? await createCliTranslatorRuntime({
+          profile,
+          settings,
+          proxyHost,
+          proxyReachable: true,
+          effectiveEngine,
+          direction: 'output',
+          timeoutMs: args.timeoutMs,
+          effectiveHomeDir,
+          platform,
+          options,
+        })
+      : null;
+    if (translatorRuntime) {
+      secretsToScrub = translatorRuntime.secretsToScrub;
+    }
+
+    // 1. Host-side input translation (zh -> en), preserving fenced/inline code, paths, flags, $ENV & ANSI
+    let effectivePrompt = originalPrompt;
+    let inputTranslated = false;
+    if (!args.noTranslateInput && translatorRuntime) {
+      const inRes = await translatorRuntime.core.translateRichText(originalPrompt, {
+        direction: 'input',
+        engine: effectiveEngine,
+        protectCode: true,
+      });
+      effectivePrompt = inRes.text;
+      inputTranslated = inRes.translated;
+    }
+
+    // 2. Non-interactive `claude -p -- <effectivePrompt>` inside isolated profile namespace (`shell: false`, zero translation keys!)
+    const vmName = options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME;
+    const { safeProfileId, safeVmName } = assertSafeCliGuestTargets(profile, vmName);
+    const hasInjectedGuestRunner =
+      options.execGuestClaudeImpl !== undefined || options.execFileImpl !== undefined;
+    const limactlBin = resolveLimactlBinaryOrFail(options, platform, hasInjectedGuestRunner);
+    const { limaEnv } = buildCleanLimaHostEnv({
+      options,
+      platform,
+      effectiveHomeDir,
+      profile,
+    });
+    const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;
+    const guestArgs: readonly string[] = [
+      'shell',
+      '--workdir',
+      '/',
+      safeVmName,
+      '--',
+      'sudo',
+      '-n',
+      wrapperPath,
+      '-p',
+      '--',
+      effectivePrompt,
+    ];
+    const guestTimeoutMs = args.timeoutMs ?? DEFAULT_GUEST_EXEC_TIMEOUT_MS;
+
+    let rawStdout: string;
+    let rawStderr = '';
+    let guestExitCode = 0;
+
+    if (options.execGuestClaudeImpl) {
+      const injectedOut = await options.execGuestClaudeImpl({
+        profile,
+        prompt: effectivePrompt,
+        binary: limactlBin,
+        args: guestArgs,
+        env: limaEnv,
+        timeoutMs: guestTimeoutMs,
+      });
+      if (typeof injectedOut === 'string') {
+        rawStdout = injectedOut;
+      } else {
+        rawStdout = injectedOut.stdout;
+        rawStderr = injectedOut.stderr ?? '';
+        guestExitCode = injectedOut.exitCode ?? 0;
+      }
+    } else {
+      const execRes = await runHostChildExecFile(
+        limactlBin,
+        guestArgs,
+        {
+          cwd: os.tmpdir(),
+          env: limaEnv,
+          shell: false,
+          timeout: guestTimeoutMs,
+          windowsHide: true,
+        },
+        options.execFileImpl,
+      );
+      rawStdout = execRes.stdout;
+      rawStderr = execRes.stderr;
+      guestExitCode = execRes.exitCode;
+    }
+
+    const safeRawOutput = redactHostPaths(rawStdout, effectiveHomeDir, profile.authorizedMounts);
+    const safeStderr = redactHostPaths(rawStderr, effectiveHomeDir, profile.authorizedMounts);
+
+    // 3. Host-side output translation (en -> zh-CN) unless --no-translate-output
+    let translatedOutput: string | null = null;
+    let outputTranslated = false;
+    if (!args.noTranslateOutput && translatorRuntime && safeRawOutput.trim().length > 0) {
+      const outRes = await translatorRuntime.core.translateRichText(safeRawOutput, {
+        direction: 'output',
+        engine: effectiveEngine,
+        protectCode: true,
+      });
+      translatedOutput = outRes.text;
+      outputTranslated = outRes.translated;
+    }
+
+    let finalOutput = safeRawOutput;
+    if (
+      args.bilingual &&
+      translatedOutput !== null &&
+      outputTranslated &&
+      translatedOutput.trim() !== safeRawOutput.trim()
+    ) {
+      const rawTrimmed = safeRawOutput.replace(/\n+$/, '');
+      const zhTrimmed = translatedOutput.replace(/\n+$/, '');
+      finalOutput = `${rawTrimmed}\n\n--- [中文译文] ---\n${zhTrimmed}\n`;
+    } else if (!args.noTranslateOutput && translatedOutput !== null) {
+      finalOutput =
+        safeRawOutput.endsWith('\n') && !translatedOutput.endsWith('\n')
+          ? `${translatedOutput}\n`
+          : translatedOutput;
+    }
+
+    const ok = guestExitCode === 0;
+    const report: CliAskReport = {
+      ok,
+      exitCode: guestExitCode,
+      profileId: profile.id,
+      profileName: profile.name,
+      dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+      engine: effectiveEngine,
+      bilingual: args.bilingual,
+      inputTranslated,
+      outputTranslated,
+      originalPrompt,
+      effectivePrompt,
+      rawOutput: safeRawOutput,
+      translatedOutput,
+      output: finalOutput,
+      stderr: safeStderr,
+      ...(!ok && safeStderr.trim().length > 0 ? { error: safeStderr.trim() } : {}),
+    };
+
+    if (args.json) {
+      return {
+        exitCode: guestExitCode,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const normalizedStdout =
+      finalOutput.length > 0 && !finalOutput.endsWith('\n') ? `${finalOutput}\n` : finalOutput;
+    const normalizedStderr =
+      safeStderr.length > 0 && !safeStderr.endsWith('\n') ? `${safeStderr}\n` : safeStderr;
+
+    return {
+      exitCode: guestExitCode,
+      stdout: normalizedStdout,
+      stderr: normalizedStderr,
+    };
+  } catch (err) {
+    return emitAskFailure(err instanceof Error ? err.message : String(err), secretsToScrub);
+  }
+}
+
+async function handleShellCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const usageLine = 'Usage: claude-vm shell <profileIdOrName> [-- <claudeArgs...>]\n';
+  const selector = args.preDoubleDashPositionals[0];
+  if (!selector || args.preDoubleDashPositionals.length > 1) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${redactHostHome(err instanceof Error ? err.message : String(err), effectiveHomeDir)}\n`,
+    };
+  }
+
+  const probeTimeoutMs = Math.min(
+    Math.max(args.timeoutMs ?? DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS, 100),
+    10_000,
+  );
+  const proxyGate = await verifyProfileProxyReadyFailClosed({
+    profile,
+    state,
+    proxyHost,
+    probeTimeoutMs,
+    options,
+  });
+  if (!proxyGate.ok) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${redactHostPaths(proxyGate.error, effectiveHomeDir, profile.authorizedMounts)}\n`,
+    };
+  }
+
+  try {
+    const vmName = options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME;
+    const { safeProfileId, safeVmName } = assertSafeCliGuestTargets(profile, vmName);
+    const limactlBin = resolveLimactlBinaryOrFail(
+      options,
+      platform,
+      options.spawnImpl !== undefined,
+    );
+    const { limaEnv } = buildCleanLimaHostEnv({
+      options,
+      platform,
+      effectiveHomeDir,
+      profile,
+    });
+    const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;
+    const spawnArgs: readonly string[] = [
+      'shell',
+      '--workdir',
+      '/',
+      safeVmName,
+      '--',
+      'sudo',
+      '-n',
+      wrapperPath,
+      ...args.passthroughArgs,
+    ];
+
+    const spawned = await runHostInteractiveSpawn(
+      limactlBin,
+      spawnArgs,
+      {
+        cwd: os.tmpdir(),
+        env: limaEnv,
+        shell: false,
+        stdio: 'inherit',
+        windowsHide: false,
+      },
+      options.spawnImpl,
+    );
+
+    return {
+      exitCode: spawned.exitCode,
+      stdout: '',
+      stderr: '',
+    };
+  } catch (err) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${redactHostPaths(err instanceof Error ? err.message : String(err), effectiveHomeDir, profile.authorizedMounts)}\n`,
+    };
+  }
+}
+
+async function handleExecCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const usageLine = 'Usage: claude-vm exec <profileIdOrName> [--json] -- <cmd> [args...]\n';
+  const selector = args.preDoubleDashPositionals[0];
+  if (!selector || (args.hadDoubleDash && args.preDoubleDashPositionals.length > 1)) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const cmdTokens = args.hadDoubleDash
+    ? args.passthroughArgs
+    : args.preDoubleDashPositionals.slice(1);
+  if (cmdTokens.length === 0 || !cmdTokens[0] || cmdTokens[0].trim().length === 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(err instanceof Error ? err.message : String(err), effectiveHomeDir);
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  const emitExecFailure = (rawError: string): CliCommandResult => {
+    const safeErr = redactHostPaths(rawError, effectiveHomeDir, profile.authorizedMounts);
+    if (args.json) {
+      const failReport: CliExecReport = {
+        ok: false,
+        exitCode: 1,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+        command: [...cmdTokens],
+        stdout: '',
+        stderr: '',
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  };
+
+  const probeTimeoutMs = Math.min(
+    Math.max(args.timeoutMs ?? DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS, 100),
+    10_000,
+  );
+  const proxyGate = await verifyProfileProxyReadyFailClosed({
+    profile,
+    state,
+    proxyHost,
+    probeTimeoutMs,
+    options,
+  });
+  if (!proxyGate.ok) {
+    return emitExecFailure(proxyGate.error);
+  }
+
+  try {
+    const vmName = options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME;
+    const { safeProfileId, safeVmName } = assertSafeCliGuestTargets(profile, vmName);
+    const hasInjectedRunner =
+      options.execFileImpl !== undefined || options.spawnImpl !== undefined;
+    const limactlBin = resolveLimactlBinaryOrFail(options, platform, hasInjectedRunner);
+    const { limaEnv } = buildCleanLimaHostEnv({
+      options,
+      platform,
+      effectiveHomeDir,
+      profile,
+    });
+
+    const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;
+    let execArgs: readonly string[];
+
+    if (cmdTokens[0] === 'claude') {
+      execArgs = [
+        'shell',
+        '--workdir',
+        '/',
+        safeVmName,
+        '--',
+        'sudo',
+        '-n',
+        wrapperPath,
+        ...cmdTokens.slice(1),
+      ];
+    } else {
+      const netAlloc = deriveProfileNetworkAllocation(profile.proxy.dedicatedMixedPort);
+      const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+      const netnsName = `cd_prof_${shortId}`;
+      if (!SAFE_CLI_NETNS_REGEX.test(netnsName)) {
+        throw new Error(`Invalid derived netns name "${netnsName}".`);
+      }
+      const wsUser = profile.fingerprint.guestUsers.workspaceUser.trim();
+      const wsHome = profile.fingerprint.guestUsers.workspaceHome.trim();
+      if (!SAFE_CLI_GUEST_USER_REGEX.test(wsUser) || !SAFE_CLI_GUEST_HOME_REGEX.test(wsHome)) {
+        throw new Error('Invalid guest workspace user or home directory in profile fingerprint.');
+      }
+      const guestTz =
+        profile.geo.resolvedTimezone && isValidIanaTimezone(profile.geo.resolvedTimezone)
+          ? profile.geo.resolvedTimezone
+          : 'UTC';
+      const guestLocale = isAllowedPosixLocaleForMode(
+        profile.geo.resolvedLocale,
+        profile.geo.localeMode,
+      )
+        ? profile.geo.resolvedLocale
+        : 'en_US.UTF-8';
+      const proxyHttpUrl = `http://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
+      const proxySocksUrl = `socks5h://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
+
+      execArgs = [
+        'shell',
+        '--workdir',
+        '/',
+        safeVmName,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        '/bin/bash',
+        '-c',
+        GUEST_NAMESPACE_EXEC_SCRIPT,
+        'claudedeck-ns-exec',
+        safeProfileId,
+        netnsName,
+        wrapperPath,
+        wsUser,
+        wsHome,
+        guestTz,
+        guestLocale,
+        proxyHttpUrl,
+        proxySocksUrl,
+        '--',
+        ...cmdTokens,
+      ];
+    }
+
+    // Preserve untouched interactive PTY when invoked without --json via spawnImpl (or real TTY without execFileImpl)
+    const useInteractiveSpawn =
+      !args.json &&
+      options.execFileImpl === undefined &&
+      (options.spawnImpl !== undefined || Boolean(process.stdin.isTTY && process.stdout.isTTY));
+
+    if (useInteractiveSpawn) {
+      const spawned = await runHostInteractiveSpawn(
+        limactlBin,
+        execArgs,
+        {
+          cwd: os.tmpdir(),
+          env: limaEnv,
+          shell: false,
+          stdio: 'inherit',
+          windowsHide: false,
+        },
+        options.spawnImpl,
+      );
+      return {
+        exitCode: spawned.exitCode,
+        stdout: '',
+        stderr: '',
+      };
+    }
+
+    const execTimeoutMs = args.timeoutMs ?? DEFAULT_GUEST_EXEC_TIMEOUT_MS;
+    const res = await runHostChildExecFile(
+      limactlBin,
+      execArgs,
+      {
+        cwd: os.tmpdir(),
+        env: limaEnv,
+        shell: false,
+        timeout: execTimeoutMs,
+        windowsHide: true,
+      },
+      options.execFileImpl,
+    );
+
+    const safeStdout = redactHostPaths(res.stdout, effectiveHomeDir, profile.authorizedMounts);
+    const safeStderr = redactHostPaths(res.stderr, effectiveHomeDir, profile.authorizedMounts);
+
+    if (args.json) {
+      const report: CliExecReport = {
+        ok: res.exitCode === 0,
+        exitCode: res.exitCode,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
+        command: [...cmdTokens],
+        stdout: safeStdout,
+        stderr: safeStderr,
+        ...(res.exitCode !== 0 && safeStderr.trim().length > 0
+          ? { error: safeStderr.trim() }
+          : {}),
+      };
+      return {
+        exitCode: res.exitCode,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    return {
+      exitCode: res.exitCode,
+      stdout: safeStdout,
+      stderr: safeStderr,
+    };
+  } catch (err) {
+    return emitExecFailure(err instanceof Error ? err.message : String(err));
+  }
+}
+
 /**
  * Pure, testable CLI command runner that parses arguments, reads state.json without
  * exposing secrets, executes the requested subcommand, and returns `{ exitCode, stdout, stderr }`.
@@ -4255,6 +5990,10 @@ export async function runCliCommand(
     'audit',
     'doctor',
     'verify',
+    'translate',
+    'ask',
+    'shell',
+    'exec',
     'prune',
     'backup',
     'inspect',
@@ -4305,9 +6044,17 @@ export async function runCliCommand(
     case 'list':
       return handleListCommand(state, parsed.json, effectiveHomeDir);
     case 'audit':
-      return handleAuditCommand(state, parsed.json, options.homeDir);
+      return handleAuditCommand(state, parsed.json, options);
     case 'verify':
       return handleVerifyCommand(state, parsed, options);
+    case 'translate':
+      return handleTranslateCommand(state, parsed, options);
+    case 'ask':
+      return handleAskCommand(state, parsed, options);
+    case 'shell':
+      return handleShellCommand(state, parsed, options);
+    case 'exec':
+      return handleExecCommand(state, parsed, options);
     case 'inspect':
       return handleInspectCommand(state, parsed, options);
     case 'dispatch':

@@ -107,8 +107,8 @@ const MAX_BUFFER_BYTES = MAX_FRAMEBUFFER_PIXELS * 4 + 64 * 1024;
 const MAX_REASON_BYTES = 64 * 1024;
 const MAX_DESKTOP_NAME_BYTES = 64 * 1024;
 const MAX_FRAMEBUFFER_DIM = 16384;
-const INITIAL_BUFFER_CAPACITY = 8192;
-const RETAINED_HIGH_WATER_BYTES = 16 * 1024 * 1024; // 16 MiB (full QHD/HiDPI 2560x1600x4 frame)
+export const INITIAL_BUFFER_CAPACITY = 8192;
+export const RETAINED_HIGH_WATER_BYTES = 40 * 1024 * 1024; // 40 MiB (retains full 4K UHD 3840x2160x4 = 33.18 MiB frames without thrashing)
 const SHRINK_TARGET_CAPACITY = 1024 * 1024; // 1 MiB
 const SHRINK_REMAINING_MAX = 128 * 1024;
 const EMPTY_UPDATE_RETRY_DELAY_MS = 50;
@@ -692,19 +692,113 @@ const DOM_KEY_TO_X11_KEYSYM: Readonly<Record<string, number>> = {
   CapsLock: 0xffe5,
   Meta: 0xffe7,
   Alt: 0xffe9,
+  AltGraph: 0xffea,
   Spacebar: 0x0020,
 };
 
+const RIGHT_MODIFIER_CODE_TO_X11_KEYSYM: Readonly<Record<string, number>> = {
+  ShiftRight: 0xffe2,
+  ControlRight: 0xffe4,
+  MetaRight: 0xffe8,
+  AltRight: 0xffea,
+};
+
+const DOM_PUNCT_CODE_TO_ASCII: Readonly<Record<string, readonly [number, number]>> = {
+  Digit0: [0x30, 0x29], // 0 )
+  Digit1: [0x31, 0x21], // 1 !
+  Digit2: [0x32, 0x40], // 2 @
+  Digit3: [0x33, 0x23], // 3 #
+  Digit4: [0x34, 0x24], // 4 $
+  Digit5: [0x35, 0x25], // 5 %
+  Digit6: [0x36, 0x5e], // 6 ^
+  Digit7: [0x37, 0x26], // 7 &
+  Digit8: [0x38, 0x2a], // 8 *
+  Digit9: [0x39, 0x28], // 9 (
+  Minus: [0x2d, 0x5f], // - _
+  Equal: [0x3d, 0x2b], // = +
+  BracketLeft: [0x5b, 0x7b], // [ {
+  BracketRight: [0x5d, 0x7d], // ] }
+  Backslash: [0x5c, 0x7c], // \ |
+  Semicolon: [0x3b, 0x3a], // ; :
+  Quote: [0x27, 0x22], // ' "
+  Backquote: [0x60, 0x7e], // ` ~
+  Comma: [0x2c, 0x3c], // , <
+  Period: [0x2e, 0x3e], // . >
+  Slash: [0x2f, 0x3f], // / ?
+  Space: [0x20, 0x20],
+};
+
+function mapDomCodeToAsciiKeysym(code: string, shiftKey = false): number | null {
+  if (/^Key[A-Z]$/.test(code)) {
+    const upperCode = code.charCodeAt(3);
+    return shiftKey ? upperCode : upperCode + 32;
+  }
+  if (Object.hasOwn(DOM_PUNCT_CODE_TO_ASCII, code)) {
+    const pair = DOM_PUNCT_CODE_TO_ASCII[code]!;
+    return shiftKey ? pair[1] : pair[0];
+  }
+  return null;
+}
+
+export interface MapDomKeyOptions {
+  altKey?: boolean;
+  shiftKey?: boolean;
+}
+
 /**
- * Maps a DOM `KeyboardEvent.key` string to an X11 KeySym per RFC 6143 §7.5.4.
- * Supports printable ASCII (0x20..0x7e), Latin-1 (0xa0..0xff), Unicode code points
- * > 0xff (0x01000000 | codePoint), and standard control/navigation/modifier/function keys.
+ * Maps a DOM `KeyboardEvent.key` string (and optional physical `KeyboardEvent.code`)
+ * to an X11 KeySym per RFC 6143 §7.5.4.
+ * Supports distinct Right-hand modifiers (`ShiftRight`, `ControlRight`, `AltRight`, `MetaRight`),
+ * macOS `Option` (`Alt`) symbol/dead-key chords (`Alt+F`, `Alt+B`, `Alt+D`, etc.),
+ * printable ASCII (0x20..0x7e), Latin-1 (0xa0..0xff), and Unicode code points > 0xff.
  */
-export function mapDomKeyToX11Keysym(key: string): number | null {
+export function mapDomKeyToX11Keysym(
+  key: string,
+  code?: string,
+  altKeyOrOptions?: boolean | MapDomKeyOptions,
+): number | null {
   if (!key) return null;
+
+  const altKeyExplicit =
+    typeof altKeyOrOptions === 'boolean' ? altKeyOrOptions : altKeyOrOptions?.altKey;
+  const shiftKey =
+    typeof altKeyOrOptions === 'object' && altKeyOrOptions !== null
+      ? Boolean(altKeyOrOptions.shiftKey)
+      : false;
+
+  if (
+    code &&
+    Object.hasOwn(RIGHT_MODIFIER_CODE_TO_X11_KEYSYM, code) &&
+    (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'AltGraph' || key === 'Meta')
+  ) {
+    return RIGHT_MODIFIER_CODE_TO_X11_KEYSYM[code]!;
+  }
+
   if (Object.hasOwn(DOM_KEY_TO_X11_KEYSYM, key)) {
     return DOM_KEY_TO_X11_KEYSYM[key]!;
   }
+
+  // macOS Option (Alt) chord fallback: e.g. Option+F -> key='ƒ' / Option+N -> key='Dead' with code='KeyF'/'KeyN'
+  if (code) {
+    if (altKeyExplicit === true) {
+      const asciiFromCode = mapDomCodeToAsciiKeysym(code, shiftKey);
+      if (asciiFromCode !== null) {
+        return asciiFromCode;
+      }
+    } else if (altKeyExplicit === undefined) {
+      if (key === 'Dead') {
+        return mapDomCodeToAsciiKeysym(code, shiftKey);
+      }
+      const cp = key.codePointAt(0);
+      if (cp !== undefined && cp > 0xff) {
+        const asciiFromCode = mapDomCodeToAsciiKeysym(code, shiftKey);
+        if (asciiFromCode !== null) {
+          return asciiFromCode;
+        }
+      }
+    }
+  }
+
   const codePoint = key.codePointAt(0);
   if (codePoint === undefined) {
     return null;
@@ -767,6 +861,9 @@ class CompactingByteBuffer {
     }
 
     let nextCap = Math.max(this.buf.byteLength * 2, required, INITIAL_BUFFER_CAPACITY);
+    if (required <= RETAINED_HIGH_WATER_BYTES && nextCap > RETAINED_HIGH_WATER_BYTES) {
+      nextCap = RETAINED_HIGH_WATER_BYTES;
+    }
     if (nextCap > MAX_BUFFER_BYTES) {
       nextCap = MAX_BUFFER_BYTES;
     }

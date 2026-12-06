@@ -6,7 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // Ensure classic JSX transform fallback works even if invoked via root vitest config without plugin-react
 (globalThis as Record<string, unknown>).React = React;
 
+import type {
+  ClaudeDeckBridgeApi,
+  ProfileTranslationStreamSnapshot,
+  RuntimeInstanceInfo,
+  TranslatedStreamBlock,
+  TranslationStateSnapshot,
+  VncTranslatorControlCommand,
+} from '@claudedeck/shared';
 import { LocaleProvider, UI_LANG_STORAGE_KEY } from '../i18n/LocaleContext.js';
+import { TranslationDrawer, TranslatorCompanionView } from './TranslationDrawer.js';
 import {
   RFB_ENCODING_DESKTOP_SIZE,
   RFB_EXT_CLIP_ACTION_CAPS,
@@ -21,7 +30,11 @@ import {
   mapDomKeyToX11Keysym,
   zlibWrapStored,
 } from '../rfb/rfb-client.js';
-import { VncCanvasViewer, mapClientPointToFramebuffer } from './VncCanvasViewer.js';
+import {
+  VncCanvasViewer,
+  mapCjkPunctuationToAscii,
+  mapClientPointToFramebuffer,
+} from './VncCanvasViewer.js';
 
 const REAL_SET_TIMEOUT = globalThis.setTimeout.bind(globalThis);
 
@@ -2435,6 +2448,1041 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       fireEvent.click(screen.getByTestId('vnc-cursor-crosshair'));
       expect(canvas.className).toContain('vnc-viewer__canvas--cursor-crosshair');
     } finally {
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('coalesces multi-rect ImageData dirty-box blits into a single putImageData call, forwards Right modifiers & macOS Option+F/Dead chords, and releases stuck modifiers on visibilitychange(hidden)', () => {
+    const mockWs = installMockWebSocket();
+    const originalImageData = (globalThis as Record<string, unknown>).ImageData;
+    let imageDataAllocCount = 0;
+
+    class MockImageData {
+      readonly width: number;
+      readonly height: number;
+      readonly data: Uint8ClampedArray;
+      constructor(widthOrData: number | Uint8ClampedArray, widthOrHeight: number, maybeHeight?: number) {
+        imageDataAllocCount += 1;
+        if (typeof widthOrData === 'number') {
+          this.width = widthOrData;
+          this.height = widthOrHeight;
+          this.data = new Uint8ClampedArray(this.width * this.height * 4);
+        } else {
+          this.width = widthOrHeight;
+          this.height = maybeHeight ?? 1;
+          this.data = widthOrData;
+        }
+      }
+    }
+    (globalThis as Record<string, unknown>).ImageData = MockImageData;
+
+    const putImageDataMock = vi.fn();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((() =>
+        ({
+          putImageData: putImageDataMock,
+          drawImage: vi.fn(),
+        }) as unknown as CanvasRenderingContext2D) as unknown as typeof HTMLCanvasElement.prototype.getContext);
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-DIRTY-BLIT"
+          runtimeMode="local-vm"
+          screenWidth={100}
+          screenHeight={80}
+          pixelRatio={2}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 100, 80, 'DirtyBox-Desktop');
+
+      // Persistent fbImageData allocated once on ServerInit (100x80)
+      expect(imageDataAllocCount).toBe(1);
+
+      // Feed 2 disjoint Raw rects in a single FramebufferUpdate:
+      // Rect 1: (10, 12) 2x1, Rect 2: (30, 40) 2x2 -> coalesced dirty box (10, 12) -> (32, 42) => 22x30!
+      const rect1 = new Uint8Array(12 + 8);
+      const r1v = new DataView(rect1.buffer);
+      r1v.setUint16(0, 10, false);
+      r1v.setUint16(2, 12, false);
+      r1v.setUint16(4, 2, false);
+      r1v.setUint16(6, 1, false);
+      rect1.set([10, 20, 30, 0, 40, 50, 60, 0], 12);
+
+      const rect2 = new Uint8Array(12 + 16);
+      const r2v = new DataView(rect2.buffer);
+      r2v.setUint16(0, 30, false);
+      r2v.setUint16(2, 40, false);
+      r2v.setUint16(4, 2, false);
+      r2v.setUint16(6, 2, false);
+      rect2.set(new Array(16).fill(99), 12);
+
+      const fbuHeader = new Uint8Array([0, 0, 0, 2]);
+      const coalescedMsg = concatBytes(fbuHeader, rect1, rect2);
+      act(() => {
+        ws.onmessage?.({
+          data: coalescedMsg.buffer.slice(
+            coalescedMsg.byteOffset,
+            coalescedMsg.byteOffset + coalescedMsg.byteLength,
+          ),
+        });
+      });
+
+      // Zero extra ImageData allocations; single coalesced dirty-box putImageData call!
+      expect(imageDataAllocCount).toBe(1);
+      expect(putImageDataMock).toHaveBeenCalledTimes(1);
+      expect(putImageDataMock.mock.calls[0]!.slice(1)).toEqual([0, 0, 10, 12, 22, 30]);
+      const fbImg = putImageDataMock.mock.calls[0]![0] as MockImageData;
+      const pxOffset = (12 * 100 + 10) * 4;
+      expect(Array.from(fbImg.data.slice(pxOffset, pxOffset + 8))).toEqual([
+        10, 20, 30, 255, 40, 50, 60, 255,
+      ]);
+
+      // Verify Retina 1:1 logical scaling (pixelRatio=2 -> 50px x 40px logical CSS box)
+      fireEvent.click(screen.getByRole('button', { name: /1:1/i }));
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-DIRTY-BLIT',
+      ) as HTMLCanvasElement;
+      expect(canvas.style.width).toBe('50px');
+      expect(canvas.style.height).toBe('40px');
+
+      // Right-hand modifiers & macOS Option+F ('ƒ') / Option+N ('Dead') forwarding
+      const imeProxy = screen.getByTestId('vnc-ime-proxy');
+      ws.send.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'Alt', code: 'AltRight', altKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'ƒ', code: 'KeyF', altKey: true });
+      fireEvent.keyUp(imeProxy, { key: 'ƒ', code: 'KeyF', altKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Dead', code: 'KeyN', altKey: true });
+      fireEvent.keyUp(imeProxy, { key: 'Dead', code: 'KeyN', altKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Shift', code: 'ShiftRight', shiftKey: true });
+      fireEvent.keyDown(imeProxy, { key: 'Control', code: 'ControlRight', ctrlKey: true });
+
+      const decodeKeyFrames = () =>
+        ws.send.mock.calls
+          .map(([buf]) => buf as Uint8Array)
+          .filter((f) => f[0] === 4)
+          .map((f) => ({
+            down: f[1] === 1,
+            keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+          }));
+
+      expect(decodeKeyFrames()).toEqual([
+        { down: true, keysym: 0xffea }, // Alt_R down
+        { down: true, keysym: 0x0066 }, // 'f' down (NOT 0x01000192!)
+        { down: false, keysym: 0x0066 }, // 'f' up
+        { down: true, keysym: 0x006e }, // 'n' down from Option+N Dead key!
+        { down: false, keysym: 0x006e }, // 'n' up
+        { down: true, keysym: 0xffe2 }, // Shift_R down
+        { down: true, keysym: 0xffe4 }, // Control_R down
+      ]);
+
+      // Document visibilitychange -> hidden self-heals all held modifiers (Alt_R, Shift_R, Control_R)
+      ws.send.mockClear();
+      const visDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      });
+      try {
+        act(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+      } finally {
+        if (visDescriptor) {
+          Object.defineProperty(document, 'visibilityState', visDescriptor);
+        } else {
+          Reflect.deleteProperty(document, 'visibilityState');
+        }
+      }
+
+      expect(decodeKeyFrames()).toEqual([
+        { down: false, keysym: 0xffea },
+        { down: false, keysym: 0xffe2 },
+        { down: false, keysym: 0xffe4 },
+      ]);
+    } finally {
+      (globalThis as Record<string, unknown>).ImageData = originalImageData;
+      getContextSpy.mockRestore();
+      mockWs.restore();
+    }
+  });
+
+  it('handles VNC Two-Enter zh->en preview, IME 40ms race guard, Shift+Enter newline pass-through, ServerCutText echo suppression, and guest output translation drawer', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-06T12:00:00.000Z'));
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+
+    const profileId = '11111111-1111-4111-8111-111111111111';
+    const streamBlocks: TranslatedStreamBlock[] = [];
+    const listeners = new Set<() => void>();
+    const notifyStateChanged = () => {
+      for (const cb of listeners) {
+        cb();
+      }
+    };
+
+    const mockTranslationState: TranslationStateSnapshot = {
+      settings: {
+        enabled: true,
+        inputEnabled: true,
+        outputEnabled: true,
+        engine: 'google',
+        autoSendAfterTranslate: false,
+        isolatedSidePanelOpen: true,
+        allowLocalOllama: true,
+        deepseekApiHost: 'https://api.deepseek.com',
+        deepseekModel: 'deepseek-chat',
+        deepseekCustomPrompt: '',
+        ollamaApiHost: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'qwen2.5:7b',
+        deeplApiHost: '',
+        azureRegion: '',
+        azureMonthlyCharLimit: 1_800_000,
+        dailyUsageEnabled: true,
+        dailyCharLimit: 200_000,
+        dailyTokenLimit: 100_000,
+        glossaryText: '',
+        customChannels: [],
+        externalCorePath: null,
+      },
+      secretPresence: {
+        hasDeepseekApiKey: true,
+        hasDeeplApiKey: false,
+        hasAzureApiKey: false,
+        hasOllamaApiKey: false,
+      },
+      coreInfo: {
+        source: 'external-dynamic',
+        displayPath: '~/claude-translate-core',
+        loadedAt: '2026-12-06T12:00:00.000Z',
+      },
+      usage: {
+        dailyAi: { date: '2026-12-06', characters: 1200, tokens: 450 },
+        monthlyAzure: { month: '2026-12', characters: 0 },
+      },
+    };
+
+    const translateTextMock = vi.fn(
+      async (input: {
+        profileId: string;
+        text: string;
+        direction: 'input' | 'output';
+        surface: 'vnc' | 'isolated-web' | 'claude-code' | 'manual';
+      }) => {
+        const translated =
+          input.direction === 'input'
+            ? input.text.includes('测试')
+              ? 'Please refactor this module and add unit tests'
+              : 'Please refactor this module'
+            : `【译文】${input.text}`;
+        streamBlocks.push({
+          id: `blk-${streamBlocks.length + 1}`,
+          profileId: input.profileId,
+          surface: input.surface,
+          direction: input.direction,
+          originalText: input.text,
+          translatedText: translated,
+          engine: 'google',
+          status: 'done',
+          error: null,
+          updatedAt: new Date().toISOString(),
+        });
+        notifyStateChanged();
+        return {
+          text: translated,
+          originalText: input.text,
+          translated: true,
+          skipped: false,
+          protectedCount: 0,
+          engine: 'google',
+          direction: input.direction,
+          warnings: [],
+        };
+      },
+    );
+
+    const getProfileTranslationStreamMock = vi.fn(
+      async (pid: string): Promise<ProfileTranslationStreamSnapshot> => ({
+        profileId: pid,
+        blocks: [...streamBlocks],
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      readClipboardText: vi.fn(async () => ''),
+      writeClipboardText: vi.fn(async () => undefined),
+      getTranslationState: vi.fn(async () => mockTranslationState),
+      translateText: translateTextMock,
+      getProfileTranslationStream: getProfileTranslationStreamMock,
+      clearProfileTranslationStream: vi.fn(async () => {
+        streamBlocks.length = 0;
+        notifyStateChanged();
+      }),
+      onStateChanged: (cb: () => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    const buildServerProvideUtf8 = (text: string): ArrayBuffer => {
+      const utf8 = new TextEncoder().encode(`${text}\0`);
+      const raw = new Uint8Array(4 + utf8.byteLength);
+      new DataView(raw.buffer).setUint32(0, utf8.byteLength, false);
+      raw.set(utf8, 4);
+      return buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+        zlibWrapStored(raw),
+      );
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          profileId={profileId}
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-TRANS"
+          profileName="US-Work"
+          runtimeMode="local-vm"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'Translate-VNC');
+
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            new Uint8Array(4),
+          ),
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const vncInput = screen.getByLabelText(/发送到 Guest 剪贴板文本/i) as HTMLTextAreaElement;
+      expect(vncInput.tagName).toBe('TEXTAREA');
+      expect(screen.getByTestId('vnc-zh-en-toggle').getAttribute('aria-pressed')).toBe('true');
+
+      // 1. IME race protection: keyCode=229 and <=40ms post-compositionEnd Enter MUST NOT submit!
+      fireEvent.compositionStart(vncInput);
+      fireEvent.change(vncInput, { target: { value: '请重构这个模块' } });
+      fireEvent.keyDown(vncInput, { key: 'Enter', keyCode: 229 });
+      expect(translateTextMock).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(vncInput);
+      act(() => {
+        vi.advanceTimersByTime(25); // 25ms <= 40ms guard window
+      });
+      fireEvent.keyDown(vncInput, { key: 'Enter', keyCode: 13 });
+      expect(translateTextMock).not.toHaveBeenCalled();
+
+      // 2. Shift+Enter passes through without submitting or preventing default
+      act(() => {
+        vi.advanceTimersByTime(30); // now 55ms > 40ms
+      });
+      const shiftEnterEv = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        vncInput.dispatchEvent(shiftEnterEv);
+      });
+      expect(shiftEnterEv.defaultPrevented).toBe(false);
+      expect(translateTextMock).not.toHaveBeenCalled();
+
+      // 3. First Enter translates zh -> en into staged preview without pasting to guest yet!
+      ws.send.mockClear();
+      await act(async () => {
+        fireEvent.keyDown(vncInput, { key: 'Enter', keyCode: 13 });
+        await Promise.resolve();
+      });
+      expect(translateTextMock).toHaveBeenCalledTimes(1);
+      expect(translateTextMock).toHaveBeenLastCalledWith({
+        profileId,
+        text: '请重构这个模块',
+        direction: 'input',
+        surface: 'vnc',
+      });
+      expect(vncInput.value).toBe('Please refactor this module');
+      expect(screen.getByTestId('vnc-english-preview-hint').textContent).toContain(
+        '英文预览就绪，再按 Enter 发送',
+      );
+      expect(ws.send).not.toHaveBeenCalled();
+
+      // Manual edit invalidates stagedVncEnglishPreview and re-translates on Enter
+      fireEvent.change(vncInput, { target: { value: '请重构这个模块并加测试' } });
+      expect(screen.queryByTestId('vnc-english-preview-hint')).toBeNull();
+
+      await act(async () => {
+        fireEvent.keyDown(vncInput, { key: 'Enter', keyCode: 13 });
+        await Promise.resolve();
+      });
+      expect(translateTextMock).toHaveBeenCalledTimes(2);
+      expect(vncInput.value).toBe('Please refactor this module and add unit tests');
+
+      // 4. Second Enter sends preview into guest via pasteTextIntoGuest AND records echo guard!
+      act(() => {
+        fireEvent.keyDown(vncInput, { key: 'Enter', keyCode: 13 });
+      });
+      expect(vncInput.value).toBe('');
+      expect(ws.send).toHaveBeenCalledTimes(1); // Extended Clipboard NOTIFY
+
+      act(() => {
+        vi.advanceTimersByTime(40);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+        vi.advanceTimersByTime(25);
+      });
+
+      // Xvnc echoes user's own pasted English prompt via ServerCutText -> MUST NOT re-translate back to Chinese!
+      translateTextMock.mockClear();
+      const selfEcho = buildServerProvideUtf8('Please refactor this module and add unit tests');
+      act(() => {
+        ws.onmessage?.({ data: selfEcho });
+      });
+      await flushAsyncProvideDecode(selfEcho);
+      expect(translateTextMock).not.toHaveBeenCalled();
+
+      // 5. Open VNC Translation Drawer & verify genuine guest ServerCutText translates output -> Chinese!
+      fireEvent.click(screen.getByTestId('vnc-translation-drawer-toggle'));
+      expect(screen.getByTestId('vnc-translation-drawer-panel')).toBeTruthy();
+
+      const genuineGuestOutput = buildServerProvideUtf8(
+        'Module refactored cleanly with 100% test coverage.',
+      );
+      act(() => {
+        ws.onmessage?.({ data: genuineGuestOutput });
+      });
+      await waitForUnderFakeTimers(() => {
+        expect(translateTextMock).toHaveBeenCalledWith({
+          profileId,
+          text: 'Module refactored cleanly with 100% test coverage.',
+          direction: 'output',
+          surface: 'vnc',
+        });
+        expect(screen.getByText(/【译文】Module refactored cleanly/)).toBeTruthy();
+      });
+    } finally {
+      vi.useRealTimers();
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('renders TranslationDrawer (Two-Enter copy, clipboard output translate, code block formatting, SecretVault settings modal) and TranslatorCompanionView', async () => {
+    const originalClaudeDeck = window.claudedeck;
+    const profileId = '22222222-2222-4222-8222-222222222222';
+    const blocks: TranslatedStreamBlock[] = [
+      {
+        id: 'b-code-1',
+        profileId,
+        surface: 'claude-code',
+        direction: 'output',
+        originalText: 'Run:\n```bash\npnpm test\n```',
+        translatedText: '请执行命令：\n```bash\npnpm test\n```\n并检查 `exit 0` 状态。',
+        engine: 'deepseek',
+        status: 'done',
+        error: null,
+        updatedAt: '2026-12-06T12:00:00.000Z',
+      },
+    ];
+
+    const writeClipboardText = vi.fn(async () => undefined);
+    const readClipboardText = vi.fn(async () => 'Claude Code finished all 12 tasks.');
+    const updateTranslationSettings = vi.fn(async (patch: Record<string, unknown>) => ({
+      ...baseState,
+      settings: {
+        ...baseState.settings,
+        ...patch,
+      },
+    }));
+
+    const baseState: TranslationStateSnapshot = {
+      settings: {
+        enabled: true,
+        inputEnabled: true,
+        outputEnabled: true,
+        engine: 'deepseek',
+        autoSendAfterTranslate: false,
+        isolatedSidePanelOpen: true,
+        allowLocalOllama: true,
+        deepseekApiHost: 'https://api.deepseek.com',
+        deepseekModel: 'deepseek-chat',
+        deepseekCustomPrompt: '',
+        ollamaApiHost: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'qwen2.5:7b',
+        deeplApiHost: '',
+        azureRegion: '',
+        azureMonthlyCharLimit: 1_800_000,
+        dailyUsageEnabled: true,
+        dailyCharLimit: 200_000,
+        dailyTokenLimit: 100_000,
+        glossaryText: 'Artifacts = Artifacts',
+        customChannels: [],
+        externalCorePath: null,
+      },
+      secretPresence: {
+        hasDeepseekApiKey: true,
+        hasDeeplApiKey: false,
+        hasAzureApiKey: false,
+        hasOllamaApiKey: false,
+      },
+      coreInfo: {
+        source: 'external-dynamic',
+        displayPath: '~/claude-translate-core',
+        loadedAt: '2026-12-06T12:00:00.000Z',
+      },
+      usage: {
+        dailyAi: { date: '2026-12-06', characters: 5000, tokens: 1800 },
+        monthlyAzure: { month: '2026-12', characters: 0 },
+      },
+    };
+
+    const translateText = vi.fn(async (input: { text: string; direction: 'input' | 'output' }) => ({
+      text: input.direction === 'input' ? 'Explain the build pipeline' : `中文：${input.text}`,
+      originalText: input.text,
+      translated: true,
+      skipped: false,
+      protectedCount: 1,
+      engine: 'deepseek',
+      direction: input.direction,
+      warnings: [],
+    }));
+
+    const mockApi = {
+      listProfiles: vi.fn(async () => []),
+      readClipboardText,
+      writeClipboardText,
+      getTranslationState: vi.fn(async () => baseState),
+      updateTranslationSettings,
+      translateText,
+      getProfileTranslationStream: vi.fn(async () => ({
+        profileId,
+        blocks: [...blocks],
+        updatedAt: '2026-12-06T12:00:00.000Z',
+      })),
+      clearProfileTranslationStream: vi.fn(async () => {
+        blocks.length = 0;
+      }),
+    } as unknown as ClaudeDeckBridgeApi;
+
+    (window as unknown as { claudedeck: unknown }).claudedeck = mockApi;
+
+    // Polyfill HTMLDialogElement showModal/close in jsdom if absent
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    const origClose = HTMLDialogElement.prototype.close;
+    if (typeof origShowModal !== 'function') {
+      HTMLDialogElement.prototype.showModal = function showModalPolyfill(this: HTMLDialogElement) {
+        this.setAttribute('open', '');
+      };
+    }
+    if (typeof origClose !== 'function') {
+      HTMLDialogElement.prototype.close = function closePolyfill(this: HTMLDialogElement) {
+        this.removeAttribute('open');
+        this.dispatchEvent(new Event('close'));
+      };
+    }
+
+    try {
+      const { unmount } = render(
+        <TranslationDrawer
+          profileId={profileId}
+          profileName="CLI-Profile"
+          surface="claude-code"
+          api={mockApi}
+          allowSettingsModal={true}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('translation-core-badge').textContent).toBe('本机核心已挂载');
+        expect(screen.getByTestId('translation-engine-pill').textContent).toContain('DeepSeek AI');
+        expect(screen.getByText('pnpm test')).toBeTruthy();
+      });
+
+      // 1. Two-Enter composer without onSendTranslatedInput copies English prompt to clipboard on 2nd Enter
+      const composer = screen.getByTestId('translation-composer-input') as HTMLTextAreaElement;
+      fireEvent.change(composer, { target: { value: '请解释构建流水线' } });
+      fireEvent.keyDown(composer, { key: 'Enter', keyCode: 13 });
+
+      await waitFor(() => {
+        expect(composer.value).toBe('Explain the build pipeline');
+        expect(screen.getByTestId('translation-staged-preview-banner')).toBeTruthy();
+      });
+
+      fireEvent.keyDown(composer, { key: 'Enter', keyCode: 13 });
+      await waitFor(() => {
+        expect(writeClipboardText).toHaveBeenCalledWith('Explain the build pipeline');
+        expect(screen.getByTestId('translation-feedback').textContent).toContain('已复制英文提示词');
+      });
+
+      // 2. Paste & Translate Output -> 中文 reads clipboard with { userInitiated: true, profileId }
+      fireEvent.click(screen.getByTestId('translation-paste-output-btn'));
+      await waitFor(() => {
+        expect(readClipboardText).toHaveBeenCalledWith({ userInitiated: true, profileId });
+        expect(translateText).toHaveBeenCalledWith({
+          profileId,
+          text: 'Claude Code finished all 12 tasks.',
+          direction: 'output',
+          surface: 'claude-code',
+        });
+      });
+
+      // 3. Open Engine & Quota Settings Modal -> verify SecretVault placeholder & save omits blank API keys
+      fireEvent.click(screen.getByTestId('translation-open-settings-btn'));
+      const deepseekKeyInput = screen.getByLabelText('DeepSeek API Key') as HTMLInputElement;
+      expect(deepseekKeyInput.placeholder).toContain('已加密存入 SecretVault');
+
+      fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+      await waitFor(() => {
+        expect(updateTranslationSettings).toHaveBeenCalledTimes(1);
+      });
+      const savedPatch = updateTranslationSettings.mock.calls[0]![0] as Record<string, unknown>;
+      expect('deepseekApiKey' in savedPatch).toBe(false);
+
+      unmount();
+
+      // 4. Verify TranslatorCompanionView renders 100dvh zero-DOM-injection companion shell without settings modal button
+      render(<TranslatorCompanionView profileId={profileId} />);
+      expect(screen.getByTestId('translator-companion-shell')).toBeTruthy();
+      expect(screen.getByText(/目标网页 0 DOM 注入/)).toBeTruthy();
+      expect(screen.queryByTestId('translation-open-settings-btn')).toBeNull();
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal;
+      HTMLDialogElement.prototype.close = origClose;
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('auto-translates direct macOS IME Chinese input & standalone CJK punctuation on VNC canvas and drives VNC via split-screen TranslatorCompanionView', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-06T15:00:00.000Z'));
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+
+    expect(mapCjkPunctuationToAscii('。')).toBe('. ');
+    expect(mapCjkPunctuationToAscii('，')).toBe(', ');
+    expect(mapCjkPunctuationToAscii('……')).toBe('...');
+    expect(mapCjkPunctuationToAscii('你好。')).toBeNull();
+
+    const profileId = '33333333-3333-4333-8333-333333333333';
+    const streamBlocks: TranslatedStreamBlock[] = [];
+    const stateListeners = new Set<() => void>();
+    const vncControlListeners = new Set<(cmd: VncTranslatorControlCommand) => void>();
+
+    const notifyStateChanged = () => {
+      for (const cb of stateListeners) {
+        cb();
+      }
+    };
+
+    const mockTranslationState: TranslationStateSnapshot = {
+      settings: {
+        enabled: true,
+        inputEnabled: true,
+        outputEnabled: true,
+        engine: 'google',
+        autoSendAfterTranslate: false,
+        isolatedSidePanelOpen: true,
+        allowLocalOllama: true,
+        deepseekApiHost: 'https://api.deepseek.com',
+        deepseekModel: 'deepseek-chat',
+        deepseekCustomPrompt: '',
+        ollamaApiHost: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'qwen2.5:7b',
+        deeplApiHost: '',
+        azureRegion: '',
+        azureMonthlyCharLimit: 1_800_000,
+        dailyUsageEnabled: true,
+        dailyCharLimit: 200_000,
+        dailyTokenLimit: 100_000,
+        glossaryText: '',
+        customChannels: [],
+        externalCorePath: null,
+      },
+      secretPresence: {
+        hasDeepseekApiKey: false,
+        hasDeeplApiKey: false,
+        hasAzureApiKey: false,
+        hasOllamaApiKey: false,
+      },
+      coreInfo: {
+        source: 'bundled-fallback',
+        displayPath: 'translator-core/core/index.mjs',
+        loadedAt: '2026-12-06T15:00:00.000Z',
+      },
+      usage: {
+        dailyAi: { date: '2026-12-06', characters: 0, tokens: 0 },
+        monthlyAzure: { month: '2026-12', characters: 0 },
+      },
+    };
+
+    const runtimeStatus: RuntimeInstanceInfo = {
+      profileId,
+      status: 'running',
+      runtimeMode: 'local-vm',
+      activeSurfaces: ['claude-desktop', 'claude-code'],
+      vncEndpoint: 'vnc://127.0.0.1:5901',
+      vncWsEndpoint: 'ws://127.0.0.1:6080/vnc',
+      vncWsToken: 'tok-vnc-ctrl',
+      vncAuthPassword: null,
+      limaVmName: 'claude-vm',
+      claudeCodeLaunchCmd: 'limactl shell claude-vm -- sudo -iu alex73 claude',
+      codeSessionId: 'pty_33333333',
+      tunnelConnected: false,
+      appliedEnv: {
+        HOME: '/home/alex73',
+        USER: 'alex73',
+        TZ: 'America/Los_Angeles',
+        LANG: 'en_US.UTF-8',
+      },
+      mountedPaths: [],
+      bundleDir: '/var/lib/claudedeck/runtimes/33333333',
+      startedAt: '2026-12-06T14:55:00.000Z',
+    };
+
+    const translateTextMock = vi.fn(
+      async (input: {
+        profileId: string;
+        text: string;
+        direction: 'input' | 'output';
+        surface: 'vnc' | 'isolated-web' | 'claude-code' | 'manual';
+        recordInStream?: boolean;
+      }) => {
+        const translated =
+          input.direction === 'input'
+            ? input.text.includes('检查这段代码')
+              ? 'Please inspect this code'
+              : 'Please optimize this function'
+            : `【中文译文】${input.text}`;
+        if (input.recordInStream !== false) {
+          streamBlocks.push({
+            id: `ctrl-blk-${streamBlocks.length + 1}`,
+            profileId: input.profileId,
+            surface: input.surface,
+            direction: input.direction,
+            originalText: input.text,
+            translatedText: translated,
+            engine: 'google',
+            status: 'done',
+            error: null,
+            updatedAt: new Date().toISOString(),
+          });
+          notifyStateChanged();
+        }
+        return {
+          text: translated,
+          originalText: input.text,
+          translated: true,
+          skipped: false,
+          protectedCount: 0,
+          engine: 'google',
+          direction: input.direction,
+          warnings: [],
+        };
+      },
+    );
+
+    const controlVncDesktopMock = vi.fn(async (cmd: VncTranslatorControlCommand) => {
+      for (const listener of vncControlListeners) {
+        listener(cmd);
+      }
+      return {
+        ok: true,
+        deliveredToPopout: true,
+        companionOpened: true,
+      };
+    });
+
+    const mockApi = {
+      listProfiles: vi.fn(async () => []),
+      getRuntimeStatus: vi.fn(async () => runtimeStatus),
+      readClipboardText: vi.fn(async () => ''),
+      writeClipboardText: vi.fn(async () => undefined),
+      getTranslationState: vi.fn(async () => mockTranslationState),
+      translateText: translateTextMock,
+      getProfileTranslationStream: vi.fn(
+        async (pid: string): Promise<ProfileTranslationStreamSnapshot> => ({
+          profileId: pid,
+          blocks: [...streamBlocks],
+          updatedAt: new Date().toISOString(),
+        }),
+      ),
+      clearProfileTranslationStream: vi.fn(async () => {
+        streamBlocks.length = 0;
+        notifyStateChanged();
+      }),
+      controlVncDesktop: controlVncDesktopMock,
+      onVncControlCommand: (cb: (cmd: VncTranslatorControlCommand) => void) => {
+        vncControlListeners.add(cb);
+        return () => vncControlListeners.delete(cb);
+      },
+      onStateChanged: (cb: () => void) => {
+        stateListeners.add(cb);
+        return () => stateListeners.delete(cb);
+      },
+    } as unknown as ClaudeDeckBridgeApi;
+
+    (window as unknown as { claudedeck: unknown }).claudedeck = mockApi;
+
+    const buildServerExtClip = (flags: number, body?: Uint8Array): ArrayBuffer => {
+      const payloadLen = 4 + (body ? body.byteLength : 0);
+      const out = new Uint8Array(8 + payloadLen);
+      const view = new DataView(out.buffer);
+      out[0] = 3;
+      view.setInt32(4, -payloadLen, false);
+      view.setUint32(8, flags >>> 0, false);
+      if (body) out.set(body, 12);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    const buildServerProvideUtf8 = (text: string): ArrayBuffer => {
+      const utf8 = new TextEncoder().encode(`${text}\0`);
+      const raw = new Uint8Array(4 + utf8.byteLength);
+      new DataView(raw.buffer).setUint32(0, utf8.byteLength, false);
+      raw.set(utf8, 4);
+      return buildServerExtClip(
+        RFB_EXT_CLIP_ACTION_PROVIDE | RFB_EXT_CLIP_FORMAT_UTF8,
+        zlibWrapStored(raw),
+      );
+    };
+
+    try {
+      render(
+        <div>
+          <VncCanvasViewer
+            profileId={profileId}
+            endpoint="vnc://127.0.0.1:5901"
+            wsEndpoint="ws://127.0.0.1:6080/vnc"
+            wsToken="tok-vnc-ctrl"
+            hostname="T14G4-VNC-CTRL"
+            profileName="VNC-Control"
+            runtimeMode="local-vm"
+            screenWidth={1920}
+            screenHeight={1080}
+            api={mockApi}
+            isRunning={true}
+            autoConnect={true}
+            popoutMode={true}
+          />
+          <TranslatorCompanionView profileId={profileId} />
+        </div>,
+      );
+
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'Claude-Desktop-VNC');
+      act(() => {
+        ws.onmessage?.({
+          data: buildServerExtClip(
+            RFB_EXT_CLIP_ACTION_CAPS |
+              RFB_EXT_CLIP_ACTION_REQUEST |
+              RFB_EXT_CLIP_ACTION_NOTIFY |
+              RFB_EXT_CLIP_ACTION_PROVIDE |
+              RFB_EXT_CLIP_FORMAT_UTF8,
+            new Uint8Array(4),
+          ),
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Pop-out toolbar Split Translator button triggers dock-companion with maximizeWorkArea: true
+      fireEvent.click(screen.getByTestId('vnc-dock-companion-btn'));
+      expect(controlVncDesktopMock).toHaveBeenCalledWith({
+        profileId,
+        action: 'dock-companion',
+        maximizeWorkArea: true,
+      });
+
+      // 1. Direct macOS IME Chinese composition on vnc-ime-proxy auto-translates zh -> en and pastes English!
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      ws.send.mockClear();
+      translateTextMock.mockClear();
+
+      fireEvent.compositionStart(imeProxy);
+      fireEvent.compositionEnd(imeProxy, { data: '请帮我检查这段代码' });
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(translateTextMock).toHaveBeenCalledTimes(1);
+      expect(translateTextMock).toHaveBeenLastCalledWith({
+        profileId,
+        text: '请帮我检查这段代码',
+        direction: 'input',
+        surface: 'vnc',
+      });
+      expect(ws.send).toHaveBeenCalledTimes(1); // Extended Clipboard NOTIFY
+
+      act(() => {
+        vi.advanceTimersByTime(40);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const imeProvide = ws.send.mock.calls.at(-1)![0] as Uint8Array;
+      await expect(decodeExtendedClipboardUtf8Provide(imeProvide.subarray(12))).resolves.toBe(
+        'Please inspect this code',
+      );
+      act(() => {
+        vi.advanceTimersByTime(25);
+      });
+
+      // Standalone CJK punctuation '。' maps directly to '. ' with zero network calls!
+      ws.send.mockClear();
+      translateTextMock.mockClear();
+      fireEvent.keyDown(imeProxy, { key: '。', code: 'Period' });
+      expect(translateTextMock).not.toHaveBeenCalled();
+      expect(ws.send).toHaveBeenCalledTimes(1); // Immediate Extended Clipboard NOTIFY
+
+      act(() => {
+        vi.advanceTimersByTime(40);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const punctProvide = ws.send.mock.calls.at(-1)![0] as Uint8Array;
+      await expect(decodeExtendedClipboardUtf8Provide(punctProvide.subarray(12))).resolves.toBe(
+        '. ',
+      );
+      act(() => {
+        vi.advanceTimersByTime(25);
+      });
+
+      // 2. TranslatorCompanionView detects active VNC desktop & renders minimalist output-only mode (no input composer!)
+      expect(screen.getByTestId('translator-companion-vnc-banner').textContent).toContain(
+        '对话译文',
+      );
+      expect(screen.queryByTestId('translation-composer-input')).toBeNull();
+      // Input block from IME step above is hidden in output-only mode so only model replies appear!
+      expect(screen.queryAllByTestId('translation-stream-card')).toHaveLength(0);
+
+      fireEvent.click(screen.getByTestId('translator-companion-retile-btn'));
+      expect(controlVncDesktopMock).toHaveBeenLastCalledWith({
+        profileId,
+        action: 'dock-companion',
+        maximizeWorkArea: false,
+      });
+
+      // VncCanvasViewer still handles programmatic send-input(submit: true) IPC cleanly: pastes FIRST, then emits 0xff0d Return!
+      ws.send.mockClear();
+      await act(async () => {
+        await controlVncDesktopMock({
+          profileId,
+          action: 'send-input',
+          text: 'Please optimize this function',
+          submit: true,
+        });
+      });
+      expect(ws.send).toHaveBeenCalledTimes(1); // Extended Clipboard NOTIFY (Return NOT sent prematurely!)
+      act(() => {
+        vi.advanceTimersByTime(40);
+        ws.onmessage?.({
+          data: buildServerExtClip(RFB_EXT_CLIP_ACTION_REQUEST | RFB_EXT_CLIP_FORMAT_UTF8),
+        });
+      });
+      const companionProvide = ws.send.mock.calls.at(-1)![0] as Uint8Array;
+      await expect(
+        decodeExtendedClipboardUtf8Provide(companionProvide.subarray(12)),
+      ).resolves.toBe('Please optimize this function');
+
+      ws.send.mockClear();
+      act(() => {
+        vi.advanceTimersByTime(25);
+      });
+      const postPasteKeyEvents = ws.send.mock.calls
+        .map(([buf]) => buf as Uint8Array)
+        .filter((f) => f[0] === 4)
+        .map((f) => ({
+          down: f[1] === 1,
+          keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+        }));
+      expect(postPasteKeyEvents).toEqual([
+        { down: true, keysym: 0xff0d },
+        { down: false, keysym: 0xff0d },
+      ]);
+
+      // 3. Clicking Capture Desktop Selection dispatches capture-selection -> VncCanvasViewer sends Ctrl+C -> guest output translates to zh!
+      ws.send.mockClear();
+      controlVncDesktopMock.mockClear();
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('translation-capture-vnc-btn'));
+        await Promise.resolve();
+      });
+      expect(controlVncDesktopMock).toHaveBeenCalledWith({
+        profileId,
+        action: 'capture-selection',
+      });
+      const ctrlCEvents = ws.send.mock.calls
+        .map(([buf]) => buf as Uint8Array)
+        .filter((f) => f[0] === 4)
+        .map((f) => ({
+          down: f[1] === 1,
+          keysym: new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(4, false),
+        }));
+      expect(ctrlCEvents).toEqual([
+        { down: true, keysym: 0xffe3 },
+        { down: true, keysym: 0x0063 },
+        { down: false, keysym: 0x0063 },
+        { down: false, keysym: 0xffe3 },
+      ]);
+
+      const guestSelectedReply = buildServerProvideUtf8(
+        'Refactored the hot loop with zero allocations.',
+      );
+      act(() => {
+        ws.onmessage?.({ data: guestSelectedReply });
+      });
+      await waitForUnderFakeTimers(() => {
+        expect(translateTextMock).toHaveBeenCalledWith({
+          profileId,
+          text: 'Refactored the hot loop with zero allocations.',
+          direction: 'output',
+          surface: 'vnc',
+        });
+        expect(
+          screen.getByText(/【中文译文】Refactored the hot loop with zero allocations\./),
+        ).toBeTruthy();
+      });
+    } finally {
+      vi.useRealTimers();
       mockWs.restore();
       (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
     }

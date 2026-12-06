@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import {
   IPC_CHANNELS,
   type AccountDispatchDecision,
@@ -21,9 +21,11 @@ import {
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
+  type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
+  type ProfileTranslationStreamSnapshot,
   type ProxiesStateSnapshot,
   type PruneCachesInput,
   type PruneCachesResult,
@@ -33,17 +35,25 @@ import {
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
   type StorageDiagnosticsReport,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslationStateSnapshot,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type UpdateTranslationSettingsInput,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 
 const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
+const VNC_CONTROL_EVENT_CHANNEL = 'claudedeck:event:vnc-control';
 
 type PreloadClaudeDeckBridgeApi = ClaudeDeckBridgeApi & {
   onStateChanged: (listener: () => void) => () => void;
+  onVncControlCommand: (listener: (command: VncTranslatorControlCommand) => void) => () => void;
 };
 
 const bridgeApi: PreloadClaudeDeckBridgeApi = {
@@ -150,6 +160,9 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_OPEN_VNC_WINDOW, profileId);
   },
+  openHostTerminal(profileId: string): Promise<OpenHostTerminalResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL, profileId);
+  },
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_STATUS, profileId);
   },
@@ -199,6 +212,27 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
     return ipcRenderer.invoke(IPC_CHANNELS.STORAGE_PRUNE_CACHES, input);
   },
 
+  getTranslationState(): Promise<TranslationStateSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_GET_STATE);
+  },
+  updateTranslationSettings(
+    input: UpdateTranslationSettingsInput,
+  ): Promise<TranslationStateSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_UPDATE_SETTINGS, input);
+  },
+  translateText(input: TranslateTextInput): Promise<TranslateTextResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_TRANSLATE_TEXT, input);
+  },
+  getProfileTranslationStream(profileId: string): Promise<ProfileTranslationStreamSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_GET_STREAM, profileId);
+  },
+  clearProfileTranslationStream(profileId: string, clearCache?: boolean): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_CLEAR_STREAM, profileId, clearCache);
+  },
+  controlVncDesktop(input: VncTranslatorControlCommand): Promise<VncTranslatorControlResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_CONTROL_VNC, input);
+  },
+
   readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string> {
     return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_TEXT, options);
   },
@@ -215,6 +249,25 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
     ipcRenderer.on(STATE_CHANGED_EVENT_CHANNEL, wrapped);
     return () => {
       ipcRenderer.removeListener(STATE_CHANGED_EVENT_CHANNEL, wrapped);
+    };
+  },
+  onVncControlCommand(listener: (command: VncTranslatorControlCommand) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => undefined;
+    }
+    const wrapped = (_event: IpcRendererEvent, payload: unknown): void => {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as Record<string, unknown>).action === 'string' &&
+        typeof (payload as Record<string, unknown>).profileId === 'string'
+      ) {
+        listener(payload as VncTranslatorControlCommand);
+      }
+    };
+    ipcRenderer.on(VNC_CONTROL_EVENT_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(VNC_CONTROL_EVENT_CHANNEL, wrapped);
     };
   },
 };

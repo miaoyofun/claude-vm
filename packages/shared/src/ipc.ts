@@ -2,11 +2,14 @@ import { z } from 'zod';
 import {
   AuthorizedMountSchema,
   CanvasPolicySchema,
+  CustomTranslationChannelSchema,
   EgressCheckResultSchema,
   FingerprintIdentitySchema,
   GraphicsBackendSchema,
   LocaleModeSchema,
+  OpenHostTerminalResultSchema,
   ProfileSchema,
+  ProfileTranslationStreamSnapshotSchema,
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxyProtocolSchema,
@@ -14,15 +17,40 @@ import {
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
   RuntimeModeSchema,
+  TranslateTextInputSchema,
+  TranslateTextResultSchema,
+  TranslatedStreamBlockSchema,
+  TranslationDirectionSchema,
+  TranslationSettingsSchema,
+  TranslationStateSnapshotSchema,
+  TranslationSurfaceSchema,
+  TranslationUsageSnapshotSchema,
+  UpdateTranslationSettingsInputSchema,
+  VncTranslatorControlCommandSchema,
+  VncTranslatorControlResultSchema,
   WebGLPolicySchema,
   WorkbenchSurfaceSchema,
+  type CustomTranslationChannel,
   type EgressCheckResult,
   type FingerprintIdentity,
+  type OpenHostTerminalResult,
   type Profile,
+  type ProfileTranslationStreamSnapshot,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
   type RuntimeInstanceInfo,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslatedStreamBlock,
+  type TranslationDirection,
+  type TranslationSettings,
+  type TranslationStateSnapshot,
+  type TranslationSurface,
+  type TranslationUsageSnapshot,
+  type UpdateTranslationSettingsInput,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
   type WorkbenchSurface,
 } from './schemas.js';
 
@@ -60,6 +88,7 @@ export const IPC_CHANNELS = {
   RUNTIME_STOP: 'claudedeck:runtime:stop',
   RUNTIME_OPEN_SURFACE: 'claudedeck:runtime:open-surface',
   RUNTIME_OPEN_VNC_WINDOW: 'claudedeck:runtime:open-vnc-window',
+  RUNTIME_OPEN_HOST_TERMINAL: 'claudedeck:runtime:open-host-terminal',
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
   RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
@@ -81,6 +110,13 @@ export const IPC_CHANNELS = {
 
   STORAGE_DIAGNOSTICS: 'claudedeck:storage:diagnostics',
   STORAGE_PRUNE_CACHES: 'claudedeck:storage:prune-caches',
+
+  TRANSLATION_GET_STATE: 'claudedeck:translation:get-state',
+  TRANSLATION_UPDATE_SETTINGS: 'claudedeck:translation:update-settings',
+  TRANSLATION_TRANSLATE_TEXT: 'claudedeck:translation:translate-text',
+  TRANSLATION_GET_STREAM: 'claudedeck:translation:get-stream',
+  TRANSLATION_CLEAR_STREAM: 'claudedeck:translation:clear-stream',
+  TRANSLATION_CONTROL_VNC: 'claudedeck:translation:control-vnc',
 } as const;
 
 export const CreateProfileInputSchema = z.object({
@@ -559,6 +595,7 @@ export interface ClaudeDeckBridgeApi {
     surface: WorkbenchSurface,
   ): Promise<RuntimeInstanceInfo>;
   openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }>;
+  openHostTerminal(profileId: string): Promise<OpenHostTerminalResult>;
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
@@ -583,18 +620,54 @@ export interface ClaudeDeckBridgeApi {
   getStorageDiagnostics(): Promise<StorageDiagnosticsReport>;
   pruneCaches(input?: Partial<PruneCachesInput>): Promise<PruneCachesResult>;
 
+  getTranslationState(): Promise<TranslationStateSnapshot>;
+  updateTranslationSettings(input: UpdateTranslationSettingsInput): Promise<TranslationStateSnapshot>;
+  translateText(input: TranslateTextInput): Promise<TranslateTextResult>;
+  getProfileTranslationStream(profileId: string): Promise<ProfileTranslationStreamSnapshot>;
+  clearProfileTranslationStream(profileId: string, clearCache?: boolean): Promise<void>;
+  controlVncDesktop(input: VncTranslatorControlCommand): Promise<VncTranslatorControlResult>;
+
   onStateChanged?(listener: () => void): () => void;
+  onVncControlCommand?(listener: (command: VncTranslatorControlCommand) => void): () => void;
 }
 
 export {
   AuthorizedMountSchema,
+  CustomTranslationChannelSchema,
   EgressCheckResultSchema,
   FingerprintIdentitySchema,
+  OpenHostTerminalResultSchema,
   ProfileSchema,
+  ProfileTranslationStreamSnapshotSchema,
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxySourceSchema,
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
+  TranslateTextInputSchema,
+  TranslateTextResultSchema,
+  TranslatedStreamBlockSchema,
+  TranslationDirectionSchema,
+  TranslationSettingsSchema,
+  TranslationStateSnapshotSchema,
+  TranslationSurfaceSchema,
+  TranslationUsageSnapshotSchema,
+  UpdateTranslationSettingsInputSchema,
+  VncTranslatorControlCommandSchema,
+  VncTranslatorControlResultSchema,
   WorkbenchSurfaceSchema,
+  type CustomTranslationChannel,
+  type OpenHostTerminalResult,
+  type ProfileTranslationStreamSnapshot,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslatedStreamBlock,
+  type TranslationDirection,
+  type TranslationSettings,
+  type TranslationStateSnapshot,
+  type TranslationSurface,
+  type TranslationUsageSnapshot,
+  type UpdateTranslationSettingsInput,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
 };

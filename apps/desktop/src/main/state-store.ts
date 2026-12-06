@@ -6,10 +6,12 @@ import {
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxySourceSchema,
+  TranslationSettingsSchema,
   type Profile,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
+  type TranslationSettings,
 } from '@claudedeck/shared';
 
 export interface DeckPersistedState {
@@ -18,6 +20,7 @@ export interface DeckPersistedState {
   proxySources: ProxySource[];
   proxyNodes: ProxyNode[];
   proxyChains: ProxyChain[];
+  translationSettings?: TranslationSettings;
 }
 
 const TRANSIENT_STATUSES = new Set([
@@ -27,6 +30,85 @@ const TRANSIENT_STATUSES = new Set([
   'stopping',
 ]);
 
+function getNoFollowFlag(): number {
+  return process.platform !== 'win32' ? (fs.constants.O_NOFOLLOW ?? 0) : 0;
+}
+
+function assertSafeDataDirectory(dirPath: string): void {
+  try {
+    const lstat = fs.lstatSync(dirPath);
+    if (lstat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing symbolic link dataDir at "${dirPath}" (O_NOFOLLOW security policy).`,
+      );
+    }
+    if (!lstat.isDirectory()) {
+      throw new Error(`Invalid dataDir at "${dirPath}": expected directory.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+}
+
+function assertRegularFileOrMissing(filePath: string, label: string): boolean {
+  try {
+    const lstat = fs.lstatSync(filePath);
+    if (lstat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing symbolic link for ${label} at "${filePath}" (O_NOFOLLOW security policy).`,
+      );
+    }
+    if (!lstat.isFile()) {
+      throw new Error(`Invalid ${label} at "${filePath}": expected regular file.`);
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function readRegularUtf8FileSafe(filePath: string, label: string): string | null {
+  if (!assertRegularFileOrMissing(filePath, label)) {
+    return null;
+  }
+
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | getNoFollowFlag());
+  } catch (err) {
+    const errno = err as NodeJS.ErrnoException;
+    if (errno?.code === 'ENOENT') {
+      return null;
+    }
+    if (errno?.code === 'ELOOP') {
+      throw new Error(
+        `Refusing symbolic link for ${label} at "${filePath}" (O_NOFOLLOW security policy).`,
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      throw new Error(`Invalid ${label} at "${filePath}": expected regular file.`);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
 function createEmptyState(): DeckPersistedState {
   return {
     version: 1,
@@ -34,11 +116,13 @@ function createEmptyState(): DeckPersistedState {
     proxySources: [],
     proxyNodes: [],
     proxyChains: [],
+    translationSettings: TranslationSettingsSchema.parse({}),
   };
 }
 
 /**
- * Atomic JSON state persistence (`<dataDir>/state.json`) for profiles and proxy topology.
+ * Atomic JSON state persistence (`<dataDir>/state.json`) for profiles, proxy topology,
+ * and non-secret translation preferences.
  * Automatically resets stale transient profile statuses (`running`, `provisioning`,
  * `verifying_egress`, `stopping`) to `stopped` on cold startup.
  */
@@ -52,7 +136,15 @@ export class DeckStateStore {
     this.dataDir = path.resolve(options.dataDir);
     this.stateFilePath = path.join(this.dataDir, 'state.json');
     this.backupFilePath = path.join(this.dataDir, 'state.json.bak');
+
+    assertSafeDataDirectory(this.dataDir);
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    assertSafeDataDirectory(this.dataDir);
+    try {
+      fs.chmodSync(this.dataDir, 0o700);
+    } catch {
+      // Ignore on filesystems that do not support POSIX directory chmod
+    }
     this.state = this.loadAndSanitizeColdStart();
   }
 
@@ -67,6 +159,7 @@ export class DeckStateStore {
       proxySources: nextState.proxySources.map((s) => ProxySourceSchema.parse(s)),
       proxyNodes: nextState.proxyNodes.map((n) => ProxyNodeSchema.parse(n)),
       proxyChains: nextState.proxyChains.map((c) => ProxyChainSchema.parse(c)),
+      translationSettings: TranslationSettingsSchema.parse(nextState.translationSettings ?? {}),
     };
 
     this.writeFileAtomically(validated);
@@ -92,7 +185,9 @@ export class DeckStateStore {
     ) {
       throw new Error('Invalid persisted state: expected root JSON object.');
     }
-    const parsed = parsedUnknown as Partial<DeckPersistedState>;
+    const parsed = parsedUnknown as Partial<DeckPersistedState> & {
+      translationSettings?: unknown;
+    };
 
     if (parsed.profiles !== undefined && !Array.isArray(parsed.profiles)) {
       throw new Error('Invalid persisted state: "profiles" must be an array.');
@@ -137,6 +232,7 @@ export class DeckStateStore {
     const proxyChains = (Array.isArray(parsed.proxyChains) ? parsed.proxyChains : []).map((c) =>
       ProxyChainSchema.parse(c),
     );
+    const translationSettings = TranslationSettingsSchema.parse(parsed.translationSettings ?? {});
 
     return {
       loaded: {
@@ -145,17 +241,18 @@ export class DeckStateStore {
         proxySources,
         proxyNodes,
         proxyChains,
+        translationSettings,
       },
       dirty,
     };
   }
 
   private tryReadValidBackup(): DeckPersistedState | null {
-    if (!fs.existsSync(this.backupFilePath)) {
+    const bakRaw = readRegularUtf8FileSafe(this.backupFilePath, 'state.json.bak');
+    if (bakRaw === null) {
       return null;
     }
     try {
-      const bakRaw = fs.readFileSync(this.backupFilePath, 'utf8');
       return this.parseAndSanitizeRawState(bakRaw).loaded;
     } catch {
       return null;
@@ -163,8 +260,11 @@ export class DeckStateStore {
   }
 
   private loadAndSanitizeColdStart(): DeckPersistedState {
-    if (!fs.existsSync(this.stateFilePath)) {
-      const recoveredFromBak = this.tryReadValidBackup();
+    const primaryExists = assertRegularFileOrMissing(this.stateFilePath, 'state.json');
+    const backupExists = assertRegularFileOrMissing(this.backupFilePath, 'state.json.bak');
+
+    if (!primaryExists) {
+      const recoveredFromBak = backupExists ? this.tryReadValidBackup() : null;
       if (recoveredFromBak) {
         this.writeFileAtomically(recoveredFromBak);
         return recoveredFromBak;
@@ -176,7 +276,10 @@ export class DeckStateStore {
 
     let loadedResult: { loaded: DeckPersistedState; dirty: boolean };
     try {
-      const raw = fs.readFileSync(this.stateFilePath, 'utf8');
+      const raw = readRegularUtf8FileSafe(this.stateFilePath, 'state.json');
+      if (raw === null) {
+        throw new Error('Persisted state.json disappeared during cold start.');
+      }
       loadedResult = this.parseAndSanitizeRawState(raw);
     } catch (primaryErr) {
       const recoveredFromBak = this.tryReadValidBackup();
@@ -187,24 +290,36 @@ export class DeckStateStore {
       throw primaryErr;
     }
 
-    if (loadedResult.dirty || !fs.existsSync(this.backupFilePath)) {
+    if (loadedResult.dirty || !assertRegularFileOrMissing(this.backupFilePath, 'state.json.bak')) {
       this.writeFileAtomically(loadedResult.loaded);
     }
 
     return loadedResult.loaded;
   }
 
-  private writeAtomicWithFsync(targetPath: string, serialized: string): void {
+  private writeAtomicWithFsync(targetPath: string, label: string, serialized: string): void {
+    assertSafeDataDirectory(this.dataDir);
+    assertRegularFileOrMissing(targetPath, label);
+
     const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     let fd: number | null = null;
     try {
-      fd = fs.openSync(tmpPath, 'w', 0o600);
+      fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | getNoFollowFlag(),
+        0o600,
+      );
       fs.writeFileSync(fd, serialized, 'utf8');
-      fs.fchmodSync(fd, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // Ignore on platforms where fchmodSync is unsupported
+      }
       fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
       fs.chmodSync(tmpPath, 0o600);
+      assertRegularFileOrMissing(targetPath, label);
       fs.renameSync(tmpPath, targetPath);
     } catch (err) {
       if (fd !== null) {
@@ -224,19 +339,28 @@ export class DeckStateStore {
   }
 
   private writeFileAtomically(payload: DeckPersistedState): void {
+    assertSafeDataDirectory(this.dataDir);
+    const primaryExists = assertRegularFileOrMissing(this.stateFilePath, 'state.json');
+    assertRegularFileOrMissing(this.backupFilePath, 'state.json.bak');
+
     const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 
-    if (fs.existsSync(this.stateFilePath)) {
-      try {
-        const existingRaw = fs.readFileSync(this.stateFilePath, 'utf8');
-        this.parseAndSanitizeRawState(existingRaw);
-        this.writeAtomicWithFsync(this.backupFilePath, existingRaw);
-      } catch {
-        // Never overwrite a valid .bak with an unreadable or corrupt state.json
+    if (primaryExists) {
+      const existingRaw = readRegularUtf8FileSafe(this.stateFilePath, 'state.json');
+      if (existingRaw !== null) {
+        try {
+          this.parseAndSanitizeRawState(existingRaw);
+          this.writeAtomicWithFsync(this.backupFilePath, 'state.json.bak', existingRaw);
+        } catch (err) {
+          if (err instanceof Error && /Refusing symbolic link|expected regular file/.test(err.message)) {
+            throw err;
+          }
+          // Never overwrite a valid .bak with an unreadable or corrupt state.json
+        }
       }
     }
 
-    this.writeAtomicWithFsync(this.stateFilePath, serialized);
-    this.writeAtomicWithFsync(this.backupFilePath, serialized);
+    this.writeAtomicWithFsync(this.stateFilePath, 'state.json', serialized);
+    this.writeAtomicWithFsync(this.backupFilePath, 'state.json.bak', serialized);
   }
 }

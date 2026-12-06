@@ -231,4 +231,86 @@ describe('proxy-secrets isolation & rehydration', () => {
     expect(({} as Record<string, unknown>).pollutedArr).toBeUndefined();
     expect(({} as Record<string, unknown>).pollutedMerge).toBeUndefined();
   });
+
+  it('strips auth_str, psk/pre-shared-key, username/user, sec-websocket-protocol, nested plugin-opts.key, and query-secret transport paths cleanly', () => {
+    for (const k of [
+      'auth_str',
+      'psk',
+      'pre-shared-key',
+      'preshared-key',
+      'username',
+      'user',
+      'sec-websocket-protocol',
+    ]) {
+      expect(SENSITIVE_OUTBOUND_KEYS).toContain(k);
+    }
+
+    const outbound: Record<string, unknown> = {
+      type: 'hysteria2',
+      server: 'hy2.example.net',
+      port: 443,
+      auth_str: 'hy-auth-secret-1',
+      auth_payload: 'hy-auth-prefix-2',
+      'auth-header': 'hy-auth-dash-3',
+      psk: 'wireguard-psk-secret',
+      'pre-shared-key': 'ss2022-psk-secret',
+      'custom-preshared-val': 'custom-psk-secret',
+      username: 'socks-user-secret',
+      user: 'ssh-user-secret',
+      'plugin-opts': {
+        mode: 'tls',
+        host: 'plugin.example.net',
+        key: 'nested-plugin-secret-key',
+      },
+      'ws-opts': {
+        path: '/tunnel?ed=2048&token=ws-query-secret-999',
+        headers: {
+          Host: 'ws.example.net',
+          'Sec-WebSocket-Protocol': 'bearer-subproto-secret',
+        },
+      },
+      'http-opts': {
+        method: 'GET',
+        path: ['/v1/stream?passphrase=http-path-secret', '/health'],
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+        },
+      },
+      'grpc-opts': {
+        'grpc-service-name': 'public-grpc-name',
+      },
+      benignWs: {
+        path: '/ws?ed=2048',
+      },
+    };
+
+    const { sanitizedOutbound, secretPayload } = extractAndStripNodeSecrets(outbound);
+    const sanitizedJson = JSON.stringify(sanitizedOutbound);
+
+    expect(sanitizedJson).not.toContain('hy-auth-secret-1');
+    expect(sanitizedJson).not.toContain('hy-auth-prefix-2');
+    expect(sanitizedJson).not.toContain('hy-auth-dash-3');
+    expect(sanitizedJson).not.toContain('wireguard-psk-secret');
+    expect(sanitizedJson).not.toContain('ss2022-psk-secret');
+    expect(sanitizedJson).not.toContain('custom-psk-secret');
+    expect(sanitizedJson).not.toContain('socks-user-secret');
+    expect(sanitizedJson).not.toContain('ssh-user-secret');
+    expect(sanitizedJson).not.toContain('nested-plugin-secret-key');
+    expect(sanitizedJson).not.toContain('ws-query-secret-999');
+    expect(sanitizedJson).not.toContain('bearer-subproto-secret');
+    expect(sanitizedJson).not.toContain('http-path-secret');
+
+    // Benign User-Agent header and non-secret ws path (?ed=2048) remain in sanitizedOutbound
+    expect(sanitizedOutbound['http-opts']).toEqual({
+      method: 'GET',
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    expect(sanitizedOutbound.benignWs).toEqual({ path: '/ws?ed=2048' });
+
+    const rehydrated = deepMergeOutboundRecords(
+      sanitizedOutbound,
+      JSON.parse(JSON.stringify(secretPayload)) as Record<string, unknown>,
+    );
+    expect(rehydrated).toEqual(outbound);
+  });
 });

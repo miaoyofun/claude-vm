@@ -153,7 +153,9 @@ export class SecretVault {
     this.keyFilePath = path.join(this.dataDir, '.vault.key');
     this.safeStorage = options.safeStorage ?? null;
 
+    this.assertSafeDataDirectory();
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    this.assertSafeDataDirectory();
     try {
       fs.chmodSync(this.dataDir, 0o700);
     } catch {
@@ -363,17 +365,96 @@ export class SecretVault {
     return freshKey;
   }
 
-  private tryParseEnvelopeFile(filePath: string): Record<string, StoredSecretRecord> | null {
+  private assertSafeDataDirectory(): void {
     try {
-      if (!fs.existsSync(filePath)) {
+      const lstat = fs.lstatSync(this.dataDir);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing symlink SecretVault dataDir at "${this.dataDir}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      if (!lstat.isDirectory()) {
+        throw new Error(`Invalid SecretVault dataDir at "${this.dataDir}": expected directory.`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private assertRegularFileOrMissing(filePath: string, label: string): boolean {
+    try {
+      const lstat = fs.lstatSync(filePath);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing symlink ${label} at "${filePath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      if (!lstat.isFile()) {
+        throw new Error(`Invalid ${label} at "${filePath}": expected regular file.`);
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private readEnvelopeUtf8Safe(filePath: string, label: string): string | null {
+    if (!this.assertRegularFileOrMissing(filePath, label)) {
+      return null;
+    }
+    const noFollowFlag = process.platform !== 'win32' ? (fs.constants.O_NOFOLLOW ?? 0) : 0;
+    let fd: number;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag);
+    } catch (err) {
+      const errno = err as NodeJS.ErrnoException;
+      if (errno?.code === 'ENOENT') {
         return null;
       }
-      const raw = fs.readFileSync(filePath, 'utf8');
+      if (errno?.code === 'ELOOP') {
+        throw new Error(
+          `Refusing symlink ${label} at "${filePath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      throw err;
+    }
+
+    try {
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile()) {
+        throw new Error(`Invalid ${label} at "${filePath}": expected regular file.`);
+      }
+      return fs.readFileSync(fd, 'utf8');
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  private tryParseEnvelopeFile(
+    filePath: string,
+    label: string,
+  ): Record<string, StoredSecretRecord> | null {
+    const raw = this.readEnvelopeUtf8Safe(filePath, label);
+    if (raw === null) {
+      return null;
+    }
+    try {
       const parsed = JSON.parse(raw) as Partial<SecretsEnvelopeFile>;
       if (
         !parsed ||
         typeof parsed !== 'object' ||
         Array.isArray(parsed) ||
+        (parsed.version !== undefined && parsed.version !== 1) ||
         !parsed.records ||
         typeof parsed.records !== 'object' ||
         Array.isArray(parsed.records)
@@ -397,34 +478,61 @@ export class SecretVault {
   }
 
   private loadFromDisk(): void {
-    const primaryExists = fs.existsSync(this.vaultFilePath);
+    const primaryExists = this.assertRegularFileOrMissing(this.vaultFilePath, 'secrets.enc.json');
+    const backupExists = this.assertRegularFileOrMissing(
+      this.backupFilePath,
+      'secrets.enc.json.bak',
+    );
+
     if (primaryExists) {
-      const primaryRecords = this.tryParseEnvelopeFile(this.vaultFilePath);
+      const primaryRecords = this.tryParseEnvelopeFile(this.vaultFilePath, 'secrets.enc.json');
       if (primaryRecords !== null) {
         this.records = primaryRecords;
         return;
       }
     }
 
-    const backupRecords = this.tryParseEnvelopeFile(this.backupFilePath);
-    if (backupRecords !== null) {
-      this.records = backupRecords;
-      try {
-        const envelope: SecretsEnvelopeFile = {
-          version: 1,
-          records: backupRecords,
-        };
-        this.writeAtomicWithFsync(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
-      } catch {
-        // Best-effort primary vault restoration from .bak
+    if (backupExists) {
+      const backupRecords = this.tryParseEnvelopeFile(
+        this.backupFilePath,
+        'secrets.enc.json.bak',
+      );
+      if (backupRecords !== null) {
+        this.records = backupRecords;
+        try {
+          const envelope: SecretsEnvelopeFile = {
+            version: 1,
+            records: backupRecords,
+          };
+          this.writeAtomicWithFsync(
+            this.vaultFilePath,
+            `${JSON.stringify(envelope, null, 2)}\n`,
+            'secrets.enc.json',
+          );
+        } catch {
+          // Best-effort primary vault restoration from .bak
+        }
+        return;
       }
-      return;
+    }
+
+    if (primaryExists || backupExists) {
+      throw new Error(
+        'Fail-closed: SecretVault envelope on disk (secrets.enc.json / secrets.enc.json.bak) is corrupted and could not be recovered. Refusing to reset SecretVault.',
+      );
     }
 
     this.records = Object.create(null) as Record<string, StoredSecretRecord>;
   }
 
-  private writeAtomicWithFsync(targetPath: string, data: string | Buffer): void {
+  private writeAtomicWithFsync(
+    targetPath: string,
+    data: string | Buffer,
+    label = path.basename(targetPath),
+  ): void {
+    this.assertSafeDataDirectory();
+    this.assertRegularFileOrMissing(targetPath, label);
+
     const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     const noFollowFlag = process.platform !== 'win32' ? (fs.constants.O_NOFOLLOW ?? 0) : 0;
     let fd: number | null = null;
@@ -448,6 +556,7 @@ export class SecretVault {
       fs.closeSync(fd);
       fd = null;
       fs.chmodSync(tmpPath, 0o600);
+      this.assertRegularFileOrMissing(targetPath, label);
       fs.renameSync(tmpPath, targetPath);
     } catch (err) {
       if (fd !== null) {
@@ -467,15 +576,22 @@ export class SecretVault {
   }
 
   private persistAtomically(recordsToPersist: Record<string, StoredSecretRecord>): void {
+    this.assertSafeDataDirectory();
+    this.assertRegularFileOrMissing(this.vaultFilePath, 'secrets.enc.json');
+    this.assertRegularFileOrMissing(this.backupFilePath, 'secrets.enc.json.bak');
+
     const envelope: SecretsEnvelopeFile = {
       version: 1,
       records: recordsToPersist,
     };
     const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
-    this.writeAtomicWithFsync(this.vaultFilePath, serialized);
+    this.writeAtomicWithFsync(this.vaultFilePath, serialized, 'secrets.enc.json');
     try {
-      this.writeAtomicWithFsync(this.backupFilePath, serialized);
-    } catch {
+      this.writeAtomicWithFsync(this.backupFilePath, serialized, 'secrets.enc.json.bak');
+    } catch (err) {
+      if (err instanceof Error && /Refusing symlink|expected regular file/.test(err.message)) {
+        throw err;
+      }
       // Best-effort .bak sync after primary atomic commit succeeds
     }
   }

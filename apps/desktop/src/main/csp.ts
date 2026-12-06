@@ -17,7 +17,8 @@ export interface GuestClipboardWriteRecord {
 }
 
 export function hashClipboardTextSha256(text: string): string {
-  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  const canonical = text.replace(/\r\n?/g, '\n');
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
 /**
@@ -114,10 +115,8 @@ export function redactRuntimeStatusForPopout(
   };
 }
 
-/**
- * Pins VNC popout window top-level navigations strictly to the exact `?view=vnc-popout&profileId=<id>` URL.
- */
-export function isAllowedPopoutNavigationUrl(
+function isAllowedPinnedViewNavigationUrl(
+  expectedView: 'vnc-popout' | 'translator-companion',
   targetUrl: string,
   profileId: string,
   allowedIndexFilePathname: string,
@@ -130,7 +129,7 @@ export function isAllowedPopoutNavigationUrl(
   try {
     const parsed = new URL(targetUrl);
     if (
-      parsed.searchParams.get('view') !== 'vnc-popout' ||
+      parsed.searchParams.get('view') !== expectedView ||
       parsed.searchParams.get('profileId') !== profileId
     ) {
       return false;
@@ -147,6 +146,47 @@ export function isAllowedPopoutNavigationUrl(
   } catch {
     return false;
   }
+}
+
+/**
+ * Pins VNC popout window top-level navigations strictly to the exact `?view=vnc-popout&profileId=<id>` URL.
+ */
+export function isAllowedPopoutNavigationUrl(
+  targetUrl: string,
+  profileId: string,
+  allowedIndexFilePathname: string,
+  allowedDevOrigin: string | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isAllowedPinnedViewNavigationUrl(
+    'vnc-popout',
+    targetUrl,
+    profileId,
+    allowedIndexFilePathname,
+    allowedDevOrigin,
+    platform,
+  );
+}
+
+/**
+ * Pins translator companion window top-level navigations strictly to the exact
+ * `?view=translator-companion&profileId=<id>` URL.
+ */
+export function isAllowedCompanionNavigationUrl(
+  targetUrl: string,
+  profileId: string,
+  allowedIndexFilePathname: string,
+  allowedDevOrigin: string | null,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isAllowedPinnedViewNavigationUrl(
+    'translator-companion',
+    targetUrl,
+    profileId,
+    allowedIndexFilePathname,
+    allowedDevOrigin,
+    platform,
+  );
 }
 
 const BASE_CONNECT_SOURCES = [

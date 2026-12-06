@@ -138,7 +138,9 @@ export interface TunnelEndpointInfo {
 interface RegisteredClientSession {
   sessionId: string;
   profileId: string;
+  explicitProfileId?: string;
   ws: WebSocket;
+  authenticated: boolean;
   connectedAt: string;
   lastActivityAt: string;
 }
@@ -249,6 +251,46 @@ function sendJsonFrame(ws: WebSocket, frame: TunnelFrame): void {
   ws.send(JSON.stringify(frame));
 }
 
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceHostPathVariants(haystack: string, rawNeedle: string, replacement: string): string {
+  if (!haystack || !rawNeedle || rawNeedle === '/' || /^[A-Za-z]:[\\/]*$/.test(rawNeedle)) {
+    return haystack;
+  }
+  const winDriveMatch = /^([A-Za-z]:)[\\/](.+)$/.exec(rawNeedle);
+  let prefixPattern: string;
+  let segments: string[];
+  if (winDriveMatch) {
+    prefixPattern = `${escapeRegExpLiteral(winDriveMatch[1]!)}(?:\\\\\\\\|[\\\\/])+`;
+    segments = winDriveMatch[2]!.split(/[\\/]+/).filter(Boolean);
+  } else if (rawNeedle.startsWith('/') || rawNeedle.startsWith('\\')) {
+    prefixPattern = '(?:\\\\\\\\|[\\\\/])+';
+    segments = rawNeedle.split(/[\\/]+/).filter(Boolean);
+  } else {
+    prefixPattern = '';
+    segments = rawNeedle.split(/[\\/]+/).filter(Boolean);
+  }
+  if (segments.length === 0) {
+    return haystack;
+  }
+  const rootPattern = `${prefixPattern}${segments.map(escapeRegExpLiteral).join('(?:\\\\\\\\|[\\\\/])+')}`;
+  const fullRegex = new RegExp(
+    `(${rootPattern})((?:(?:\\\\\\\\|[\\\\/])[A-Za-z0-9._@+~-]+)*)`,
+    'gi',
+  );
+  return haystack.replace(fullRegex, (_full, matchedRoot: string, rawSubpath: string) => {
+    if (!rawSubpath) {
+      return replacement;
+    }
+    if (matchedRoot.includes('\\\\')) {
+      return `${replacement}${rawSubpath.replace(/\\\\/g, '/').replace(/\\/g, '/')}`;
+    }
+    return `${replacement}${rawSubpath.replace(/\\/g, '/')}`;
+  });
+}
+
 function redactFallbackHostPaths(message: string): string {
   if (!message) return message;
   const rawHome = path.resolve(os.homedir()).replace(/[\\/]+$/, '');
@@ -260,10 +302,10 @@ function redactFallbackHostPaths(message: string): string {
   }
   let out = message;
   if (realHome && realHome !== '/') {
-    out = out.split(realHome).join('/home/claudedeck');
+    out = replaceHostPathVariants(out, realHome, '/home/claudedeck');
   }
   if (rawHome && rawHome !== '/') {
-    out = out.split(rawHome).join('/home/claudedeck');
+    out = replaceHostPathVariants(out, rawHome, '/home/claudedeck');
   }
   return out;
 }
@@ -623,10 +665,20 @@ export class TunnelServer {
         typeof rawHeaderSession === 'string' && rawHeaderSession.trim().length > 0
           ? rawHeaderSession.trim()
           : null;
+      const rawHeaderProfile = req.headers['x-claudedeck-profile-id'];
+      const headerProfileId =
+        typeof rawHeaderProfile === 'string' &&
+        rawHeaderProfile.trim().length > 0 &&
+        rawHeaderProfile.trim().length <= 128
+          ? rawHeaderProfile.trim()
+          : null;
       this.pruneClosedSessions();
+      const matchesExistingSessionOrProfile =
+        (headerSessionId !== null && this.sessions.has(headerSessionId)) ||
+        (headerProfileId !== null && this.hasActiveProfileSession(headerProfileId));
       if (
-        headerSessionId &&
-        !this.sessions.has(headerSessionId) &&
+        (headerSessionId !== null || headerProfileId !== null) &&
+        !matchesExistingSessionOrProfile &&
         this.sessions.size >= this.maxSessions
       ) {
         try {
@@ -707,10 +759,10 @@ export class TunnelServer {
         ? headerProfile.trim()
         : undefined;
 
-    let helloCompleted = false;
+    let authenticated = false;
     let preHelloTimer: NodeJS.Timeout | null = setTimeout(() => {
       preHelloTimer = null;
-      if (helloCompleted) {
+      if (authenticated) {
         return;
       }
       try {
@@ -745,7 +797,10 @@ export class TunnelServer {
     };
 
     if (registeredSessionId) {
-      if (!this.registerSession(registeredSessionId, ws, resolvedProfileId)) {
+      // Never overwrite or close an already-authenticated active session/profileId before valid hello token auth!
+      if (this.hasAuthenticatedConflict(registeredSessionId, resolvedProfileId)) {
+        registeredSessionId = null;
+      } else if (!this.registerSession(registeredSessionId, ws, resolvedProfileId, false)) {
         clearPreHelloTimer();
         return;
       }
@@ -794,7 +849,7 @@ export class TunnelServer {
 
       const frame = frameResult.data;
       if (frame.type === 'hello') {
-        if (frame.token !== undefined && !verifyBearerTokenConstantTime(frame.token, this.token)) {
+        if (!frame.token || !verifyBearerTokenConstantTime(frame.token, this.token)) {
           clearPreHelloTimer();
           this.recordFailedAuthAttempt(remoteIp, Date.now());
           try {
@@ -814,12 +869,12 @@ export class TunnelServer {
             this.sessions.delete(registeredSessionId);
           }
         }
-        if (!this.registerSession(frame.sessionId, ws, resolvedProfileId)) {
+        if (!this.registerSession(frame.sessionId, ws, resolvedProfileId, true)) {
           clearPreHelloTimer();
           return;
         }
         registeredSessionId = frame.sessionId;
-        helloCompleted = true;
+        authenticated = true;
         clearPreHelloTimer();
         try {
           sendJsonFrame(ws, {
@@ -829,6 +884,35 @@ export class TunnelServer {
           });
         } catch {
           // ignore if socket closed concurrently
+        }
+        return;
+      }
+
+      if (!authenticated) {
+        clearPreHelloTimer();
+        if (frame.type === 'rpc_request' && ws.readyState === WebSocket.OPEN) {
+          try {
+            sendJsonFrame(ws, {
+              type: 'rpc_response',
+              id: frame.id,
+              ok: false,
+              error: {
+                code: 'UNAUTHENTICATED',
+                message: 'Tunnel hello authentication must complete before sending RPC requests.',
+              },
+            });
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          ws.close(4001, 'Tunnel hello authentication required');
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
         }
         return;
       }
@@ -884,17 +968,102 @@ export class TunnelServer {
     }
   }
 
-  private registerSession(sessionId: string, ws: WebSocket, profileId?: string): boolean {
+  private hasActiveProfileSession(profileId: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (
+        session.ws.readyState !== WebSocket.CLOSED &&
+        (session.profileId === profileId || session.explicitProfileId === profileId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasAuthenticatedConflict(sessionId: string, profileId?: string): boolean {
+    this.pruneClosedSessions();
+    const existingById = this.sessions.get(sessionId);
+    if (existingById && existingById.authenticated && existingById.ws.readyState !== WebSocket.CLOSED) {
+      return true;
+    }
+    if (profileId) {
+      for (const session of this.sessions.values()) {
+        if (
+          session.authenticated &&
+          session.ws.readyState !== WebSocket.CLOSED &&
+          (session.profileId === profileId || session.explicitProfileId === profileId)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private supersedeSessionEntry(entry: RegisteredClientSession): void {
+    for (const [id, pending] of this.pendingRpcs.entries()) {
+      if (pending.ws === entry.ws) {
+        clearTimeout(pending.timer);
+        this.pendingRpcs.delete(id);
+        pending.reject(
+          new TunnelRpcError(
+            'SESSION_SUPERSEDED',
+            'Tunnel session was replaced by a newer client connection.',
+          ),
+        );
+      }
+    }
+    if (
+      entry.ws.readyState === WebSocket.OPEN ||
+      entry.ws.readyState === WebSocket.CONNECTING
+    ) {
+      try {
+        entry.ws.close(4000, 'Replaced by newer tunnel session');
+      } catch {
+        try {
+          entry.ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private registerSession(
+    sessionId: string,
+    ws: WebSocket,
+    profileId?: string,
+    isAuthenticated = false,
+  ): boolean {
     this.pruneClosedSessions();
     const existing = this.sessions.get(sessionId);
     const nowIso = new Date().toISOString();
     if (existing && existing.ws === ws) {
       existing.lastActivityAt = nowIso;
+      if (isAuthenticated) {
+        existing.authenticated = true;
+      }
       if (profileId) {
         existing.profileId = profileId;
+        existing.explicitProfileId = profileId;
       }
     } else {
-      if (!existing && this.sessions.size >= this.maxSessions) {
+      const conflictingProfileEntries: Array<[string, RegisteredClientSession]> = [];
+      if (isAuthenticated && profileId) {
+        for (const [otherId, otherSession] of this.sessions.entries()) {
+          if (
+            otherId !== sessionId &&
+            otherSession.ws !== ws &&
+            (otherSession.profileId === profileId || otherSession.explicitProfileId === profileId)
+          ) {
+            conflictingProfileEntries.push([otherId, otherSession]);
+          }
+        }
+      }
+
+      const netSessionsAfter =
+        this.sessions.size - (existing ? 1 : 0) - conflictingProfileEntries.length + 1;
+      if (netSessionsAfter > this.maxSessions) {
         try {
           ws.close(1013, 'Maximum tunnel sessions reached');
         } catch {
@@ -906,38 +1075,19 @@ export class TunnelServer {
         }
         return false;
       }
+      for (const [otherId, otherSession] of conflictingProfileEntries) {
+        this.sessions.delete(otherId);
+        this.supersedeSessionEntry(otherSession);
+      }
       if (existing) {
-        for (const [id, pending] of this.pendingRpcs.entries()) {
-          if (pending.ws === existing.ws) {
-            clearTimeout(pending.timer);
-            this.pendingRpcs.delete(id);
-            pending.reject(
-              new TunnelRpcError(
-                'SESSION_SUPERSEDED',
-                'Tunnel session was replaced by a newer client connection.',
-              ),
-            );
-          }
-        }
-        if (
-          existing.ws.readyState === WebSocket.OPEN ||
-          existing.ws.readyState === WebSocket.CONNECTING
-        ) {
-          try {
-            existing.ws.close(4000, 'Replaced by newer tunnel session');
-          } catch {
-            try {
-              existing.ws.terminate();
-            } catch {
-              // ignore
-            }
-          }
-        }
+        this.supersedeSessionEntry(existing);
       }
       this.sessions.set(sessionId, {
         sessionId,
         profileId: profileId ?? sessionId,
+        explicitProfileId: profileId,
         ws,
+        authenticated: isAuthenticated,
         connectedAt: nowIso,
         lastActivityAt: nowIso,
       });
@@ -1986,6 +2136,10 @@ export class TunnelClient {
               this.startHeartbeat(ws, gen);
               resolve();
             }
+            return;
+          }
+
+          if (!handshakeDone || this.ws !== ws) {
             return;
           }
 

@@ -16,6 +16,7 @@ export DEBIAN_FRONTEND=noninteractive
 PREPARE_TEMPLATE=0
 PREPARE_TEMPLATE_ONLY=0
 COMPACT_CACHES_ONLY=0
+ENSURE_CLAUDE_DESKTOP_ONLY=0
 SKIP_CLAUDE_DESKTOP_APT=0
 
 ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/claude-desktop/key.asc}"
@@ -34,6 +35,9 @@ Options:
   --prepare-template-only    Only perform golden-image template cleanup (no apt/npm).
   --compact-caches           Purge guest APT/npm/journal caches, fstrim disk, write
                              /etc/claude-vm/guest-cache-compacted, and exit 0.
+  --ensure-claude-desktop    Ensure procps, libglib2.0-bin, and claude-desktop APT
+                             package are installed (re-verifies even when
+                             /etc/claude-vm/guest-provisioned already exists).
   --skip-claude-desktop-apt  Skip configuring Anthropic Linux APT repository and
                              installing claude-desktop (CLI + base packages only).
   -h, --help                 Show this help message.
@@ -57,6 +61,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --compact-caches)
       COMPACT_CACHES_ONLY=1
+      shift
+      ;;
+    --ensure-claude-desktop)
+      ENSURE_CLAUDE_DESKTOP_ONLY=1
       shift
       ;;
     --skip-claude-desktop-apt)
@@ -129,6 +137,8 @@ install_base_packages() {
   apt-get install -y --no-install-recommends \
     nftables \
     iproute2 \
+    procps \
+    libglib2.0-bin \
     socat \
     tini \
     bindfs \
@@ -206,6 +216,7 @@ configure_anthropic_desktop_apt_repo() {
   #   2. Write /etc/apt/sources.list.d/anthropic.sources pinned to Signed-By
   #   3. Install the `claude-desktop` package via apt-get
   install -d -m 0755 /etc/apt/keyrings
+  rm -f "${ANTHROPIC_SOURCES_PATH}.disabled"
 
   local arch
   arch="$(dpkg --print-architecture)"
@@ -230,6 +241,9 @@ EOF
     chmod 0644 "${ANTHROPIC_SOURCES_PATH}"
 
     if apt-get update && apt-get install -y --no-install-recommends claude-desktop; then
+      install -d -m 0755 /etc/claude-vm
+      printf 'v1\n' > /etc/claude-vm/claude-desktop-installed
+      chmod 0644 /etc/claude-vm/claude-desktop-installed
       echo "[claudedeck-guest] Installed claude-desktop from Anthropic official Linux APT repository."
     else
       echo "[claudedeck-guest] Warning: claude-desktop APT install did not complete for arch '${arch}'." >&2
@@ -318,10 +332,39 @@ prepare_golden_template() {
   echo "[claudedeck-guest] Template sealed: /etc/machine-id is 0 bytes and /var/lib/dbus/machine-id removed."
 }
 
+if [[ "${ENSURE_CLAUDE_DESKTOP_ONLY}" -eq 1 ]]; then
+  configure_apt_clean_policy
+  NEED_BASE_TOOLS=0
+  if ! command -v ps >/dev/null 2>&1 || ! command -v pgrep >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1; then
+    NEED_BASE_TOOLS=1
+  fi
+  NEED_DESKTOP=0
+  if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]] && ! command -v claude-desktop >/dev/null 2>&1; then
+    NEED_DESKTOP=1
+  fi
+  if [[ "${NEED_BASE_TOOLS}" -eq 1 ]]; then
+    apt-get update
+    apt-get install -y --no-install-recommends procps libglib2.0-bin
+  fi
+  if [[ "${NEED_DESKTOP}" -eq 1 ]]; then
+    configure_anthropic_desktop_apt_repo
+  fi
+  if [[ "${NEED_BASE_TOOLS}" -eq 1 || "${NEED_DESKTOP}" -eq 1 ]]; then
+    cleanup_guest_caches
+  fi
+  if [[ -d /run ]]; then
+    install -d -m 0700 -o root -g root /run/claudedeck
+    : > /run/claudedeck/.claude-desktop-ensured
+    chmod 0600 /run/claudedeck/.claude-desktop-ensured
+  fi
+  echo "[claudedeck-guest] Ensure claude-desktop check complete."
+  exit 0
+fi
+
 if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 ]]; then
   install_base_packages
   install_claude_code_cli
-  if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
+  if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]] && ! command -v claude-desktop >/dev/null 2>&1; then
     configure_anthropic_desktop_apt_repo
   fi
   setup_claudedeck_guest_layout
@@ -330,6 +373,12 @@ fi
 
 if [[ "${PREPARE_TEMPLATE}" -eq 1 ]]; then
   prepare_golden_template
+fi
+
+if [[ -d /run && "${PREPARE_TEMPLATE}" -eq 0 ]]; then
+  install -d -m 0700 -o root -g root /run/claudedeck
+  : > /run/claudedeck/.claude-desktop-ensured
+  chmod 0600 /run/claudedeck/.claude-desktop-ensured
 fi
 
 install -d -m 0755 /etc/claude-vm \

@@ -156,6 +156,25 @@ function formatPreviewProtocol(line: ParsedAutoProxyLine): string {
   return PROTOCOL_DISPLAY_LABELS[line.protocol];
 }
 
+type ProxyNodeHealthFilter = 'ALL' | 'HEALTHY' | 'FAILED' | 'UNPROBED';
+
+function isChainHopSkippedNode(node: { lastError: string | null }): boolean {
+  return Boolean(node.lastError && /skipped direct tcp probe/i.test(node.lastError));
+}
+
+function classifyProxyNodeHealth(node: {
+  latencyMs: number | null;
+  lastError: string | null;
+}): 'HEALTHY' | 'FAILED' | 'UNPROBED' {
+  if (node.latencyMs !== null && Number.isFinite(node.latencyMs)) {
+    return node.latencyMs < 800 && !node.lastError ? 'HEALTHY' : 'FAILED';
+  }
+  if (node.lastError && !isChainHopSkippedNode(node)) {
+    return 'FAILED';
+  }
+  return 'UNPROBED';
+}
+
 export function ProxyPoolView({
   proxiesState,
   api,
@@ -224,9 +243,10 @@ export function ProxyPoolView({
   const [deletingSourceIds, setDeletingSourceIds] = useState<Set<string>>(() => new Set());
   const [refreshingSourceId, setRefreshingSourceId] = useState<string | null>(null);
 
-  // Instant node search, protocol filter pills, & latency sort state
+  // Instant node search, protocol filter pills, health filter pills, & latency sort state
   const [nodeSearchQuery, setNodeSearchQuery] = useState('');
   const [selectedProtocol, setSelectedProtocol] = useState<ProxyProtocol | 'ALL'>('ALL');
+  const [healthFilter, setHealthFilter] = useState<ProxyNodeHealthFilter>('ALL');
   const [sortByLatency, setSortByLatency] = useState(false);
   const [sortAnnouncement, setSortAnnouncement] = useState('');
   const [showAllPreviewRows, setShowAllPreviewRows] = useState(false);
@@ -636,6 +656,22 @@ export function ProxyPoolView({
     }
   };
 
+  const handleRetryFailedNodes = async (targetNodeIds: string[]) => {
+    if (probingRef.current || targetNodeIds.length === 0) return;
+    probingRef.current = true;
+    setProbing(true);
+    setViewError(null);
+    try {
+      const next = await api.probeNodesLatency(targetNodeIds);
+      onProxiesUpdated(next);
+    } catch (err) {
+      setViewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      probingRef.current = false;
+      setProbing(false);
+    }
+  };
+
   const handleImportSubmit = async () => {
     if (importingRef.current) return;
     if (!sourceName.trim() || !contentOrUrl.trim()) {
@@ -905,10 +941,32 @@ export function ProxyPoolView({
     }
   }, [protocolCounts, selectedProtocol]);
 
+  const healthStats = useMemo(() => {
+    let healthy = 0;
+    let failed = 0;
+    let unprobed = 0;
+    const failedNodeIds: string[] = [];
+    for (const node of proxiesState.nodes) {
+      const kind = classifyProxyNodeHealth(node);
+      if (kind === 'HEALTHY') {
+        healthy += 1;
+      } else if (kind === 'FAILED') {
+        failed += 1;
+        failedNodeIds.push(node.id);
+      } else {
+        unprobed += 1;
+      }
+    }
+    return { healthy, failed, unprobed, failedNodeIds };
+  }, [proxiesState.nodes]);
+
   const displayedNodes = useMemo(() => {
     const q = nodeSearchQuery.trim().toLowerCase();
     const filtered = proxiesState.nodes.filter((node) => {
       if (selectedProtocol !== 'ALL' && node.protocol !== selectedProtocol) {
+        return false;
+      }
+      if (healthFilter !== 'ALL' && classifyProxyNodeHealth(node) !== healthFilter) {
         return false;
       }
       if (!q) return true;
@@ -933,7 +991,7 @@ export function ProxyPoolView({
       if (bHasLatency) return 1;
       return 0;
     });
-  }, [proxiesState.nodes, nodeSearchQuery, selectedProtocol, sortByLatency]);
+  }, [proxiesState.nodes, nodeSearchQuery, selectedProtocol, healthFilter, sortByLatency]);
 
   const visibleProxyNodes = useMemo(
     () =>
@@ -1592,9 +1650,89 @@ export function ProxyPoolView({
                   </button>
                 ))}
               </div>
+
+              <div
+                className="segmented-control"
+                role="group"
+                data-testid="proxy-health-filter-bar"
+                aria-label={t(
+                  '按健康状态筛选代理节点 (Filter proxy nodes by health)',
+                  'Filter proxy nodes by health',
+                )}
+              >
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={healthFilter === 'ALL'}
+                  onClick={() => {
+                    setHealthFilter('ALL');
+                    setShowAllProxyRows(false);
+                  }}
+                >
+                  {t('全部', 'All')}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={healthFilter === 'HEALTHY'}
+                  onClick={() => {
+                    setHealthFilter('HEALTHY');
+                    setShowAllProxyRows(false);
+                  }}
+                >
+                  {t(
+                    `健康 (<800ms) (${healthStats.healthy})`,
+                    `Healthy (<800ms) (${healthStats.healthy})`,
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={healthFilter === 'FAILED'}
+                  onClick={() => {
+                    setHealthFilter('FAILED');
+                    setShowAllProxyRows(false);
+                  }}
+                >
+                  {t(
+                    `异常/超时 (${healthStats.failed})`,
+                    `Failed / Timeout (${healthStats.failed})`,
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  aria-pressed={healthFilter === 'UNPROBED'}
+                  onClick={() => {
+                    setHealthFilter('UNPROBED');
+                    setShowAllProxyRows(false);
+                  }}
+                >
+                  {t(`未测速 (${healthStats.unprobed})`, `Unprobed (${healthStats.unprobed})`)}
+                </button>
+              </div>
             </div>
 
             <div className="toolbar-group">
+              {healthStats.failedNodeIds.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  data-testid="retry-failed-nodes-btn"
+                  disabled={probing}
+                  onClick={() => void handleRetryFailedNodes(healthStats.failedNodeIds)}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  {isEn ? (
+                    `Retry Failed (${healthStats.failedNodeIds.length})`
+                  ) : (
+                    <>
+                      重测异常节点 ({healthStats.failedNodeIds.length})
+                      <span className="sr-only"> (Retry Failed)</span>
+                    </>
+                  )}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="pill-btn proxy-sort-btn"
@@ -1717,6 +1855,7 @@ export function ProxyPoolView({
                         onClick={() => {
                           setNodeSearchQuery('');
                           setSelectedProtocol('ALL');
+                          setHealthFilter('ALL');
                         }}
                       >
                         {t('重置筛选', 'Reset Filters')}

@@ -1,5 +1,35 @@
 export * from './schemas.js';
-export { resolveEffectiveDisplayScale } from './schemas.js';
+export {
+  CustomTranslationChannelSchema,
+  OpenHostTerminalResultSchema,
+  ProfileTranslationStreamSnapshotSchema,
+  TranslateTextInputSchema,
+  TranslateTextResultSchema,
+  TranslatedStreamBlockSchema,
+  TranslationDirectionSchema,
+  TranslationSettingsSchema,
+  TranslationStateSnapshotSchema,
+  TranslationSurfaceSchema,
+  TranslationUsageSnapshotSchema,
+  UpdateTranslationSettingsInputSchema,
+  VncTranslatorControlCommandSchema,
+  VncTranslatorControlResultSchema,
+  resolveEffectiveDisplayScale,
+  type CustomTranslationChannel,
+  type OpenHostTerminalResult,
+  type ProfileTranslationStreamSnapshot,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslatedStreamBlock,
+  type TranslationDirection,
+  type TranslationSettings,
+  type TranslationStateSnapshot,
+  type TranslationSurface,
+  type TranslationUsageSnapshot,
+  type UpdateTranslationSettingsInput,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
+} from './schemas.js';
 export * from './geo-locale.js';
 export * from './mount-guard.js';
 export * from './env-sanitizer.js';

@@ -115,6 +115,7 @@ function buildExclusionSets(
 }
 
 const LAPTOP_HARDWARE = HARDWARE_CATALOG.filter((entry) => entry.category === 'laptop');
+const DESKTOP_HARDWARE = HARDWARE_CATALOG.filter((entry) => entry.category === 'desktop');
 const OEM_SYSTEM_HARDWARE = HARDWARE_CATALOG.filter((entry) => entry.category !== 'motherboard');
 const DESKTOP_CLASS_HARDWARE = HARDWARE_CATALOG.filter(
   (entry) =>
@@ -123,6 +124,50 @@ const DESKTOP_CLASS_HARDWARE = HARDWARE_CATALOG.filter(
     entry.category === 'motherboard',
 );
 const MOTHERBOARD_HARDWARE = HARDWARE_CATALOG.filter((entry) => entry.category === 'motherboard');
+
+const HARDWARE_BY_SHORTCODE_UPPER: ReadonlyMap<string, HardwareCatalogEntry> = new Map(
+  HARDWARE_CATALOG.map((entry) => [entry.shortCode.toUpperCase(), entry]),
+);
+
+const EXPLICIT_HOSTNAME_SHORTCODE_ALIASES: Readonly<Record<string, string>> = {
+  X1C11: 'X1CG11',
+  X1C12: 'X1CG12',
+};
+
+/**
+ * Selects a hardware catalog entry coherent with an explicitly supplied hostname:
+ * - `LAPTOP-*` selects from laptop catalog entries
+ * - `DESKTOP-*` selects from desktop catalog entries
+ * - `<SHORTCODE>-*` matching a catalog `shortCode` (or alias such as `X1C11-*`) selects that hardware model
+ * - otherwise falls back to `pickRandom(HARDWARE_CATALOG)`
+ */
+export function selectCoherentHardwareForExplicitHostname(
+  hostname: string,
+): HardwareCatalogEntry {
+  const trimmed = hostname.trim();
+  const dashIdx = trimmed.indexOf('-');
+  if (dashIdx > 0) {
+    const prefixUpper = trimmed.slice(0, dashIdx).toUpperCase();
+    if (prefixUpper === 'LAPTOP') {
+      return pickRandom(LAPTOP_HARDWARE);
+    }
+    if (prefixUpper === 'DESKTOP') {
+      return pickRandom(DESKTOP_HARDWARE);
+    }
+    const exactMatch = HARDWARE_BY_SHORTCODE_UPPER.get(prefixUpper);
+    if (exactMatch) {
+      return exactMatch;
+    }
+    const aliasCode = EXPLICIT_HOSTNAME_SHORTCODE_ALIASES[prefixUpper];
+    if (aliasCode) {
+      const aliasMatch = HARDWARE_BY_SHORTCODE_UPPER.get(aliasCode);
+      if (aliasMatch) {
+        return aliasMatch;
+      }
+    }
+  }
+  return pickRandom(HARDWARE_CATALOG);
+}
 
 interface CoherentHostSample {
   hostname: string;
@@ -481,7 +526,7 @@ export function generateFingerprint(
         `Explicit hostname "${hostname}" collides with an existing profile fingerprint`,
       );
     }
-    hardware = pickRandom(HARDWARE_CATALOG);
+    hardware = selectCoherentHardwareForExplicitHostname(hostname);
   } else {
     const coherent = sampleCoherentHostnameAndHardware(exclusions.hostnamesLower);
     hostname = coherent.hostname;

@@ -423,11 +423,177 @@ export const RuntimeInstanceInfoSchema = z.object({
 });
 export type RuntimeInstanceInfo = z.infer<typeof RuntimeInstanceInfoSchema>;
 
+export const TranslationSurfaceSchema = z.enum([
+  'vnc',
+  'isolated-web',
+  'claude-code',
+  'manual',
+]);
+export type TranslationSurface = z.infer<typeof TranslationSurfaceSchema>;
+
+export const TranslationDirectionSchema = z.enum(['input', 'output']);
+export type TranslationDirection = z.infer<typeof TranslationDirectionSchema>;
+
+export const CustomTranslationChannelSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().min(1).max(80),
+  apiHost: z.string().url().max(512),
+  model: z.string().min(1).max(120),
+  hasApiKey: z.boolean().default(false),
+});
+export type CustomTranslationChannel = z.infer<typeof CustomTranslationChannelSchema>;
+
+export const TranslationSettingsSchema = z.object({
+  enabled: z.boolean().default(true),
+  inputEnabled: z.boolean().default(true),
+  outputEnabled: z.boolean().default(true),
+  engine: z.string().min(1).max(80).default('google'),
+  autoSendAfterTranslate: z.boolean().default(false),
+  isolatedSidePanelOpen: z.boolean().default(true),
+  allowLocalOllama: z.boolean().default(true),
+  deepseekApiHost: z.string().max(512).default('https://api.deepseek.com'),
+  deepseekModel: z.string().max(120).default('deepseek-chat'),
+  deepseekCustomPrompt: z.string().max(4000).default(''),
+  ollamaApiHost: z.string().max(512).default('http://127.0.0.1:11434/v1'),
+  ollamaModel: z.string().max(120).default('qwen2.5:7b'),
+  deeplApiHost: z.string().max(512).default(''),
+  azureRegion: z.string().max(64).default(''),
+  azureMonthlyCharLimit: z.number().int().min(1000).max(100_000_000).default(1_800_000),
+  dailyUsageEnabled: z.boolean().default(true),
+  dailyCharLimit: z.number().int().min(1000).max(50_000_000).default(200_000),
+  dailyTokenLimit: z.number().int().min(1000).max(50_000_000).default(100_000),
+  glossaryText: z.string().max(65536).default(''),
+  customChannels: z.array(CustomTranslationChannelSchema).max(16).default([]),
+  externalCorePath: z.string().max(1024).nullable().default(null),
+});
+export type TranslationSettings = z.infer<typeof TranslationSettingsSchema>;
+
 export const DeckStateSchema = z.object({
   version: z.literal(1),
   profiles: z.array(ProfileSchema).default([]),
   proxySources: z.array(ProxySourceSchema).default([]),
   proxyNodes: z.array(ProxyNodeSchema).default([]),
   proxyChains: z.array(ProxyChainSchema).default([]),
+  translationSettings: TranslationSettingsSchema.optional(),
 });
 export type DeckState = z.infer<typeof DeckStateSchema>;
+
+export const UpdateTranslationSettingsInputSchema = TranslationSettingsSchema.partial().extend({
+  deepseekApiKey: z.string().max(512).nullable().optional(),
+  deeplApiKey: z.string().max(512).nullable().optional(),
+  azureApiKey: z.string().max(512).nullable().optional(),
+  ollamaApiKey: z.string().max(512).nullable().optional(),
+  customChannelApiKeys: z
+    .record(z.string().min(1).max(64), z.string().max(512).nullable())
+    .optional(),
+});
+export type UpdateTranslationSettingsInput = z.infer<typeof UpdateTranslationSettingsInputSchema>;
+
+export const TranslationUsageSnapshotSchema = z.object({
+  dailyAi: z.object({
+    date: z.string(),
+    characters: z.number().int().nonnegative(),
+    tokens: z.number().int().nonnegative(),
+  }),
+  monthlyAzure: z.object({
+    month: z.string(),
+    characters: z.number().int().nonnegative(),
+  }),
+});
+export type TranslationUsageSnapshot = z.infer<typeof TranslationUsageSnapshotSchema>;
+
+export const TranslationStateSnapshotSchema = z.object({
+  settings: TranslationSettingsSchema,
+  secretPresence: z.object({
+    hasDeepseekApiKey: z.boolean(),
+    hasDeeplApiKey: z.boolean(),
+    hasAzureApiKey: z.boolean(),
+    hasOllamaApiKey: z.boolean(),
+  }),
+  coreInfo: z.object({
+    source: z.enum(['external-dynamic', 'bundled-fallback']),
+    displayPath: z.string(),
+    loadedAt: z.string().datetime(),
+  }),
+  usage: TranslationUsageSnapshotSchema,
+});
+export type TranslationStateSnapshot = z.infer<typeof TranslationStateSnapshotSchema>;
+
+export const TranslateTextInputSchema = z.object({
+  profileId: z.string().uuid(),
+  text: z.string().max(64 * 1024),
+  direction: TranslationDirectionSchema,
+  surface: TranslationSurfaceSchema.default('manual'),
+  engine: z.string().min(1).max(80).optional(),
+  recordInStream: z.boolean().optional(),
+});
+export type TranslateTextInput = z.infer<typeof TranslateTextInputSchema>;
+
+export const VncTranslatorControlCommandSchema = z.discriminatedUnion('action', [
+  z.object({
+    profileId: z.string().uuid(),
+    action: z.literal('send-input'),
+    text: z.string().min(1).max(64 * 1024),
+    submit: z.boolean().default(true),
+  }),
+  z.object({
+    profileId: z.string().uuid(),
+    action: z.literal('capture-selection'),
+  }),
+  z.object({
+    profileId: z.string().uuid(),
+    action: z.literal('dock-companion'),
+    maximizeWorkArea: z.boolean().default(false),
+  }),
+]);
+export type VncTranslatorControlCommand = z.infer<typeof VncTranslatorControlCommandSchema>;
+
+export const VncTranslatorControlResultSchema = z.object({
+  ok: z.boolean(),
+  deliveredToPopout: z.boolean(),
+  companionOpened: z.boolean(),
+});
+export type VncTranslatorControlResult = z.infer<typeof VncTranslatorControlResultSchema>;
+
+export const TranslateTextResultSchema = z.object({
+  text: z.string(),
+  originalText: z.string(),
+  translated: z.boolean(),
+  skipped: z.boolean(),
+  protectedCount: z.number().int().nonnegative(),
+  engine: z.string(),
+  direction: TranslationDirectionSchema,
+  warnings: z.array(z.object({ engine: z.string(), error: z.string() })).default([]),
+});
+export type TranslateTextResult = z.infer<typeof TranslateTextResultSchema>;
+
+export const TranslatedStreamBlockSchema = z.object({
+  id: z.string().min(1),
+  profileId: z.string().uuid(),
+  surface: TranslationSurfaceSchema,
+  direction: TranslationDirectionSchema,
+  originalText: z.string(),
+  translatedText: z.string(),
+  engine: z.string(),
+  status: z.enum(['translating', 'done', 'skipped', 'error']),
+  error: z.string().nullable().default(null),
+  updatedAt: z.string().datetime(),
+});
+export type TranslatedStreamBlock = z.infer<typeof TranslatedStreamBlockSchema>;
+
+export const ProfileTranslationStreamSnapshotSchema = z.object({
+  profileId: z.string().uuid(),
+  blocks: z.array(TranslatedStreamBlockSchema),
+  updatedAt: z.string().datetime(),
+});
+export type ProfileTranslationStreamSnapshot = z.infer<
+  typeof ProfileTranslationStreamSnapshotSchema
+>;
+
+export const OpenHostTerminalResultSchema = z.object({
+  profileId: z.string().uuid(),
+  launched: z.boolean(),
+  launcherPath: z.string().nullable(),
+  commandPreview: z.string(),
+});
+export type OpenHostTerminalResult = z.infer<typeof OpenHostTerminalResultSchema>;

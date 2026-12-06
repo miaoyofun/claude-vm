@@ -351,4 +351,69 @@ describe('SecretVault', () => {
     expect(migratedDarwinVault.getSecret('sec_legacy_keychain')).toBeNull();
     expect(migratedDarwinVault.getSecret(secretId)).toBe('immutable-secret-payload');
   });
+
+  it('recovers when primary secrets.enc.json is corrupt and .bak is valid, but throws fail-closed when both primary and .bak are corrupt', () => {
+    const dataDir = makeTempDir();
+    const vault = new SecretVault({ dataDir, safeStorage: null });
+    const id = vault.putSecret('critical-api-key');
+
+    const primaryPath = path.join(dataDir, 'secrets.enc.json');
+    const bakPath = path.join(dataDir, 'secrets.enc.json.bak');
+
+    // 1. Corrupt primary while .bak remains valid -> recovers cleanly
+    fs.writeFileSync(primaryPath, '{corrupted-primary-json', { mode: 0o600 });
+    const recovered = new SecretVault({ dataDir, safeStorage: null });
+    expect(recovered.getSecret(id)).toBe('critical-api-key');
+
+    // 2. Corrupt BOTH primary and .bak -> MUST throw fail-closed instead of resetting records to {}
+    fs.writeFileSync(primaryPath, '{corrupted-primary-json', { mode: 0o600 });
+    fs.writeFileSync(bakPath, '{"version":1,"records":"not-an-object"}', { mode: 0o600 });
+    expect(() => new SecretVault({ dataDir, safeStorage: null })).toThrow(/Fail-closed/i);
+
+    // 3. Corrupt primary with missing .bak -> ALSO throws fail-closed
+    fs.rmSync(bakPath, { force: true });
+    expect(() => new SecretVault({ dataDir, safeStorage: null })).toThrow(/Fail-closed/i);
+  });
+
+  it('rejects symbolic links on dataDir, secrets.enc.json, and secrets.enc.json.bak via lstatSync + O_NOFOLLOW', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const parent = makeTempDir();
+    const victimFile = path.join(parent, 'victim.json');
+    fs.writeFileSync(victimFile, '{"secret":"do-not-touch"}', { mode: 0o600 });
+
+    // 1. Symlink dataDir
+    const realDir = path.join(parent, 'real-vault-dir');
+    fs.mkdirSync(realDir, { mode: 0o700 });
+    const linkDir = path.join(parent, 'link-vault-dir');
+    fs.symlinkSync(realDir, linkDir);
+    expect(() => new SecretVault({ dataDir: linkDir })).toThrow(
+      /Refusing symlink SecretVault dataDir/i,
+    );
+
+    // 2. Symlink secrets.enc.json
+    const dirWithLinkPrimary = path.join(parent, 'vault-link-primary');
+    fs.mkdirSync(dirWithLinkPrimary, { mode: 0o700 });
+    fs.symlinkSync(victimFile, path.join(dirWithLinkPrimary, 'secrets.enc.json'));
+    expect(() => new SecretVault({ dataDir: dirWithLinkPrimary })).toThrow(
+      /Refusing symlink secrets\.enc\.json/i,
+    );
+    expect(fs.readFileSync(victimFile, 'utf8')).toBe('{"secret":"do-not-touch"}');
+
+    // 3. Symlink secrets.enc.json.bak (both on startup and on putSecret)
+    const dirWithLinkBak = path.join(parent, 'vault-link-bak');
+    const liveVault = new SecretVault({ dataDir: dirWithLinkBak });
+    liveVault.putSecret('initial');
+    fs.rmSync(path.join(dirWithLinkBak, 'secrets.enc.json.bak'));
+    fs.symlinkSync(victimFile, path.join(dirWithLinkBak, 'secrets.enc.json.bak'));
+
+    expect(() => liveVault.putSecret('second')).toThrow(
+      /Refusing symlink secrets\.enc\.json\.bak/i,
+    );
+    expect(() => new SecretVault({ dataDir: dirWithLinkBak })).toThrow(
+      /Refusing symlink secrets\.enc\.json\.bak/i,
+    );
+    expect(fs.readFileSync(victimFile, 'utf8')).toBe('{"secret":"do-not-touch"}');
+  });
 });

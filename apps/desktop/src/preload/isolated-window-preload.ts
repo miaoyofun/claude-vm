@@ -1,11 +1,19 @@
-import { webFrame } from 'electron';
+import { ipcRenderer, webFrame } from 'electron';
 
 const FP_ARG_PREFIX = '--claudedeck-fp-b64=';
 const LANG_TAG_REGEX = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 const WEBGL_TEXT_REGEX = /^[A-Za-z0-9 ._,():/-]{2,128}$/;
 const REALM_GUARD_TOKEN_REGEX = /^[0-9a-f]{32}$/i;
+const AUDIO_SINK_NAME_REGEX = /^[a-z0-9_-]{4,64}$/i;
+
+export const ISOLATED_TRANSLATOR_IPC_CHANNELS = {
+  GET_CONFIG: 'claudedeck:isolated-i18n:get-config',
+  TRANSLATE_INPUT: 'claudedeck:isolated-i18n:translate-input',
+  PUSH_OUTPUT: 'claudedeck:isolated-i18n:push-output',
+} as const;
 
 export type AllowedDeviceMemoryGb = 4 | 8 | 16 | 32;
+export type AllowedAudioMaxChannels = 2 | 4;
 
 export interface SanitizedIsolatedFingerprint {
   screenWidth: number;
@@ -20,6 +28,8 @@ export interface SanitizedIsolatedFingerprint {
   webglVendor: string | null;
   webglRenderer: string | null;
   realmGuardToken?: string;
+  audioSinkName?: string;
+  audioMaxChannels?: AllowedAudioMaxChannels;
 }
 
 function generateRandomRealmGuardToken(): string {
@@ -191,6 +201,27 @@ export function parseSanitizedFingerprintArg(
     realmGuardToken = record.realmGuardToken.toLowerCase();
   }
 
+  let audioSinkName: string | undefined;
+  if (record.audioSinkName !== undefined && record.audioSinkName !== null) {
+    if (
+      typeof record.audioSinkName !== 'string' ||
+      !AUDIO_SINK_NAME_REGEX.test(record.audioSinkName)
+    ) {
+      return null;
+    }
+    audioSinkName = record.audioSinkName;
+  }
+
+  let audioMaxChannels: AllowedAudioMaxChannels | undefined;
+  if (record.audioMaxChannels !== undefined && record.audioMaxChannels !== null) {
+    if (record.audioMaxChannels !== 2 && record.audioMaxChannels !== 4) {
+      return null;
+    }
+    audioMaxChannels = record.audioMaxChannels;
+  } else if (audioSinkName !== undefined) {
+    audioMaxChannels = /(?:4i4|204hd|404hd|ur24c|ur44c)/i.test(audioSinkName) ? 4 : 2;
+  }
+
   const pixelRatio: 1 | 2 = rawRatio === 2 ? 2 : 1;
   const disableWebgl = record.webgl === 'disabled';
   const blockCanvasReadback = record.canvas === 'block-readback';
@@ -209,6 +240,8 @@ export function parseSanitizedFingerprintArg(
     webglVendor,
     webglRenderer,
     ...(realmGuardToken ? { realmGuardToken } : {}),
+    ...(audioSinkName ? { audioSinkName } : {}),
+    ...(audioMaxChannels ? { audioMaxChannels } : {}),
   };
 }
 
@@ -225,6 +258,17 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     typeof fp.realmGuardToken === 'string' && REALM_GUARD_TOKEN_REGEX.test(fp.realmGuardToken)
       ? fp.realmGuardToken.toLowerCase()
       : generateRandomRealmGuardToken();
+  const safeAudioSinkName =
+    typeof fp.audioSinkName === 'string' && AUDIO_SINK_NAME_REGEX.test(fp.audioSinkName)
+      ? fp.audioSinkName
+      : null;
+  const safeAudioMaxChannels: AllowedAudioMaxChannels =
+    fp.audioMaxChannels === 4 ||
+    (fp.audioMaxChannels === undefined &&
+      safeAudioSinkName !== null &&
+      /(?:4i4|204hd|404hd|ur24c|ur44c)/i.test(safeAudioSinkName))
+      ? 4
+      : 2;
 
   // Serialize strictly validated numeric/boolean/BCP-47/GPU-ASCII primitives only — zero untrusted text interpolation.
   const safeConfigLiteral = JSON.stringify({
@@ -240,6 +284,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     webglVendor: safeWebglVendor,
     webglRenderer: safeWebglRenderer,
     realmGuardToken: safeRealmGuardToken,
+    audioSinkName: safeAudioSinkName,
+    audioMaxChannels: safeAudioMaxChannels,
   });
 
   return `(() => {
@@ -358,6 +404,26 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       "Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvases may not be exported.";
     const TAINTED_VIDEOFRAME_MSG =
       "Failed to construct 'VideoFrame': Tainted canvases may not be exported.";
+    const TAINTED_CREATEIMAGEBITMAP_MSG =
+      "Failed to execute 'createImageBitmap' on 'Window': The canvas has been tainted by cross-origin data.";
+    const TAINTED_WEBGPU_COPY_MSG =
+      "Failed to execute 'copyExternalImageToTexture' on 'GPUQueue': Origin-tainted source may not be copied.";
+
+    const fnv1a32 = (str) => {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < str.length; i += 1) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      return h >>> 0;
+    };
+
+    const audioNoiseSeed =
+      cfg.noiseSeed > 0
+        ? typeof cfg.audioSinkName === 'string' && cfg.audioSinkName.length > 0
+          ? ((cfg.noiseSeed ^ fnv1a32(cfg.audioSinkName)) >>> 0) || 0x9e3779b9
+          : cfg.noiseSeed >>> 0
+        : 0;
 
     const layoutSeed =
       (cfg.noiseSeed >>> 0) || ((cfg.screenWidth * 31 + cfg.screenHeight * 17) >>> 0) || 1;
@@ -537,12 +603,28 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         } catch {}
       };
 
-      const patchFrameOwnerProto = (FrameCtor) => {
-        if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) return;
+      const captureFrameGetters = (FrameCtor) => {
+        if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) {
+          return { cwGet: null, cdGet: null };
+        }
         const proto = FrameCtor.prototype;
         const cwDesc = RObject.getOwnPropertyDescriptor(proto, 'contentWindow');
-        if (cwDesc && typeof cwDesc.get === 'function') {
-          const origCwGet = cwDesc.get;
+        const cdDesc = RObject.getOwnPropertyDescriptor(proto, 'contentDocument');
+        return {
+          cwGet: cwDesc && typeof cwDesc.get === 'function' ? cwDesc.get : null,
+          cdGet: cdDesc && typeof cdDesc.get === 'function' ? cdDesc.get : null,
+        };
+      };
+
+      const iframeNativeGetters = captureFrameGetters(G.HTMLIFrameElement);
+      const frameNativeGetters = captureFrameGetters(G.HTMLFrameElement);
+      const objectNativeGetters = captureFrameGetters(G.HTMLObjectElement);
+
+      const patchFrameOwnerProto = (FrameCtor, nativeGetters) => {
+        if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) return;
+        const proto = FrameCtor.prototype;
+        if (nativeGetters.cwGet) {
+          const origCwGet = nativeGetters.cwGet;
           safeDefine(
             proto,
             'contentWindow',
@@ -558,9 +640,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
             FrameCtor,
           );
         }
-        const cdDesc = RObject.getOwnPropertyDescriptor(proto, 'contentDocument');
-        if (cdDesc && typeof cdDesc.get === 'function') {
-          const origCdGet = cdDesc.get;
+        if (nativeGetters.cdGet) {
+          const origCdGet = nativeGetters.cdGet;
           safeDefine(
             proto,
             'contentDocument',
@@ -580,9 +661,244 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           );
         }
       };
-      patchFrameOwnerProto(G.HTMLIFrameElement);
-      patchFrameOwnerProto(G.HTMLFrameElement);
-      patchFrameOwnerProto(G.HTMLObjectElement);
+      patchFrameOwnerProto(G.HTMLIFrameElement, iframeNativeGetters);
+      patchFrameOwnerProto(G.HTMLFrameElement, frameNativeGetters);
+      patchFrameOwnerProto(G.HTMLObjectElement, objectNativeGetters);
+
+      const isFrameLikeElement = (el) => {
+        if (!el || typeof el !== 'object') return false;
+        if (typeof G.HTMLIFrameElement === 'function' && el instanceof G.HTMLIFrameElement) {
+          return true;
+        }
+        if (typeof G.HTMLFrameElement === 'function' && el instanceof G.HTMLFrameElement) {
+          return true;
+        }
+        if (typeof G.HTMLObjectElement === 'function' && el instanceof G.HTMLObjectElement) {
+          return true;
+        }
+        try {
+          const rawName =
+            typeof el.tagName === 'string'
+              ? el.tagName
+              : typeof el.nodeName === 'string'
+                ? el.nodeName
+                : '';
+          const upper = rawName.toUpperCase();
+          return upper === 'IFRAME' || upper === 'FRAME' || upper === 'OBJECT';
+        } catch {
+          return false;
+        }
+      };
+
+      const patchSingleFrameElement = (el) => {
+        if (!isFrameLikeElement(el)) return;
+        let childWin = null;
+        try {
+          if (
+            iframeNativeGetters.cwGet &&
+            typeof G.HTMLIFrameElement === 'function' &&
+            el instanceof G.HTMLIFrameElement
+          ) {
+            childWin = iframeNativeGetters.cwGet.call(el);
+          } else if (
+            frameNativeGetters.cwGet &&
+            typeof G.HTMLFrameElement === 'function' &&
+            el instanceof G.HTMLFrameElement
+          ) {
+            childWin = frameNativeGetters.cwGet.call(el);
+          } else if (
+            objectNativeGetters.cwGet &&
+            typeof G.HTMLObjectElement === 'function' &&
+            el instanceof G.HTMLObjectElement
+          ) {
+            childWin = objectNativeGetters.cwGet.call(el);
+          } else if ('contentWindow' in el) {
+            childWin = el.contentWindow;
+          }
+        } catch {}
+        if (childWin) {
+          try {
+            patchRealm(childWin);
+          } catch {}
+        }
+        try {
+          let childDoc = null;
+          if (
+            iframeNativeGetters.cdGet &&
+            typeof G.HTMLIFrameElement === 'function' &&
+            el instanceof G.HTMLIFrameElement
+          ) {
+            childDoc = iframeNativeGetters.cdGet.call(el);
+          } else if (
+            frameNativeGetters.cdGet &&
+            typeof G.HTMLFrameElement === 'function' &&
+            el instanceof G.HTMLFrameElement
+          ) {
+            childDoc = frameNativeGetters.cdGet.call(el);
+          } else if (
+            objectNativeGetters.cdGet &&
+            typeof G.HTMLObjectElement === 'function' &&
+            el instanceof G.HTMLObjectElement
+          ) {
+            childDoc = objectNativeGetters.cdGet.call(el);
+          } else if ('contentDocument' in el) {
+            childDoc = el.contentDocument;
+          }
+          if (childDoc && childDoc.defaultView) {
+            patchRealm(childDoc.defaultView);
+          }
+        } catch {}
+      };
+
+      const collectFrameElementsFromNode = (root, out) => {
+        if (!root || typeof root !== 'object') return;
+        if (isFrameLikeElement(root)) {
+          out.push(root);
+        }
+        try {
+          if (typeof root.querySelectorAll === 'function') {
+            const list = root.querySelectorAll('iframe, frame, object');
+            if (list && typeof list.length === 'number') {
+              for (let i = 0; i < list.length; i += 1) {
+                if (list[i]) out.push(list[i]);
+              }
+              return;
+            }
+          }
+        } catch {}
+        try {
+          const children = root.childNodes || root.children;
+          if (children && typeof children.length === 'number') {
+            for (let i = 0; i < children.length; i += 1) {
+              collectFrameElementsFromNode(children[i], out);
+            }
+          }
+        } catch {}
+      };
+
+      const wrapDomNodeMutator = (proto, methodName, expectedLength) => {
+        if (!proto || typeof proto[methodName] !== 'function') return;
+        const origFn = proto[methodName];
+        const wrapped = {
+          [methodName](...args) {
+            const candidates = [];
+            for (let i = 0; i < args.length; i += 1) {
+              collectFrameElementsFromNode(args[i], candidates);
+            }
+            let ret;
+            try {
+              ret = Reflect.apply(origFn, this, args);
+            } catch (err) {
+              throw scrubStack(err, wrapped);
+            }
+            for (let i = 0; i < candidates.length; i += 1) {
+              patchSingleFrameElement(candidates[i]);
+            }
+            if (ret && typeof ret === 'object') {
+              patchSingleFrameElement(ret);
+            }
+            return ret;
+          },
+        }[methodName];
+        markAsNative(wrapped, methodName, expectedLength);
+        try {
+          RObject.defineProperty(proto, methodName, {
+            value: wrapped,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {}
+      };
+
+      const RNode = G.Node;
+      const RElement = G.Element;
+      if (typeof RNode === 'function' && RNode.prototype) {
+        wrapDomNodeMutator(RNode.prototype, 'appendChild', 1);
+        wrapDomNodeMutator(RNode.prototype, 'insertBefore', 2);
+        wrapDomNodeMutator(RNode.prototype, 'replaceChild', 2);
+      }
+      if (typeof RElement === 'function' && RElement.prototype) {
+        wrapDomNodeMutator(RElement.prototype, 'append', 0);
+        wrapDomNodeMutator(RElement.prototype, 'prepend', 0);
+        wrapDomNodeMutator(RElement.prototype, 'before', 0);
+        wrapDomNodeMutator(RElement.prototype, 'after', 0);
+        wrapDomNodeMutator(RElement.prototype, 'replaceWith', 0);
+        wrapDomNodeMutator(RElement.prototype, 'insertAdjacentElement', 2);
+
+        if (typeof RElement.prototype.insertAdjacentHTML === 'function') {
+          const origInsertAdjHtml = RElement.prototype.insertAdjacentHTML;
+          const patchedInsertAdjHtml = {
+            insertAdjacentHTML(...args) {
+              let parentRef = null;
+              try {
+                parentRef = this && typeof this === 'object' ? this.parentNode : null;
+              } catch {}
+              let ret;
+              try {
+                ret = Reflect.apply(origInsertAdjHtml, this, args);
+              } catch (err) {
+                throw scrubStack(err, patchedInsertAdjHtml);
+              }
+              const scanTarget = parentRef || this;
+              const found = [];
+              collectFrameElementsFromNode(scanTarget, found);
+              for (let i = 0; i < found.length; i += 1) {
+                patchSingleFrameElement(found[i]);
+              }
+              return ret;
+            },
+          }.insertAdjacentHTML;
+          markAsNative(patchedInsertAdjHtml, 'insertAdjacentHTML', 2);
+          try {
+            RObject.defineProperty(RElement.prototype, 'insertAdjacentHTML', {
+              value: patchedInsertAdjHtml,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        }
+
+        const innerHtmlOwner = RObject.getOwnPropertyDescriptor(RElement.prototype, 'innerHTML')
+          ? RElement.prototype
+          : typeof G.HTMLElement === 'function' &&
+              G.HTMLElement.prototype &&
+              RObject.getOwnPropertyDescriptor(G.HTMLElement.prototype, 'innerHTML')
+            ? G.HTMLElement.prototype
+            : null;
+        if (innerHtmlOwner) {
+          const innerHtmlDesc = RObject.getOwnPropertyDescriptor(innerHtmlOwner, 'innerHTML');
+          if (innerHtmlDesc && typeof innerHtmlDesc.set === 'function') {
+            const origInnerHtmlSet = innerHtmlDesc.set;
+            const patchedInnerHtmlSet = {
+              innerHTML(val) {
+                let ret;
+                try {
+                  ret = Reflect.apply(origInnerHtmlSet, this, [val]);
+                } catch (err) {
+                  throw scrubStack(err, patchedInnerHtmlSet);
+                }
+                const found = [];
+                collectFrameElementsFromNode(this, found);
+                for (let i = 0; i < found.length; i += 1) {
+                  patchSingleFrameElement(found[i]);
+                }
+                return ret;
+              },
+            }.innerHTML;
+            markAsNative(patchedInnerHtmlSet, 'set innerHTML', 1);
+            try {
+              RObject.defineProperty(innerHtmlOwner, 'innerHTML', {
+                get: innerHtmlDesc.get,
+                set: patchedInnerHtmlSet,
+                enumerable: innerHtmlDesc.enumerable !== false,
+                configurable: true,
+              });
+            } catch {}
+          }
+        }
+      }
 
       const detectOsKind = () => {
         try {
@@ -633,14 +949,27 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           }
           return Math.max(200, cfg.screenHeight - 48);
         };
+        const origMatchMedia =
+          typeof win.matchMedia === 'function' ? win.matchMedia.bind(win) : null;
+        const resolveEffectiveColorDepth = () => {
+          if (origMatchMedia) {
+            try {
+              const mql = origMatchMedia('(min-color: 10)');
+              if (mql && mql.matches === true) {
+                return 30;
+              }
+            } catch {}
+          }
+          return 24;
+        };
         safeDefine(screenTarget, 'width', () => cfg.screenWidth, screenBrandCheck);
         safeDefine(screenTarget, 'height', () => cfg.screenHeight, screenBrandCheck);
         safeDefine(screenTarget, 'availLeft', () => 0, screenBrandCheck);
         safeDefine(screenTarget, 'availTop', calcAvailTop, screenBrandCheck);
         safeDefine(screenTarget, 'availWidth', () => cfg.screenWidth, screenBrandCheck);
         safeDefine(screenTarget, 'availHeight', calcAvailHeight, screenBrandCheck);
-        safeDefine(screenTarget, 'colorDepth', () => 24, screenBrandCheck);
-        safeDefine(screenTarget, 'pixelDepth', () => 24, screenBrandCheck);
+        safeDefine(screenTarget, 'colorDepth', resolveEffectiveColorDepth, screenBrandCheck);
+        safeDefine(screenTarget, 'pixelDepth', resolveEffectiveColorDepth, screenBrandCheck);
         if (hasDedicatedScreenProto) {
           for (const key of [
             'width',
@@ -705,7 +1034,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         defineWindowReadonlyProp('screenTop', calcAvailTop);
         defineWindowReadonlyProp('outerWidth', () => {
           const iw = readWinInnerDim('innerWidth', cfg.screenWidth);
-          return detectOsKind() === 'win' ? iw + 16 : iw;
+          const rawOuterW = detectOsKind() === 'win' ? iw + 16 : iw;
+          return Math.min(cfg.screenWidth, rawOuterW);
         });
         defineWindowReadonlyProp('outerHeight', () => {
           const ih = readWinInnerDim('innerHeight', cfg.screenHeight);
@@ -715,74 +1045,411 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
               toolbarVisible = false;
             }
           } catch {}
-          if (!toolbarVisible) {
-            return ih + (detectOsKind() === 'win' ? 39 : 28);
-          }
-          return ih + chromeToolbarHeight;
+          const rawOuterH = !toolbarVisible
+            ? ih + (detectOsKind() === 'win' ? 39 : 28)
+            : ih + chromeToolbarHeight;
+          return Math.min(cfg.screenHeight, rawOuterH);
         });
       }
 
-      if (typeof G.Intl === 'object' && G.Intl !== null && typeof G.Intl.DateTimeFormat === 'function') {
-        const OrigDTF = G.Intl.DateTimeFormat;
-        const explicitLocaleInstances = new WeakSet();
-        if (OrigDTF.prototype && typeof OrigDTF.prototype.resolvedOptions === 'function') {
-          const origResolvedOptions = OrigDTF.prototype.resolvedOptions;
-          const patchedResolvedOptions = {
-            resolvedOptions(...args) {
-              const opts = Reflect.apply(origResolvedOptions, this, args);
-              if (opts && typeof opts === 'object' && !explicitLocaleInstances.has(this)) {
-                const curLocale = typeof opts.locale === 'string' ? opts.locale : '';
-                const curBase = curLocale.split('-')[0].toLowerCase();
-                if (!curLocale || curBase !== primaryBaseLang) {
-                  opts.locale = primaryLang;
+      const isEmptyLocaleArg = (loc) =>
+        loc === undefined || (Array.isArray(loc) && loc.length === 0);
+
+      if (typeof G.Intl === 'object' && G.Intl !== null) {
+        const normPrimary = primaryLang.toLowerCase();
+        const wrapIntlConstructor = (ctorName, allowCallWithoutNew) => {
+          const OrigCtor = G.Intl[ctorName];
+          if (typeof OrigCtor !== 'function') return;
+          const explicitLocaleInstances = new WeakSet();
+          if (OrigCtor.prototype && typeof OrigCtor.prototype.resolvedOptions === 'function') {
+            const origResolvedOptions = OrigCtor.prototype.resolvedOptions;
+            const patchedResolvedOptions = {
+              resolvedOptions(...args) {
+                let opts;
+                try {
+                  opts = Reflect.apply(origResolvedOptions, this, args);
+                } catch (err) {
+                  throw scrubStack(err, patchedResolvedOptions);
+                }
+                if (opts && typeof opts === 'object' && !explicitLocaleInstances.has(this)) {
+                  const curLocale = typeof opts.locale === 'string' ? opts.locale : '';
+                  const normCur = curLocale.toLowerCase();
+                  if (!normCur || (normCur !== normPrimary && !normCur.startsWith(normPrimary + '-'))) {
+                    opts.locale = primaryLang;
+                  }
+                }
+                return opts;
+              },
+            }.resolvedOptions;
+            markAsNative(patchedResolvedOptions, 'resolvedOptions', 0);
+            try {
+              RObject.defineProperty(OrigCtor.prototype, 'resolvedOptions', {
+                value: patchedResolvedOptions,
+                writable: true,
+                enumerable: false,
+                configurable: true,
+              });
+            } catch {}
+          }
+          try {
+            const PatchedCtor = function (...args) {
+              if (!new.target && !allowCallWithoutNew) {
+                try {
+                  return OrigCtor(...args);
+                } catch (err) {
+                  throw scrubStack(err, PatchedCtor);
                 }
               }
-              return opts;
-            },
-          }.resolvedOptions;
-          markAsNative(patchedResolvedOptions, 'resolvedOptions', 0);
-          try {
-            OrigDTF.prototype.resolvedOptions = patchedResolvedOptions;
-          } catch {}
-        }
-        try {
-          const PatchedDTF = function DateTimeFormat(...args) {
-            const hasExplicitLocale = args.length > 0 && args[0] !== undefined;
-            const effectiveArgs = hasExplicitLocale
-              ? args
-              : args.length > 1
-                ? [primaryLang, ...args.slice(1)]
-                : [primaryLang];
-            const inst = new.target
-              ? Reflect.construct(
-                  OrigDTF,
-                  effectiveArgs,
-                  new.target === PatchedDTF ? OrigDTF : new.target,
-                )
-              : OrigDTF(...effectiveArgs);
-            if (hasExplicitLocale && inst && (typeof inst === 'object' || typeof inst === 'function')) {
-              explicitLocaleInstances.add(inst);
+              const hasExplicitLocale = args.length > 0 && !isEmptyLocaleArg(args[0]);
+              const effectiveArgs = hasExplicitLocale
+                ? args
+                : args.length > 1
+                  ? [primaryLang, ...args.slice(1)]
+                  : ctorName === 'DisplayNames' && args.length === 0
+                    ? []
+                    : [primaryLang];
+              let inst;
+              try {
+                inst = new.target
+                  ? Reflect.construct(
+                      OrigCtor,
+                      effectiveArgs,
+                      new.target === PatchedCtor ? OrigCtor : new.target,
+                    )
+                  : OrigCtor(...effectiveArgs);
+              } catch (err) {
+                throw scrubStack(err, PatchedCtor);
+              }
+              if (
+                hasExplicitLocale &&
+                inst &&
+                (typeof inst === 'object' || typeof inst === 'function')
+              ) {
+                explicitLocaleInstances.add(inst);
+              }
+              return inst;
+            };
+            PatchedCtor.prototype = OrigCtor.prototype;
+            RObject.setPrototypeOf(PatchedCtor, OrigCtor);
+            if (OrigCtor.prototype) {
+              RObject.defineProperty(OrigCtor.prototype, 'constructor', {
+                value: PatchedCtor,
+                writable: true,
+                enumerable: false,
+                configurable: true,
+              });
             }
-            return inst;
-          };
-          PatchedDTF.prototype = OrigDTF.prototype;
-          RObject.setPrototypeOf(PatchedDTF, OrigDTF);
-          if (OrigDTF.prototype) {
-            RObject.defineProperty(OrigDTF.prototype, 'constructor', {
-              value: PatchedDTF,
+            markAsNative(
+              PatchedCtor,
+              ctorName,
+              typeof OrigCtor.length === 'number' ? OrigCtor.length : 0,
+            );
+            RObject.defineProperty(G.Intl, ctorName, {
+              value: PatchedCtor,
               writable: true,
               enumerable: false,
               configurable: true,
             });
-          }
-          markAsNative(PatchedDTF, 'DateTimeFormat', 0);
-          RObject.defineProperty(G.Intl, 'DateTimeFormat', {
-            value: PatchedDTF,
+          } catch {}
+        };
+
+        wrapIntlConstructor('DateTimeFormat', true);
+        wrapIntlConstructor('NumberFormat', true);
+        wrapIntlConstructor('Collator', true);
+        wrapIntlConstructor('PluralRules', false);
+        wrapIntlConstructor('RelativeTimeFormat', false);
+        wrapIntlConstructor('ListFormat', false);
+        wrapIntlConstructor('Segmenter', false);
+        wrapIntlConstructor('DisplayNames', false);
+        wrapIntlConstructor('DurationFormat', false);
+      }
+
+      const wrapZeroArgLocaleMethod = (proto, methodName) => {
+        if (!proto || typeof proto[methodName] !== 'function') return;
+        const origMethod = proto[methodName];
+        const patchedMethod = {
+          [methodName](...args) {
+            const hasExplicit = args.length > 0 && !isEmptyLocaleArg(args[0]);
+            const effectiveArgs = hasExplicit
+              ? args
+              : args.length > 1
+                ? [primaryLang, ...args.slice(1)]
+                : [primaryLang];
+            try {
+              return Reflect.apply(origMethod, this, effectiveArgs);
+            } catch (err) {
+              throw scrubStack(err, patchedMethod);
+            }
+          },
+        }[methodName];
+        markAsNative(patchedMethod, methodName, 0);
+        try {
+          RObject.defineProperty(proto, methodName, {
+            value: patchedMethod,
             writable: true,
             enumerable: false,
             configurable: true,
           });
         } catch {}
+      };
+
+      if (typeof G.Date === 'function' && G.Date.prototype) {
+        wrapZeroArgLocaleMethod(G.Date.prototype, 'toLocaleString');
+        wrapZeroArgLocaleMethod(G.Date.prototype, 'toLocaleDateString');
+        wrapZeroArgLocaleMethod(G.Date.prototype, 'toLocaleTimeString');
+      }
+      if (typeof G.Number === 'function' && G.Number.prototype) {
+        wrapZeroArgLocaleMethod(G.Number.prototype, 'toLocaleString');
+      }
+      if (typeof G.BigInt === 'function' && G.BigInt.prototype) {
+        wrapZeroArgLocaleMethod(G.BigInt.prototype, 'toLocaleString');
+      }
+      if (
+        typeof G.String === 'function' &&
+        G.String.prototype &&
+        typeof G.String.prototype.localeCompare === 'function'
+      ) {
+        const origLocaleCompare = G.String.prototype.localeCompare;
+        const patchedLocaleCompare = {
+          localeCompare(...args) {
+            const compareTarget = args.length > 0 ? args[0] : undefined;
+            const hasExplicit = args.length > 1 && !isEmptyLocaleArg(args[1]);
+            const effectiveArgs = hasExplicit
+              ? args
+              : args.length > 2
+                ? [compareTarget, primaryLang, ...args.slice(2)]
+                : [compareTarget, primaryLang];
+            try {
+              return Reflect.apply(origLocaleCompare, this, effectiveArgs);
+            } catch (err) {
+              throw scrubStack(err, patchedLocaleCompare);
+            }
+          },
+        }.localeCompare;
+        markAsNative(patchedLocaleCompare, 'localeCompare', 1);
+        try {
+          RObject.defineProperty(G.String.prototype, 'localeCompare', {
+            value: patchedLocaleCompare,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        } catch {}
+      }
+
+      if (
+        win &&
+        ((win.speechSynthesis && typeof win.speechSynthesis === 'object') ||
+          typeof G.SpeechSynthesis === 'function')
+      ) {
+        const RSpeechSynthesis = G.SpeechSynthesis;
+        const RSpeechSynthesisVoice = G.SpeechSynthesisVoice;
+        const hasVoiceCtor =
+          typeof RSpeechSynthesisVoice === 'function' && Boolean(RSpeechSynthesisVoice.prototype);
+        const voiceProto = hasVoiceCtor
+          ? RSpeechSynthesisVoice.prototype
+          : RObject.create(RObject.prototype);
+        const voiceRecords = new WeakMap();
+
+        const defineVoiceGetter = (prop) => {
+          const existingDesc = RObject.getOwnPropertyDescriptor(voiceProto, prop);
+          const origGet = existingDesc && typeof existingDesc.get === 'function' ? existingDesc.get : null;
+          const vGetter = {
+            [prop]() {
+              const rec =
+                this && (typeof this === 'object' || typeof this === 'function')
+                  ? voiceRecords.get(this)
+                  : undefined;
+              if (rec) {
+                return rec[prop];
+              }
+              if (origGet) {
+                try {
+                  return origGet.call(this);
+                } catch (err) {
+                  throw scrubStack(err, vGetter);
+                }
+              }
+              throw makeIllegalInvocation(vGetter);
+            },
+          }[prop];
+          markAsNative(vGetter, 'get ' + prop, 0);
+          try {
+            RObject.defineProperty(voiceProto, prop, {
+              get: vGetter,
+              set: undefined,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        };
+        defineVoiceGetter('voiceURI');
+        defineVoiceGetter('name');
+        defineVoiceGetter('lang');
+        defineVoiceGetter('localService');
+        defineVoiceGetter('default');
+
+        const buildSyntheticVoiceSpecs = () => {
+          const osKind = detectOsKind();
+          const specs = [];
+          if (osKind === 'mac') {
+            specs.push(
+              { name: 'Samantha', voiceURI: 'Samantha', lang: 'en-US', localService: true },
+              { name: 'Alex', voiceURI: 'Alex', lang: 'en-US', localService: true },
+              { name: 'Daniel', voiceURI: 'Daniel', lang: 'en-GB', localService: true },
+              { name: 'Karen', voiceURI: 'Karen', lang: 'en-AU', localService: true },
+            );
+            if (primaryBaseLang === 'ja') {
+              specs.unshift({ name: 'Kyoko', voiceURI: 'Kyoko', lang: primaryLang, localService: true });
+            } else if (primaryBaseLang === 'zh') {
+              specs.unshift({ name: 'Tingting', voiceURI: 'Tingting', lang: primaryLang, localService: true });
+            } else if (!specs.some((s) => s.lang.toLowerCase() === primaryLang.toLowerCase())) {
+              specs.unshift({ name: 'Reed', voiceURI: 'Reed', lang: primaryLang, localService: true });
+            }
+          } else if (osKind === 'linux') {
+            specs.push(
+              { name: 'Google US English', voiceURI: 'Google US English', lang: 'en-US', localService: false },
+              { name: 'Google UK English Female', voiceURI: 'Google UK English Female', lang: 'en-GB', localService: false },
+              { name: 'Google UK English Male', voiceURI: 'Google UK English Male', lang: 'en-GB', localService: false },
+            );
+            if (!specs.some((s) => s.lang.toLowerCase() === primaryLang.toLowerCase())) {
+              specs.unshift({
+                name: 'Google ' + primaryLang,
+                voiceURI: 'Google ' + primaryLang,
+                lang: primaryLang,
+                localService: false,
+              });
+            }
+          } else {
+            specs.push(
+              {
+                name: 'Microsoft David - English (United States)',
+                voiceURI: 'Microsoft David - English (United States)',
+                lang: 'en-US',
+                localService: true,
+              },
+              {
+                name: 'Microsoft Zira - English (United States)',
+                voiceURI: 'Microsoft Zira - English (United States)',
+                lang: 'en-US',
+                localService: true,
+              },
+              {
+                name: 'Microsoft Hazel - English (United Kingdom)',
+                voiceURI: 'Microsoft Hazel - English (United Kingdom)',
+                lang: 'en-GB',
+                localService: true,
+              },
+            );
+            if (!specs.some((s) => s.lang.toLowerCase() === primaryLang.toLowerCase())) {
+              specs.unshift({
+                name: 'Microsoft Desktop - ' + primaryLang,
+                voiceURI: 'Microsoft Desktop - ' + primaryLang,
+                lang: primaryLang,
+                localService: true,
+              });
+            }
+          }
+          let defaultAssigned = false;
+          return specs.map((spec, idx) => {
+            const isDefault =
+              !defaultAssigned &&
+              (spec.lang.toLowerCase() === primaryLang.toLowerCase() || idx === specs.length - 1);
+            if (isDefault) defaultAssigned = true;
+            const inst = RObject.create(voiceProto);
+            voiceRecords.set(inst, {
+              voiceURI: spec.voiceURI,
+              name: spec.name,
+              lang: spec.lang,
+              localService: spec.localService,
+              default: isDefault,
+            });
+            return inst;
+          });
+        };
+
+        const syntheticVoices = buildSyntheticVoiceSpecs();
+        const synthInst = win.speechSynthesis || null;
+        const synthTarget =
+          typeof RSpeechSynthesis === 'function' && RSpeechSynthesis.prototype
+            ? RSpeechSynthesis.prototype
+            : synthInst
+              ? RObject.getPrototypeOf(synthInst) !== RObject.prototype
+                ? RObject.getPrototypeOf(synthInst)
+                : synthInst
+              : null;
+        if (synthTarget) {
+          const enforceSynthBrand =
+            typeof RSpeechSynthesis === 'function' && synthTarget === RSpeechSynthesis.prototype;
+          const patchedGetVoices = {
+            getVoices() {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                (enforceSynthBrand &&
+                  (this === RSpeechSynthesis.prototype ||
+                    !protoIsPrototypeOf(RSpeechSynthesis.prototype, this)))
+              ) {
+                throw makeIllegalInvocation(patchedGetVoices);
+              }
+              return syntheticVoices.slice();
+            },
+          }.getVoices;
+          markAsNative(patchedGetVoices, 'getVoices', 0);
+
+          const patchedSpeak = {
+            speak(utterance) {
+              if (
+                typeof this !== 'object' ||
+                this === null ||
+                (enforceSynthBrand &&
+                  (this === RSpeechSynthesis.prototype ||
+                    !protoIsPrototypeOf(RSpeechSynthesis.prototype, this)))
+              ) {
+                throw makeIllegalInvocation(patchedSpeak);
+              }
+              if (utterance && typeof utterance === 'object') {
+                RPromise.resolve().then(() => {
+                  try {
+                    if (typeof utterance.onstart === 'function') {
+                      utterance.onstart({ type: 'start', utterance });
+                    }
+                    if (typeof utterance.onend === 'function') {
+                      utterance.onend({ type: 'end', utterance });
+                    }
+                  } catch {}
+                });
+              }
+            },
+          }.speak;
+          markAsNative(patchedSpeak, 'speak', 1);
+
+          try {
+            RObject.defineProperty(synthTarget, 'getVoices', {
+              value: patchedGetVoices,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+          try {
+            RObject.defineProperty(synthTarget, 'speak', {
+              value: patchedSpeak,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+          if (synthInst && synthTarget !== synthInst) {
+            for (const fnKey of ['getVoices', 'speak']) {
+              if (RObject.prototype.hasOwnProperty.call(synthInst, fnKey)) {
+                try {
+                  delete synthInst[fnKey];
+                } catch {}
+              }
+            }
+          }
+        }
       }
 
       const patchNavigatorLikeProto = (navProto, includeWebdriver, brandCtor) => {
@@ -1021,6 +1688,142 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       const RMediaDevices = G.MediaDevices;
       const RMediaDeviceInfo = G.MediaDeviceInfo;
       const RInputDeviceInfo = G.InputDeviceInfo;
+      const hasMediaInfoCtor =
+        typeof RMediaDeviceInfo === 'function' && Boolean(RMediaDeviceInfo.prototype);
+      const hasInputInfoCtor =
+        typeof RInputDeviceInfo === 'function' && Boolean(RInputDeviceInfo.prototype);
+      if (
+        hasMediaInfoCtor &&
+        hasInputInfoCtor &&
+        !(RInputDeviceInfo.prototype instanceof RMediaDeviceInfo)
+      ) {
+        try {
+          RObject.setPrototypeOf(RInputDeviceInfo.prototype, RMediaDeviceInfo.prototype);
+        } catch {}
+      }
+      const mediaInfoProto = hasMediaInfoCtor
+        ? RMediaDeviceInfo.prototype
+        : RObject.create(RObject.prototype);
+      const inputInfoProto = hasInputInfoCtor
+        ? RInputDeviceInfo.prototype
+        : RObject.create(mediaInfoProto);
+      const mediaDeviceRecords = new WeakMap();
+
+      const defineMediaInfoGetter = (prop) => {
+        const existingDesc = RObject.getOwnPropertyDescriptor(mediaInfoProto, prop);
+        const origGet = existingDesc && typeof existingDesc.get === 'function' ? existingDesc.get : null;
+        const mGetter = {
+          [prop]() {
+            const rec =
+              this && (typeof this === 'object' || typeof this === 'function')
+                ? mediaDeviceRecords.get(this)
+                : undefined;
+            if (rec) {
+              return rec[prop];
+            }
+            if (origGet) {
+              try {
+                return origGet.call(this);
+              } catch (err) {
+                throw scrubStack(err, mGetter);
+              }
+            }
+            throw makeIllegalInvocation(mGetter);
+          },
+        }[prop];
+        markAsNative(mGetter, 'get ' + prop, 0);
+        try {
+          RObject.defineProperty(mediaInfoProto, prop, {
+            get: mGetter,
+            set: undefined,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {}
+      };
+      defineMediaInfoGetter('deviceId');
+      defineMediaInfoGetter('kind');
+      defineMediaInfoGetter('label');
+      defineMediaInfoGetter('groupId');
+
+      const origMediaToJson =
+        typeof mediaInfoProto.toJSON === 'function' ? mediaInfoProto.toJSON : null;
+      const patchedMediaToJson = {
+        toJSON(...args) {
+          const rec =
+            this && (typeof this === 'object' || typeof this === 'function')
+              ? mediaDeviceRecords.get(this)
+              : undefined;
+          if (rec) {
+            return {
+              deviceId: rec.deviceId,
+              kind: rec.kind,
+              label: rec.label,
+              groupId: rec.groupId,
+            };
+          }
+          if (origMediaToJson) {
+            try {
+              return Reflect.apply(origMediaToJson, this, args);
+            } catch (err) {
+              throw scrubStack(err, patchedMediaToJson);
+            }
+          }
+          throw makeIllegalInvocation(patchedMediaToJson);
+        },
+      }.toJSON;
+      markAsNative(patchedMediaToJson, 'toJSON', 0);
+      try {
+        RObject.defineProperty(mediaInfoProto, 'toJSON', {
+          value: patchedMediaToJson,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+
+      const origGetCapabilities =
+        typeof inputInfoProto.getCapabilities === 'function' ? inputInfoProto.getCapabilities : null;
+      const patchedGetCapabilities = {
+        getCapabilities(...args) {
+          const rec =
+            this && (typeof this === 'object' || typeof this === 'function')
+              ? mediaDeviceRecords.get(this)
+              : undefined;
+          if (rec) {
+            if (rec.kind === 'audioinput' || rec.kind === 'videoinput') {
+              return {};
+            }
+            throw makeIllegalInvocation(patchedGetCapabilities);
+          }
+          if (
+            typeof this !== 'object' ||
+            this === null ||
+            this === inputInfoProto ||
+            !protoIsPrototypeOf(inputInfoProto, this)
+          ) {
+            throw makeIllegalInvocation(patchedGetCapabilities);
+          }
+          if (origGetCapabilities) {
+            try {
+              return Reflect.apply(origGetCapabilities, this, args);
+            } catch {
+              return {};
+            }
+          }
+          return {};
+        },
+      }.getCapabilities;
+      markAsNative(patchedGetCapabilities, 'getCapabilities', 0);
+      try {
+        RObject.defineProperty(inputInfoProto, 'getCapabilities', {
+          value: patchedGetCapabilities,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+
       const mediaDevicesTarget =
         typeof RMediaDevices === 'function' && RMediaDevices.prototype
           ? RMediaDevices.prototype
@@ -1032,44 +1835,20 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       if (mediaDevicesTarget && typeof mediaDevicesTarget.enumerateDevices === 'function') {
         const makeSyntheticMediaDevice = (kind) => {
           const isInput = kind === 'audioinput' || kind === 'videoinput';
-          const baseProto =
-            isInput && typeof RInputDeviceInfo === 'function' && RInputDeviceInfo.prototype
-              ? RInputDeviceInfo.prototype
-              : typeof RMediaDeviceInfo === 'function' && RMediaDeviceInfo.prototype
-                ? RMediaDeviceInfo.prototype
-                : RObject.prototype;
-          const dev = RObject.create(baseProto);
-          safeDefine(dev, 'deviceId', () => '', false);
-          safeDefine(dev, 'kind', () => kind, false);
-          safeDefine(dev, 'label', () => '', false);
-          safeDefine(dev, 'groupId', () => '', false);
-          const toJsonFn = markAsNative(
-            {
-              toJSON() {
-                return { deviceId: '', kind, label: '', groupId: '' };
-              },
-            }.toJSON,
-            'toJSON',
-            0,
-          );
-          try {
-            RObject.defineProperty(dev, 'toJSON', {
-              value: toJsonFn,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          } catch {}
+          const dev = RObject.create(isInput ? inputInfoProto : mediaInfoProto);
+          mediaDeviceRecords.set(dev, { deviceId: '', kind, label: '', groupId: '' });
           return dev;
         };
-        const enforceMediaBrand = typeof RMediaDevices === 'function' && mediaDevicesTarget === RMediaDevices.prototype;
+        const enforceMediaBrand =
+          typeof RMediaDevices === 'function' && mediaDevicesTarget === RMediaDevices.prototype;
         const patchedEnumerateDevices = {
           enumerateDevices() {
             if (
               typeof this !== 'object' ||
               this === null ||
               (enforceMediaBrand &&
-                (this === RMediaDevices.prototype || !protoIsPrototypeOf(RMediaDevices.prototype, this)))
+                (this === RMediaDevices.prototype ||
+                  !protoIsPrototypeOf(RMediaDevices.prototype, this)))
             ) {
               return RPromise.reject(makeIllegalInvocation(patchedEnumerateDevices));
             }
@@ -1487,6 +2266,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       }
 
       if (!cfg.disableWebgl && cfg.webglVendor && cfg.webglRenderer) {
+        const isSwiftShaderWebgl = /swiftshader/i.test(cfg.webglRenderer);
+        const RInt32Array = G.Int32Array || Int32Array;
         const wrapWebglGetParameter = (ctor) => {
           if (!ctor || !ctor.prototype || typeof ctor.prototype.getParameter !== 'function') return;
           const origGetParameter = ctor.prototype.getParameter;
@@ -1500,11 +2281,70 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
               if (pname === 0x9246 && nativeVal !== null && nativeVal !== undefined) {
                 return cfg.webglRenderer;
               }
+              if (isSwiftShaderWebgl && nativeVal !== null && nativeVal !== undefined) {
+                if (
+                  (pname === 0x0d33 ||
+                    pname === 0x851c ||
+                    pname === 0x84e8 ||
+                    pname === 0x8073) &&
+                  typeof nativeVal === 'number'
+                ) {
+                  return Math.min(nativeVal, 8192);
+                }
+                if (pname === 0x0d3a) {
+                  if (RArrayBuffer.isView(nativeVal) && typeof nativeVal.length === 'number') {
+                    const clamped = new RInt32Array(nativeVal.length);
+                    for (let i = 0; i < nativeVal.length; i += 1) {
+                      clamped[i] = Math.min(nativeVal[i], 8192);
+                    }
+                    return clamped;
+                  }
+                  if (Array.isArray(nativeVal)) {
+                    return nativeVal.map((v) => (typeof v === 'number' ? Math.min(v, 8192) : v));
+                  }
+                  if (typeof nativeVal === 'number') {
+                    return Math.min(nativeVal, 8192);
+                  }
+                }
+              }
               return nativeVal;
             },
           }.getParameter;
           markAsNative(patchedGetParameter, 'getParameter', 1);
           ctor.prototype.getParameter = patchedGetParameter;
+
+          if (isSwiftShaderWebgl) {
+            if (typeof ctor.prototype.getSupportedExtensions === 'function') {
+              const origGetSupportedExts = ctor.prototype.getSupportedExtensions;
+              const patchedGetSupportedExts = {
+                getSupportedExtensions(...args) {
+                  const exts = Reflect.apply(origGetSupportedExts, this, args);
+                  if (Array.isArray(exts)) {
+                    return exts.filter((ext) => ext !== 'WEBGL_provoking_vertex');
+                  }
+                  return exts;
+                },
+              }.getSupportedExtensions;
+              markAsNative(patchedGetSupportedExts, 'getSupportedExtensions', 0);
+              ctor.prototype.getSupportedExtensions = patchedGetSupportedExts;
+            }
+            if (typeof ctor.prototype.getExtension === 'function') {
+              const origGetExt = ctor.prototype.getExtension;
+              const patchedGetExt = {
+                getExtension(...args) {
+                  if (
+                    typeof args[0] === 'string' &&
+                    args[0].toLowerCase() === 'webgl_provoking_vertex'
+                  ) {
+                    return null;
+                  }
+                  return Reflect.apply(origGetExt, this, args);
+                },
+              }.getExtension;
+              markAsNative(patchedGetExt, 'getExtension', 1);
+              ctor.prototype.getExtension = patchedGetExt;
+            }
+          }
         };
         wrapWebglGetParameter(
           typeof RWebGLRenderingContext !== 'undefined' ? RWebGLRenderingContext : null,
@@ -1937,24 +2777,274 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         }
       }
 
+      const RImageBitmap = G.ImageBitmap;
+      const RGPUQueue = G.GPUQueue;
+      const perturbedImageBitmaps = new WeakSet();
+
+      const isHtmlCanvasSource = (src) => {
+        if (!src || typeof src !== 'object') return false;
+        if (typeof RHTMLCanvasElement === 'function' && src instanceof RHTMLCanvasElement) {
+          return true;
+        }
+        const tag = viewTagOf(src);
+        if (tag === '[object HTMLCanvasElement]') return true;
+        return typeof src.nodeName === 'string' && src.nodeName.toUpperCase() === 'CANVAS';
+      };
+
+      const isOffscreenCanvasSource = (src) => {
+        if (!src || typeof src !== 'object') return false;
+        if (typeof ROffscreenCanvas === 'function' && src instanceof ROffscreenCanvas) {
+          return true;
+        }
+        return viewTagOf(src) === '[object OffscreenCanvas]';
+      };
+
+      const isImageBitmapSource = (src) => {
+        if (!src || typeof src !== 'object') return false;
+        if (typeof RImageBitmap === 'function' && src instanceof RImageBitmap) {
+          return true;
+        }
+        return viewTagOf(src) === '[object ImageBitmap]';
+      };
+
+      const extractCanvasSourceInfo = (src) => {
+        if (!src || typeof src !== 'object') return null;
+        if (isHtmlCanvasSource(src)) {
+          return { kind: 'html', canvas: src };
+        }
+        if (isOffscreenCanvasSource(src)) {
+          return { kind: 'offscreen', canvas: src };
+        }
+        const isCtx2d =
+          (typeof RCanvasRenderingContext2D === 'function' &&
+            src instanceof RCanvasRenderingContext2D) ||
+          viewTagOf(src) === '[object CanvasRenderingContext2D]';
+        const isOffCtx2d =
+          !isCtx2d &&
+          ((typeof ROffscreenCanvasRenderingContext2D === 'function' &&
+            src instanceof ROffscreenCanvasRenderingContext2D) ||
+            viewTagOf(src) === '[object OffscreenCanvasRenderingContext2D]');
+        if (isCtx2d || isOffCtx2d) {
+          try {
+            const backing = src.canvas;
+            if (isHtmlCanvasSource(backing)) {
+              return { kind: 'html', canvas: backing };
+            }
+            if (isOffscreenCanvasSource(backing)) {
+              return { kind: 'offscreen', canvas: backing };
+            }
+          } catch {}
+        }
+        return null;
+      };
+
+      const clonePerturbedImageBitmap = (bmp) => {
+        if (!bmp || perturbedImageBitmaps.has(bmp)) return null;
+        const w = bmp.width | 0;
+        const h = bmp.height | 0;
+        if (w <= 0 || h <= 0) return null;
+        if (
+          OrigOffscreenCanvas &&
+          origOffscreenGetContext &&
+          drawOffscreenImgFn &&
+          getOffscreenImgFn &&
+          putOffscreenImgFn
+        ) {
+          try {
+            const scratch = new OrigOffscreenCanvas(w, h);
+            const scratchCtx = origOffscreenGetContext.call(scratch, '2d');
+            if (scratchCtx) {
+              drawOffscreenImgFn.call(scratchCtx, bmp, 0, 0);
+              const imgData = getOffscreenImgFn.call(scratchCtx, 0, 0, w, h);
+              if (imgData && imgData.data) {
+                perturbImageDataAtOrigin(imgData.data, w, h, 0, 0, cfg.noiseSeed, false);
+                putOffscreenImgFn.call(scratchCtx, imgData, 0, 0);
+                return scratch;
+              }
+            }
+          } catch {}
+        }
+        if (
+          origDocCreateElement &&
+          origHtmlGetContext &&
+          origCtx2dDrawImage &&
+          origCtx2dGetImageData &&
+          origCtx2dPutImageData &&
+          RDoc
+        ) {
+          try {
+            const scratch = origDocCreateElement.call(RDoc, 'canvas');
+            if (scratch) {
+              scratch.width = w;
+              scratch.height = h;
+              const scratchCtx = origHtmlGetContext.call(scratch, '2d');
+              if (scratchCtx) {
+                origCtx2dDrawImage.call(scratchCtx, bmp, 0, 0);
+                const imgData = origCtx2dGetImageData.call(scratchCtx, 0, 0, w, h);
+                if (imgData && imgData.data) {
+                  perturbImageDataAtOrigin(imgData.data, w, h, 0, 0, cfg.noiseSeed, false);
+                  origCtx2dPutImageData.call(scratchCtx, imgData, 0, 0);
+                  return scratch;
+                }
+              }
+            }
+          } catch {}
+        }
+        return null;
+      };
+
+      const origCreateImageBitmap =
+        typeof G.createImageBitmap === 'function'
+          ? G.createImageBitmap
+          : win && typeof win.createImageBitmap === 'function'
+            ? win.createImageBitmap
+            : null;
+      if (origCreateImageBitmap && (cfg.blockCanvasReadback || cfg.noiseSeed > 0)) {
+        const patchedCreateImageBitmap = {
+          createImageBitmap(...args) {
+            const src = args[0];
+            const canvasInfo = extractCanvasSourceInfo(src);
+            if (canvasInfo) {
+              if (cfg.blockCanvasReadback) {
+                return RPromise.reject(
+                  makeReadbackError(TAINTED_CREATEIMAGEBITMAP_MSG, patchedCreateImageBitmap),
+                );
+              }
+              if (cfg.noiseSeed > 0) {
+                let cloned = null;
+                try {
+                  cloned =
+                    canvasInfo.kind === 'html'
+                      ? clonePerturbedHtmlCanvas(canvasInfo.canvas)
+                      : clonePerturbedOffscreen(canvasInfo.canvas);
+                } catch {}
+                const nextArgs = args.slice();
+                nextArgs[0] = cloned || canvasInfo.canvas;
+                return RPromise.resolve(
+                  Reflect.apply(origCreateImageBitmap, this, nextArgs),
+                ).then((bmp) => {
+                  if (cloned && bmp && (typeof bmp === 'object' || typeof bmp === 'function')) {
+                    perturbedImageBitmaps.add(bmp);
+                  }
+                  return bmp;
+                });
+              }
+            } else if (cfg.noiseSeed > 0 && isImageBitmapSource(src)) {
+              if (perturbedImageBitmaps.has(src)) {
+                return RPromise.resolve(Reflect.apply(origCreateImageBitmap, this, args)).then(
+                  (bmp) => {
+                    if (bmp && (typeof bmp === 'object' || typeof bmp === 'function')) {
+                      perturbedImageBitmaps.add(bmp);
+                    }
+                    return bmp;
+                  },
+                );
+              }
+              const clonedBmp = clonePerturbedImageBitmap(src);
+              if (clonedBmp) {
+                const nextArgs = args.slice();
+                nextArgs[0] = clonedBmp;
+                return RPromise.resolve(
+                  Reflect.apply(origCreateImageBitmap, this, nextArgs),
+                ).then((bmp) => {
+                  if (bmp && (typeof bmp === 'object' || typeof bmp === 'function')) {
+                    perturbedImageBitmaps.add(bmp);
+                  }
+                  return bmp;
+                });
+              }
+            }
+            return Reflect.apply(origCreateImageBitmap, this, args);
+          },
+        }.createImageBitmap;
+        markAsNative(patchedCreateImageBitmap, 'createImageBitmap', 1);
+        try {
+          RObject.defineProperty(G, 'createImageBitmap', {
+            value: patchedCreateImageBitmap,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {}
+        if (win && win !== G && 'createImageBitmap' in win) {
+          try {
+            RObject.defineProperty(win, 'createImageBitmap', {
+              value: patchedCreateImageBitmap,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        }
+      }
+
+      if (
+        typeof RGPUQueue !== 'undefined' &&
+        RGPUQueue.prototype &&
+        typeof RGPUQueue.prototype.copyExternalImageToTexture === 'function' &&
+        (cfg.blockCanvasReadback || cfg.noiseSeed > 0)
+      ) {
+        const origCopyExternal = RGPUQueue.prototype.copyExternalImageToTexture;
+        const patchedCopyExternal = {
+          copyExternalImageToTexture(...args) {
+            const srcSpec = args[0];
+            if (srcSpec && typeof srcSpec === 'object') {
+              const rawSrc = srcSpec.source;
+              const canvasInfo = extractCanvasSourceInfo(rawSrc);
+              if (canvasInfo) {
+                if (cfg.blockCanvasReadback) {
+                  throw makeReadbackError(TAINTED_WEBGPU_COPY_MSG, patchedCopyExternal);
+                }
+                if (cfg.noiseSeed > 0) {
+                  let cloned = null;
+                  try {
+                    cloned =
+                      canvasInfo.kind === 'html'
+                        ? clonePerturbedHtmlCanvas(canvasInfo.canvas)
+                        : clonePerturbedOffscreen(canvasInfo.canvas);
+                  } catch {}
+                  if (cloned) {
+                    const nextArgs = args.slice();
+                    nextArgs[0] = RObject.assign({}, srcSpec, { source: cloned });
+                    try {
+                      return Reflect.apply(origCopyExternal, this, nextArgs);
+                    } catch (err) {
+                      throw scrubStack(err, patchedCopyExternal);
+                    }
+                  }
+                }
+              } else if (
+                cfg.noiseSeed > 0 &&
+                isImageBitmapSource(rawSrc) &&
+                !perturbedImageBitmaps.has(rawSrc)
+              ) {
+                const clonedBmp = clonePerturbedImageBitmap(rawSrc);
+                if (clonedBmp) {
+                  const nextArgs = args.slice();
+                  nextArgs[0] = RObject.assign({}, srcSpec, { source: clonedBmp });
+                  try {
+                    return Reflect.apply(origCopyExternal, this, nextArgs);
+                  } catch (err) {
+                    throw scrubStack(err, patchedCopyExternal);
+                  }
+                }
+              }
+            }
+            try {
+              return Reflect.apply(origCopyExternal, this, args);
+            } catch (err) {
+              throw scrubStack(err, patchedCopyExternal);
+            }
+          },
+        }.copyExternalImageToTexture;
+        markAsNative(patchedCopyExternal, 'copyExternalImageToTexture', 3);
+        try {
+          RGPUQueue.prototype.copyExternalImageToTexture = patchedCopyExternal;
+        } catch {}
+      }
+
       const OrigVideoFrame = typeof G.VideoFrame === 'function' ? G.VideoFrame : null;
       if (OrigVideoFrame && (cfg.blockCanvasReadback || cfg.noiseSeed > 0)) {
-        const isHtmlCanvasSource = (src) => {
-          if (!src || typeof src !== 'object') return false;
-          if (typeof RHTMLCanvasElement === 'function' && src instanceof RHTMLCanvasElement) {
-            return true;
-          }
-          const tag = viewTagOf(src);
-          if (tag === '[object HTMLCanvasElement]') return true;
-          return typeof src.nodeName === 'string' && src.nodeName.toUpperCase() === 'CANVAS';
-        };
-        const isOffscreenCanvasSource = (src) => {
-          if (!src || typeof src !== 'object') return false;
-          if (typeof ROffscreenCanvas === 'function' && src instanceof ROffscreenCanvas) {
-            return true;
-          }
-          return viewTagOf(src) === '[object OffscreenCanvas]';
-        };
         try {
           const PatchedVideoFrame = function VideoFrame(...args) {
             if (!new.target) {
@@ -1966,17 +3056,17 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
               );
             }
             const src = args[0];
-            const fromHtml = isHtmlCanvasSource(src);
-            const fromOffscreen = !fromHtml && isOffscreenCanvasSource(src);
-            if (fromHtml || fromOffscreen) {
+            const canvasInfo = extractCanvasSourceInfo(src);
+            if (canvasInfo) {
               if (cfg.blockCanvasReadback) {
                 throw makeReadbackError(TAINTED_VIDEOFRAME_MSG, PatchedVideoFrame);
               }
               if (cfg.noiseSeed > 0) {
                 try {
-                  const cloned = fromHtml
-                    ? clonePerturbedHtmlCanvas(src)
-                    : clonePerturbedOffscreen(src);
+                  const cloned =
+                    canvasInfo.kind === 'html'
+                      ? clonePerturbedHtmlCanvas(canvasInfo.canvas)
+                      : clonePerturbedOffscreen(canvasInfo.canvas);
                   if (cloned) {
                     const nextArgs = args.slice();
                     nextArgs[0] = cloned;
@@ -1987,6 +3077,21 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
                     );
                   }
                 } catch {}
+              }
+            } else if (
+              cfg.noiseSeed > 0 &&
+              isImageBitmapSource(src) &&
+              !perturbedImageBitmaps.has(src)
+            ) {
+              const clonedBmp = clonePerturbedImageBitmap(src);
+              if (clonedBmp) {
+                const nextArgs = args.slice();
+                nextArgs[0] = clonedBmp;
+                return Reflect.construct(
+                  OrigVideoFrame,
+                  nextArgs,
+                  new.target === PatchedVideoFrame ? OrigVideoFrame : new.target,
+                );
               }
             }
             return Reflect.construct(
@@ -2027,7 +3132,17 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         } catch {}
       }
 
-      if (cfg.noiseSeed > 0) {
+      const RAudioDestinationNode = G.AudioDestinationNode;
+      if (typeof RAudioDestinationNode === 'function' && RAudioDestinationNode.prototype) {
+        safeDefine(
+          RAudioDestinationNode.prototype,
+          'maxChannelCount',
+          () => cfg.audioMaxChannels || 2,
+          RAudioDestinationNode,
+        );
+      }
+
+      if (audioNoiseSeed > 0) {
         const isFloat32View = (v) =>
           Boolean(v && RArrayBuffer.isView(v) && viewTagOf(v) === '[object Float32Array]');
         const isUint8View = (v) =>
@@ -2068,7 +3183,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
                   perturbedAudioBuffers.add(channelData);
                   const channel = args[0] | 0;
                   let s =
-                    ((cfg.noiseSeed | 0) ^
+                    ((audioNoiseSeed | 0) ^
                       Math.imul(channel + 1, 2654435761) ^
                       Math.imul(len | 0, 2246822519)) >>>
                     0;
@@ -2140,7 +3255,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         if (typeof RAnalyserNode !== 'undefined' && RAnalyserNode.prototype) {
           const makeAnalyserPrng = (modeSalt, len) => {
             let s =
-              ((cfg.noiseSeed | 0) ^
+              ((audioNoiseSeed | 0) ^
                 Math.imul(modeSalt | 0, 2654435761) ^
                 Math.imul(len | 0, 2246822519)) >>>
               0;
@@ -2257,7 +3372,1097 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
   })();`;
 }
 
-// CRITICAL: Isolated anti-detect windows must NEVER receive window.claudedeck or any Electron IPC APIs.
+const TRANSLATABLE_CJK_REGEX = /[\u3400-\u9fff]/u;
+const ASSISTANT_TURN_SELECTOR = [
+  '[data-is-streaming]',
+  '.font-claude-message',
+  '.font-claude-response',
+  '[data-testid*="assistant" i]',
+  '[data-testid*="claude-message" i]',
+  '[data-message-author-role="assistant"]',
+  '[data-role="assistant"]',
+].join(', ');
+const USER_TURN_SELECTOR = [
+  '[data-testid*="user" i]',
+  '[data-is-user-message="true"]',
+  '[data-message-author-role="user"]',
+  '[data-role="user"]',
+  '.font-user-message',
+].join(', ');
+const CLAUDE_SEND_BUTTON_SELECTOR =
+  'button[aria-label*="Send" i]:not(:disabled), button[data-testid*="send" i]:not(:disabled)';
+const CLAUDE_STOP_BUTTON_SELECTOR =
+  'button[aria-label*="Stop" i]:not(:disabled), button[data-testid*="stop" i]:not(:disabled)';
+
+export interface IsolatedDomNodeLike {
+  readonly nodeType?: number;
+  readonly nodeName?: string;
+  readonly tagName?: string;
+  textContent: string | null;
+  readonly childNodes?: ArrayLike<IsolatedDomNodeLike>;
+  readonly children?: ArrayLike<IsolatedDomElementLike>;
+  readonly parentElement?: IsolatedDomElementLike | null;
+  readonly isConnected?: boolean;
+}
+
+export interface IsolatedDomElementLike extends IsolatedDomNodeLike {
+  value?: string;
+  disabled?: boolean;
+  readOnly?: boolean;
+  isContentEditable?: boolean;
+  readonly className?: string;
+  readonly classList?: {
+    contains(token: string): boolean;
+  };
+  getAttribute?(name: string): string | null;
+  matches?(selector: string): boolean;
+  closest?(selector: string): IsolatedDomElementLike | null;
+  contains?(other: IsolatedDomNodeLike | null): boolean;
+  querySelector?(selector: string): IsolatedDomElementLike | null;
+  querySelectorAll?(selector: string): ArrayLike<IsolatedDomElementLike>;
+  focus?(): void;
+  click?(): void;
+  setSelectionRange?(start: number, end: number): void;
+  dispatchEvent?(event: unknown): boolean;
+}
+
+export interface IsolatedDomDocumentLike {
+  readonly activeElement?: IsolatedDomElementLike | null;
+  readonly body?: IsolatedDomElementLike | null;
+  readonly documentElement?: IsolatedDomElementLike | null;
+  readonly defaultView?: { readonly location?: { readonly pathname?: string } } | null;
+  readonly location?: { readonly pathname?: string };
+  querySelector?(selector: string): IsolatedDomElementLike | null;
+  querySelectorAll?(selector: string): ArrayLike<IsolatedDomElementLike>;
+  execCommand?(commandId: string, showUI?: boolean, value?: string): boolean;
+}
+
+export interface IsolatedKeyboardEventLike {
+  readonly isTrusted?: boolean;
+  readonly key?: string;
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly target?: unknown;
+  preventDefault(): void;
+  stopImmediatePropagation(): void;
+}
+
+export interface IsolatedMutationObserverLike {
+  observe(
+    target: IsolatedDomNodeLike,
+    options?: {
+      childList?: boolean;
+      subtree?: boolean;
+      characterData?: boolean;
+      attributes?: boolean;
+      attributeFilter?: string[];
+    },
+  ): void;
+  disconnect(): void;
+}
+
+export interface IsolatedTranslatorWindowLike {
+  readonly top?: unknown;
+  readonly location?: {
+    readonly protocol?: string;
+    readonly hostname?: string;
+    readonly pathname?: string;
+  };
+  readonly document?: IsolatedDomDocumentLike;
+  readonly HTMLTextAreaElement?: { prototype?: object };
+  readonly InputEvent?: new (type: string, init?: Record<string, unknown>) => unknown;
+  readonly Event?: new (type: string, init?: Record<string, unknown>) => unknown;
+  readonly MutationObserver?: new (
+    callback: () => void,
+  ) => IsolatedMutationObserverLike;
+  getSelection?(): {
+    selectAllChildren?(node: IsolatedDomNodeLike): void;
+  } | null;
+  requestAnimationFrame?(callback: () => void): number;
+  addEventListener(
+    type: string,
+    listener: (event: unknown) => void,
+    options?: boolean | { capture?: boolean; once?: boolean },
+  ): void;
+  removeEventListener?(
+    type: string,
+    listener: (event: unknown) => void,
+    options?: boolean | { capture?: boolean; once?: boolean },
+  ): void;
+}
+
+export interface ClaudeAssistantMarkdownSnapshot {
+  streamKey: string;
+  fullText: string;
+  isStreaming: boolean;
+  explicitStreamingState: boolean | null;
+}
+
+export interface IsolatedTranslatorBridgeConfig {
+  enabled: boolean;
+  inputEnabled: boolean;
+  outputEnabled: boolean;
+  autoSendAfterTranslate: boolean;
+}
+
+export interface IsolatedTranslatorBridgeOptions {
+  win?: IsolatedTranslatorWindowLike | null;
+  ipcInvoke?: ((channel: string, ...args: unknown[]) => Promise<unknown>) | null;
+  now?: () => number;
+  isTrustedEvent?: (event: IsolatedKeyboardEventLike) => boolean;
+  configTtlMs?: number;
+  streamThrottleMs?: number;
+  streamSettleMs?: number;
+}
+
+export interface InstalledIsolatedTranslatorBridge {
+  readonly active: boolean;
+  dispose(): void;
+}
+
+export function hasTranslatableCjkInput(text: string): boolean {
+  if (typeof text !== 'string') {
+    return false;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return TRANSLATABLE_CJK_REGEX.test(trimmed);
+}
+
+function getTagUpper(node: IsolatedDomNodeLike | null | undefined): string {
+  if (!node) return '';
+  const raw = typeof node.tagName === 'string' ? node.tagName : node.nodeName;
+  return typeof raw === 'string' ? raw.toUpperCase() : '';
+}
+
+function isIgnoredChromeElement(el: IsolatedDomElementLike): boolean {
+  const tag = getTagUpper(el);
+  if (
+    tag === 'BUTTON' ||
+    tag === 'SVG' ||
+    tag === 'SCRIPT' ||
+    tag === 'STYLE' ||
+    tag === 'NOSCRIPT'
+  ) {
+    return true;
+  }
+  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
+    return true;
+  }
+  return false;
+}
+
+function extractInlineMarkdown(node: IsolatedDomNodeLike): string {
+  if (!node) return '';
+  if (node.nodeType === 3) {
+    return node.textContent ?? '';
+  }
+  if (node.nodeType !== 1 && node.nodeType !== undefined) {
+    return '';
+  }
+  const el = node as IsolatedDomElementLike;
+  if (isIgnoredChromeElement(el)) {
+    return '';
+  }
+  const tag = getTagUpper(el);
+  if (tag === 'BR') {
+    return '\n';
+  }
+  if (tag === 'CODE') {
+    const codeText = el.textContent ?? '';
+    return codeText.includes('`') ? `\`\` ${codeText} \`\`` : `\`${codeText}\``;
+  }
+  const children = el.childNodes;
+  if (!children || typeof children.length !== 'number') {
+    return el.textContent ?? '';
+  }
+  let out = '';
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (child) {
+      out += extractInlineMarkdown(child);
+    }
+  }
+  return out;
+}
+
+function extractCodeFenceBlock(preEl: IsolatedDomElementLike): string {
+  const codeEl =
+    typeof preEl.querySelector === 'function' ? preEl.querySelector('code') : null;
+  const target = codeEl ?? preEl;
+  const rawClass =
+    (typeof target.getAttribute === 'function' ? target.getAttribute('class') : null) ??
+    (typeof target.className === 'string' ? target.className : '');
+  const langMatch = /(?:^|\s)language-([A-Za-z0-9_+#.-]+)/.exec(rawClass);
+  const lang = langMatch?.[1] ?? '';
+  const rawCode = (target.textContent ?? '').replace(/\r\n/g, '\n').replace(/\n$/, '');
+  return `\`\`\`${lang}\n${rawCode}\n\`\`\``;
+}
+
+function collectMarkdownBlocks(node: IsolatedDomNodeLike, blocks: string[]): void {
+  if (!node) return;
+  if (node.nodeType === 3) {
+    const txt = (node.textContent ?? '').trim();
+    if (txt) {
+      blocks.push(txt);
+    }
+    return;
+  }
+  if (node.nodeType !== 1 && node.nodeType !== undefined) {
+    return;
+  }
+  const el = node as IsolatedDomElementLike;
+  if (isIgnoredChromeElement(el)) {
+    return;
+  }
+  const tag = getTagUpper(el);
+  if (tag === 'PRE') {
+    blocks.push(extractCodeFenceBlock(el));
+    return;
+  }
+  if (/^H[1-6]$/.test(tag)) {
+    const level = Number.parseInt(tag.slice(1), 10);
+    const headingText = extractInlineMarkdown(el).replace(/\s+/g, ' ').trim();
+    if (headingText) {
+      blocks.push(`${'#'.repeat(level)} ${headingText}`);
+    }
+    return;
+  }
+  if (tag === 'P') {
+    const pText = extractInlineMarkdown(el).trim();
+    if (pText) {
+      blocks.push(pText);
+    }
+    return;
+  }
+  if (tag === 'UL' || tag === 'OL') {
+    const items: string[] = [];
+    const childEls = el.children;
+    if (childEls && typeof childEls.length === 'number') {
+      let itemIdx = 0;
+      for (let i = 0; i < childEls.length; i += 1) {
+        const child = childEls[i];
+        if (child && getTagUpper(child) === 'LI') {
+          const itemText = extractInlineMarkdown(child).trim();
+          if (itemText) {
+            itemIdx += 1;
+            items.push(tag === 'OL' ? `${itemIdx}. ${itemText}` : `- ${itemText}`);
+          }
+        }
+      }
+    }
+    if (items.length > 0) {
+      blocks.push(items.join('\n'));
+    }
+    return;
+  }
+  if (tag === 'LI') {
+    const liText = extractInlineMarkdown(el).trim();
+    if (liText) {
+      blocks.push(`- ${liText}`);
+    }
+    return;
+  }
+  if (tag === 'BLOCKQUOTE') {
+    const inner: string[] = [];
+    const children = el.childNodes;
+    if (children && typeof children.length === 'number') {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (child) collectMarkdownBlocks(child, inner);
+      }
+    }
+    const joined = inner.length > 0 ? inner.join('\n\n') : extractInlineMarkdown(el).trim();
+    if (joined) {
+      blocks.push(
+        joined
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n'),
+      );
+    }
+    return;
+  }
+
+  const children = el.childNodes;
+  if (!children || typeof children.length !== 'number' || children.length === 0) {
+    const fallback = (el.textContent ?? '').trim();
+    if (fallback) {
+      blocks.push(fallback);
+    }
+    return;
+  }
+
+  let inlineBuffer = '';
+  const flushInlineBuffer = (): void => {
+    const trimmed = inlineBuffer.trim();
+    if (trimmed) {
+      blocks.push(trimmed);
+    }
+    inlineBuffer = '';
+  };
+
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    const cTag = getTagUpper(child);
+    const isBlockChild =
+      cTag === 'P' ||
+      cTag === 'PRE' ||
+      cTag === 'UL' ||
+      cTag === 'OL' ||
+      cTag === 'LI' ||
+      cTag === 'DIV' ||
+      cTag === 'SECTION' ||
+      cTag === 'ARTICLE' ||
+      cTag === 'BLOCKQUOTE' ||
+      cTag === 'TABLE' ||
+      /^H[1-6]$/.test(cTag);
+    if (isBlockChild) {
+      flushInlineBuffer();
+      collectMarkdownBlocks(child, blocks);
+    } else {
+      inlineBuffer += extractInlineMarkdown(child);
+    }
+  }
+  flushInlineBuffer();
+}
+
+function isInsideUserBubble(el: IsolatedDomElementLike): boolean {
+  let cur: IsolatedDomElementLike | null | undefined = el;
+  while (cur) {
+    try {
+      if (typeof cur.matches === 'function' && cur.matches(USER_TURN_SELECTOR)) {
+        return true;
+      }
+    } catch {}
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+export function extractClaudeAssistantMarkdownSnapshot(
+  root:
+    | (IsolatedDomDocumentLike & { querySelectorAll?(selector: string): ArrayLike<IsolatedDomElementLike> })
+    | IsolatedDomElementLike
+    | null
+    | undefined,
+  pathnameOverride?: string,
+): ClaudeAssistantMarkdownSnapshot | null {
+  if (!root || typeof root.querySelectorAll !== 'function') {
+    return null;
+  }
+
+  let rawMatches: ArrayLike<IsolatedDomElementLike>;
+  try {
+    rawMatches = root.querySelectorAll(ASSISTANT_TURN_SELECTOR);
+  } catch {
+    return null;
+  }
+
+  const nonUserCandidates: IsolatedDomElementLike[] = [];
+  for (let i = 0; i < rawMatches.length; i += 1) {
+    const candidate = rawMatches[i];
+    if (candidate && !isInsideUserBubble(candidate)) {
+      nonUserCandidates.push(candidate);
+    }
+  }
+  if (nonUserCandidates.length === 0) {
+    return null;
+  }
+
+  const topLevelTurns = nonUserCandidates.filter(
+    (el, idx) =>
+      !nonUserCandidates.some(
+        (other, otherIdx) =>
+          otherIdx !== idx && typeof other.contains === 'function' && other.contains(el),
+      ),
+  );
+  if (topLevelTurns.length === 0) {
+    return null;
+  }
+
+  const docLike = root as IsolatedDomDocumentLike;
+  const resolvedPath =
+    typeof pathnameOverride === 'string' && pathnameOverride.length > 0
+      ? pathnameOverride
+      : docLike.location?.pathname || docLike.defaultView?.location?.pathname || '/';
+
+  let chosenTurn: IsolatedDomElementLike | null = null;
+  let chosenIdx = -1;
+  let chosenMarkdown = '';
+
+  for (let i = topLevelTurns.length - 1; i >= 0; i -= 1) {
+    const turn = topLevelTurns[i]!;
+    const blocks: string[] = [];
+    collectMarkdownBlocks(turn, blocks);
+    const md = blocks.join('\n\n').trim();
+    if (md.length > 0) {
+      chosenTurn = turn;
+      chosenIdx = i;
+      chosenMarkdown = md;
+      break;
+    }
+  }
+
+  if (!chosenTurn || chosenIdx < 0 || !chosenMarkdown) {
+    return null;
+  }
+
+  let explicitStreamingState: boolean | null = null;
+  const directStreamingAttr =
+    typeof chosenTurn.getAttribute === 'function'
+      ? chosenTurn.getAttribute('data-is-streaming')
+      : null;
+  const nestedStreamingTrue =
+    typeof chosenTurn.querySelector === 'function'
+      ? chosenTurn.querySelector('[data-is-streaming="true"]')
+      : null;
+  const nestedStreamingFalse =
+    typeof chosenTurn.querySelector === 'function'
+      ? chosenTurn.querySelector('[data-is-streaming="false"]')
+      : null;
+
+  if (directStreamingAttr === 'true' || nestedStreamingTrue !== null) {
+    explicitStreamingState = true;
+  } else if (directStreamingAttr === 'false' || nestedStreamingFalse !== null) {
+    explicitStreamingState = false;
+  }
+
+  let hasStopButton = false;
+  if (typeof root.querySelector === 'function') {
+    try {
+      hasStopButton = root.querySelector(CLAUDE_STOP_BUTTON_SELECTOR) !== null;
+    } catch {}
+  }
+
+  const isStreaming =
+    explicitStreamingState === true || (explicitStreamingState === null && hasStopButton);
+
+  return {
+    streamKey: `${resolvedPath}::turn-${chosenIdx + 1}`,
+    fullText: chosenMarkdown,
+    isStreaming,
+    explicitStreamingState,
+  };
+}
+
+const DISABLED_TRANSLATOR_CONFIG: IsolatedTranslatorBridgeConfig = Object.freeze({
+  enabled: false,
+  inputEnabled: false,
+  outputEnabled: false,
+  autoSendAfterTranslate: false,
+});
+
+function parseTranslatorConfigPayload(raw: unknown): IsolatedTranslatorBridgeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return DISABLED_TRANSLATOR_CONFIG;
+  }
+  const rec = raw as Record<string, unknown>;
+  const settingsObj =
+    typeof rec.settings === 'object' && rec.settings !== null && !Array.isArray(rec.settings)
+      ? (rec.settings as Record<string, unknown>)
+      : rec;
+  const enabled = Boolean(settingsObj.enabled);
+  const inputEnabled =
+    settingsObj.inputEnabled !== undefined ? Boolean(settingsObj.inputEnabled) : enabled;
+  const outputEnabled =
+    settingsObj.outputEnabled !== undefined ? Boolean(settingsObj.outputEnabled) : enabled;
+  const autoSendAfterTranslate = Boolean(settingsObj.autoSendAfterTranslate);
+  return {
+    enabled,
+    inputEnabled,
+    outputEnabled,
+    autoSendAfterTranslate,
+  };
+}
+
+interface ResolvedEditableTarget {
+  kind: 'textarea' | 'contenteditable';
+  element: IsolatedDomElementLike;
+}
+
+function isContentEditableCandidate(el: IsolatedDomElementLike): boolean {
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  if (typeof el.getAttribute === 'function') {
+    const attr = el.getAttribute('contenteditable');
+    if (attr === '' || attr === 'true' || attr === 'plaintext-only') {
+      return true;
+    }
+  }
+  if (el.classList && typeof el.classList.contains === 'function') {
+    if (el.classList.contains('ProseMirror')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveActiveEditable(
+  doc: IsolatedDomDocumentLike | undefined,
+  eventTarget: unknown,
+): ResolvedEditableTarget | null {
+  const startNode =
+    eventTarget && typeof eventTarget === 'object'
+      ? (eventTarget as IsolatedDomElementLike)
+      : doc?.activeElement ?? null;
+  if (!startNode) {
+    return null;
+  }
+
+  let cur: IsolatedDomElementLike | null | undefined = startNode;
+  let outermostEditable: IsolatedDomElementLike | null = null;
+  while (cur) {
+    const tag = getTagUpper(cur);
+    if (tag === 'TEXTAREA') {
+      if (cur.disabled || cur.readOnly) {
+        return null;
+      }
+      return { kind: 'textarea', element: cur };
+    }
+    if (isContentEditableCandidate(cur)) {
+      outermostEditable = cur;
+    }
+    cur = cur.parentElement;
+  }
+
+  if (outermostEditable) {
+    return { kind: 'contenteditable', element: outermostEditable };
+  }
+  return null;
+}
+
+function readContentEditablePlainText(root: IsolatedDomElementLike): string {
+  const children = root.childNodes;
+  if (!children || typeof children.length !== 'number' || children.length === 0) {
+    return root.textContent ?? '';
+  }
+  const paragraphs: string[] = [];
+  let inlineAcc = '';
+  const flushInline = (): void => {
+    if (inlineAcc.length > 0) {
+      paragraphs.push(inlineAcc);
+      inlineAcc = '';
+    }
+  };
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (!child) continue;
+    const tag = getTagUpper(child);
+    if (tag === 'P' || tag === 'DIV') {
+      flushInline();
+      paragraphs.push(readContentEditablePlainText(child as IsolatedDomElementLike));
+    } else if (tag === 'BR') {
+      inlineAcc += '\n';
+    } else {
+      inlineAcc += child.textContent ?? '';
+    }
+  }
+  flushInline();
+  return paragraphs.join('\n');
+}
+
+function readEditableText(target: ResolvedEditableTarget): string {
+  if (target.kind === 'textarea') {
+    return typeof target.element.value === 'string' ? target.element.value : '';
+  }
+  return readContentEditablePlainText(target.element);
+}
+
+function dispatchInputEventOnElement(
+  win: IsolatedTranslatorWindowLike,
+  element: IsolatedDomElementLike,
+  nextText: string,
+): void {
+  if (typeof element.dispatchEvent !== 'function') {
+    return;
+  }
+  try {
+    if (typeof win.InputEvent === 'function') {
+      element.dispatchEvent(
+        new win.InputEvent('input', {
+          bubbles: true,
+          cancelable: false,
+          inputType: 'insertText',
+          data: nextText,
+        }),
+      );
+      return;
+    }
+  } catch {}
+  try {
+    if (typeof win.Event === 'function') {
+      element.dispatchEvent(new win.Event('input', { bubbles: true }));
+    }
+  } catch {}
+}
+
+function replaceEditableText(
+  win: IsolatedTranslatorWindowLike,
+  doc: IsolatedDomDocumentLike | undefined,
+  target: ResolvedEditableTarget,
+  nextText: string,
+): void {
+  const el = target.element;
+  try {
+    el.focus?.();
+  } catch {}
+
+  if (target.kind === 'textarea') {
+    const existingLen = typeof el.value === 'string' ? el.value.length : 0;
+    try {
+      el.setSelectionRange?.(0, existingLen);
+    } catch {}
+    let execInserted = false;
+    if (doc && typeof doc.execCommand === 'function') {
+      try {
+        execInserted = doc.execCommand('insertText', false, nextText) === true && el.value === nextText;
+      } catch {
+        execInserted = false;
+      }
+    }
+    if (!execInserted) {
+      const proto = win.HTMLTextAreaElement?.prototype;
+      const valueDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : undefined;
+      if (valueDesc && typeof valueDesc.set === 'function') {
+        valueDesc.set.call(el, nextText);
+      } else {
+        el.value = nextText;
+      }
+      try {
+        el.setSelectionRange?.(nextText.length, nextText.length);
+      } catch {}
+      dispatchInputEventOnElement(win, el, nextText);
+    }
+    return;
+  }
+
+  try {
+    const sel = win.getSelection?.();
+    sel?.selectAllChildren?.(el);
+  } catch {}
+
+  let execInserted = false;
+  if (doc && typeof doc.execCommand === 'function') {
+    try {
+      execInserted = doc.execCommand('insertText', false, nextText) === true;
+    } catch {
+      execInserted = false;
+    }
+  }
+  if (!execInserted && readContentEditablePlainText(el) !== nextText) {
+    el.textContent = nextText;
+    dispatchInputEventOnElement(win, el, nextText);
+  }
+}
+
+function clickClaudeSendButton(doc: IsolatedDomDocumentLike | undefined): void {
+  if (!doc || typeof doc.querySelector !== 'function') {
+    return;
+  }
+  try {
+    const sendBtn = doc.querySelector(CLAUDE_SEND_BUTTON_SELECTOR);
+    sendBtn?.click?.();
+  } catch {}
+}
+
+function isEligibleClaudeTopWindow(win: IsolatedTranslatorWindowLike | null | undefined): boolean {
+  if (!win || win.top !== win) {
+    return false;
+  }
+  const loc = win.location;
+  if (!loc || typeof loc.hostname !== 'string') {
+    return false;
+  }
+  if (typeof loc.protocol === 'string' && loc.protocol.length > 0 && loc.protocol !== 'https:') {
+    return false;
+  }
+  const host = loc.hostname.trim().toLowerCase();
+  return host === 'claude.ai' || host.endsWith('.claude.ai');
+}
+
+function resolveDefaultIpcInvoke():
+  | ((channel: string, ...args: unknown[]) => Promise<unknown>)
+  | null {
+  try {
+    return typeof ipcRenderer?.invoke === 'function' ? ipcRenderer.invoke.bind(ipcRenderer) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function installClaudeWebIsolatedTranslatorBridge(
+  options: IsolatedTranslatorBridgeOptions = {},
+): InstalledIsolatedTranslatorBridge {
+  const defaultWin = (globalThis as { window?: IsolatedTranslatorWindowLike }).window ?? null;
+  const win = options.win !== undefined ? options.win : defaultWin;
+
+  if (!win || !isEligibleClaudeTopWindow(win)) {
+    return {
+      active: false,
+      dispose() {},
+    };
+  }
+
+  const invokeFn =
+    options.ipcInvoke !== undefined ? options.ipcInvoke : resolveDefaultIpcInvoke();
+
+  if (!invokeFn) {
+    return {
+      active: false,
+      dispose() {},
+    };
+  }
+
+  const now = options.now ?? (() => Date.now());
+  const checkTrusted = options.isTrustedEvent ?? ((ev: IsolatedKeyboardEventLike) => ev.isTrusted === true);
+  const configTtlMs = options.configTtlMs ?? 1500;
+  const streamThrottleMs = options.streamThrottleMs ?? 350;
+  const streamSettleMs = options.streamSettleMs ?? 700;
+
+  let disposed = false;
+  let lastCompositionEndAt = -10_000;
+  let lastPreviewedText: string | null = null;
+  let isApplyingTranslation = false;
+  let translationInFlight = false;
+
+  let cachedConfig: IsolatedTranslatorBridgeConfig | null = null;
+  let configFetchedAt = -10_000;
+  let pendingConfigRefresh: Promise<IsolatedTranslatorBridgeConfig> | null = null;
+
+  const isConfigFresh = (): boolean =>
+    cachedConfig !== null && now() - configFetchedAt <= configTtlMs;
+
+  const refreshConfig = (): Promise<IsolatedTranslatorBridgeConfig> => {
+    if (pendingConfigRefresh) {
+      return pendingConfigRefresh;
+    }
+    const req = (async () => {
+      try {
+        const raw = await invokeFn(ISOLATED_TRANSLATOR_IPC_CHANNELS.GET_CONFIG);
+        const parsed = parseTranslatorConfigPayload(raw);
+        cachedConfig = parsed;
+        configFetchedAt = now();
+        return parsed;
+      } catch {
+        cachedConfig = DISABLED_TRANSLATOR_CONFIG;
+        configFetchedAt = now();
+        return DISABLED_TRANSLATOR_CONFIG;
+      }
+    })().finally(() => {
+      if (pendingConfigRefresh === req) {
+        pendingConfigRefresh = null;
+      }
+    });
+    pendingConfigRefresh = req;
+    return req;
+  };
+
+  const maybeWarmConfig = (): void => {
+    if (!disposed && !isConfigFresh()) {
+      void refreshConfig();
+    }
+  };
+
+  // Initial background warm-up so first Enter has warm cached config without blocking typing
+  void refreshConfig();
+
+  const onCompositionEnd = (): void => {
+    lastCompositionEndAt = now();
+    maybeWarmConfig();
+  };
+
+  const onFocusIn = (): void => {
+    maybeWarmConfig();
+  };
+
+  const onInput = (rawEvent: unknown): void => {
+    if (isApplyingTranslation) {
+      return;
+    }
+    maybeWarmConfig();
+    if (lastPreviewedText === null) {
+      return;
+    }
+    const evTarget =
+      rawEvent && typeof rawEvent === 'object'
+        ? (rawEvent as { target?: unknown }).target
+        : undefined;
+    const editable = resolveActiveEditable(win.document, evTarget);
+    if (!editable) {
+      lastPreviewedText = null;
+      return;
+    }
+    if (readEditableText(editable).trim() !== lastPreviewedText) {
+      lastPreviewedText = null;
+    }
+  };
+
+  const scheduleNextFrame = (cb: () => void): void => {
+    if (typeof win.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(cb);
+      return;
+    }
+    setTimeout(cb, 0);
+  };
+
+  const onKeyDown = (rawEvent: unknown): void => {
+    if (disposed || !rawEvent || typeof rawEvent !== 'object') {
+      return;
+    }
+    const e = rawEvent as IsolatedKeyboardEventLike;
+    if (e.key !== 'Enter') {
+      maybeWarmConfig();
+      return;
+    }
+    if (
+      !checkTrusted(e) ||
+      Boolean(e.isComposing) ||
+      e.keyCode === 229 ||
+      now() - lastCompositionEndAt <= 40 ||
+      Boolean(e.shiftKey) ||
+      Boolean(e.altKey) ||
+      Boolean(e.ctrlKey) ||
+      Boolean(e.metaKey)
+    ) {
+      return;
+    }
+
+    const editable = resolveActiveEditable(win.document, e.target);
+    if (!editable) {
+      return;
+    }
+
+    const rawText = readEditableText(editable);
+    const trimmedText = rawText.trim();
+    if (!hasTranslatableCjkInput(rawText)) {
+      return;
+    }
+    if (lastPreviewedText !== null && trimmedText === lastPreviewedText) {
+      lastPreviewedText = null;
+      return;
+    }
+
+    if (translationInFlight) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+
+    if (cachedConfig !== null && (!cachedConfig.enabled || !cachedConfig.inputEnabled)) {
+      if (!isConfigFresh()) {
+        void refreshConfig();
+      }
+      return;
+    }
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    translationInFlight = true;
+
+    void (async () => {
+      try {
+        const cfg = isConfigFresh() && cachedConfig ? cachedConfig : await refreshConfig();
+        if (disposed) {
+          return;
+        }
+        if (!cfg.enabled || !cfg.inputEnabled) {
+          clickClaudeSendButton(win.document);
+          return;
+        }
+        const rawResp = await invokeFn(ISOLATED_TRANSLATOR_IPC_CHANNELS.TRANSLATE_INPUT, {
+          text: rawText,
+        });
+        if (disposed || !rawResp || typeof rawResp !== 'object') {
+          return;
+        }
+        const resp = rawResp as { translated?: unknown; text?: unknown };
+        if (
+          resp.translated === true &&
+          typeof resp.text === 'string' &&
+          resp.text.trim().length > 0
+        ) {
+          if (editable.element.isConnected === false) {
+            return;
+          }
+          if (readEditableText(editable).trim() !== trimmedText) {
+            return;
+          }
+          const translatedTrimmed = resp.text.trim();
+          isApplyingTranslation = true;
+          try {
+            replaceEditableText(win, win.document, editable, resp.text);
+          } finally {
+            isApplyingTranslation = false;
+          }
+          lastPreviewedText = translatedTrimmed;
+          if (cfg.autoSendAfterTranslate) {
+            scheduleNextFrame(() => {
+              if (!disposed) {
+                lastPreviewedText = null;
+                clickClaudeSendButton(win.document);
+              }
+            });
+          }
+        }
+      } catch {
+        // Fail-open on IPC errors: leave user's typed text intact in editor
+      } finally {
+        translationInFlight = false;
+      }
+    })();
+  };
+
+  win.addEventListener('compositionend', onCompositionEnd, true);
+  win.addEventListener('focusin', onFocusIn, true);
+  win.addEventListener('input', onInput, true);
+  win.addEventListener('keydown', onKeyDown, true);
+
+  let observer: IsolatedMutationObserverLike | null = null;
+  let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastStreamFlushAt = -10_000;
+  let hasActiveMutations = false;
+  let lastPushedStreamKey = '';
+  let lastPushedText = '';
+  let lastPushedStreaming: boolean | null = null;
+
+  const pushSnapshotIfChanged = async (fromSettle: boolean): Promise<void> => {
+    if (disposed || !win.document) {
+      return;
+    }
+    const cfg = isConfigFresh() && cachedConfig ? cachedConfig : await refreshConfig();
+    if (disposed || !cfg.enabled || !cfg.outputEnabled) {
+      return;
+    }
+    const pathname = win.location?.pathname || '/';
+    const snapshot = extractClaudeAssistantMarkdownSnapshot(win.document, pathname);
+    if (!snapshot || !snapshot.fullText.trim()) {
+      return;
+    }
+    const effectiveStreaming =
+      snapshot.explicitStreamingState !== null
+        ? snapshot.explicitStreamingState
+        : snapshot.isStreaming || (!fromSettle && hasActiveMutations);
+
+    const textChanged =
+      snapshot.streamKey !== lastPushedStreamKey || snapshot.fullText !== lastPushedText;
+    const streamingEnded =
+      snapshot.streamKey === lastPushedStreamKey &&
+      lastPushedStreaming === true &&
+      effectiveStreaming === false;
+
+    if (!textChanged && !streamingEnded) {
+      return;
+    }
+
+    lastPushedStreamKey = snapshot.streamKey;
+    lastPushedText = snapshot.fullText;
+    lastPushedStreaming = effectiveStreaming;
+
+    try {
+      await invokeFn(ISOLATED_TRANSLATOR_IPC_CHANNELS.PUSH_OUTPUT, {
+        streamKey: snapshot.streamKey,
+        fullText: snapshot.fullText,
+        isStreaming: effectiveStreaming,
+      });
+    } catch {
+      // Never propagate IPC rejections into claude.ai page lifecycle
+    }
+  };
+
+  const onBodyMutated = (): void => {
+    if (disposed) {
+      return;
+    }
+    hasActiveMutations = true;
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer);
+    }
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      hasActiveMutations = false;
+      void pushSnapshotIfChanged(true);
+    }, streamSettleMs);
+
+    const elapsed = now() - lastStreamFlushAt;
+    if (elapsed >= streamThrottleMs) {
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+      lastStreamFlushAt = now();
+      void pushSnapshotIfChanged(false);
+    } else if (throttleTimer === null) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        lastStreamFlushAt = now();
+        void pushSnapshotIfChanged(false);
+      }, Math.max(1, streamThrottleMs - elapsed));
+    }
+  };
+
+  const attachObserverToBody = (): void => {
+    if (disposed || observer !== null || typeof win.MutationObserver !== 'function') {
+      return;
+    }
+    const body = win.document?.body;
+    if (!body) {
+      return;
+    }
+    try {
+      observer = new win.MutationObserver(onBodyMutated);
+      observer.observe(body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['data-is-streaming', 'disabled', 'aria-label'],
+      });
+    } catch {
+      observer = null;
+    }
+  };
+
+  if (win.document?.body) {
+    attachObserverToBody();
+  } else {
+    win.addEventListener('DOMContentLoaded', attachObserverToBody, { once: true });
+  }
+
+  return {
+    active: true,
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      win.removeEventListener?.('compositionend', onCompositionEnd, true);
+      win.removeEventListener?.('focusin', onFocusIn, true);
+      win.removeEventListener?.('input', onInput, true);
+      win.removeEventListener?.('keydown', onKeyDown, true);
+      win.removeEventListener?.('DOMContentLoaded', attachObserverToBody);
+    },
+  };
+}
+
+// CRITICAL: Isolated anti-detect windows must NEVER receive window.claudedeck or any Main-World Electron IPC APIs.
 const preloadArgv = typeof process !== 'undefined' && Array.isArray(process.argv) ? process.argv : [];
 const sanitizedFingerprint = parseSanitizedFingerprintArg(preloadArgv);
 if (sanitizedFingerprint) {
@@ -2265,3 +4470,4 @@ if (sanitizedFingerprint) {
     () => undefined,
   );
 }
+installClaudeWebIsolatedTranslatorBridge();

@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   LimaVmOrchestrator,
   WsVncBridge,
+  buildClaudeCodeLaunchCommand,
   buildEnsureBaseVmCommand,
   buildReadVncAuthSecretCommand,
   buildStageBundleToLimaCommand,
@@ -21,7 +22,9 @@ import {
   detectHostRuntimeCapabilities,
   generateLinuxNativeNetnsPlan,
   generateWindowsWsl2BootstrapScript,
+  launchHostTerminalForProfile,
   materializeProfileBundle,
+  posixShellQuote,
   resolveProfileBundleDir,
 } from './index.js';
 
@@ -1219,5 +1222,395 @@ exit 1
       guestScriptsDir: emptyGuestDir,
     });
     expect(wslNoHostScript).toContain("$HostGuestInitScript = ''");
+  });
+
+  it('v0.1.5 guest hardening: dynamic code-shell cwd (0/1/2+ mounts), Openbox v2 + HiDPI Xft.dpi without GDK_SCALE, :3 Openbox/D-Bus, xdg-open guard, and --ensure-claude-desktop', async () => {
+    const netnsInitPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const installGuestPath = path.resolve(__dirname, '../../../guest/install-claude-guest.sh');
+    const [netnsInit, installGuest] = await Promise.all([
+      fs.promises.readFile(netnsInitPath, 'utf8'),
+      fs.promises.readFile(installGuestPath, 'utf8'),
+    ]);
+
+    // 1. install-claude-guest.sh includes --ensure-claude-desktop, procps, and libglib2.0-bin
+    expect(installGuest).toContain('--ensure-claude-desktop');
+    expect(installGuest).toContain('ENSURE_CLAUDE_DESKTOP_ONLY=1');
+    expect(installGuest).toContain('procps \\');
+    expect(installGuest).toContain('libglib2.0-bin \\');
+    expect(installGuest).toContain('/run/claudedeck/.claude-desktop-ensured');
+
+    // 2. profile-netns-init.sh Openbox v3 (Client pass-through without Frame Left-Press grab), Xvnc -UseBlacklist=0, HiDPI fix, :3 Openbox + dbus-run-session, and workspace dir
+    expect(netnsInit).toContain(
+      'install -d -m 0755 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}/workspace"',
+    );
+    expect(netnsInit).toContain('<!-- claudedeck-openbox-v3 -->');
+    expect(netnsInit).toContain('<focusNew>yes</focusNew>');
+    expect(netnsInit).toContain('<keybind key="A-Tab">');
+    expect(netnsInit).toContain('<keybind key="A-F4">');
+    expect(netnsInit).toContain('<keybind key="A-F10">');
+    expect(netnsInit).toContain('<mousebind button="A-Left" action="Drag">');
+    expect(netnsInit).toContain('<mousebind button="Left" action="DoubleClick">');
+    // CRITICAL regression check: <context name="Frame"> must NEVER bind plain button="Left" (which swallows all client clicks in Openbox!)
+    const frameContextMatch = /<context name="Frame">([\s\S]*?)<\/context>/.exec(netnsInit);
+    expect(frameContextMatch?.[1]).toBeTruthy();
+    expect(frameContextMatch![1]).not.toContain('button="Left"');
+    expect(frameContextMatch![1]).toContain('button="A-Left"');
+    expect(netnsInit).toContain('-UseBlacklist=0');
+    expect(netnsInit).toContain('dbus-update-activation-environment');
+    expect(netnsInit).not.toContain('GDK_SCALE=');
+    expect(netnsInit).not.toContain('GDK_DPI_SCALE=');
+    expect(netnsInit).toContain('xrdb -merge');
+    expect(netnsInit).toContain(
+      'dbus-run-session -- chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}"',
+    );
+    expect(netnsInit).toContain('ensure_openbox_rc_v3 "${BROWSER_USER}" "${BROWSER_HOME}" "0"');
+    // CRITICAL regression check: guest Chromium must never hardcode unexcluded --host-resolver-rules
+    // (which blocks 10.200.<slot>.1 with ERR_PROXY_CONNECTION_FAILED and shows kBadFlags banner)
+    expect(netnsInit).not.toContain('--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"');
+    expect(netnsInit).toContain('--proxy-bypass-list="<-loopback>"');
+    expect(netnsInit).toContain('"${flag_arg}" == --host-resolver-rules=*');
+    expect(netnsInit).toContain('ensure_openbox_rc_v3 "${WORKSPACE_USER}" "${WORKSPACE_HOME}" "1"');
+
+    // 3. Live bash test of dynamic code-shell starting directory (0 mounts -> ~/workspace, 1 mount -> /workspace/projects/<alias>, 2+ -> /workspace/projects)
+    const codeShellMatch =
+      /cat > "\$\{INNER_CODE_SHELL\}" <<INNER_WRAPPER_EOF\n([\s\S]*?)\nINNER_WRAPPER_EOF/.exec(
+        netnsInit,
+      );
+    expect(codeShellMatch?.[1]).toBeTruthy();
+
+    const simProjectsRoot = path.join(tempRoot, 'sim-workspace-projects');
+    const simWsHome = path.join(tempRoot, 'sim-ws-home');
+    const fakeGuestBins = path.join(tempRoot, 'sim-guest-bins');
+    await Promise.all([
+      fs.promises.mkdir(simProjectsRoot, { recursive: true }),
+      fs.promises.mkdir(simWsHome, { recursive: true }),
+      fs.promises.mkdir(fakeGuestBins, { recursive: true }),
+    ]);
+
+    // Mock `claude` CLI that prints PWD and args verbatim to prove zero stdout translation wrapper pollution
+    await fs.promises.writeFile(
+      path.join(fakeGuestBins, 'claude'),
+      '#!/usr/bin/env bash\nprintf "PWD=%s ARGS=%s\\n" "$(pwd -P)" "$*"\n',
+      { mode: 0o755 },
+    );
+    // Simulate non-root guest user invocation (`id -u` != 0)
+    await fs.promises.writeFile(
+      path.join(fakeGuestBins, 'id'),
+      '#!/bin/sh\necho 1001\n',
+      { mode: 0o755 },
+    );
+
+    const renderedCodeShell = codeShellMatch![1]!
+      .replace(/\\\$/g, '$')
+      .replaceAll('/workspace/projects', simProjectsRoot)
+      .replaceAll('${WORKSPACE_HOME}', simWsHome)
+      .replaceAll('${WORKSPACE_USER}', 'ops_kai')
+      .replaceAll('${CLEAN_GUEST_PATH}', `${fakeGuestBins}:/usr/bin:/bin`)
+      .replaceAll('${OPEN_URL_PATH}', path.join(fakeGuestBins, 'open-url'))
+      .replaceAll('${TZ_IANA}', 'Asia/Tokyo')
+      .replaceAll('${POSIX_LOCALE}', 'en_US.UTF-8')
+      .replaceAll('${PROXY_HTTP_URL}', 'http://10.200.1.1:24100')
+      .replaceAll('${PROXY_SOCKS_URL}', 'socks5h://10.200.1.1:24100');
+
+    const codeShellScriptPath = path.join(tempRoot, 'rendered-code-shell.sh');
+    await fs.promises.writeFile(codeShellScriptPath, `${renderedCodeShell}\n`, { mode: 0o755 });
+    const execEnv = { PATH: `${fakeGuestBins}:/usr/bin:/bin` };
+
+    // Case A: 0 mounted subdirectories -> starts in writable ${WORKSPACE_HOME}/workspace
+    const zeroMountOut = await execFileAsync('bash', [codeShellScriptPath, '-p', 'hello'], {
+      env: execEnv,
+    });
+    const realSimWsWorkspace = await fs.promises.realpath(path.join(simWsHome, 'workspace'));
+    expect(zeroMountOut.stdout).toBe(`PWD=${realSimWsWorkspace} ARGS=-p hello\n`);
+
+    // Case B: Exactly 1 mounted project subdirectory -> starts directly inside /workspace/projects/alpha-api
+    const projAlpha = path.join(simProjectsRoot, 'alpha-api');
+    await fs.promises.mkdir(projAlpha, { recursive: true });
+    const oneMountOut = await execFileAsync('bash', [codeShellScriptPath, '--version'], {
+      env: execEnv,
+    });
+    const realProjAlpha = await fs.promises.realpath(projAlpha);
+    expect(oneMountOut.stdout).toBe(`PWD=${realProjAlpha} ARGS=--version\n`);
+
+    // Case C: 2 mounted project subdirectories -> starts in parent /workspace/projects
+    const projBeta = path.join(simProjectsRoot, 'beta-web');
+    await fs.promises.mkdir(projBeta, { recursive: true });
+    const twoMountOut = await execFileAsync('bash', [codeShellScriptPath], {
+      env: execEnv,
+    });
+    const realSimProjectsRoot = await fs.promises.realpath(simProjectsRoot);
+    expect(twoMountOut.stdout).toBe(`PWD=${realSimProjectsRoot} ARGS=\n`);
+
+    // 4. Live bash test of ${GUEST_HELPERS_DIR}/xdg-open routing (http/https -> open-url, claude:// -> claude-desktop, local path -> system xdg-open)
+    const xdgMatch =
+      /cat > "\$\{XDG_OPEN_WRAPPER_PATH\}" <<XDG_OPEN_EOF\n([\s\S]*?)\nXDG_OPEN_EOF/.exec(
+        netnsInit,
+      );
+    expect(xdgMatch?.[1]).toBeTruthy();
+
+    const helperDir = path.join(tempRoot, 'desktop-helpers');
+    const sysBinDir = path.join(tempRoot, 'sys-usr-bin');
+    const openUrlLog = path.join(tempRoot, 'open-url.log');
+    const claudeDesktopLog = path.join(tempRoot, 'claude-desktop.log');
+    const sysXdgOpenLog = path.join(tempRoot, 'sys-xdg-open.log');
+    await Promise.all([
+      fs.promises.mkdir(helperDir, { recursive: true }),
+      fs.promises.mkdir(sysBinDir, { recursive: true }),
+    ]);
+
+    const mockOpenUrlPath = path.join(helperDir, 'open-url');
+    await fs.promises.writeFile(
+      mockOpenUrlPath,
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${openUrlLog}"\n`,
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(sysBinDir, 'claude-desktop'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${claudeDesktopLog}"\n`,
+      { mode: 0o755 },
+    );
+    const mockSysXdgOpenPath = path.join(sysBinDir, 'xdg-open');
+    await fs.promises.writeFile(
+      mockSysXdgOpenPath,
+      `#!/usr/bin/env bash\nprintf 'PATH=%s ARGS=%s\\n' "$PATH" "$*" >> "${sysXdgOpenLog}"\n`,
+      { mode: 0o755 },
+    );
+
+    const renderedXdgOpen = xdgMatch![1]!
+      .replace(/\\\$/g, '$')
+      .replaceAll('${CLEAN_SYSTEM_FALLBACK_PATH}', `${sysBinDir}:/usr/bin:/bin`)
+      .replaceAll('${OPEN_URL_PATH}', mockOpenUrlPath)
+      .replaceAll('/usr/bin/xdg-open', mockSysXdgOpenPath)
+      .replaceAll('${VNC_DISPLAY}', ':2')
+      .replaceAll('${WS_XAUTH}', '/tmp/ws-xauth')
+      .replaceAll('${WORKSPACE_USER}', 'ops_kai')
+      .replaceAll('${SCREEN_SCALE}', '2');
+    const xdgWrapperPath = path.join(helperDir, 'xdg-open');
+    await fs.promises.writeFile(xdgWrapperPath, `${renderedXdgOpen}\n`, { mode: 0o755 });
+
+    const xdgEnv = {
+      PATH: `${helperDir}:${sysBinDir}:/usr/bin:/bin`,
+      XDG_CURRENT_DESKTOP: 'XFCE',
+    };
+
+    await execFileAsync('bash', [xdgWrapperPath, 'https://claude.ai/oauth/authorize?client_id=1'], {
+      env: xdgEnv,
+    });
+    await execFileAsync('bash', [xdgWrapperPath, '--', 'http://localhost:3000/callback'], {
+      env: xdgEnv,
+    });
+    expect(fs.readFileSync(openUrlLog, 'utf8')).toBe(
+      'https://claude.ai/oauth/authorize?client_id=1\nhttp://localhost:3000/callback\n',
+    );
+    expect(fs.existsSync(sysXdgOpenLog)).toBe(false);
+
+    await execFileAsync('bash', [xdgWrapperPath, 'claude://claude.ai/magic-link#tok123'], {
+      env: xdgEnv,
+    });
+    const waitDeadline = Date.now() + 1_500;
+    while (!fs.existsSync(claudeDesktopLog) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(fs.readFileSync(claudeDesktopLog, 'utf8')).toContain(
+      '--force-device-scale-factor=2 claude://claude.ai/magic-link#tok123',
+    );
+
+    await execFileAsync('bash', [xdgWrapperPath, '/tmp/local-notes.txt'], { env: xdgEnv });
+    const sysLogContent = fs.readFileSync(sysXdgOpenLog, 'utf8');
+    expect(sysLogContent).toContain('ARGS=/tmp/local-notes.txt');
+    expect(sysLogContent).not.toContain(helperDir);
+
+    // Unsupported external protocol scheme is blocked fail-closed rather than escaping to exo-open
+    await expect(
+      execFileAsync('bash', [xdgWrapperPath, 'mailto:leak@example.com'], { env: xdgEnv }),
+    ).rejects.toMatchObject({ code: 1 });
+  });
+
+  it('quotes spaces/apostrophes via posixShellQuote in claudeCodeLaunchCmd and launches host terminals safely across darwin, win32, and linux', async () => {
+    const profileId = '12345678-1234-4234-8234-123456789abc';
+    const spacedLimaHome = "/Users/o'connor/Library/Application Support/Claude-VM/lima";
+    const spacedLimactl = '/Applications/Claude VM.app/Contents/Resources/bin/limactl';
+
+    expect(posixShellQuote(spacedLimaHome)).toBe(
+      "'/Users/o'\\''connor/Library/Application Support/Claude-VM/lima'",
+    );
+    expect(() => posixShellQuote('bad\nline')).toThrow(/control characters/i);
+
+    const launchCmd = buildClaudeCodeLaunchCommand({
+      limaHomeDir: spacedLimaHome,
+      limactlPath: spacedLimactl,
+      vmName: 'claudedeck-base',
+      profileStateDir: `/var/lib/claudedeck/${profileId}`,
+    });
+    expect(launchCmd).toContain('env LIMA_HOME=');
+    expect(launchCmd).toContain('shell --workdir / claudedeck-base -- sudo -n');
+    expect(launchCmd).toContain('claudedeck-code-shell');
+
+    // Prove live bash execution parses spaced + apostrophe-containing LIMA_HOME and binary path cleanly
+    const mockBinDir = path.join(tempRoot, 'Dir With Spaces');
+    await fs.promises.mkdir(mockBinDir, { recursive: true });
+    const mockLimactl = path.join(mockBinDir, 'limactl');
+    await fs.promises.writeFile(
+      mockLimactl,
+      '#!/usr/bin/env bash\nprintf "LIMA_HOME=%s|ARGS=%s\\n" "${LIMA_HOME}" "$*"\n',
+      { mode: 0o755 },
+    );
+    const runnableCmd = buildClaudeCodeLaunchCommand({
+      limaHomeDir: spacedLimaHome,
+      limactlPath: mockLimactl,
+      vmName: 'claudedeck-base',
+      profileStateDir: `/var/lib/claudedeck/${profileId}`,
+    });
+    const { stdout: bashOut } = await execFileAsync('bash', ['-c', runnableCmd]);
+    expect(bashOut).toBe(
+      `LIMA_HOME=${spacedLimaHome}|ARGS=shell --workdir / claudedeck-base -- sudo -n /var/lib/claudedeck/${profileId}/bin/claudedeck-code-shell\n`,
+    );
+
+    // 1. darwin: writes 0o700 launch-claude-code.command, strips host secrets, and calls /usr/bin/open with shell: false
+    const prevSecret = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-host-secret-never-forward';
+    const execCalls: Array<{
+      file: string;
+      args: readonly string[];
+      shell: false;
+      env: Record<string, string>;
+    }> = [];
+    try {
+      const macScratch = path.join(tempRoot, 'mac-scratch');
+      const macRes = await launchHostTerminalForProfile({
+        profileId,
+        profileName: 'Mac Profile',
+        claudeCodeLaunchCmd: launchCmd,
+        runtimeScratchDir: macScratch,
+        platform: 'darwin',
+        execFileImpl: async (file, args, opts) => {
+          execCalls.push({ file, args, shell: opts.shell, env: opts.env });
+        },
+      });
+      expect(macRes.launched).toBe(true);
+      expect(macRes.launcherPath).toBe(path.join(macScratch, 'launch-claude-code.command'));
+      expect(macRes.commandPreview).toBe(launchCmd);
+      expect(execCalls).toHaveLength(1);
+      expect(execCalls[0]!.file).toBe('/usr/bin/open');
+      expect(execCalls[0]!.args).toEqual([macRes.launcherPath!]);
+      expect(execCalls[0]!.shell).toBe(false);
+      expect(execCalls[0]!.env.ANTHROPIC_API_KEY).toBeUndefined();
+
+      const macStat = await fs.promises.lstat(macRes.launcherPath!);
+      expect(macStat.isSymbolicLink()).toBe(false);
+      expect(macStat.mode & 0o777).toBe(0o700);
+      const macScript = await fs.promises.readFile(macRes.launcherPath!, 'utf8');
+      expect(macScript).toBe(`#!/bin/zsh\nset -e\nclear\nexec ${launchCmd}\n`);
+
+      // Rejects symlink pre-planted at launch-claude-code.command
+      const symlinkScratch = path.join(tempRoot, 'symlink-scratch');
+      await fs.promises.mkdir(symlinkScratch, { recursive: true });
+      const outsideTarget = path.join(tempRoot, 'outside-victim.sh');
+      await fs.promises.writeFile(outsideTarget, 'ORIGINAL\n', 'utf8');
+      await fs.promises.symlink(
+        outsideTarget,
+        path.join(symlinkScratch, 'launch-claude-code.command'),
+      );
+      await expect(
+        launchHostTerminalForProfile({
+          profileId,
+          profileName: 'Symlink Attack',
+          claudeCodeLaunchCmd: launchCmd,
+          runtimeScratchDir: symlinkScratch,
+          platform: 'darwin',
+          execFileImpl: async () => undefined,
+        }),
+      ).rejects.toThrow(/symlink/i);
+      expect(fs.readFileSync(outsideTarget, 'utf8')).toBe('ORIGINAL\n');
+
+      // 2. win32: writes launch-claude-code.ps1 with PowerShell single-quote escaping and invokes cmd.exe /c start "" powershell.exe ...
+      const winScratch = path.join(tempRoot, 'win-scratch');
+      const winCalls: Array<{ file: string; args: readonly string[]; shell: false }> = [];
+      const winRes = await launchHostTerminalForProfile({
+        profileId,
+        profileName: 'Win Profile',
+        claudeCodeLaunchCmd: launchCmd,
+        runtimeScratchDir: winScratch,
+        platform: 'win32',
+        windowsSystem32Dir: 'C:\\Windows\\System32',
+        execFileImpl: async (file, args, opts) => {
+          winCalls.push({ file, args, shell: opts.shell });
+        },
+      });
+      expect(winRes.launched).toBe(true);
+      expect(winRes.launcherPath).toBe(path.join(winScratch, 'launch-claude-code.ps1'));
+      expect(winCalls).toHaveLength(1);
+      expect(winCalls[0]!.file).toBe('C:\\Windows\\System32\\cmd.exe');
+      expect(winCalls[0]!.shell).toBe(false);
+      expect(winCalls[0]!.args).toEqual([
+        '/c',
+        'start',
+        '',
+        'powershell.exe',
+        '-NoExit',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        winRes.launcherPath!,
+      ]);
+      const ps1Body = await fs.promises.readFile(winRes.launcherPath!, 'utf8');
+      expect(ps1Body).toContain(
+        "$env:LIMA_HOME = '/Users/o''connor/Library/Application Support/Claude-VM/lima'",
+      );
+
+      // 3. linux: tries x-terminal-emulator -> gnome-terminal -> konsole -> xterm
+      const linuxScratch = path.join(tempRoot, 'linux-scratch');
+      const triedBins: Array<{ file: string; args: readonly string[] }> = [];
+      const linuxRes = await launchHostTerminalForProfile({
+        profileId,
+        profileName: 'Linux Profile',
+        claudeCodeLaunchCmd: launchCmd,
+        runtimeScratchDir: linuxScratch,
+        platform: 'linux',
+        execFileImpl: async (file, args) => {
+          triedBins.push({ file, args });
+          if (file.endsWith('x-terminal-emulator')) {
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }
+        },
+      });
+      expect(linuxRes.launched).toBe(true);
+      expect(triedBins).toHaveLength(2);
+      expect(triedBins[0]!.file).toContain('x-terminal-emulator');
+      expect(triedBins[1]!.file).toContain('gnome-terminal');
+      expect(triedBins[1]!.args).toEqual(['--', linuxRes.launcherPath!]);
+
+      // Headless Linux with zero installed terminal emulators returns launched: false cleanly
+      const emptyTermDir = path.join(tempRoot, 'empty-linux-terms');
+      await fs.promises.mkdir(emptyTermDir, { recursive: true });
+      const headlessRes = await launchHostTerminalForProfile({
+        profileId,
+        profileName: 'Headless Linux',
+        claudeCodeLaunchCmd: launchCmd,
+        runtimeScratchDir: linuxScratch,
+        platform: 'linux',
+        linuxTerminalSearchDirs: [emptyTermDir],
+        execFileImpl: async () => {
+          throw new Error('Must not execute when no terminal binary exists');
+        },
+      });
+      expect(headlessRes.launched).toBe(false);
+      expect(headlessRes.launcherPath).toBe(path.join(linuxScratch, 'launch-claude-code.sh'));
+
+      // 4. Rejects unquoted command injection in claudeCodeLaunchCmd
+      await expect(
+        launchHostTerminalForProfile({
+          profileId,
+          profileName: 'Injected',
+          claudeCodeLaunchCmd: `${launchCmd}; touch /tmp/pwned`,
+          runtimeScratchDir: macScratch,
+          platform: 'darwin',
+          execFileImpl: async () => undefined,
+        }),
+      ).rejects.toThrow(/metacharacter/i);
+    } finally {
+      if (prevSecret === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevSecret;
+    }
   });
 });

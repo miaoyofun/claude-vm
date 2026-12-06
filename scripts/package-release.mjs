@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -140,7 +143,383 @@ function replacePlistString(plistXml, key, nextValue) {
   return plistXml;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(buf) {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buf) >>> 0;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function encodeDosDateTime(dateObj) {
+  const year = Math.max(1980, Math.min(2107, dateObj.getFullYear()));
+  const month = dateObj.getMonth() + 1;
+  const day = dateObj.getDate();
+  const hours = dateObj.getHours();
+  const minutes = dateObj.getMinutes();
+  const seconds = Math.floor(dateObj.getSeconds() / 2);
+  const dosDate = ((year - 1980) << 9) | (month << 5) | day;
+  const dosTime = (hours << 11) | (minutes << 5) | seconds;
+  return { dosDate: dosDate & 0xffff, dosTime: dosTime & 0xffff };
+}
+
+function parseZip64Extra(extraBuf, needUncompressed, needCompressed, needOffset) {
+  let pos = 0;
+  while (pos + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(pos);
+    const dataSize = extraBuf.readUInt16LE(pos + 2);
+    const dataEnd = pos + 4 + dataSize;
+    if (dataEnd > extraBuf.length) break;
+    if (headerId === 0x0001) {
+      let fieldPos = pos + 4;
+      const out = {};
+      if (needUncompressed && fieldPos + 8 <= dataEnd) {
+        out.uncompressedSize = Number(extraBuf.readBigUInt64LE(fieldPos));
+        fieldPos += 8;
+      }
+      if (needCompressed && fieldPos + 8 <= dataEnd) {
+        out.compressedSize = Number(extraBuf.readBigUInt64LE(fieldPos));
+        fieldPos += 8;
+      }
+      if (needOffset && fieldPos + 8 <= dataEnd) {
+        out.localHeaderOffset = Number(extraBuf.readBigUInt64LE(fieldPos));
+      }
+      return out;
+    }
+    pos = dataEnd;
+  }
+  return {};
+}
+
+function extractZipArchive(zipPath, destDir) {
+  const zipBuf = fs.readFileSync(zipPath);
+  if (zipBuf.length < 22) {
+    throw new Error(`Invalid ZIP archive (too small): ${zipPath}`);
+  }
+
+  const resolvedDest = path.resolve(destDir);
+  fs.mkdirSync(resolvedDest, { recursive: true });
+
+  const minSearchOffset = Math.max(0, zipBuf.length - 22 - 65535);
+  let eocdOffset = -1;
+  for (let pos = zipBuf.length - 22; pos >= minSearchOffset; pos -= 1) {
+    if (zipBuf.readUInt32LE(pos) === 0x06054b50) {
+      const commentLen = zipBuf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === zipBuf.length) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error(`Invalid ZIP archive (missing End of Central Directory): ${zipPath}`);
+  }
+
+  let totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  let cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+  let cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+
+  if (
+    (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) &&
+    eocdOffset >= 20 &&
+    zipBuf.readUInt32LE(eocdOffset - 20) === 0x07064b50
+  ) {
+    const zip64EocdOffset = Number(zipBuf.readBigUInt64LE(eocdOffset - 12));
+    if (
+      zip64EocdOffset >= 0 &&
+      zip64EocdOffset + 56 <= zipBuf.length &&
+      zipBuf.readUInt32LE(zip64EocdOffset) === 0x06064b50
+    ) {
+      totalEntries = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 32));
+      cdSize = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 40));
+      cdOffset = Number(zipBuf.readBigUInt64LE(zip64EocdOffset + 48));
+    }
+  }
+
+  let cdPos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let i = 0; i < totalEntries && cdPos < cdEnd; i += 1) {
+    if (cdPos + 46 > zipBuf.length || zipBuf.readUInt32LE(cdPos) !== 0x02014b50) {
+      throw new Error(`Corrupt Central Directory entry in ${zipPath} at offset ${cdPos}`);
+    }
+
+    const compressionMethod = zipBuf.readUInt16LE(cdPos + 10);
+    const expectedCrc32 = zipBuf.readUInt32LE(cdPos + 16) >>> 0;
+    let compressedSize = zipBuf.readUInt32LE(cdPos + 20);
+    let uncompressedSize = zipBuf.readUInt32LE(cdPos + 24);
+    const fileNameLen = zipBuf.readUInt16LE(cdPos + 28);
+    const extraLen = zipBuf.readUInt16LE(cdPos + 30);
+    const commentLen = zipBuf.readUInt16LE(cdPos + 32);
+    const externalAttrs = zipBuf.readUInt32LE(cdPos + 38);
+    let localHeaderOffset = zipBuf.readUInt32LE(cdPos + 42);
+
+    const nameStart = cdPos + 46;
+    const extraStart = nameStart + fileNameLen;
+    const nextCdPos = extraStart + extraLen + commentLen;
+    if (nextCdPos > zipBuf.length) {
+      throw new Error(`Truncated Central Directory entry in ${zipPath}`);
+    }
+
+    const rawEntryName = zipBuf.subarray(nameStart, extraStart).toString('utf8');
+    if (
+      uncompressedSize === 0xffffffff ||
+      compressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      const z64 = parseZip64Extra(
+        zipBuf.subarray(extraStart, extraStart + extraLen),
+        uncompressedSize === 0xffffffff,
+        compressedSize === 0xffffffff,
+        localHeaderOffset === 0xffffffff,
+      );
+      if (z64.uncompressedSize !== undefined) uncompressedSize = z64.uncompressedSize;
+      if (z64.compressedSize !== undefined) compressedSize = z64.compressedSize;
+      if (z64.localHeaderOffset !== undefined) localHeaderOffset = z64.localHeaderOffset;
+    }
+
+    cdPos = nextCdPos;
+
+    const normalizedEntry = rawEntryName.replace(/\\/g, '/');
+    if (
+      !normalizedEntry ||
+      normalizedEntry.startsWith('/') ||
+      normalizedEntry.includes('\0') ||
+      /^[A-Za-z]:/.test(normalizedEntry)
+    ) {
+      throw new Error(`Unsafe ZIP entry path rejected: "${rawEntryName}"`);
+    }
+    const segments = normalizedEntry.split('/').filter(Boolean);
+    if (segments.some((seg) => seg === '..' || seg === '.')) {
+      throw new Error(`Path traversal ZIP entry rejected: "${rawEntryName}"`);
+    }
+    if (segments.length === 0) {
+      continue;
+    }
+
+    const targetPath = path.resolve(resolvedDest, ...segments);
+    if (targetPath !== resolvedDest && !targetPath.startsWith(`${resolvedDest}${path.sep}`)) {
+      throw new Error(`Zip-Slip escape blocked for entry: "${rawEntryName}"`);
+    }
+
+    const isSymlink = ((externalAttrs >>> 16) & 0o170000) === 0o120000;
+    if (isSymlink) {
+      throw new Error(`Symlink ZIP entry rejected in extractZipArchive: "${rawEntryName}"`);
+    }
+
+    const isDirectory = normalizedEntry.endsWith('/') || (externalAttrs & 0x10) !== 0;
+    if (isDirectory) {
+      fs.mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    if (
+      localHeaderOffset + 30 > zipBuf.length ||
+      zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50
+    ) {
+      throw new Error(`Corrupt Local File Header in ${zipPath} for "${rawEntryName}"`);
+    }
+    const localNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBuf.length) {
+      throw new Error(`Truncated compressed payload in ${zipPath} for "${rawEntryName}"`);
+    }
+
+    const compressedSlice = zipBuf.subarray(dataStart, dataEnd);
+    let fileData;
+    if (compressionMethod === 0) {
+      fileData = compressedSlice;
+    } else if (compressionMethod === 8) {
+      fileData = zlib.inflateRawSync(compressedSlice);
+    } else {
+      throw new Error(
+        `Unsupported ZIP compression method ${compressionMethod} for "${rawEntryName}"`,
+      );
+    }
+
+    if (fileData.length !== uncompressedSize) {
+      throw new Error(
+        `Uncompressed size mismatch for "${rawEntryName}": expected ${uncompressedSize}, got ${fileData.length}`,
+      );
+    }
+    const actualCrc32 = computeCrc32(fileData);
+    if (actualCrc32 !== expectedCrc32) {
+      throw new Error(
+        `CRC-32 mismatch for "${rawEntryName}": expected 0x${expectedCrc32.toString(16)}, got 0x${actualCrc32.toString(16)}`,
+      );
+    }
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, fileData);
+    if (process.platform !== 'win32') {
+      const unixMode = (externalAttrs >>> 16) & 0o777;
+      if ((unixMode & 0o111) !== 0) {
+        fs.chmodSync(targetPath, unixMode);
+      }
+    }
+  }
+}
+
+function collectSortedFilesRecursive(dirPath, outList = []) {
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  const dirs = [];
+  const files = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      dirs.push(entry.name);
+    } else if (entry.isFile()) {
+      files.push(entry.name);
+    }
+  }
+  dirs.sort();
+  files.sort();
+  for (const fileName of files) {
+    outList.push(path.join(dirPath, fileName));
+  }
+  for (const subDir of dirs) {
+    collectSortedFilesRecursive(path.join(dirPath, subDir), outList);
+  }
+  return outList;
+}
+
+function createZipArchiveFromDir(srcRoot, outZipPath) {
+  const baseParent = path.dirname(path.resolve(srcRoot));
+  const files = collectSortedFilesRecursive(path.resolve(srcRoot));
+  const centralDirChunks = [];
+  let currentOffset = 0;
+
+  const fd = fs.openSync(outZipPath, 'w');
+  try {
+    for (const fullPath of files) {
+      const relPosix = path.relative(baseParent, fullPath).split(path.sep).join('/');
+      const nameBuf = Buffer.from(relPosix, 'utf8');
+      const rawData = fs.readFileSync(fullPath);
+      const stat = fs.statSync(fullPath);
+      const { dosDate, dosTime } = encodeDosDateTime(stat.mtime);
+      const crc32Val = computeCrc32(rawData);
+
+      let method = 0;
+      let payload = rawData;
+      if (rawData.length > 0) {
+        const deflated = zlib.deflateRawSync(rawData, { level: 6 });
+        if (deflated.length < rawData.length) {
+          method = 8;
+          payload = deflated;
+        }
+      }
+
+      const utf8Flag = 0x0800;
+      const localHeaderOffset = currentOffset;
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4); // version needed 2.0
+      localHeader.writeUInt16LE(utf8Flag, 6);
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(dosTime, 10);
+      localHeader.writeUInt16LE(dosDate, 12);
+      localHeader.writeUInt32LE(crc32Val, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(rawData.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      fs.writeSync(fd, localHeader);
+      fs.writeSync(fd, nameBuf);
+      if (payload.length > 0) {
+        fs.writeSync(fd, payload);
+      }
+      currentOffset += localHeader.length + nameBuf.length + payload.length;
+
+      const unixPerm = (stat.mode & 0o777) || 0o644;
+      const externalAttrs = ((0o100000 | unixPerm) << 16) >>> 0;
+      const cdHeader = Buffer.alloc(46);
+      cdHeader.writeUInt32LE(0x02014b50, 0);
+      cdHeader.writeUInt16LE((3 << 8) | 20, 4); // UNIX + 2.0
+      cdHeader.writeUInt16LE(20, 6);
+      cdHeader.writeUInt16LE(utf8Flag, 8);
+      cdHeader.writeUInt16LE(method, 10);
+      cdHeader.writeUInt16LE(dosTime, 12);
+      cdHeader.writeUInt16LE(dosDate, 14);
+      cdHeader.writeUInt32LE(crc32Val, 16);
+      cdHeader.writeUInt32LE(payload.length, 20);
+      cdHeader.writeUInt32LE(rawData.length, 24);
+      cdHeader.writeUInt16LE(nameBuf.length, 28);
+      cdHeader.writeUInt16LE(0, 30);
+      cdHeader.writeUInt16LE(0, 32);
+      cdHeader.writeUInt16LE(0, 34);
+      cdHeader.writeUInt16LE(0, 36);
+      cdHeader.writeUInt32LE(externalAttrs, 38);
+      cdHeader.writeUInt32LE(localHeaderOffset, 42);
+
+      centralDirChunks.push(cdHeader, nameBuf);
+    }
+
+    const cdOffset = currentOffset;
+    let cdSize = 0;
+    for (const chunk of centralDirChunks) {
+      fs.writeSync(fd, chunk);
+      cdSize += chunk.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    eocd.writeUInt16LE(0, 20);
+    fs.writeSync(fd, eocd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function downloadFileWithRetry(url, destPath, { retries = 3, timeoutMs = 120_000 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    fs.rmSync(destPath, { force: true });
+    try {
+      const response = await fetch(url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status} ${response.statusText} fetching ${url}`);
+      }
+      await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(destPath));
+      return;
+    } catch (err) {
+      lastErr = err;
+      fs.rmSync(destPath, { force: true });
+      if (attempt < retries) {
+        const delayMs = 500 * Math.pow(2, attempt - 1);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function findExecutable(candidates) {
+  const locatorBin = process.platform === 'win32' ? 'where.exe' : 'which';
   for (const candidate of candidates) {
     if (path.isAbsolute(candidate)) {
       if (fs.existsSync(candidate)) {
@@ -149,10 +528,14 @@ function findExecutable(candidates) {
       continue;
     }
     try {
-      const resolved = execFileSync('which', [candidate], {
+      const resolved = execFileSync(locatorBin, [candidate], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+        windowsHide: true,
+      })
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
       if (resolved) {
         return resolved;
       }
@@ -180,8 +563,9 @@ async function fetchElectronChecksums() {
   const tmpShasumsPath = `${shasumsPath}.${process.pid}.part`;
   fs.rmSync(tmpShasumsPath, { force: true });
   try {
-    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', tmpShasumsPath, shasumsUrl], {
-      stdio: 'inherit',
+    await downloadFileWithRetry(shasumsUrl, tmpShasumsPath, {
+      retries: 3,
+      timeoutMs: 30_000,
     });
     const downloadedContent = fs.readFileSync(tmpShasumsPath, 'utf8');
     const validatedMap = parseAndValidateShasums(downloadedContent);
@@ -193,7 +577,7 @@ async function fetchElectronChecksums() {
   }
 }
 
-function ensureElectronRuntimeZip(target, checksums) {
+async function ensureElectronRuntimeZip(target, checksums) {
   const fileName = `electron-v${ELECTRON_VERSION}-${target}.zip`;
   const expectedSha = checksums.get(fileName);
   if (!expectedSha) {
@@ -209,10 +593,13 @@ function ensureElectronRuntimeZip(target, checksums) {
     fs.rmSync(destZip, { force: true });
   }
 
-  // Check standard local Electron cache on macOS/Linux before downloading from GitHub
+  // Check standard local Electron caches across macOS, Linux, and Windows before downloading
+  const winLocalAppData =
+    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const homeCacheDirs = [
     path.join(os.homedir(), 'Library', 'Caches', 'electron'),
     path.join(os.homedir(), '.cache', 'electron'),
+    path.join(winLocalAppData, 'electron', 'Cache'),
   ];
   for (const baseCache of homeCacheDirs) {
     if (!fs.existsSync(baseCache)) continue;
@@ -234,7 +621,10 @@ function ensureElectronRuntimeZip(target, checksums) {
   process.stdout.write(`[package] Downloading ${fileName}...\n`);
   const tmpZip = `${destZip}.part`;
   fs.rmSync(tmpZip, { force: true });
-  execFileSync('curl', ['-fL', '--retry', '3', '-o', tmpZip, url], { stdio: 'inherit' });
+  await downloadFileWithRetry(url, tmpZip, {
+    retries: 3,
+    timeoutMs: 300_000,
+  });
   const downloadedSha = sha256File(tmpZip);
   if (downloadedSha !== expectedSha) {
     fs.rmSync(tmpZip, { force: true });
@@ -252,6 +642,8 @@ async function stageSelfContainedAppPayload(stageRoot) {
   const esbuild = requireFromVite('esbuild');
   const stageAppDir = path.join(stageRoot, 'app');
   const stageGuestDir = path.join(stageRoot, 'guest');
+  const stageTranslatorCoreDir = path.join(stageRoot, 'translator-core');
+  const srcTranslatorCore = path.join(repoRoot, 'packages', 'proxy-core', 'translator-core');
 
   const preloadIndex = path.join(desktopDir, 'dist-electron', 'preload', 'index.cjs');
   const preloadIsolated = path.join(desktopDir, 'dist-electron', 'preload', 'isolated-window.cjs');
@@ -345,14 +737,30 @@ async function stageSelfContainedAppPayload(stageRoot) {
     if (fs.existsSync(srcGuest)) {
       const dstGuest = path.join(stageGuestDir, scriptName);
       fs.copyFileSync(srcGuest, dstGuest);
-      fs.chmodSync(dstGuest, 0o755);
+      if (process.platform !== 'win32') {
+        fs.chmodSync(dstGuest, 0o755);
+      }
     }
   }
 
-  return { stageAppDir, stageGuestDir };
+  if (!fs.existsSync(srcTranslatorCore)) {
+    throw new Error(
+      `Missing build/runtime asset directory: ${srcTranslatorCore}. Run 'pnpm run build' first.`,
+    );
+  }
+  fs.cpSync(srcTranslatorCore, stageTranslatorCoreDir, { recursive: true });
+
+  return { stageAppDir, stageGuestDir, stageTranslatorCoreDir };
 }
 
-function buildMacDmg({ arch, electronZipPath, stageAppDir, stageGuestDir, workDir }) {
+function buildMacDmg({
+  arch,
+  electronZipPath,
+  stageAppDir,
+  stageGuestDir,
+  stageTranslatorCoreDir,
+  workDir,
+}) {
   if (process.platform !== 'darwin') {
     throw new Error(`Building macOS .dmg (${arch}) requires macOS host tools (ditto, codesign, hdiutil).`);
   }
@@ -413,6 +821,11 @@ function buildMacDmg({ arch, electronZipPath, stageAppDir, stageGuestDir, workDi
   fs.rmSync(path.join(resourcesDir, 'default_app.asar'), { recursive: true, force: true });
   fs.cpSync(stageAppDir, path.join(resourcesDir, 'app'), { recursive: true });
   fs.cpSync(stageGuestDir, path.join(resourcesDir, 'guest'), { recursive: true });
+  if (stageTranslatorCoreDir && fs.existsSync(stageTranslatorCoreDir)) {
+    fs.cpSync(stageTranslatorCoreDir, path.join(resourcesDir, 'translator-core'), {
+      recursive: true,
+    });
+  }
 
   try {
     execFileSync('/usr/bin/xattr', ['-cr', appBundle], { stdio: 'ignore' });
@@ -452,6 +865,7 @@ function buildWindowsPackages({
   electronZipPath,
   stageAppDir,
   stageGuestDir,
+  stageTranslatorCoreDir,
   workDir,
   requireNsis = false,
 }) {
@@ -461,15 +875,18 @@ function buildWindowsPackages({
   fs.mkdirSync(appDir, { recursive: true });
 
   process.stdout.write(`[package] Staging Windows (${archLabel}) runtime directory...\n`);
-  execFileSync('python3', ['-m', 'zipfile', '-e', electronZipPath, appDir], {
-    stdio: 'inherit',
-  });
+  extractZipArchive(electronZipPath, appDir);
 
   fs.renameSync(path.join(appDir, 'electron.exe'), path.join(appDir, `${APP_NAME}.exe`));
   const resourcesDir = path.join(appDir, 'resources');
   fs.rmSync(path.join(resourcesDir, 'default_app.asar'), { recursive: true, force: true });
   fs.cpSync(stageAppDir, path.join(resourcesDir, 'app'), { recursive: true });
   fs.cpSync(stageGuestDir, path.join(resourcesDir, 'guest'), { recursive: true });
+  if (stageTranslatorCoreDir && fs.existsSync(stageTranslatorCoreDir)) {
+    fs.cpSync(stageTranslatorCoreDir, path.join(resourcesDir, 'translator-core'), {
+      recursive: true,
+    });
+  }
 
   const builtArtifacts = [];
 
@@ -478,33 +895,17 @@ function buildWindowsPackages({
   const portablePath = path.join(OUTPUT_DIR, portableName);
   fs.rmSync(portablePath, { force: true });
   process.stdout.write(`[package] Creating ${portableName}...\n`);
-  execFileSync(
-    'python3',
-    [
-      '-c',
-      [
-        'import os, sys, zipfile',
-        'src_root, out_zip = sys.argv[1], sys.argv[2]',
-        'with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:',
-        '  for dirpath, dirnames, filenames in os.walk(src_root):',
-        '    dirnames.sort()',
-        '    filenames.sort()',
-        '    for fn in filenames:',
-        '      full = os.path.join(dirpath, fn)',
-        '      rel = os.path.relpath(full, os.path.dirname(src_root)).replace(os.sep, "/")',
-        '      zf.write(full, rel)',
-      ].join('\n'),
-      appDir,
-      portablePath,
-    ],
-    { stdio: 'inherit' },
-  );
+  createZipArchiveFromDir(appDir, portablePath);
   builtArtifacts.push(portablePath);
 
   // 2. Native Windows Setup .exe installer via makensis (NSIS)
   const makensisBin = findExecutable([
-    '/opt/homebrew/bin/makensis',
-    '/usr/local/bin/makensis',
+    ...(process.platform === 'win32'
+      ? [
+          'C:\\Program Files (x86)\\NSIS\\makensis.exe',
+          'C:\\Program Files\\NSIS\\makensis.exe',
+        ]
+      : ['/opt/homebrew/bin/makensis', '/usr/local/bin/makensis']),
     'makensis',
   ]);
   if (makensisBin) {
@@ -660,18 +1061,24 @@ async function main() {
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-vm-pkg-'));
   try {
-    const { stageAppDir, stageGuestDir } = await stageSelfContainedAppPayload(
-      path.join(workDir, 'payload'),
-    );
+    const { stageAppDir, stageGuestDir, stageTranslatorCoreDir } =
+      await stageSelfContainedAppPayload(path.join(workDir, 'payload'));
     const checksums = await fetchElectronChecksums();
     const allBuiltPaths = [];
 
     for (const target of targets) {
-      const zipPath = ensureElectronRuntimeZip(target, checksums);
+      const zipPath = await ensureElectronRuntimeZip(target, checksums);
       if (target === 'darwin-arm64' || target === 'darwin-x64') {
         const arch = target.endsWith('arm64') ? 'arm64' : 'x64';
         allBuiltPaths.push(
-          ...buildMacDmg({ arch, electronZipPath: zipPath, stageAppDir, stageGuestDir, workDir }),
+          ...buildMacDmg({
+            arch,
+            electronZipPath: zipPath,
+            stageAppDir,
+            stageGuestDir,
+            stageTranslatorCoreDir,
+            workDir,
+          }),
         );
       } else if (target === 'win32-x64' || target === 'win32-arm64') {
         const arch = target.endsWith('arm64') ? 'arm64' : 'x64';
@@ -681,6 +1088,7 @@ async function main() {
             electronZipPath: zipPath,
             stageAppDir,
             stageGuestDir,
+            stageTranslatorCoreDir,
             workDir,
             requireNsis,
           }),
@@ -706,4 +1114,13 @@ async function main() {
   }
 }
 
-await main();
+export { createZipArchiveFromDir, extractZipArchive, findExecutable };
+
+const isDirectCliEntry =
+  Boolean(process.argv[1]) &&
+  fs.realpathSync(path.resolve(process.argv[1])) ===
+    fs.realpathSync(fileURLToPath(import.meta.url));
+
+if (isDirectCliEntry) {
+  await main();
+}

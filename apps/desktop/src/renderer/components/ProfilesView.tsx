@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -212,6 +213,8 @@ export function ProfilesView({
   const [batchGroupValue, setBatchGroupValue] = useState<string>('');
   const [batchGroupBusy, setBatchGroupBusy] = useState(false);
   const [batchGroupError, setBatchGroupError] = useState<string | null>(null);
+  const [openingCliIds, setOpeningCliIds] = useState<Set<string>>(() => new Set());
+  const openingCliIdsRef = useRef<Set<string>>(new Set());
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -567,6 +570,42 @@ export function ProfilesView({
       setLocalBatchNotice({ tone, message });
     } else {
       setLocalBatchNotice({ tone: 'ok', message });
+    }
+  };
+
+  const handleOpenProfileCli = async (profile: Profile) => {
+    if (typeof api.openHostTerminal !== 'function') return;
+    if (openingCliIdsRef.current.has(profile.id)) return;
+    openingCliIdsRef.current.add(profile.id);
+    setOpeningCliIds((prev) => new Set(prev).add(profile.id));
+    try {
+      await api.openHostTerminal(profile.id);
+      emitBatchFeedback(
+        'ok',
+        t(
+          `已在宿主机终端启动 "${profile.name}" 的净室 Claude Code 会话`,
+          `Launched clean-room Claude Code session in host terminal for "${profile.name}"`,
+        ),
+      );
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const safeMsg = raw
+        .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\s\\'",;)}\]]+/gi, '~')
+        .trim();
+      emitBatchFeedback(
+        'error',
+        t(
+          `打开宿主机终端失败：${safeMsg}`,
+          `Failed to open host terminal: ${safeMsg}`,
+        ),
+      );
+    } finally {
+      openingCliIdsRef.current.delete(profile.id);
+      setOpeningCliIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
     }
   };
 
@@ -1588,6 +1627,30 @@ export function ProfilesView({
                                   </>
                                 )}
                               </button>
+                              {profile.runtimeMode !== 'remote-vps' &&
+                              profile.runtimeMode !== 'preview-sandbox' &&
+                              typeof api.openHostTerminal === 'function' ? (
+                                <button
+                                  type="button"
+                                  className="btn btn--sm"
+                                  data-testid={`open-cli-btn-${profile.id}`}
+                                  disabled={isBusy || openingCliIds.has(profile.id)}
+                                  title={t(
+                                    '在宿主机终端一键打开净室 Claude Code 会话',
+                                    'Open clean-room Claude Code CLI in host terminal',
+                                  )}
+                                  onClick={() => void handleOpenProfileCli(profile)}
+                                >
+                                  <Terminal size={12} aria-hidden="true" />
+                                  {isEn ? (
+                                    'Open CLI'
+                                  ) : (
+                                    <>
+                                      终端<span className="sr-only"> (Open CLI)</span>
+                                    </>
+                                  )}
+                                </button>
+                              ) : null}
                               <button
                                 type="button"
                                 className="btn btn--sm btn--danger"

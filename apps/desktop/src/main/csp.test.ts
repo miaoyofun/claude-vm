@@ -2,7 +2,23 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  BrowserWindow: class {},
+  Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
+  app: undefined,
+  clipboard: { readText: async () => '', writeText: async () => undefined },
+  dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+  ipcMain: { handle: () => undefined },
+  nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+  nativeTheme: { shouldUseDarkColors: true, on: () => undefined, removeListener: () => undefined },
+  net: { fetch: async () => new Response() },
+  safeStorage: null,
+  screen: undefined,
+  session: { defaultSession: {} },
+}));
+
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   IPC_CHANNELS,
@@ -18,11 +34,19 @@ import {
   evaluateHostClipboardReadGuard,
   extractAllowedRemoteWssOrigins,
   hashClipboardTextSha256,
+  isAllowedCompanionNavigationUrl,
   isAllowedMainConsoleRequestUrl,
   isAllowedPopoutNavigationUrl,
   redactProfileForPopout,
   redactRuntimeStatusForPopout,
 } from './csp.js';
+import {
+  ISOLATED_TRANSLATOR_CHANNELS,
+  isAllowedClaudeAiTranslatorOrigin,
+  registerIsolatedTranslatorIpcHandlers,
+  type IpcMainHandleLike,
+} from './translator-ipc.js';
+import { computeVncSplitWorkspaceBounds } from './index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -165,8 +189,8 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 46 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(46);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 53 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(53);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
@@ -180,30 +204,54 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('evaluateHostClipboardReadGuard');
     expect(indexSource).toContain('resolveClipboardOriginKey');
     expect(indexSource).toContain('getPopoutProfileIdForWebContentsId');
+    expect(indexSource).toContain('getAuxiliaryProfileIdForFrame');
+    expect(indexSource).toContain('translatorCompanionWindows');
     expect(indexSource).toContain('closeVncPopoutWindowForProfile');
+    expect(indexSource).toContain('closeTranslatorCompanionWindowForProfile');
     expect(indexSource).toContain('pendingPopoutOpens');
     expect(indexSource).toContain('redactProfileForPopout');
     expect(indexSource).toContain('redactRuntimeStatusForPopout');
     expect(indexSource).toContain('isAllowedPopoutNavigationUrl');
+    expect(indexSource).toContain('isAllowedCompanionNavigationUrl');
+    expect(indexSource).toContain('registerIsolatedTranslatorIpcHandlers');
     expect(indexSource).toContain('broadcastStateChanged');
     expect(indexSource).toContain('vncPopoutCloser');
     expect(indexSource).toContain('onStateBroadcast');
     expect(indexSource).toContain('onWindowClosed');
     expect(indexSource).toContain('STORAGE_DIAGNOSTICS');
     expect(indexSource).toContain('STORAGE_PRUNE_CACHES');
+    expect(indexSource).toContain('RUNTIME_OPEN_HOST_TERMINAL');
+    expect(indexSource).toContain('TRANSLATION_GET_STATE');
+    expect(indexSource).toContain('TRANSLATION_UPDATE_SETTINGS');
+    expect(indexSource).toContain('TRANSLATION_TRANSLATE_TEXT');
+    expect(indexSource).toContain('TRANSLATION_GET_STREAM');
+    expect(indexSource).toContain('TRANSLATION_CLEAR_STREAM');
+    expect(indexSource).toContain('TRANSLATION_CONTROL_VNC');
+    expect(indexSource).toContain('computeVncSplitWorkspaceBounds');
+    expect(indexSource).toContain('fullscreenable: false');
+    expect(indexSource).not.toContain('clipboard-sanitized-write');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 46)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 53)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(46);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(53);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
+    expect(preloadSource).toContain('claudedeck:event:vnc-control');
     expect(preloadSource).toContain('onStateChanged');
+    expect(preloadSource).toContain('onVncControlCommand');
     expect(preloadSource).toContain('removeListener');
     expect(preloadSource).toContain('getStorageDiagnostics');
     expect(preloadSource).toContain('pruneCaches');
+    expect(preloadSource).toContain('openHostTerminal');
+    expect(preloadSource).toContain('getTranslationState');
+    expect(preloadSource).toContain('updateTranslationSettings');
+    expect(preloadSource).toContain('translateText');
+    expect(preloadSource).toContain('getProfileTranslationStream');
+    expect(preloadSource).toContain('clearProfileTranslationStream');
+    expect(preloadSource).toContain('controlVncDesktop');
 
     expect(indexSource).toContain("protocol.handle('file'");
     expect(indexSource).toContain('fs.realpathSync.native');
@@ -666,5 +714,176 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(
       CSP_META_TAG_REGEX.test('<meta name="viewport" content="width=device-width" />'),
     ).toBe(false);
+  });
+
+  it('canonicalizes CRLF/CR/LF in hashClipboardTextSha256, pins translator-companion navigation URLs, and enforces translator-ipc sender isolation', async () => {
+    const lfSecret = 'line-one\nline-two\nsecret-token';
+    const crlfSecret = 'line-one\r\nline-two\r\nsecret-token';
+    const crSecret = 'line-one\rline-two\rsecret-token';
+
+    expect(hashClipboardTextSha256(crlfSecret)).toBe(hashClipboardTextSha256(lfSecret));
+    expect(hashClipboardTextSha256(crSecret)).toBe(hashClipboardTextSha256(lfSecret));
+
+    // Guest A writes LF text -> Guest B receives CRLF pasteboard text -> auto-relay MUST still be blocked!
+    const guestALfWrite = {
+      sha256: hashClipboardTextSha256(lfSecret),
+      originKey: 'profile:prof-a',
+      senderId: 101,
+      at: 1_700_000_000_000,
+    };
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: crlfSecret,
+        originKey: 'profile:prof-b',
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestALfWrite,
+        rawOptions: { userInitiated: false, profileId: 'prof-b' },
+      }),
+    ).toBe('');
+
+    // Companion navigation URL pinning (?view=translator-companion&profileId=<id>)
+    const pid = crypto.randomUUID();
+    const indexPathname = '/Applications/Claude-VM.app/Contents/Resources/dist-renderer/index.html';
+    expect(
+      isAllowedCompanionNavigationUrl(
+        `file://${indexPathname}?view=translator-companion&profileId=${pid}`,
+        pid,
+        indexPathname,
+        null,
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedCompanionNavigationUrl(
+        `file://${indexPathname}?view=vnc-popout&profileId=${pid}`,
+        pid,
+        indexPathname,
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedCompanionNavigationUrl(
+        `file://${indexPathname}?view=translator-companion&profileId=${crypto.randomUUID()}`,
+        pid,
+        indexPathname,
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedCompanionNavigationUrl(
+        `http://127.0.0.1:5179/?view=translator-companion&profileId=${pid}`,
+        pid,
+        indexPathname,
+        'http://127.0.0.1:5179',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedCompanionNavigationUrl(
+        `https://claude.ai/?view=translator-companion&profileId=${pid}`,
+        pid,
+        indexPathname,
+        'http://127.0.0.1:5179',
+      ),
+    ).toBe(false);
+
+    // translator-ipc sender isolation
+    expect(isAllowedClaudeAiTranslatorOrigin('https://claude.ai/chats')).toBe(true);
+    expect(isAllowedClaudeAiTranslatorOrigin('https://sub.claude.ai/chats')).toBe(true);
+    expect(isAllowedClaudeAiTranslatorOrigin('https://notclaude.ai/chats')).toBe(false);
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const fakeIpc: IpcMainHandleLike = {
+      handle(channel, fn) {
+        handlers.set(channel, fn as (...args: unknown[]) => unknown);
+      },
+    };
+    const allowedFrame = { url: 'https://claude.ai/new' };
+    let usedProfileId = '';
+    registerIsolatedTranslatorIpcHandlers(
+      {
+        async getTranslationState() {
+          throw new Error('not called in this check');
+        },
+        async translateText(input) {
+          usedProfileId = input.profileId;
+          return {
+            text: 'hello',
+            originalText: input.text,
+            translated: true,
+            skipped: false,
+            protectedCount: 0,
+            engine: 'google',
+            direction: 'input',
+            warnings: [],
+          };
+        },
+        async pushIsolatedOutputStream(params) {
+          return { profileId: params.profileId, blocks: [], updatedAt: new Date().toISOString() };
+        },
+      },
+      {
+        resolveIsolatedSenderFrame(frame) {
+          return frame === allowedFrame ? { profileId: pid, currentUrl: 'https://claude.ai/new' } : null;
+        },
+      },
+      fakeIpc,
+    );
+
+    const txHandler = handlers.get(ISOLATED_TRANSLATOR_CHANNELS.TRANSLATE_INPUT)!;
+    await expect(txHandler({ senderFrame: {} }, { text: '你好' })).rejects.toThrow(
+      /Rejected untrusted isolated translator/i,
+    );
+    const okRes = await txHandler(
+      { senderFrame: allowedFrame },
+      { profileId: crypto.randomUUID(), text: '你好' },
+    );
+    expect(usedProfileId).toBe(pid);
+    expect(okRes).toEqual({ text: 'hello', translated: true, skipped: false });
+
+    // Anti-detect focus preservation & externalCorePath redaction in index.ts
+    const mainIndexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
+    expect(mainIndexSource).toContain('companionWin.showInactive()');
+    expect(mainIndexSource).toContain('existing.showInactive()');
+    expect(mainIndexSource).not.toContain('existing.show()');
+    expect(mainIndexSource).toContain('externalCorePath: null');
+  });
+
+  it('computes side-by-side VNC split workspace bounds within workArea for normal (1440x900) and maximizeWorkArea=true (1920x1055) screens', () => {
+    const normalWorkArea = { x: 0, y: 0, width: 1440, height: 900 };
+    const normalSplit = computeVncSplitWorkspaceBounds(normalWorkArea, false);
+
+    expect(normalSplit.popoutBounds.x).toBe(8);
+    expect(normalSplit.popoutBounds.y).toBe(8);
+    expect(normalSplit.popoutBounds.width).toBeLessThan(normalWorkArea.width - 350);
+    expect(normalSplit.companionBounds.width).toBeGreaterThanOrEqual(350);
+    expect(normalSplit.companionBounds.width).toBeLessThanOrEqual(440);
+    expect(normalSplit.companionBounds.x).toBe(
+      normalSplit.popoutBounds.x + normalSplit.popoutBounds.width + 8,
+    );
+    expect(normalSplit.companionBounds.y).toBe(normalSplit.popoutBounds.y);
+    expect(normalSplit.companionBounds.height).toBe(normalSplit.popoutBounds.height);
+    expect(normalSplit.companionBounds.x + normalSplit.companionBounds.width).toBe(
+      normalWorkArea.x + normalWorkArea.width - 8,
+    );
+    expect(normalSplit.companionBounds.x + normalSplit.companionBounds.width).toBeLessThanOrEqual(
+      normalWorkArea.x + normalWorkArea.width,
+    );
+
+    const maxWorkArea = { x: 0, y: 25, width: 1920, height: 1055 };
+    const maxSplit = computeVncSplitWorkspaceBounds(maxWorkArea, true);
+
+    expect(maxSplit.popoutBounds.x).toBe(maxWorkArea.x);
+    expect(maxSplit.popoutBounds.y).toBe(maxWorkArea.y);
+    expect(maxSplit.popoutBounds.height).toBe(maxWorkArea.height);
+    expect(maxSplit.companionBounds.height).toBe(maxWorkArea.height);
+    expect(maxSplit.companionBounds.width).toBe(440);
+    expect(maxSplit.popoutBounds.width).toBe(1920 - 440 - 8);
+    expect(maxSplit.companionBounds.x).toBe(
+      maxSplit.popoutBounds.x + maxSplit.popoutBounds.width + 8,
+    );
+    expect(maxSplit.companionBounds.x + maxSplit.companionBounds.width).toBe(
+      maxWorkArea.x + maxWorkArea.width,
+    );
   });
 });

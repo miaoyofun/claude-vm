@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AudioDeviceIdentitySchema,
+  CustomTranslationChannelSchema,
   DeckStateSchema,
   EnvIsolationError,
   FleetAuditReportSchema,
@@ -17,7 +18,10 @@ import {
   MAX_AUTO_PROXY_LINES,
   MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
+  OpenHostTerminalResultSchema,
   ProfileSchema,
+  ProfileTranslationStreamSnapshotSchema,
+  ProxyChainSchema,
   ProxyNodeSchema,
   PruneCachesInputSchema,
   PruneCachesResultSchema,
@@ -27,7 +31,16 @@ import {
   StorageCategoryEntrySchema,
   StorageCategoryIdSchema,
   StorageDiagnosticsReportSchema,
+  TranslateTextInputSchema,
+  TranslateTextResultSchema,
+  TranslatedStreamBlockSchema,
+  TranslationDirectionSchema,
+  TranslationSettingsSchema,
+  TranslationStateSnapshotSchema,
+  TranslationSurfaceSchema,
+  TranslationUsageSnapshotSchema,
   UpdateProfileInputSchema,
+  UpdateTranslationSettingsInputSchema,
   assertZeroHostEnvLeak,
   buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
@@ -59,12 +72,26 @@ import {
   toGuestMountPath,
   validateAuthorizedMount,
   type ClaudeDeckBridgeApi,
+  type CustomTranslationChannel,
+  type OpenHostTerminalResult,
   type Profile,
+  type ProfileTranslationStreamSnapshot,
+  type ProxyChain,
+  type ProxyNode,
   type PruneCachesInput,
   type PruneCachesResult,
   type StorageCategoryEntry,
   type StorageCategoryId,
   type StorageDiagnosticsReport,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslatedStreamBlock,
+  type TranslationDirection,
+  type TranslationSettings,
+  type TranslationStateSnapshot,
+  type TranslationSurface,
+  type TranslationUsageSnapshot,
+  type UpdateTranslationSettingsInput,
 } from './index.js';
 
 const tempDirs: string[] = [];
@@ -2603,6 +2630,496 @@ describe('@claudedeck/shared security invariants', () => {
           display: { screenWidth: 2560, screenHeight: 1440, pixelRatio: 1 },
         }).display,
       ).toEqual({ screenWidth: 2560, screenHeight: 1440, pixelRatio: 1 });
+    });
+  });
+
+  describe('v0.1.5 Translation & Host-Terminal schemas, IPC contracts, and security hardening', () => {
+    it('exposes all 53 unique IPC_CHANNELS and validates v0.1.5 translation + host-terminal + VNC control schemas', () => {
+      const channelKeys = Object.keys(IPC_CHANNELS);
+      const channelValues = Object.values(IPC_CHANNELS);
+      expect(channelKeys).toHaveLength(53);
+      expect(new Set(channelValues).size).toBe(53);
+
+      expect(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL).toBe(
+        'claudedeck:runtime:open-host-terminal',
+      );
+      expect(IPC_CHANNELS.TRANSLATION_GET_STATE).toBe('claudedeck:translation:get-state');
+      expect(IPC_CHANNELS.TRANSLATION_UPDATE_SETTINGS).toBe(
+        'claudedeck:translation:update-settings',
+      );
+      expect(IPC_CHANNELS.TRANSLATION_TRANSLATE_TEXT).toBe(
+        'claudedeck:translation:translate-text',
+      );
+      expect(IPC_CHANNELS.TRANSLATION_GET_STREAM).toBe('claudedeck:translation:get-stream');
+      expect(IPC_CHANNELS.TRANSLATION_CLEAR_STREAM).toBe('claudedeck:translation:clear-stream');
+      expect(IPC_CHANNELS.TRANSLATION_CONTROL_VNC).toBe('claudedeck:translation:control-vnc');
+
+      const surfaces: TranslationSurface[] = ['vnc', 'isolated-web', 'claude-code', 'manual'];
+      for (const s of surfaces) {
+        expect(TranslationSurfaceSchema.parse(s)).toBe(s);
+      }
+      expect(TranslationSurfaceSchema.safeParse('unknown-surface').success).toBe(false);
+
+      const directions: TranslationDirection[] = ['input', 'output'];
+      for (const d of directions) {
+        expect(TranslationDirectionSchema.parse(d)).toBe(d);
+      }
+      expect(TranslationDirectionSchema.safeParse('bidirectional').success).toBe(false);
+
+      const customChannel: CustomTranslationChannel = CustomTranslationChannelSchema.parse({
+        id: 'custom-llm-1',
+        name: 'Custom OpenAI-Compatible Endpoint',
+        apiHost: 'https://llm.example.com/v1',
+        model: 'gpt-4o-mini',
+      });
+      expect(customChannel.hasApiKey).toBe(false);
+      expect(
+        CustomTranslationChannelSchema.safeParse({
+          id: 'bad-url',
+          name: 'Bad Host',
+          apiHost: 'not-a-valid-url',
+          model: 'm1',
+        }).success,
+      ).toBe(false);
+
+      const defaultSettings: TranslationSettings = TranslationSettingsSchema.parse({});
+      expect(defaultSettings).toEqual({
+        enabled: true,
+        inputEnabled: true,
+        outputEnabled: true,
+        engine: 'google',
+        autoSendAfterTranslate: false,
+        isolatedSidePanelOpen: true,
+        allowLocalOllama: true,
+        deepseekApiHost: 'https://api.deepseek.com',
+        deepseekModel: 'deepseek-chat',
+        deepseekCustomPrompt: '',
+        ollamaApiHost: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'qwen2.5:7b',
+        deeplApiHost: '',
+        azureRegion: '',
+        azureMonthlyCharLimit: 1_800_000,
+        dailyUsageEnabled: true,
+        dailyCharLimit: 200_000,
+        dailyTokenLimit: 100_000,
+        glossaryText: '',
+        customChannels: [],
+        externalCorePath: null,
+      });
+
+      expect(
+        TranslationSettingsSchema.safeParse({ azureMonthlyCharLimit: 999 }).success,
+      ).toBe(false);
+      expect(
+        TranslationSettingsSchema.safeParse({
+          customChannels: Array.from({ length: 17 }, (_, idx) => ({
+            id: `ch-${idx}`,
+            name: `Channel ${idx}`,
+            apiHost: 'https://api.example.com/v1',
+            model: 'm1',
+          })),
+        }).success,
+      ).toBe(false);
+
+      // Partial update preserves undefined for omitted keys while accepting secret fields
+      const emptyPatch: UpdateTranslationSettingsInput =
+        UpdateTranslationSettingsInputSchema.parse({});
+      expect(emptyPatch).toEqual({});
+
+      const richPatch: UpdateTranslationSettingsInput = UpdateTranslationSettingsInputSchema.parse({
+        engine: 'deepseek',
+        autoSendAfterTranslate: true,
+        deepseekApiKey: 'sk-test-redacted',
+        deeplApiKey: null,
+        customChannelApiKeys: {
+          'custom-llm-1': 'sk-custom-key',
+          'custom-llm-2': null,
+        },
+      });
+      expect(richPatch.engine).toBe('deepseek');
+      expect(richPatch.enabled).toBeUndefined();
+      expect(richPatch.deepseekApiKey).toBe('sk-test-redacted');
+      expect(richPatch.deeplApiKey).toBeNull();
+      expect(richPatch.customChannelApiKeys?.['custom-llm-2']).toBeNull();
+
+      const nowIso = new Date().toISOString();
+      const usage: TranslationUsageSnapshot = TranslationUsageSnapshotSchema.parse({
+        dailyAi: { date: '2026-12-06', characters: 4200, tokens: 1350 },
+        monthlyAzure: { month: '2026-12', characters: 25_000 },
+      });
+      expect(
+        TranslationUsageSnapshotSchema.safeParse({
+          dailyAi: { date: '2026-12-06', characters: -1, tokens: 0 },
+          monthlyAzure: { month: '2026-12', characters: 0 },
+        }).success,
+      ).toBe(false);
+
+      const stateSnapshot: TranslationStateSnapshot = TranslationStateSnapshotSchema.parse({
+        settings: { ...defaultSettings, customChannels: [customChannel] },
+        secretPresence: {
+          hasDeepseekApiKey: true,
+          hasDeeplApiKey: false,
+          hasAzureApiKey: false,
+          hasOllamaApiKey: false,
+        },
+        coreInfo: {
+          source: 'bundled-fallback',
+          displayPath: 'builtin://translation-core',
+          loadedAt: nowIso,
+        },
+        usage,
+      });
+      expect(stateSnapshot.coreInfo.source).toBe('bundled-fallback');
+
+      const profileId = crypto.randomUUID();
+      const translateInput: TranslateTextInput = TranslateTextInputSchema.parse({
+        profileId,
+        text: '你好，请检查类型定义',
+        direction: 'input',
+      });
+      expect(translateInput.surface).toBe('manual');
+      expect(
+        TranslateTextInputSchema.safeParse({
+          profileId,
+          text: 'x'.repeat(64 * 1024 + 1),
+          direction: 'input',
+        }).success,
+      ).toBe(false);
+
+      const translateResult: TranslateTextResult = TranslateTextResultSchema.parse({
+        text: 'Hello, please check the type definitions',
+        originalText: '你好，请检查类型定义',
+        translated: true,
+        skipped: false,
+        protectedCount: 2,
+        engine: 'google',
+        direction: 'input',
+      });
+      expect(translateResult.warnings).toEqual([]);
+
+      const block: TranslatedStreamBlock = TranslatedStreamBlockSchema.parse({
+        id: 'blk-1',
+        profileId,
+        surface: 'claude-code',
+        direction: 'output',
+        originalText: 'Build succeeded with zero warnings.',
+        translatedText: '构建成功，零警告。',
+        engine: 'deepseek',
+        status: 'done',
+        updatedAt: nowIso,
+      });
+      expect(block.error).toBeNull();
+
+      const streamSnapshot: ProfileTranslationStreamSnapshot =
+        ProfileTranslationStreamSnapshotSchema.parse({
+          profileId,
+          blocks: [block],
+          updatedAt: nowIso,
+        });
+      expect(streamSnapshot.blocks).toHaveLength(1);
+
+      const termRes: OpenHostTerminalResult = OpenHostTerminalResultSchema.parse({
+        profileId,
+        launched: true,
+        launcherPath: '/tmp/claudedeck-launchers/open-shell.command',
+        commandPreview: 'limactl shell claudedeck-vm -- su - devuser1',
+      });
+      expect(termRes.launched).toBe(true);
+
+      type BridgeV015Contract = Pick<
+        ClaudeDeckBridgeApi,
+        | 'openHostTerminal'
+        | 'getTranslationState'
+        | 'updateTranslationSettings'
+        | 'translateText'
+        | 'getProfileTranslationStream'
+        | 'clearProfileTranslationStream'
+      >;
+      const verifyBridgeContract = (api: BridgeV015Contract): BridgeV015Contract => api;
+      expect(typeof verifyBridgeContract).toBe('function');
+    });
+
+    it('enforces 198.18.0.0/15 FakeIP/benchmark blocking and rejects loopback VNC ports 5900..6500 while preserving 41000..60999', () => {
+      // Full 198.18.0.0/15 range (198.18.* and 198.19.*) + IPv6 mapped / NAT64 / 6to4 / obfuscated forms
+      expect(isForbiddenPrivateIp('198.17.255.255')).toBe(false);
+      expect(isForbiddenPrivateIp('198.18.0.0')).toBe(true);
+      expect(isForbiddenPrivateIp('198.18.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('198.18.255.255')).toBe(true);
+      expect(isForbiddenPrivateIp('198.19.0.0')).toBe(true);
+      expect(isForbiddenPrivateIp('198.19.128.42')).toBe(true);
+      expect(isForbiddenPrivateIp('198.19.255.255')).toBe(true);
+      expect(isForbiddenPrivateIp('198.20.0.0')).toBe(false);
+
+      expect(isForbiddenPrivateIp('::ffff:198.18.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('::ffff:198.19.255.254')).toBe(true);
+      expect(isForbiddenPrivateIp('64:ff9b::198.19.0.1')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:c612:0001::1')).toBe(true);
+      expect(isForbiddenPrivateIp('2002:c613:ffff::1')).toBe(true);
+      expect(isForbiddenPrivateIp('0xc6120001')).toBe(true);
+      expect(isForbiddenPrivateIp('198.19.1')).toBe(true);
+      expect(isPrivateOrLocalHostname('198.19.10.20')).toBe(true);
+
+      // Loopback VNC port range 5900..6500 blocked across IPv4/IPv6/localhost
+      for (const vncPort of [5900, 5901, 6080, 6224, 6500]) {
+        expect(isSelfReferentialProxyLoopback('127.0.0.1', vncPort)).toBe(true);
+        expect(isSelfReferentialProxyLoopback('localhost', vncPort)).toBe(true);
+        expect(isSelfReferentialProxyLoopback('[::1]', vncPort)).toBe(true);
+        expect(isSelfReferentialProxyLoopback('0.0.0.0', vncPort)).toBe(true);
+        expect(isSelfReferentialProxyLoopback('::ffff:127.0.0.1', vncPort)).toBe(true);
+      }
+      expect(parseAutoProxyLine('127.0.0.1:5900:u:p').status).toBe('invalid');
+      expect(parseAutoProxyLine('[::1]:6500:u:p').status).toBe('invalid');
+
+      // Adjacent ports and ephemeral mock proxy ports 41000..60999 remain allowed on loopback
+      expect(isSelfReferentialProxyLoopback('127.0.0.1', 5899)).toBe(false);
+      expect(isSelfReferentialProxyLoopback('127.0.0.1', 6501)).toBe(false);
+      for (const ephemeralPort of [41000, 49152, 55123, 60999]) {
+        expect(isSelfReferentialProxyLoopback('127.0.0.1', ephemeralPort)).toBe(false);
+        expect(isSelfReferentialProxyLoopback('localhost', ephemeralPort)).toBe(false);
+        expect(isSelfReferentialProxyLoopback('[::1]', ephemeralPort)).toBe(false);
+      }
+
+      // Non-loopback remote proxies on port 5900..6500 remain allowed
+      expect(isSelfReferentialProxyLoopback('198.51.100.10', 5900)).toBe(false);
+      expect(isSelfReferentialProxyLoopback('proxy.example.com', 6500)).toBe(false);
+    });
+
+    it('detects hidden upstream server:port correlation across distinct proxyTargetIds and flags missing/deleted nodes or chains', () => {
+      const nowIso = new Date().toISOString();
+      const makeAuditSimpleProfile = (
+        seed: number,
+        proxyMode: 'node' | 'chain',
+        targetId: string,
+      ): Profile =>
+        ProfileSchema.parse({
+          id: crypto.randomUUID(),
+          name: `Upstream-Profile-${seed}`,
+          group: 'Default',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'local-container',
+          fingerprint: {
+            hostname: `up-node-${seed}x`,
+            machineId: ((seed + 30) & 0xff).toString(16).padStart(2, '0').repeat(16),
+            hardwareUuid: crypto.randomUUID(),
+            macAddress: `02:7c:9c:30:${((seed + 1) & 0xff).toString(16).padStart(2, '0')}:01`,
+            gatewayMacAddress: `02:7c:9c:30:${((seed + 1) & 0xff).toString(16).padStart(2, '0')}:02`,
+            smbios: {
+              vendor: 'Lenovo',
+              productModel: 'ThinkPad T14 Gen 4',
+              systemSerial: `UPS${String(seed).padStart(7, '0')}AA`,
+              boardSerial: `UPB${String(seed).padStart(7, '0')}BB`,
+              chassisSerial: `UPC${String(seed).padStart(7, '0')}CC`,
+            },
+            guestUsers: {
+              workspaceUser: `updev${seed}`,
+              workspaceHome: `/home/updev${seed}`,
+              browserUser: `upweb${seed}`,
+              browserHome: `/home/upweb${seed}`,
+            },
+            audioDevice: {
+              vendor: 'Focusrite',
+              model: 'Scarlett 2i2',
+              sinkName: `usb_up_sink_${String(seed).padStart(4, '0')}`,
+              description: 'Focusrite Scarlett 2i2 USB Audio',
+            },
+            display: {
+              screenWidth: 1920,
+              screenHeight: 1080,
+              windowWidth: 1440,
+              windowHeight: 900,
+              pixelRatio: 1,
+            },
+            browserPolicy: {
+              webgl: 'native',
+              canvas: 'native',
+              graphicsBackend: 'auto',
+              extensionName: `UpExt${seed}`,
+              extensionId: String.fromCharCode('a'.charCodeAt(0) + (seed % 16)).repeat(32),
+            },
+            createdAt: nowIso,
+            rotatedAt: nowIso,
+          },
+          geo: {
+            timezoneMode: 'auto-from-proxy',
+            localeMode: 'en_US',
+            resolvedExitIp: `198.51.100.${100 + seed}`,
+            resolvedCountryCode: 'US',
+            resolvedCity: 'Seattle',
+            resolvedAsn: 'AS13335',
+            resolvedTimezone: 'America/Los_Angeles',
+            resolvedLocale: 'en_US.UTF-8',
+            resolvedBrowserLang: 'en-US',
+            lastVerifiedAt: nowIso,
+          },
+          proxy: {
+            mode: proxyMode,
+            targetId,
+            expectedCountryCode: 'US',
+            dedicatedMixedPort: 24500 + seed,
+            dedicatedDnsPort: 34500 + seed,
+          },
+          authorizedMounts: [],
+          remoteVps: null,
+          claudeAccount: {},
+          status: 'stopped',
+          lastError: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
+      const makeNode = (id: string, server: string, port: number): ProxyNode =>
+        ProxyNodeSchema.parse({
+          id,
+          name: id,
+          sourceId: 'src-audit',
+          protocol: 'socks5',
+          server,
+          port,
+          outboundConfig: {},
+        });
+
+      const nodeRelay = makeNode('node-relay', '198.51.100.1', 1080);
+      const nodeExitA = makeNode('node-exit-a', 'Edge.Proxy.Example.', 8443);
+      const nodeExitADup = makeNode('node-exit-a-dup', 'edge.proxy.example', 8443);
+      const nodeExitV6Short = makeNode('node-v6-short', '[2001:db8::9]', 443);
+      const nodeExitV6Full = makeNode('node-v6-full', '2001:0db8:0:0:0:0:0:9', 443);
+      const nodeClean = makeNode('node-clean', '203.0.113.77', 443);
+
+      const chainViaDupExit: ProxyChain = ProxyChainSchema.parse({
+        id: 'chain-via-dup',
+        name: 'Relay -> Dup Exit',
+        hopNodeIds: ['node-relay', 'node-exit-a-dup'],
+      });
+      const chainClean: ProxyChain = ProxyChainSchema.parse({
+        id: 'chain-clean',
+        name: 'Relay -> Clean Exit',
+        hopNodeIds: ['node-relay', 'node-clean'],
+      });
+      const chainBrokenHop: ProxyChain = ProxyChainSchema.parse({
+        id: 'chain-broken-hop',
+        name: 'Broken Hop Chain',
+        hopNodeIds: ['node-relay', 'deleted-hop-node'],
+      });
+
+      // 1. Clean fleet with proxyNodes + proxyChains scores 100%
+      const cleanP1 = makeAuditSimpleProfile(1, 'node', 'node-exit-a');
+      const cleanP2 = makeAuditSimpleProfile(2, 'chain', 'chain-clean');
+      const cleanAudit = runFleetIsolationAudit([cleanP1, cleanP2], {
+        proxyNodes: [nodeRelay, nodeExitA, nodeClean],
+        proxyChains: [chainClean],
+      });
+      expect(cleanAudit.scorePercent).toBe(100);
+      expect(cleanAudit.findings).toEqual([]);
+
+      // 2. Hidden upstream correlation across node vs chain and expanded vs compressed IPv6
+      const corrNodeP = makeAuditSimpleProfile(3, 'node', 'node-exit-a');
+      const corrChainP = makeAuditSimpleProfile(4, 'chain', 'chain-via-dup');
+      const corrV6A = makeAuditSimpleProfile(5, 'node', 'node-v6-short');
+      const corrV6B = makeAuditSimpleProfile(6, 'node', 'node-v6-full');
+
+      const corrAudit = runFleetIsolationAudit([corrNodeP, corrChainP, corrV6A, corrV6B], {
+        proxyNodes: [nodeRelay, nodeExitA, nodeExitADup, nodeExitV6Short, nodeExitV6Full],
+        proxyChains: [chainViaDupExit],
+      });
+      const upstreamFindings = corrAudit.findings.filter((f) =>
+        f.id.startsWith('collision-proxy-upstream-'),
+      );
+      expect(upstreamFindings).toHaveLength(2);
+      expect(upstreamFindings.every((f) => f.severity === 'warning')).toBe(true);
+      expect(upstreamFindings.every((f) => f.category === 'proxy-binding')).toBe(true);
+      expect(upstreamFindings[0]!.profileIds).toEqual([corrNodeP.id, corrChainP.id]);
+      expect(upstreamFindings[0]!.summary).toContain('edge.proxy.example:8443');
+      expect(upstreamFindings[1]!.profileIds).toEqual([corrV6A.id, corrV6B.id]);
+
+      // 3. Missing/deleted node, missing/deleted chain, and chain with missing hop node
+      const missingNodeP = makeAuditSimpleProfile(7, 'node', 'deleted-node-99');
+      const missingChainP = makeAuditSimpleProfile(8, 'chain', 'deleted-chain-99');
+      const brokenHopChainP = makeAuditSimpleProfile(9, 'chain', 'chain-broken-hop');
+
+      const danglingAudit = runFleetIsolationAudit(
+        [missingNodeP, missingChainP, brokenHopChainP],
+        {
+          proxyNodes: [nodeRelay],
+          proxyChains: [chainBrokenHop],
+        },
+      );
+      expect(
+        danglingAudit.findings.find((f) => f.id === `proxy-missing-target-${missingNodeP.id}`),
+      ).toMatchObject({
+        severity: 'warning',
+        category: 'proxy-binding',
+        profileIds: [missingNodeP.id],
+      });
+      expect(
+        danglingAudit.findings.find((f) => f.id === `proxy-missing-target-${missingChainP.id}`),
+      ).toMatchObject({
+        severity: 'warning',
+        category: 'proxy-binding',
+        profileIds: [missingChainP.id],
+      });
+      const brokenHopFinding = danglingAudit.findings.find(
+        (f) => f.id === `proxy-missing-target-${brokenHopChainP.id}`,
+      );
+      expect(brokenHopFinding).toMatchObject({
+        severity: 'warning',
+        category: 'proxy-binding',
+        profileIds: [brokenHopChainP.id],
+      });
+      expect(brokenHopFinding?.summary).toContain('deleted-hop-node');
+    });
+
+    it('redacts Windows device prefixes, UNC paths, mixed slashes, %20 spaces, and ~/ variants without corrupting sibling prefixes', () => {
+      // Extended-length \\?\ Windows path + mixed forward/backslash + %20 encoded spaces
+      const extWinDetail = redactMountErrorDetail(
+        "EACCES: stat '\\\\?\\c:\\users\\alice corp\\secret_repo\\keys' and file:///C:/Users/Alice%20Corp/Secret_Repo in c:/users/alice corp/",
+        'C:/Users/Alice Corp/Secret_Repo',
+        '/workspace/projects/corp-repo',
+        'C:\\Users\\Alice Corp\\',
+      );
+      expect(extWinDetail).toBe(
+        "EACCES: stat '/workspace/projects/corp-repo\\keys' and file:///workspace/projects/corp-repo in /workspace/projects/corp-repo/",
+      );
+      expect(extWinDetail.toLowerCase()).not.toContain('alice');
+      expect(extWinDetail.toLowerCase()).not.toContain('secret_repo');
+
+      // Windows UNC path redaction across \\ and //
+      const uncDetail = redactMountErrorDetail(
+        'Denied at \\\\corp-fs\\homes\\alice.ops\\vault and //CORP-FS/HOMES/ALICE.OPS',
+        '\\\\corp-fs\\homes\\Alice.Ops\\Vault',
+        '/workspace/projects/unc-vault',
+        '\\\\corp-fs\\homes\\Alice.Ops',
+      );
+      expect(uncDetail).toBe(
+        'Denied at /workspace/projects/unc-vault and /workspace/projects/unc-vault',
+      );
+      expect(uncDetail.toLowerCase()).not.toContain('corp-fs');
+      expect(uncDetail.toLowerCase()).not.toContain('alice.ops');
+
+      // Tilde ~/ mountHostPath + mixed-slash POSIX error message
+      const tildeDetail = redactMountErrorDetail(
+        'Cannot open \\home\\alice_dev/private_notes\\.env under /HOME/ALICE_DEV',
+        '~/private_notes',
+        '/workspace/projects/notes',
+        '/home/Alice_Dev',
+      );
+      expect(tildeDetail).toBe(
+        'Cannot open /workspace/projects/notes\\.env under /workspace/projects/notes',
+      );
+      expect(tildeDetail.toLowerCase()).not.toContain('alice_dev');
+      expect(tildeDetail.toLowerCase()).not.toContain('private_notes');
+
+      // Short homeDir prefix must NOT corrupt longer sibling username (C:\Users\Al vs C:\Users\Alice)
+      const boundaryDetail = redactMountErrorDetail(
+        'Blocked C:\\Users\\Al\\secret while keeping C:\\Users\\Alice\\other intact',
+        'C:\\Users\\Al\\secret',
+        '/workspace/projects/al-proj',
+        'C:\\Users\\Al',
+      );
+      expect(boundaryDetail).toContain('/workspace/projects/al-proj');
+      expect(boundaryDetail).toContain('C:\\Users\\Alice\\other');
+      expect(boundaryDetail).not.toContain('al-projice');
     });
   });
 });

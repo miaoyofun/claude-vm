@@ -216,6 +216,520 @@ function psSingleQuote(value: string): string {
 }
 
 /**
+ * Strict POSIX single-quote escaping (`'...'`, escaping embedded `'` as `'\''`).
+ * Rejects NUL/CR/LF control characters so paths with spaces or metacharacters
+ * execute safely in `zsh`, `bash`, and POSIX `sh` without interpolation.
+ */
+export function posixShellQuote(value: string): string {
+  if (value.includes('\0') || value.includes('\r') || value.includes('\n')) {
+    throw new Error('Refusing to embed control characters into POSIX shell literal.');
+  }
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export interface BuildClaudeCodeLaunchCommandParams {
+  limaHomeDir: string;
+  limactlPath: string;
+  vmName: string;
+  profileStateDir: string;
+}
+
+/**
+ * Builds a copy-paste-safe POSIX host terminal command to enter the isolated guest
+ * Claude Code clean-room shell (`claudedeck-code-shell`) even when `limaHomeDir`
+ * or `limactlPath` contains spaces (e.g. `~/Library/Application Support/Claude-VM/lima`).
+ */
+export function buildClaudeCodeLaunchCommand(params: BuildClaudeCodeLaunchCommandParams): string {
+  const safeVm = assertSafeVmName(params.vmName);
+  const safeLimaHome = assertSafePathArg(params.limaHomeDir, 'limaHomeDir');
+  const safeLimactl = assertSafePathArg(params.limactlPath, 'limactlPath');
+  const safeStateDir = assertSafePathArg(params.profileStateDir, 'profileStateDir')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+  const wrapperPath = `${safeStateDir}/bin/claudedeck-code-shell`;
+  return `env LIMA_HOME=${posixShellQuote(safeLimaHome)} ${posixShellQuote(safeLimactl)} shell --workdir / ${safeVm} -- sudo -n ${posixShellQuote(wrapperPath)}`;
+}
+
+export type HostTerminalExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    timeout: number;
+    windowsHide: boolean;
+  },
+) => Promise<{ stdout?: string; stderr?: string } | void>;
+
+export interface LaunchHostTerminalForProfileOptions {
+  profileId: string;
+  profileName: string;
+  claudeCodeLaunchCmd: string;
+  runtimeScratchDir: string;
+  platform?: NodeJS.Platform;
+  windowsSystem32Dir?: string;
+  linuxTerminalSearchDirs?: readonly string[];
+  execFileImpl?: HostTerminalExecFileFn;
+}
+
+export interface LaunchHostTerminalForProfileResult {
+  launched: boolean;
+  launcherPath: string | null;
+  commandPreview: string;
+}
+
+const SAFE_BARE_UNQUOTED_CHAR_REGEX = /^[A-Za-z0-9._/:=-]$/;
+const SAFE_UNQUOTED_EMIT_TOKEN_REGEX = /^(?:--?[A-Za-z0-9][A-Za-z0-9._=-]*|\/|[A-Za-z0-9._-]+)$/;
+const SAFE_ENV_KEY_REGEX = /^[A-Z_][A-Z0-9_]*$/;
+
+interface ParsedClaudeLaunchCommand {
+  envEntries: Array<[string, string]>;
+  executable: string;
+  args: string[];
+  canonicalPosixCmd: string;
+}
+
+function parseSafeClaudeLaunchCommand(rawCmd: string): ParsedClaudeLaunchCommand {
+  const trimmed = rawCmd.trim();
+  if (!trimmed) {
+    throw new Error('claudeCodeLaunchCmd must be a non-empty command string.');
+  }
+  if (trimmed.includes('\0') || trimmed.includes('\r') || trimmed.includes('\n')) {
+    throw new Error('claudeCodeLaunchCmd contains forbidden control characters.');
+  }
+
+  const tokens: string[] = [];
+  let current = '';
+  let hasTokenChars = false;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    if (ch === ' ' || ch === '\t') {
+      if (hasTokenChars) {
+        tokens.push(current);
+        current = '';
+        hasTokenChars = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      hasTokenChars = true;
+      i += 1;
+      let closed = false;
+      while (i < trimmed.length) {
+        const inner = trimmed[i]!;
+        if (inner === "'") {
+          closed = true;
+          i += 1;
+          break;
+        }
+        current += inner;
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error('claudeCodeLaunchCmd has an unterminated single-quoted literal.');
+      }
+      if (trimmed.slice(i, i + 2) === "\\'") {
+        current += "'";
+        i += 2;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      hasTokenChars = true;
+      i += 1;
+      let closed = false;
+      while (i < trimmed.length) {
+        const inner = trimmed[i]!;
+        if (inner === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (inner === '$' || inner === '`' || inner === '\\') {
+          throw new Error(
+            `Refusing unsafe expansion character "${inner}" inside double-quoted claudeCodeLaunchCmd.`,
+          );
+        }
+        current += inner;
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error('claudeCodeLaunchCmd has an unterminated double-quoted literal.');
+      }
+      continue;
+    }
+
+    if (!SAFE_BARE_UNQUOTED_CHAR_REGEX.test(ch)) {
+      throw new Error(
+        `Refusing unsafe unquoted shell metacharacter "${ch}" in claudeCodeLaunchCmd.`,
+      );
+    }
+    hasTokenChars = true;
+    current += ch;
+    i += 1;
+  }
+
+  if (hasTokenChars) {
+    tokens.push(current);
+  }
+  if (tokens.length === 0) {
+    throw new Error('claudeCodeLaunchCmd parsed to zero arguments.');
+  }
+
+  let cursor = 0;
+  if (tokens[cursor] === 'env') {
+    cursor += 1;
+  }
+
+  const envEntries: Array<[string, string]> = [];
+  while (cursor < tokens.length) {
+    const candidate = tokens[cursor]!;
+    const eqIdx = candidate.indexOf('=');
+    if (eqIdx > 0) {
+      const key = candidate.slice(0, eqIdx);
+      const val = candidate.slice(eqIdx + 1);
+      if (SAFE_ENV_KEY_REGEX.test(key)) {
+        envEntries.push([key, val]);
+        cursor += 1;
+        continue;
+      }
+    }
+    break;
+  }
+
+  const executable = tokens[cursor];
+  if (!executable || executable.startsWith('-')) {
+    throw new Error('claudeCodeLaunchCmd is missing a valid executable path.');
+  }
+  const args = tokens.slice(cursor + 1);
+
+  const formattedArgs = args.map((arg, idx) => {
+    const isLastArg = idx === args.length - 1;
+    if (!isLastArg && SAFE_UNQUOTED_EMIT_TOKEN_REGEX.test(arg)) {
+      return arg;
+    }
+    return arg.startsWith('/') || !SAFE_UNQUOTED_EMIT_TOKEN_REGEX.test(arg)
+      ? posixShellQuote(arg)
+      : arg;
+  });
+
+  const cmdTail = [posixShellQuote(executable), ...formattedArgs].join(' ');
+  const canonicalPosixCmd =
+    envEntries.length > 0
+      ? `env ${envEntries.map(([k, v]) => `${k}=${posixShellQuote(v)}`).join(' ')} ${cmdTail}`
+      : cmdTail;
+
+  return {
+    envEntries,
+    executable,
+    args,
+    canonicalPosixCmd,
+  };
+}
+
+async function ensureSafeNonSymlinkScratchDir(rawDir: string): Promise<string> {
+  const safeRaw = assertSafePathArg(rawDir, 'runtimeScratchDir');
+  const resolved = path.resolve(safeRaw);
+  const parsedRoot = path.parse(resolved).root;
+
+  // Walk upward from `resolved` to the deepest existing ancestor (without rejecting macOS `/var -> private/var` root firmlink)
+  // and verify that the deepest existing directory (or `resolved` itself if present) is NOT a symlink.
+  let probe = resolved;
+  const toVerifyAfterMkdir: string[] = [];
+  while (probe !== parsedRoot) {
+    let st: fs.Stats | null = null;
+    try {
+      st = await fs.promises.lstat(probe);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    if (st !== null) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(
+          `Security violation: runtimeScratchDir path "${probe}" is a symlink or not a directory.`,
+        );
+      }
+      break;
+    }
+    toVerifyAfterMkdir.unshift(probe);
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      break;
+    }
+    probe = parent;
+  }
+
+  await fs.promises.mkdir(resolved, { recursive: true, mode: 0o700 });
+  for (const createdSeg of toVerifyAfterMkdir) {
+    const segStat = await fs.promises.lstat(createdSeg);
+    if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+      throw new Error(
+        `Security violation: created runtimeScratchDir segment "${createdSeg}" is a symlink or not a directory.`,
+      );
+    }
+  }
+  const dirStat = await fs.promises.lstat(resolved);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Security violation: runtimeScratchDir "${resolved}" is not a real directory.`);
+  }
+  await fs.promises.chmod(resolved, 0o700).catch(() => undefined);
+  return resolved;
+}
+
+async function writeSafeLauncherFile(
+  scratchDir: string,
+  fileName: string,
+  content: string,
+): Promise<string> {
+  const targetPath = path.join(scratchDir, fileName);
+  try {
+    const existing = await fs.promises.lstat(targetPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(
+        `Security violation: refusing to overwrite symlink or non-regular file at "${targetPath}".`,
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const tmpPath = path.join(
+    scratchDir,
+    `.${fileName}.${process.pid}.${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`,
+  );
+  await fs.promises.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o700, flag: 'wx' });
+  await fs.promises.chmod(tmpPath, 0o700);
+  await fs.promises.rename(tmpPath, targetPath);
+
+  const finalStat = await fs.promises.lstat(targetPath);
+  if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+    await fs.promises.rm(targetPath, { force: true }).catch(() => undefined);
+    throw new Error(`Security violation: launcher file "${targetPath}" failed post-write lstat check.`);
+  }
+  return targetPath;
+}
+
+const HOST_GUI_LAUNCH_ALLOWLIST_KEYS: readonly string[] = [
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'TMPDIR',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'XAUTHORITY',
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
+  '__CF_USER_TEXT_ENCODING',
+  'SystemRoot',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'LOCALAPPDATA',
+  'APPDATA',
+];
+
+function buildSafeHostTerminalLaunchEnv(targetPlatform: NodeJS.Platform): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH:
+      targetPlatform === 'win32'
+        ? WINDOWS_STANDARD_BIN_DIRS.join(';')
+        : UNIX_STANDARD_BIN_DIRS.join(':'),
+  };
+  for (const key of HOST_GUI_LAUNCH_ALLOWLIST_KEYS) {
+    const val = process.env[key];
+    if (typeof val === 'string' && val.length > 0 && !val.includes('\0')) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
+/**
+ * Writes an isolated `0o700` host launcher script (validated via `lstat` non-symlink checks
+ * and zero unescaped shell interpolation) and opens it in the user's native host terminal:
+ *   - `darwin`: `<runtimeScratchDir>/launch-claude-code.command` opened via `/usr/bin/open` (`shell: false`, zero AppleEvents TCC prompt).
+ *   - `win32`: `<runtimeScratchDir>/launch-claude-code.ps1` opened via `cmd.exe /c start "" powershell.exe -NoExit -ExecutionPolicy Bypass -File <ps1Path>`.
+ *   - `linux`: `<runtimeScratchDir>/launch-claude-code.sh` opened via `x-terminal-emulator` / `gnome-terminal` / `konsole` / `xterm`.
+ */
+export async function launchHostTerminalForProfile(
+  options: LaunchHostTerminalForProfileOptions,
+): Promise<LaunchHostTerminalForProfileResult> {
+  assertSafeProfileId(options.profileId);
+  const parsed = parseSafeClaudeLaunchCommand(options.claudeCodeLaunchCmd);
+  const targetPlatform = options.platform ?? process.platform;
+  const scratchDir = await ensureSafeNonSymlinkScratchDir(options.runtimeScratchDir);
+  const launchEnv = buildSafeHostTerminalLaunchEnv(targetPlatform);
+
+  const runner: HostTerminalExecFileFn =
+    options.execFileImpl ??
+    (async (file, args, execOpts) => {
+      const res = await execFileAsync(file, [...args], execOpts);
+      return {
+        stdout: typeof res.stdout === 'string' ? res.stdout : String(res.stdout),
+        stderr: typeof res.stderr === 'string' ? res.stderr : String(res.stderr),
+      };
+    });
+
+  if (targetPlatform === 'darwin') {
+    const zshScript = ['#!/bin/zsh', 'set -e', 'clear', `exec ${parsed.canonicalPosixCmd}`, ''].join(
+      '\n',
+    );
+    const launcherPath = await writeSafeLauncherFile(
+      scratchDir,
+      'launch-claude-code.command',
+      zshScript,
+    );
+    await runner('/usr/bin/open', [launcherPath], {
+      cwd: scratchDir,
+      env: launchEnv,
+      shell: false,
+      timeout: 15_000,
+      windowsHide: false,
+    });
+    return {
+      launched: true,
+      launcherPath,
+      commandPreview: parsed.canonicalPosixCmd,
+    };
+  }
+
+  if (targetPlatform === 'win32') {
+    const psEnvLines = parsed.envEntries.map(
+      ([k, v]) => `$env:${k} = ${psSingleQuote(v)}`,
+    );
+    const psInvokeLine = `& ${[parsed.executable, ...parsed.args]
+      .map((arg) => psSingleQuote(arg))
+      .join(' ')}`;
+    const psScript = [
+      'Set-StrictMode -Version Latest',
+      "$ErrorActionPreference = 'Stop'",
+      'Clear-Host',
+      ...psEnvLines,
+      psInvokeLine,
+      '',
+    ].join('\r\n');
+    const launcherPath = await writeSafeLauncherFile(
+      scratchDir,
+      'launch-claude-code.ps1',
+      psScript,
+    );
+    const sys32Dir = options.windowsSystem32Dir ?? DEFAULT_WINDOWS_SYSTEM32_DIR;
+    const cmdExe = path.win32.join(sys32Dir, 'cmd.exe');
+    await runner(
+      cmdExe,
+      [
+        '/c',
+        'start',
+        '',
+        'powershell.exe',
+        '-NoExit',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        launcherPath,
+      ],
+      {
+        cwd: scratchDir,
+        env: launchEnv,
+        shell: false,
+        timeout: 15_000,
+        windowsHide: true,
+      },
+    );
+    return {
+      launched: true,
+      launcherPath,
+      commandPreview: parsed.canonicalPosixCmd,
+    };
+  }
+
+  if (targetPlatform === 'linux') {
+    const bashScript = [
+      '#!/usr/bin/env bash',
+      'set -e',
+      'clear',
+      `exec ${parsed.canonicalPosixCmd}`,
+      '',
+    ].join('\n');
+    const launcherPath = await writeSafeLauncherFile(
+      scratchDir,
+      'launch-claude-code.sh',
+      bashScript,
+    );
+
+    const terminalCandidates: ReadonlyArray<{
+      name: string;
+      buildArgs: (scriptPath: string) => string[];
+    }> = [
+      { name: 'x-terminal-emulator', buildArgs: (p) => ['-e', p] },
+      { name: 'gnome-terminal', buildArgs: (p) => ['--', p] },
+      { name: 'konsole', buildArgs: (p) => ['-e', p] },
+      { name: 'xterm', buildArgs: (p) => ['-e', p] },
+    ];
+
+    const searchDirs = options.linuxTerminalSearchDirs ?? UNIX_STANDARD_BIN_DIRS;
+    for (const candidate of terminalCandidates) {
+      let resolvedBin = findBinaryInDirs(candidate.name, searchDirs, 'linux');
+      if (
+        resolvedBin === null &&
+        options.execFileImpl !== undefined &&
+        options.linuxTerminalSearchDirs === undefined
+      ) {
+        resolvedBin = `/usr/bin/${candidate.name}`;
+      }
+      if (!resolvedBin) {
+        continue;
+      }
+      try {
+        await runner(resolvedBin, candidate.buildArgs(launcherPath), {
+          cwd: scratchDir,
+          env: launchEnv,
+          shell: false,
+          timeout: 15_000,
+          windowsHide: false,
+        });
+        return {
+          launched: true,
+          launcherPath,
+          commandPreview: parsed.canonicalPosixCmd,
+        };
+      } catch {
+        // Try next installed terminal emulator candidate
+      }
+    }
+
+    return {
+      launched: false,
+      launcherPath,
+      commandPreview: parsed.canonicalPosixCmd,
+    };
+  }
+
+  return {
+    launched: false,
+    launcherPath: null,
+    commandPreview: parsed.canonicalPosixCmd,
+  };
+}
+
+/**
  * Probes host runtime capabilities strictly via fixed safe filesystem paths (zero shell invocation,
  * never reading untrusted `process.env.PATH`).
  */

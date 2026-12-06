@@ -38,6 +38,11 @@ const SecurityGuardrailsView = lazy(() =>
 const VncPopoutView = lazy(() =>
   import('./components/VncPopoutView.js').then((m) => ({ default: m.VncPopoutView })),
 );
+const TranslatorCompanionView = lazy(() =>
+  import('./components/TranslationDrawer.js').then((m) => ({
+    default: m.TranslatorCompanionView,
+  })),
+);
 
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
@@ -116,24 +121,44 @@ const EMPTY_PROXIES_STATE: ProxiesStateSnapshot = {
 };
 
 export function App() {
-  const popoutProfileId = useMemo(() => {
+  const standaloneRoute = useMemo(():
+    | { view: 'vnc-popout'; profileId: string }
+    | { view: 'translator-companion'; profileId: string }
+    | null => {
     if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('view') === 'vnc-popout') {
-      return params.get('profileId')?.trim() || null;
+    const view = params.get('view');
+    const profileId = params.get('profileId')?.trim() || null;
+    if (!profileId) return null;
+    if (view === 'vnc-popout') {
+      return { view: 'vnc-popout', profileId };
+    }
+    if (view === 'translator-companion') {
+      return { view: 'translator-companion', profileId };
     }
     return null;
   }, []);
 
   return (
     <LocaleProvider>
-      {popoutProfileId ? (
+      {standaloneRoute?.view === 'vnc-popout' ? (
         <Suspense
           fallback={
             <div className="vnc-popout-shell vnc-popout-shell--center" data-testid="vnc-popout-shell" />
           }
         >
-          <VncPopoutView profileId={popoutProfileId} />
+          <VncPopoutView profileId={standaloneRoute.profileId} />
+        </Suspense>
+      ) : standaloneRoute?.view === 'translator-companion' ? (
+        <Suspense
+          fallback={
+            <div
+              className="translator-companion-shell translator-companion-shell--loading"
+              data-testid="translator-companion-shell"
+            />
+          }
+        >
+          <TranslatorCompanionView profileId={standaloneRoute.profileId} />
         </Suspense>
       ) : (
         <AppContent />

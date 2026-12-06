@@ -18,6 +18,7 @@ import {
 } from '@claudedeck/shared';
 
 export const MAX_TUNNEL_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_TUNNEL_WRITE_BASE64_CHARS = 16 * 1024 * 1024; // 16 MiB base64 char guard before Buffer.from
 
 export const DEFAULT_ALLOWED_EXEC_COMMANDS = [
   'git',
@@ -43,27 +44,49 @@ const FORBIDDEN_EXEC_LONG_FLAGS = new Set([
   '--require',
   '--upload-pack',
   '--exec',
+  '--pre',
+  '--pre-glob',
+  '--env-file',
+  '--env-file-if-exists',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-port',
+  '--inspect-wait',
+  '--loader',
+  '--experimental-loader',
 ]);
 const FORBIDDEN_EXEC_SHORT_FLAGS = new Set(['-e', '-p', '-c']);
 
-function isForbiddenExecFlag(arg: string): boolean {
+function isForbiddenExecFlag(command: string, arg: string): boolean {
   if (!arg.startsWith('-') || arg === '-' || arg === '--') {
     return false;
   }
+  const cmdLower = command.toLowerCase();
+  const isNodeCommand = cmdLower === 'node' || cmdLower === 'node.exe';
   if (arg.startsWith('--')) {
     const eqIdx = arg.indexOf('=');
-    const flagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
-    return FORBIDDEN_EXEC_LONG_FLAGS.has(flagName);
+    const rawFlagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+    const normalizedFlagName = `--${rawFlagName.slice(2).toLowerCase().replace(/_/g, '-')}`;
+    if (FORBIDDEN_EXEC_LONG_FLAGS.has(normalizedFlagName)) {
+      return true;
+    }
+    if (isNodeCommand && normalizedFlagName.startsWith('--inspect-')) {
+      return true;
+    }
+    return false;
   }
   const shortPrefix = arg.slice(0, 2);
   if (FORBIDDEN_EXEC_SHORT_FLAGS.has(shortPrefix)) {
+    return true;
+  }
+  if (isNodeCommand && shortPrefix === '-r') {
     return true;
   }
   const eqIdx = arg.indexOf('=');
   const cluster = eqIdx > 0 ? arg.slice(1, eqIdx) : arg.slice(1);
   if (/^[A-Za-z]+$/.test(cluster)) {
     for (const ch of cluster) {
-      if (ch === 'e' || ch === 'p' || ch === 'c') {
+      if (ch === 'e' || ch === 'p' || ch === 'c' || (isNodeCommand && ch === 'r')) {
         return true;
       }
     }
@@ -258,11 +281,50 @@ function formatGuestDisplayPath(guestAlias: string, relativePath?: string): stri
   return path.posix.join(guestRoot, trimmed);
 }
 
-function replaceAllLiteral(haystack: string, needle: string, replacement: string): string {
-  if (!needle || needle === '/' || !haystack.includes(needle)) {
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceAllNormalizedHostPath(
+  haystack: string,
+  needle: string,
+  replacement: string,
+): string {
+  if (!haystack || !needle || needle === '/' || /^[A-Za-z]:[\\/]*$/.test(needle)) {
     return haystack;
   }
-  return haystack.split(needle).join(replacement);
+  const winDriveMatch = /^([A-Za-z]:)[\\/](.+)$/.exec(needle);
+  let prefixPattern: string;
+  let segments: string[];
+  if (winDriveMatch) {
+    prefixPattern = `${escapeRegExpLiteral(winDriveMatch[1]!)}(?:\\\\\\\\|[\\\\/])+`;
+    segments = winDriveMatch[2]!.split(/[\\/]+/).filter(Boolean);
+  } else if (needle.startsWith('/') || needle.startsWith('\\')) {
+    prefixPattern = '(?:\\\\\\\\|[\\\\/])+';
+    segments = needle.split(/[\\/]+/).filter(Boolean);
+  } else {
+    prefixPattern = '';
+    segments = needle.split(/[\\/]+/).filter(Boolean);
+  }
+  if (segments.length === 0) {
+    return haystack;
+  }
+
+  const rootPattern = `${prefixPattern}${segments.map(escapeRegExpLiteral).join('(?:\\\\\\\\|[\\\\/])+')}`;
+  const fullRegex = new RegExp(
+    `(${rootPattern})((?:(?:\\\\\\\\|[\\\\/])[A-Za-z0-9._@+~-]+)*)`,
+    'gi',
+  );
+
+  return haystack.replace(fullRegex, (_full, matchedRoot: string, rawSubpath: string) => {
+    if (!rawSubpath) {
+      return replacement;
+    }
+    if (matchedRoot.includes('\\\\')) {
+      return `${replacement}${rawSubpath.replace(/\\\\/g, '/').replace(/\\/g, '/')}`;
+    }
+    return `${replacement}${rawSubpath.replace(/\\/g, '/')}`;
+  });
 }
 
 export async function ensureScratchNodeShim(params: {
@@ -614,7 +676,7 @@ export class JailedProjectBridge {
 
     let out = text;
     for (const [needle, replacement] of replacements) {
-      out = replaceAllLiteral(out, needle, replacement);
+      out = replaceAllNormalizedHostPath(out, needle, replacement);
     }
     return out;
   }
@@ -910,6 +972,11 @@ export class JailedProjectBridge {
     }
 
     try {
+      if (contentBase64.length > MAX_TUNNEL_WRITE_BASE64_CHARS) {
+        throw new Error(
+          `Base64 payload for "${formatGuestDisplayPath(guestAlias, relativePath)}" exceeds maximum allowed length (${MAX_TUNNEL_WRITE_BASE64_CHARS} chars).`,
+        );
+      }
       const buf = Buffer.from(contentBase64, 'base64');
       if (buf.byteLength > MAX_TUNNEL_FILE_BYTES) {
         throw new Error(
@@ -1124,7 +1191,7 @@ export class JailedProjectBridge {
         if (typeof arg !== 'string' || arg.includes('\0')) {
           throw new MountSecurityError('Invalid command argument (null byte or non-string).');
         }
-        if (isForbiddenExecFlag(arg)) {
+        if (isForbiddenExecFlag(command, arg)) {
           const flagLabel = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
           throw new MountSecurityError(
             `Command flag "${flagLabel}" is forbidden by jailed execution policy.`,

@@ -646,6 +646,13 @@ describe('@claudedeck/runtime-driver', () => {
 
     const parsedChromium = JSON.parse(chromiumRaw) as { args: string[] };
     expect(parsedChromium.args).toContain('--proxy-server=socks5://10.200.123.1:24222');
+    expect(parsedChromium.args).toContain('--proxy-bypass-list=<-loopback>');
+    expect(parsedChromium.args).toContain(
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE 10.200.123.1',
+    );
+    expect(parsedChromium.args).not.toContain(
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+    );
     expect(parsedChromium.args).toContain(
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     );
@@ -3176,5 +3183,429 @@ describe('@claudedeck/runtime-driver', () => {
     for (const s of simVncServers) {
       await new Promise<void>((resolve) => s.close(() => resolve()));
     }
+  });
+
+  it('reconciles live guest VNC two-strike drops and unexpected Lima Stopped transitions via onRuntimeUnexpectedExit without calling real limactl when autoExecLima is false', async () => {
+    // 1. autoExecLima: false NEVER invokes real limactl even when reconcileRunningRuntimesOnce() runs
+    const unexpectedNoLima: Array<{ profileId: string; reason: string }> = [];
+    const rfbLocal = await startMockRfbServer();
+    activeRfbServers.push(rfbLocal);
+
+    const noLimaMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: false,
+      verifyEgress: async () => createVerifiedEgress(),
+      vncTargetPortOverride: () => rfbLocal.port,
+      onRuntimeUnexpectedExit: (profileId, reason) => {
+        unexpectedNoLima.push({ profileId, reason });
+      },
+      healthMonitorIntervalMs: 0,
+    });
+    activeManagers.push(noLimaMgr);
+
+    const localProf = createValidTestProfile({ name: 'Local VNC Watched Profile' });
+    await noLimaMgr.start(localProf);
+    expect(await noLimaMgr.reconcileRunningRuntimesOnce()).toEqual([]);
+    expect(unexpectedNoLima).toHaveLength(0);
+
+    // Close mock RFB server: strike 1 keeps status='running'; strike 2 transitions to 'error' and fires callback!
+    await rfbLocal.close();
+    activeRfbServers.pop();
+
+    expect(await noLimaMgr.reconcileRunningRuntimesOnce()).toEqual([]);
+    expect(noLimaMgr.getStatus(localProf.id)?.status).toBe('running');
+    expect(unexpectedNoLima).toHaveLength(0);
+
+    expect(await noLimaMgr.reconcileRunningRuntimesOnce()).toEqual([localProf.id]);
+    expect(noLimaMgr.getStatus(localProf.id)?.status).toBe('error');
+    expect(unexpectedNoLima).toHaveLength(1);
+    expect(unexpectedNoLima[0]!.profileId).toBe(localProf.id);
+    expect(unexpectedNoLima[0]!.reason).toMatch(/refused connections twice/i);
+
+    // Subsequent stop() cleanly transitions from 'error' -> 'stopped' without firing callback again
+    const cleanStopped = await noLimaMgr.stop(localProf.id);
+    expect(cleanStopped.status).toBe('stopped');
+    expect(unexpectedNoLima).toHaveLength(1);
+
+    // 2. autoExecLima: true with spaced LIMA_HOME quotes claudeCodeLaunchCmd, runs READY_NEEDS_DESKTOP,
+    //    and periodic monitor detects unexpected Lima VM Stopped transition!
+    const spacedLimaRoot = path.join(tempRoot, 'Application Support', 'Claude-VM Lima');
+    const instanceDir = path.join(spacedLimaRoot, 'lima', 'claudedeck-base');
+    await fs.promises.mkdir(instanceDir, { recursive: true });
+
+    const portReservations = await reserveDistinctFreeMixedPorts(2, 210);
+    const [port1, port2] = portReservations.mixedPorts as [number, number];
+    const vmProfWatch = createValidTestProfile({
+      name: 'VM Crash Watched Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-watch-1',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: port1,
+        dedicatedDnsPort: port1 + 1000,
+      },
+    });
+    const vmProfGraceful = createValidTestProfile({
+      name: 'VM Graceful Stop Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-watch-2',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: port2,
+        dedicatedDnsPort: port2 + 1000,
+      },
+    });
+
+    let vmRunning = true;
+    let needsDesktopCheck = true;
+    let ensureDesktopCalls = 0;
+    const unexpectedVmEvents: Array<{ profileId: string; reason: string }> = [];
+    let notifyUnexpectedVmExit!: () => void;
+    const unexpectedVmExitPromise = new Promise<void>((resolve) => {
+      notifyUnexpectedVmExit = resolve;
+    });
+    const simVncServers = new Map<number, { srv: net.Server; sockets: Set<net.Socket> }>();
+
+    const bindVnc = async (port: number): Promise<void> => {
+      await portReservations.releaseForVncPort(port);
+      if (simVncServers.has(port)) return;
+      const sockets = new Set<net.Socket>();
+      const srv = net.createServer((sock) => {
+        sockets.add(sock);
+        sock.on('close', () => sockets.delete(sock));
+        sock.on('error', () => sock.destroy());
+        sock.write('RFB 003.008\n');
+      });
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(port, '127.0.0.1', () => resolve());
+      });
+      simVncServers.set(port, { srv, sockets });
+    };
+
+    try {
+      const vmMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: spacedLimaRoot,
+        autoExecLima: true,
+        enableWsVncBridge: false,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        healthMonitorIntervalMs: 35,
+        verifyEgress: async () => createVerifiedEgress(),
+        onRuntimeUnexpectedExit: (profileId, reason) => {
+          unexpectedVmEvents.push({ profileId, reason });
+          if (profileId === vmProfWatch.id) {
+            notifyUnexpectedVmExit();
+          }
+        },
+        limaCommandRunner: async (_bin, args) => {
+          if (args[0] === 'list' && args[1] === '--json') {
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmRunning ? 'Running' : 'Stopped' })}\n`,
+              stderr: '',
+            };
+          }
+          if (args.some((a) => a.includes('echo READY'))) {
+            if (needsDesktopCheck) {
+              return { stdout: 'READY_NEEDS_DESKTOP\n', stderr: '' };
+            }
+            return { stdout: 'READY\n', stderr: '' };
+          }
+          if (
+            args.includes('/opt/claudedeck/guest/install-claude-guest.sh') &&
+            args.includes('--ensure-claude-desktop')
+          ) {
+            ensureDesktopCalls += 1;
+            needsDesktopCheck = false;
+            return { stdout: 'ensured claude-desktop', stderr: '' };
+          }
+          if (args.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+            const envArg = args[args.indexOf('--env-file') + 1] ?? '';
+            const matchId = /\/var\/lib\/claudedeck\/([^/]+)\/bootstrap\.env$/.exec(envArg);
+            const prof = [vmProfWatch, vmProfGraceful].find((p) => p.id === matchId?.[1]);
+            if (prof) {
+              await bindVnc(
+                deriveProfileNetworkAllocation(prof.proxy.dedicatedMixedPort).workspaceVncPort,
+              );
+            }
+            return { stdout: 'started', stderr: '' };
+          }
+          if (args.some((a) => a.includes('workspace.vncsecret'))) {
+            return { stdout: 'Sec12345\n', stderr: '' };
+          }
+          if (args.some((a) => a.includes('socat-dns-udp.pid'))) {
+            const profId = args[args.length - 3] ?? '';
+            const matchingProf = [vmProfWatch, vmProfGraceful].find((p) => p.id === profId);
+            if (matchingProf) {
+              const vPort = deriveProfileNetworkAllocation(
+                matchingProf.proxy.dedicatedMixedPort,
+              ).workspaceVncPort;
+              await portReservations.releaseForVncPort(vPort);
+              const existingSrv = simVncServers.get(vPort);
+              if (existingSrv) {
+                simVncServers.delete(vPort);
+                for (const s of existingSrv.sockets) s.destroy();
+                existingSrv.sockets.clear();
+                await new Promise<void>((resolve) => existingSrv.srv.close(() => resolve()));
+              }
+            }
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(vmMgr);
+
+      const startedGraceful = await vmMgr.start(vmProfGraceful);
+      expect(ensureDesktopCalls).toBe(1);
+      expect(startedGraceful.claudeCodeLaunchCmd).toContain(
+        `env LIMA_HOME='${path.join(spacedLimaRoot, 'lima')}' '/opt/homebrew/bin/limactl' shell --workdir / claudedeck-base -- sudo -n`,
+      );
+
+      // Verify manager.launchHostTerminal delegates with isolated 0o700 .command script
+      const openedPaths: string[] = [];
+      const termLaunch = await vmMgr.launchHostTerminal(vmProfGraceful.id, {
+        profileName: vmProfGraceful.name,
+        platform: 'darwin',
+        execFileImpl: async (_file, args) => {
+          openedPaths.push(args[0] ?? '');
+        },
+      });
+      expect(termLaunch.launched).toBe(true);
+      expect(openedPaths).toEqual([termLaunch.launcherPath!]);
+
+      // Deliberate stop() must NOT trigger onRuntimeUnexpectedExit
+      await vmMgr.stop(vmProfGraceful.id);
+      expect(unexpectedVmEvents).toHaveLength(0);
+
+      // Start vmProfWatch, then simulate external `limactl stop claudedeck-base` crash
+      await vmMgr.start(vmProfWatch);
+      vmRunning = false;
+
+      await Promise.race([
+        unexpectedVmExitPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Timed out waiting for unexpected Lima exit detection')), 2_500),
+        ),
+      ]);
+
+      expect(vmMgr.getStatus(vmProfWatch.id)?.status).toBe('error');
+      expect(unexpectedVmEvents).toHaveLength(1);
+      expect(unexpectedVmEvents[0]!.profileId).toBe(vmProfWatch.id);
+      expect(unexpectedVmEvents[0]!.reason).toMatch(/claudedeck-base.*Stopped/i);
+    } finally {
+      await portReservations.releaseAll();
+      for (const entry of simVncServers.values()) {
+        for (const s of entry.sockets) s.destroy();
+        await new Promise<void>((resolve) => entry.srv.close(() => resolve()));
+      }
+    }
+  });
+
+  it('compacts stopped-profile Chromium/Electron regenerate-on-demand caches via pruneLimaGuestCaches while preserving Cookies, Local Storage, IndexedDB, .claude, keyrings, and unlisted/running profiles', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'lima-stopped-cache-prune-root');
+    const instanceDir = path.join(fakeLimaRoot, 'lima', 'claudedeck-base');
+    await fs.promises.mkdir(instanceDir, { recursive: true });
+
+    const runningProfile = createValidTestProfile({
+      name: 'Running Profile Protected From Cache Prune',
+      runtimeMode: 'local-container',
+    });
+    const stoppedPruneId = '33333333-3333-4333-8333-333333333333';
+    const stoppedUnlistedId = '44444444-4444-4444-8444-444444444444';
+
+    // Build realistic guest /var/lib/claudedeck/<id>/homes/{ws,br} hierarchy on temp filesystem
+    const simClaudedeckRoot = path.join(tempRoot, 'sim-guest-var-lib-claudedeck');
+    const outsideSecretDir = path.join(tempRoot, 'outside-symlink-cache-target');
+    await fs.promises.mkdir(outsideSecretDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(outsideSecretDir, 'do-not-delete.txt'),
+      'PROTECTED_OUTSIDE_DATA\n',
+      'utf8',
+    );
+
+    const stoppedWsClaude = path.join(
+      simClaudedeckRoot,
+      stoppedPruneId,
+      'homes',
+      'ws',
+      '.config',
+      'Claude',
+    );
+    const stoppedWsOauth = path.join(
+      simClaudedeckRoot,
+      stoppedPruneId,
+      'homes',
+      'ws',
+      '.config',
+      'chromium-oauth',
+    );
+    const stoppedBrChromium = path.join(
+      simClaudedeckRoot,
+      stoppedPruneId,
+      'homes',
+      'br',
+      '.config',
+      'chromium',
+    );
+    const unlistedBrCache = path.join(
+      simClaudedeckRoot,
+      stoppedUnlistedId,
+      'homes',
+      'br',
+      '.config',
+      'chromium',
+      'Default',
+      'Cache',
+    );
+    const runningWsCache = path.join(
+      simClaudedeckRoot,
+      runningProfile.id,
+      'homes',
+      'ws',
+      '.config',
+      'Claude',
+      'Cache',
+    );
+
+    const cacheDirsExpectedDeleted = [
+      path.join(stoppedWsClaude, 'Cache'),
+      path.join(stoppedWsClaude, 'Code Cache'),
+      path.join(stoppedWsClaude, 'GPUCache'),
+      path.join(stoppedWsClaude, 'DawnGraphiteCache'),
+      path.join(stoppedWsClaude, 'DawnWebGPUCache'),
+      path.join(stoppedWsClaude, 'Partitions', 'main', 'Cache'),
+      path.join(stoppedWsOauth, 'Default', 'Cache'),
+      path.join(stoppedWsOauth, 'Default', 'Code Cache'),
+      path.join(stoppedWsOauth, 'GPUCache'),
+      path.join(stoppedBrChromium, 'Default', 'Cache'),
+      path.join(stoppedBrChromium, 'Default', 'Code Cache'),
+      path.join(stoppedBrChromium, 'Default', 'GPUCache'),
+      path.join(stoppedBrChromium, 'Default', 'DawnGraphiteCache'),
+      path.join(stoppedBrChromium, 'Default', 'DawnWebGPUCache'),
+    ];
+
+    for (const dirPath of [
+      ...cacheDirsExpectedDeleted,
+      unlistedBrCache,
+      runningWsCache,
+      path.join(stoppedWsClaude, 'Local Storage', 'leveldb'),
+      path.join(stoppedWsClaude, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb'),
+      path.join(stoppedWsOauth, 'Default', 'Local Storage'),
+      path.join(stoppedBrChromium, 'Default', 'Local Storage'),
+      path.join(stoppedBrChromium, 'Default', 'IndexedDB'),
+      path.join(simClaudedeckRoot, stoppedPruneId, 'homes', 'ws', '.claude'),
+      path.join(simClaudedeckRoot, stoppedPruneId, 'homes', 'ws', '.local', 'share', 'keyrings'),
+      path.join(simClaudedeckRoot, stoppedPruneId, 'homes', 'ws', 'workspace'),
+    ]) {
+      await fs.promises.mkdir(dirPath, { recursive: true });
+      await fs.promises.writeFile(path.join(dirPath, 'blob.bin'), Buffer.alloc(4096, 0x7a));
+    }
+
+    // Populate sensitive auth & session files that MUST NEVER be deleted
+    const preservedFiles = [
+      path.join(stoppedWsClaude, 'Cookies'),
+      path.join(stoppedWsClaude, 'Local Storage', 'leveldb', '000003.log'),
+      path.join(stoppedWsClaude, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb', 'CURRENT'),
+      path.join(stoppedWsOauth, 'Default', 'Cookies'),
+      path.join(stoppedBrChromium, 'Default', 'Cookies'),
+      path.join(simClaudedeckRoot, stoppedPruneId, 'homes', 'ws', '.claude', '.credentials.json'),
+      path.join(
+        simClaudedeckRoot,
+        stoppedPruneId,
+        'homes',
+        'ws',
+        '.local',
+        'share',
+        'keyrings',
+        'login.keyring',
+      ),
+      path.join(simClaudedeckRoot, stoppedPruneId, 'homes', 'ws', 'workspace', 'keep.txt'),
+      path.join(unlistedBrCache, 'blob.bin'),
+      path.join(runningWsCache, 'blob.bin'),
+    ];
+    for (const fPath of preservedFiles) {
+      await fs.promises.writeFile(fPath, 'SENSITIVE_AUTH_STATE\n', 'utf8');
+    }
+
+    // Plant a symlink named "GPUCache" inside Profile 1 pointing to outsideSecretDir -> must NOT delete target!
+    const symlinkProfileDir = path.join(stoppedBrChromium, 'Profile 1');
+    await fs.promises.mkdir(symlinkProfileDir, { recursive: true });
+    await fs.promises.symlink(outsideSecretDir, path.join(symlinkProfileDir, 'GPUCache'));
+
+    let capturedPruneArgs: string[] = [];
+    let guestUsed = 3_000_000_000;
+
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: false,
+      enableLimaGuestCleanup: true,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('CLAUDEVM_STORAGE'))) {
+          return {
+            stdout: `CLAUDEVM_STORAGE\t${guestUsed}\t32000000000\t65536\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('STOPPED_PRUNE_CSV="$1"'))) {
+          capturedPruneArgs = argv;
+          const rawScript = argv[argv.indexOf('-c') + 1]!;
+          const tailArgs = argv.slice(argv.lastIndexOf('--') + 1);
+          const localScript = rawScript
+            .replaceAll('/var/lib/claudedeck', simClaudedeckRoot)
+            .replaceAll('/run/claudedeck', path.join(tempRoot, 'sim-empty-run'))
+            .replaceAll('--one-file-system ', '')
+            .replaceAll('fstrim / 2>/dev/null || true', ':')
+            .replaceAll('/etc/claude-vm', path.join(tempRoot, 'sim-etc-claude-vm'))
+            .replaceAll('/root/.npm', path.join(tempRoot, 'sim-root-npm'))
+            .replaceAll('/root/.cache', path.join(tempRoot, 'sim-root-cache'));
+          const scriptPath = path.join(tempRoot, 'exec-stopped-cache-prune.sh');
+          await fs.promises.writeFile(scriptPath, `${localScript}\n`, { mode: 0o755 });
+          await execFileAsync('bash', [scriptPath, ...tailArgs]);
+          guestUsed -= 65_536;
+          return { stdout: 'compacted', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    await mgr.start(runningProfile);
+
+    // Pass BOTH stoppedPruneId AND runningProfile.id in stoppedProfileIds (omitting stoppedUnlistedId):
+    // runningProfile.id MUST be excluded automatically because it is currently running!
+    const summary = await mgr.pruneLimaGuestCaches({
+      knownProfileIds: [runningProfile.id, stoppedPruneId, stoppedUnlistedId],
+      stoppedProfileIds: [stoppedPruneId, runningProfile.id],
+    });
+    expect(summary.guestStatus).toBe('pruned');
+    expect(summary.guestReclaimedBytes).toBeGreaterThan(0);
+
+    const stoppedCsvArg = capturedPruneArgs[capturedPruneArgs.lastIndexOf('--') + 1];
+    expect(stoppedCsvArg).toBe(stoppedPruneId);
+
+    for (const deletedDir of cacheDirsExpectedDeleted) {
+      expect(fs.existsSync(deletedDir)).toBe(false);
+    }
+    for (const keptFile of preservedFiles) {
+      expect(fs.existsSync(keptFile)).toBe(true);
+    }
+    expect(fs.readFileSync(path.join(outsideSecretDir, 'do-not-delete.txt'), 'utf8')).toBe(
+      'PROTECTED_OUTSIDE_DATA\n',
+    );
   });
 });

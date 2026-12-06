@@ -8,6 +8,12 @@ export type {
   VmStoragePruneSummary,
 } from './runtime-manager.js';
 export * from './platform-drivers.js';
+export type {
+  BuildClaudeCodeLaunchCommandParams,
+  HostTerminalExecFileFn,
+  LaunchHostTerminalForProfileOptions,
+  LaunchHostTerminalForProfileResult,
+} from './platform-drivers.js';
 export * from './account-scheduler.js';
 export {
   WsVncBridge,

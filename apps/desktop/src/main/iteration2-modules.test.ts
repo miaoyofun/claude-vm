@@ -16,6 +16,7 @@ import {
 } from '@claudedeck/shared';
 import { computeProfileSubnetSlot, runFleetIsolationAudit } from './fleet-audit.js';
 import {
+  ISOLATED_TRANSLATOR_CHANNELS,
   IsolatedWindowManager,
   buildChromeUserAgentMetadata,
   buildIsolatedPageWorldScript,
@@ -26,10 +27,13 @@ import {
   deriveProfileWebglIdentity,
   isAllowedIsolatedNavigationUrl,
   isAllowedIsolatedRequestUrl,
+  resolveAudioMaxChannels,
   resolveIsolatedNavigatorPlatform,
   resolveIsolatedTargetUrl,
   sanitizeIsolatedUserAgent,
   type Bounds,
+  type CompanionWindowFactoryParams,
+  type CompanionWindowLike,
   type ElectronRuntimeLike,
   type IsolatedBrowserWindowLike,
 } from './isolated-window-manager.js';
@@ -599,6 +603,10 @@ describe('Isolated Window Helpers & Manager', () => {
     ).toString('utf8');
     expect(decodedFpJson).not.toContain(profileA.fingerprint.machineId);
     const decodedFp = JSON.parse(decodedFpJson);
+    const expectedAudioSink = profileA.fingerprint.audioDevice.sinkName;
+    const expectedAudioChannels = resolveAudioMaxChannels(expectedAudioSink);
+    expect(winA.options.maxWidth).toBe(profileA.fingerprint.display.screenWidth);
+    expect(winA.options.maxHeight).toBe(profileA.fingerprint.display.screenHeight);
     expect(decodedFp).toEqual({
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
@@ -613,6 +621,8 @@ describe('Isolated Window Helpers & Manager', () => {
       webglVendor: expectedWebgl.vendor,
       webglRenderer: expectedWebgl.renderer,
       realmGuardToken: expect.stringMatching(/^[0-9a-f]{32}$/),
+      audioSinkName: expectedAudioSink,
+      audioMaxChannels: expectedAudioChannels,
     });
 
     expect(winA.webrtcPolicy).toBe('disable_non_proxied_udp');
@@ -627,8 +637,8 @@ describe('Isolated Window Helpers & Manager', () => {
       'Emulation.setDeviceMetricsOverride',
       'Page.enable',
       'Page.addScriptToEvaluateOnNewDocument',
-      'Target.setAutoAttach',
       'Target.getTargetInfo',
+      'Target.setAutoAttach',
       'Target.setDiscoverTargets',
     ]);
     expect(winA.cdpCommands[0]!.params).toEqual({ timezoneId: 'America/New_York' });
@@ -652,6 +662,8 @@ describe('Isolated Window Helpers & Manager', () => {
       mobile: false,
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
+      dontSetVisibleSize: true,
+      screenOrientation: { type: 'landscapePrimary', angle: 0 },
     });
     const injectedSource = String(winA.cdpCommands[8]!.params?.source ?? '');
     expect(injectedSource).toContain('Navigator.prototype');
@@ -660,7 +672,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(injectedSource).toContain(`"hardwareConcurrency":${expectedHw.hardwareConcurrency}`);
     expect(injectedSource).toContain(`"deviceMemory":${expectedHw.deviceMemory}`);
     expect(injectedSource).not.toContain(profileA.fingerprint.machineId);
-    expect(winA.cdpCommands[9]!.params).toEqual({
+    expect(winA.cdpCommands[10]!.params).toEqual({
       autoAttach: true,
       waitForDebuggerOnStart: true,
       flatten: true,
@@ -814,6 +826,8 @@ describe('Isolated Window Helpers & Manager', () => {
       mobile: false,
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
+      dontSetVisibleSize: true,
+      screenOrientation: { type: 'landscapePrimary', angle: 0 },
     });
     const iframeInjectedSource = String(iframeCmds[8]!.params?.source ?? '');
     expect(iframeInjectedSource).toContain('Navigator.prototype');
@@ -1367,7 +1381,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(seenRenderers.size).toBeGreaterThanOrEqual(4);
   });
 
-  it('keeps isolated-window-preload strictly free of Electron IPC bridge exposure', () => {
+  it('keeps isolated-window-preload strictly free of Main-World Electron IPC bridge exposure', () => {
     const preloadSourcePath = path.resolve(
       __dirname,
       '..',
@@ -1376,10 +1390,13 @@ describe('Isolated Window Helpers & Manager', () => {
     );
     const source = fs.readFileSync(preloadSourcePath, 'utf8');
     expect(source).not.toContain('contextBridge');
-    expect(source).not.toContain('ipcRenderer');
     expect(source).not.toContain('exposeInMainWorld');
+    expect(source).not.toContain('window.claudedeck =');
     expect(source).toContain('webFrame.executeJavaScript');
     expect(source).toContain('--claudedeck-fp-b64=');
+    expect(source).toContain('claudedeck:isolated-i18n:get-config');
+    expect(source).toContain('claudedeck:isolated-i18n:translate-input');
+    expect(source).toContain('claudedeck:isolated-i18n:push-output');
   });
 
   it('injects worker anti-detect script into worker, shared_worker, and service_worker targets before runIfWaitingForDebugger and notifies onWindowClosed once', async () => {
@@ -1985,6 +2002,294 @@ describe('Isolated Window Helpers & Manager', () => {
       .find((c) => c.method === 'Emulation.setDeviceMetricsOverride')!;
     expect(lastPresetMetrics.params?.deviceScaleFactor).toBe(2);
     expect(lastCustomMetrics.params?.deviceScaleFactor).toBe(1);
+
+    await manager.closeAll();
+  });
+
+  it('hardens prerender page targets, worklet other targets, early ownBrowserContextId race, senderFrame verification, and zero-DOM companion window lifecycle', async () => {
+    expect(ISOLATED_TRANSLATOR_CHANNELS).toEqual({
+      GET_CONFIG: 'claudedeck:isolated-i18n:get-config',
+      TRANSLATE_INPUT: 'claudedeck:isolated-i18n:translate-input',
+      PUSH_OUTPUT: 'claudedeck:isolated-i18n:push-output',
+    });
+    expect(resolveAudioMaxChannels('usb_focusrite_scarlett_4i4_4g')).toBe(4);
+    expect(resolveAudioMaxChannels('usb_behringer_umc404hd')).toBe(4);
+    expect(resolveAudioMaxChannels('usb_steinberg_ur24c')).toBe(4);
+    expect(resolveAudioMaxChannels('usb_focusrite_scarlett_solo_4g')).toBe(2);
+    expect(resolveAudioMaxChannels(null)).toBe(2);
+
+    const mockEnv = createMockElectronRuntime();
+    const mainFramesByWinId = new Map<number, object>();
+    const liveUrlsByWinId = new Map<number, string>();
+    const currentBoundsByWinId = new Map<number, Bounds>();
+    let earlyWorkerFiredDuringAutoAttach = false;
+
+    const origBW = mockEnv.runtime.BrowserWindow;
+    mockEnv.runtime.BrowserWindow = class CompanionAndPrerenderBW extends origBW {
+      constructor(opts?: ConstructorParameters<typeof origBW>[0]) {
+        super(opts);
+        const rawOpts = (opts ?? {}) as Record<string, unknown>;
+        const frameToken = { frameKind: 'main', winId: this.id };
+        mainFramesByWinId.set(this.id, frameToken);
+        const initialB: Bounds = {
+          x: 120,
+          y: 90,
+          width: typeof rawOpts.width === 'number' ? rawOpts.width : 1536,
+          height: typeof rawOpts.height === 'number' ? rawOpts.height : 920,
+        };
+        currentBoundsByWinId.set(this.id, initialB);
+
+        Object.assign(this.webContents, {
+          mainFrame: frameToken,
+          getURL: () => liveUrlsByWinId.get(this.id) ?? '',
+        });
+
+        const origLoadUrl = this.loadURL.bind(this);
+        this.loadURL = async (url: string) => {
+          liveUrlsByWinId.set(this.id, url);
+          await origLoadUrl(url);
+        };
+
+        const origSetBounds = this.setBounds.bind(this);
+        this.setBounds = (bounds: Bounds) => {
+          currentBoundsByWinId.set(this.id, { ...bounds });
+          origSetBounds(bounds);
+        };
+        (this as unknown as { getBounds: () => Bounds }).getBounds = () => ({
+          ...(currentBoundsByWinId.get(this.id) ?? initialB),
+        });
+        (
+          this as unknown as {
+            removeListener: (event: string, listener: (...args: unknown[]) => void) => void;
+          }
+        ).removeListener = (event: string, listener: (...args: unknown[]) => void) => {
+          const rec = mockEnv.createdWindows.find((w) => w.id === this.id);
+          const list = rec?.windowListeners.get(event);
+          if (list) {
+            const idx = list.indexOf(listener);
+            if (idx >= 0) list.splice(idx, 1);
+          }
+        };
+
+        const origSend = this.webContents.debugger.sendCommand.bind(this.webContents.debugger);
+        this.webContents.debugger.sendCommand = async (
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ) => {
+          if (method === 'Target.getTargetInfo' && !sessionId) {
+            await origSend(method, params, sessionId);
+            return { targetInfo: { targetId: `self-${this.id}`, browserContextId: `ctx-${this.id}` } };
+          }
+          if (method === 'Target.setAutoAttach' && !sessionId && !earlyWorkerFiredDuringAutoAttach) {
+            earlyWorkerFiredDuringAutoAttach = true;
+            await origSend(method, params, sessionId);
+            const rec = mockEnv.createdWindows.find((w) => w.id === this.id);
+            for (const msgListener of rec?.debuggerListeners.get('message') ?? []) {
+              // Fires synchronously BEFORE Target.setDiscoverTargets — proves ownBrowserContextId was already resolved!
+              msgListener({}, 'Target.targetCreated', {
+                targetInfo: {
+                  targetId: 'early-sw-1',
+                  type: 'service_worker',
+                  browserContextId: `ctx-${this.id}`,
+                },
+              });
+              msgListener({}, 'Target.targetCreated', {
+                targetInfo: {
+                  targetId: 'prerender-page-1',
+                  type: 'page',
+                  subtype: 'prerender',
+                  browserContextId: `ctx-${this.id}`,
+                },
+              });
+              // Non-prerender page target MUST NOT be auto-attached via targetCreated
+              msgListener({}, 'Target.targetCreated', {
+                targetInfo: {
+                  targetId: 'normal-popup-page',
+                  type: 'page',
+                  browserContextId: `ctx-${this.id}`,
+                },
+              });
+            }
+            return {};
+          }
+          return origSend(method, params, sessionId);
+        };
+      }
+    };
+
+    interface MockCompanionRecord {
+      profileId: string;
+      initialParentBounds: Bounds;
+      destroyed: boolean;
+      closedCalls: number;
+      hideCalls: number;
+      showInactiveCalls: number;
+      boundsUpdates: Bounds[];
+      instance: CompanionWindowLike;
+    }
+
+    const spawnedCompanions: MockCompanionRecord[] = [];
+    const manager = new IsolatedWindowManager({ electronModule: mockEnv.runtime });
+    manager.setCompanionWindowFactory((params: CompanionWindowFactoryParams) => {
+      const rec: MockCompanionRecord = {
+        profileId: params.profileId,
+        initialParentBounds: { ...params.parentBounds },
+        destroyed: false,
+        closedCalls: 0,
+        hideCalls: 0,
+        showInactiveCalls: 0,
+        boundsUpdates: [],
+        instance: {
+          isDestroyed: () => rec.destroyed,
+          close: () => {
+            rec.closedCalls += 1;
+            rec.destroyed = true;
+          },
+          setBounds: (b) => {
+            rec.boundsUpdates.push({ ...b });
+          },
+          hide: () => {
+            rec.hideCalls += 1;
+          },
+          showInactive: () => {
+            rec.showInactiveCalls += 1;
+          },
+        },
+      };
+      spawnedCompanions.push(rec);
+      return rec.instance;
+    });
+
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/Los_Angeles',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    const claudeProfile = makeProfile({ name: 'Claude-Companion', mixedPort: 24160, dnsPort: 34160 });
+    const ipProfile = makeProfile({ name: 'IP-No-Companion', mixedPort: 24161, dnsPort: 34161 });
+
+    const infoClaude = await manager.openWindow(claudeProfile, geoUs, {
+      profileId: claudeProfile.id,
+      target: 'claude-web',
+    });
+    const infoIp = await manager.openWindow(ipProfile, geoUs, {
+      profileId: ipProfile.id,
+      target: 'ip-check',
+    });
+
+    // 1. Companion spawned ONLY for claude.ai, NEVER for ip-check, and parent window dimensions are untouched
+    expect(spawnedCompanions).toHaveLength(1);
+    expect(spawnedCompanions[0]!.profileId).toBe(claudeProfile.id);
+    const claudeWinRec = mockEnv.createdWindows[0]!;
+    expect(claudeWinRec.boundsHistory).toEqual([]);
+
+    // 2. Early service_worker + prerender page targetCreated attached cleanly using pre-resolved ownBrowserContextId
+    await vi.waitFor(() => {
+      const attachCmds = claudeWinRec.cdpCommands.filter((c) => c.method === 'Target.attachToTarget');
+      expect(attachCmds.map((c) => c.params?.targetId)).toEqual(['early-sw-1', 'prerender-page-1']);
+    });
+
+    // 3. Prerender ('page') receives frame-level Emulation/Network/Page overrides, and Worklet ('other') receives worker-level instrumentation
+    for (const msgListener of claudeWinRec.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'prerender-sess-1',
+        targetInfo: { targetId: 'prerender-page-1', type: 'page', subtype: 'prerender', url: 'https://claude.ai/chats' },
+        waitingForDebugger: true,
+      });
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'worklet-sess-1',
+        targetInfo: { targetId: 'worklet-1', type: 'other', url: 'https://claude.ai/audio-worklet.js' },
+        waitingForDebugger: true,
+      });
+    }
+    await vi.waitFor(() => {
+      const prerenderCmds = claudeWinRec.cdpCommands.filter((c) => c.sessionId === 'prerender-sess-1');
+      const workletCmds = claudeWinRec.cdpCommands.filter((c) => c.sessionId === 'worklet-sess-1');
+      expect(prerenderCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+      expect(workletCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+    });
+    expect(
+      claudeWinRec.cdpCommands
+        .filter((c) => c.sessionId === 'prerender-sess-1')
+        .map((c) => c.method),
+    ).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
+      'Network.enable',
+      'Network.setExtraHTTPHeaders',
+      'Emulation.setDeviceMetricsOverride',
+      'Page.enable',
+      'Page.addScriptToEvaluateOnNewDocument',
+      'Target.setAutoAttach',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+    expect(
+      claudeWinRec.cdpCommands
+        .filter((c) => c.sessionId === 'worklet-sess-1')
+        .map((c) => c.method),
+    ).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
+      'Target.setAutoAttach',
+      'Debugger.enable',
+      'Debugger.setInstrumentationBreakpoint',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+
+    // 4. resolveIsolatedSenderFrame strictly accepts ONLY live mainFrame and rejects null/undefined/subframes/destroyed
+    const claudeMainFrame = mainFramesByWinId.get(infoClaude.windowId)!;
+    const ipMainFrame = mainFramesByWinId.get(infoIp.windowId)!;
+    liveUrlsByWinId.set(infoClaude.windowId, 'https://claude.ai/chat/live-123');
+
+    expect(manager.resolveIsolatedSenderFrame(null)).toBeNull();
+    expect(manager.resolveIsolatedSenderFrame(undefined)).toBeNull();
+    expect(manager.resolveIsolatedSenderFrame({ subframe: true })).toBeNull();
+    expect(manager.resolveIsolatedSenderFrame(claudeMainFrame)).toEqual({
+      profileId: claudeProfile.id,
+      currentUrl: 'https://claude.ai/chat/live-123',
+    });
+    expect(manager.resolveIsolatedSenderFrame(ipMainFrame)).toEqual({
+      profileId: ipProfile.id,
+      currentUrl: 'https://ip.sb',
+    });
+
+    // 5. Companion syncs on move/resize, hides on minimize, shows inactive on restore
+    const comp1 = spawnedCompanions[0]!;
+    currentBoundsByWinId.set(infoClaude.windowId, { x: 200, y: 140, width: 1400, height: 860 });
+    for (const fn of claudeWinRec.windowListeners.get('move') ?? []) fn();
+    expect(comp1.boundsUpdates.at(-1)).toEqual({
+      x: 200 + 1400 + 8,
+      y: 140,
+      width: 380,
+      height: 860,
+    });
+    for (const fn of claudeWinRec.windowListeners.get('minimize') ?? []) fn();
+    expect(comp1.hideCalls).toBe(1);
+    for (const fn of claudeWinRec.windowListeners.get('restore') ?? []) fn();
+    expect(comp1.showInactiveCalls).toBe(1);
+
+    // 6. Toggling setCompanionPanelEnabled(false) closes companion; setCompanionPanelEnabled(true) re-spawns for open claude.ai window
+    await manager.setCompanionPanelEnabled(false);
+    expect(comp1.closedCalls).toBe(1);
+    expect(comp1.destroyed).toBe(true);
+
+    await manager.setCompanionPanelEnabled(true);
+    expect(spawnedCompanions).toHaveLength(2);
+    const comp2 = spawnedCompanions[1]!;
+    expect(comp2.destroyed).toBe(false);
+
+    // 7. Closing parent isolated window automatically closes its companion window and invalidates senderFrame
+    await manager.closeWindow(claudeProfile.id);
+    expect(comp2.closedCalls).toBe(1);
+    expect(comp2.destroyed).toBe(true);
+    expect(manager.resolveIsolatedSenderFrame(claudeMainFrame)).toBeNull();
 
     await manager.closeAll();
   });

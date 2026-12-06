@@ -80,10 +80,12 @@ export const ProjectReadFileParamsSchema = z.object({
   relativePath: z.string().min(1).max(4096),
 });
 
+export const MAX_WRITE_FILE_BASE64_CHARS = 16 * 1024 * 1024;
+
 export const ProjectWriteFileParamsSchema = z.object({
   guestAlias: z.string().min(1).max(48),
   relativePath: z.string().min(1).max(4096),
-  contentBase64: z.string(),
+  contentBase64: z.string().max(MAX_WRITE_FILE_BASE64_CHARS),
 });
 
 export const ProjectExecParamsSchema = z.object({

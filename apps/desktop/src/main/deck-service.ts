@@ -23,6 +23,7 @@ import {
   parseProxyContent,
   probeNodeTcpLatency,
   readDiscoveredProxyClientContent,
+  redactHomeDirForDisplay,
   validateProxyChainCompatibility,
   verifyExitThroughProxy,
 } from '@claudedeck/proxy-core';
@@ -45,6 +46,7 @@ import {
   JailedMountDirEntrySchema,
   JailedMountFilePreviewSchema,
   ListJailedMountDirInputSchema,
+  OpenHostTerminalResultSchema,
   OpenIsolatedWindowInputSchema,
   ProfileSchema,
   ProxyChainSchema,
@@ -61,6 +63,7 @@ import {
   UpdateClaudeAccountMetaInputSchema,
   UpdateProfileInputSchema,
   VerifyAllProfilesEgressInputSchema,
+  VncTranslatorControlCommandSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildAutoProxyDedupKey,
@@ -95,9 +98,11 @@ import {
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
+  type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
   type Profile,
   type ProfileDiagnosticsReport,
+  type ProfileTranslationStreamSnapshot,
   type ProxiesStateSnapshot,
   type ProxyChain,
   type ProxyNode,
@@ -112,10 +117,17 @@ import {
   type SaveProxyChainInput,
   type StorageCategoryEntry,
   type StorageDiagnosticsReport,
+  type TranslateTextInput,
+  type TranslateTextResult,
+  type TranslationStateSnapshot,
+  type TranslationSurface,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type UpdateTranslationSettingsInput,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
+  type VncTranslatorControlCommand,
+  type VncTranslatorControlResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import { runFleetIsolationAudit as runFleetIsolationAuditCore } from './fleet-audit.js';
@@ -140,6 +152,7 @@ import {
   isForbiddenSubscriptionIp,
   isPrivateOrLoopbackHost,
 } from './subscription-fetcher.js';
+import { TranslationService, type TranslationServiceOptions } from './translation-service.js';
 
 export {
   SENSITIVE_OUTBOUND_KEYS,
@@ -287,8 +300,21 @@ export interface RuntimeDriverLike {
   cleanupColdStartOrphans?(preserveProfileIds?: readonly string[]): Promise<string[]>;
   openSurface(profileId: string, surface: WorkbenchSurface): Promise<RuntimeInstanceInfo>;
   getStatus(profileId: string): RuntimeInstanceInfo | null;
+  launchHostTerminal?(
+    profileId: string,
+    options?: {
+      profileName?: string;
+    },
+  ): Promise<{
+    launched: boolean;
+    launcherPath: string | null;
+    commandPreview: string;
+  }>;
   removeProfileArtifacts?(profileId: string): Promise<void> | void;
   setOnReconnectExhausted?(handler: (profileId: string, err: Error) => void): void;
+  setOnRuntimeUnexpectedExit?(
+    handler: ((profileId: string, reason: string) => void) | undefined,
+  ): void;
 }
 
 interface RuntimeStorageFootprintSnapshot {
@@ -322,6 +348,11 @@ interface RuntimeStorageCapable {
     limaDownloadCache?: boolean;
     guestVmCaches?: boolean;
     knownProfileIds?: readonly string[];
+    stoppedProfileIds?: readonly string[];
+  }): Promise<RuntimePruneStorageResult>;
+  pruneLimaGuestCaches?(options?: {
+    knownProfileIds?: readonly string[];
+    stoppedProfileIds?: readonly string[];
   }): Promise<RuntimePruneStorageResult>;
 }
 
@@ -386,6 +417,13 @@ export interface DeckServiceOptions {
   probeHostPorts?: boolean;
   /** Optional custom loopback port availability probe (used in deterministic unit tests). */
   portFreeProbe?: (port: number, checkUdp?: boolean) => Promise<boolean>;
+  /** Optional TranslationService overrides (primarily for deterministic testing). */
+  translationOptions?: Partial<
+    Pick<
+      TranslationServiceOptions,
+      'allowHostAutoDiscovery' | 'allowPrivateTestUpstream' | 'streamDebounceMs' | 'loadCoreModuleFn'
+    >
+  >;
 }
 
 export interface ImportProfilesBackupRemapOptions {
@@ -399,6 +437,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public readonly dataDir: string;
   public readonly vault: SecretVault;
   public readonly store: DeckStateStore;
+  public readonly translationService: TranslationService;
 
   private readonly homeDir?: string;
   private readonly userDataDir: string | null;
@@ -502,6 +541,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
       options.tunnelResilience?.onReconnectExhausted?.(profileId, err);
       void this.handleRemoteTunnelReconnectExhausted(profileId, err);
     };
+    const onRuntimeUnexpectedExit = (profileId: string, reason: string): void => {
+      void this.handleRuntimeUnexpectedExit(profileId, reason);
+    };
 
     this.runtimeManager =
       options.runtimeManager ??
@@ -513,6 +555,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         resolveSecret: (secretId: string) => this.vault.getSecret(secretId),
         autoExecLima: options.autoExecLima ?? false,
         guestScriptsDir: options.guestScriptsDir,
+        onRuntimeUnexpectedExit,
         tunnelResilience: {
           ...options.tunnelResilience,
           onReconnectExhausted: onTunnelReconnectExhausted,
@@ -524,6 +567,23 @@ export class DeckService implements ClaudeDeckBridgeApi {
     ) {
       options.runtimeManager.setOnReconnectExhausted(onTunnelReconnectExhausted);
     }
+    if (
+      options.runtimeManager &&
+      typeof options.runtimeManager.setOnRuntimeUnexpectedExit === 'function'
+    ) {
+      options.runtimeManager.setOnRuntimeUnexpectedExit(onRuntimeUnexpectedExit);
+    }
+
+    this.translationService = new TranslationService({
+      dataDir: this.dataDir,
+      store: this.store,
+      vault: this.vault,
+      resolveProfileMixedPort: (profileId: string) =>
+        this.resolveProfileMixedPortForTranslation(profileId),
+      onStateChanged: (reason: string) => this.safeBroadcastState(reason),
+      homeDir: this.homeDir,
+      ...options.translationOptions,
+    });
 
     this.migratePlaintextNodeSecretsIfNeeded();
     if (this.autoExecLima) {
@@ -989,6 +1049,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       }
 
       await this.cleanupProfileRuntimeArtifacts(profileId);
+      this.translationService.clearProfileStream(profileId, true);
       this.lastEgressByProfile.delete(profileId);
       await this.syncMihomoSidecarSafe();
     } finally {
@@ -1132,6 +1193,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     if (mode === 'full') {
       await this.isolatedWindowManager?.clearProfilePartition(profileId);
+      this.translationService.clearProfileStream(profileId, true);
     } else {
       await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
     }
@@ -3046,6 +3108,101 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return this.vncPopoutOpener(profileId);
   }
 
+  public async openHostTerminal(rawProfileId: string): Promise<OpenHostTerminalResult> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    const profile = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    const status = this.runtimeManager.getStatus(profileId);
+    if (
+      !status ||
+      status.status !== 'running' ||
+      typeof status.claudeCodeLaunchCmd !== 'string' ||
+      status.claudeCodeLaunchCmd.trim().length === 0
+    ) {
+      throw new Error(
+        `Cannot open host terminal: profile "${profile.name}" runtime is not running with an active Claude Code command.`,
+      );
+    }
+    if (typeof this.runtimeManager.launchHostTerminal !== 'function') {
+      throw new Error('Host terminal launcher is not supported by the active runtime driver.');
+    }
+
+    const launchRes = await this.runtimeManager.launchHostTerminal(profileId, {
+      profileName: profile.name,
+    });
+    const effectiveHome = this.homeDir ?? os.homedir();
+
+    return OpenHostTerminalResultSchema.parse({
+      profileId,
+      launched: launchRes.launched,
+      launcherPath: launchRes.launcherPath
+        ? this.redactHomeDirAnywhere(launchRes.launcherPath, effectiveHome)
+        : null,
+      commandPreview: this.redactHomeDirAnywhere(launchRes.commandPreview, effectiveHome),
+    });
+  }
+
+  public async getTranslationState(): Promise<TranslationStateSnapshot> {
+    return this.translationService.getState();
+  }
+
+  public async updateTranslationSettings(
+    rawInput: UpdateTranslationSettingsInput,
+  ): Promise<TranslationStateSnapshot> {
+    return this.translationService.updateSettings(rawInput);
+  }
+
+  public async translateText(rawInput: TranslateTextInput): Promise<TranslateTextResult> {
+    const profileId = ProfileIdUuidSchema.parse(rawInput.profileId);
+    if (!this.store.getState().profiles.some((p) => p.id === profileId)) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    return this.translationService.translateText(rawInput);
+  }
+
+  public async getProfileTranslationStream(
+    rawProfileId: string,
+  ): Promise<ProfileTranslationStreamSnapshot> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    if (!this.store.getState().profiles.some((p) => p.id === profileId)) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    return this.translationService.getProfileStream(profileId);
+  }
+
+  public async clearProfileTranslationStream(
+    rawProfileId: string,
+    clearCache?: boolean,
+  ): Promise<void> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    if (!this.store.getState().profiles.some((p) => p.id === profileId)) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    this.translationService.clearProfileStream(profileId, clearCache === true);
+  }
+
+  public async pushIsolatedOutputStream(params: {
+    profileId: string;
+    streamKey: string;
+    fullText: string;
+    isStreaming: boolean;
+    surface?: TranslationSurface;
+  }): Promise<ProfileTranslationStreamSnapshot> {
+    const profileId = ProfileIdUuidSchema.parse(params.profileId);
+    if (!this.store.getState().profiles.some((p) => p.id === profileId)) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    return this.translationService.pushIncrementalStream({
+      profileId,
+      surface: params.surface ?? 'isolated-web',
+      streamKey: params.streamKey,
+      fullText: params.fullText,
+      isStreaming: params.isStreaming,
+    });
+  }
+
   public async getRuntimeStatus(rawProfileId: string): Promise<RuntimeInstanceInfo | null> {
     const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     return this.runtimeManager.getStatus(profileId);
@@ -3436,8 +3593,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async runFleetIsolationAudit(): Promise<FleetAuditReport> {
-    return runFleetIsolationAuditCore(this.store.getState().profiles, {
+    const state = this.store.getState();
+    return runFleetIsolationAuditCore(state.profiles, {
       homeDir: this.homeDir,
+      proxyNodes: state.proxyNodes,
+      proxyChains: state.proxyChains,
     });
   }
 
@@ -3654,6 +3814,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     await this.mihomo.stop().catch(() => undefined);
+    this.translationService.dispose();
 
     this.managedSessionCounts.clear();
   }
@@ -4166,6 +4327,27 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
+  private redactHomeDirAnywhere(rawText: string, primaryHomeDir: string): string {
+    let out = redactHomeDirForDisplay(rawText, primaryHomeDir);
+    for (const candidate of [primaryHomeDir, os.homedir()]) {
+      const normalized = candidate.trim().replace(/[\\/]+$/, '');
+      if (normalized.length > 1) {
+        out = out.split(normalized).join('~');
+        try {
+          const real = fs.realpathSync(normalized).replace(/[\\/]+$/, '');
+          if (real.length > 1) {
+            out = out.split(real).join('~');
+          }
+        } catch {
+          // Ignore non-existent homeDir override in tests
+        }
+      }
+    }
+    out = out.replace(/(^|['"\s=])\/Users\/[^/' "\s]+(?=\/|['"\s]|$)/g, '$1~');
+    out = out.replace(/(^|['"\s=])[A-Za-z]:\\Users\\[^\\'"\s]+(?=\\|['"\s]|$)/gi, '$1~');
+    return out;
+  }
+
   private redactErrorForState(rawMessage: string, extraPaths: readonly string[] = []): string {
     let cleaned = rawMessage
       .replace(/([?&](?:token|auth|password|secret|key|credential)=)[^&\s]+/gi, '$1[REDACTED]')
@@ -4567,6 +4749,92 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     this.safeBroadcastState('remote-tunnel-reconnect-exhausted');
+  }
+
+  private async handleRuntimeUnexpectedExit(profileId: string, reason: string): Promise<void> {
+    if (this.isShuttingDown || this.pendingProfileDeletions.has(profileId)) {
+      return;
+    }
+
+    this.lastEgressByProfile.delete(profileId);
+    this.safeCloseVncPopout(profileId);
+    const liveCount = this.getLiveSessionCount(profileId);
+    this.managedSessionCounts.set(profileId, liveCount);
+
+    const existing = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (existing) {
+      const nowIso = new Date().toISOString();
+      const rawMessage = reason.trim().length > 0
+        ? reason.trim()
+        : 'Profile runtime exited unexpectedly (fail-closed).';
+      this.store.mutate((draft) => {
+        const target = draft.profiles.find((p) => p.id === profileId);
+        if (target) {
+          target.status = 'error';
+          target.claudeAccount = {
+            ...target.claudeAccount,
+            activeSessionCount: liveCount,
+          };
+          target.lastError = this.redactErrorForState(
+            rawMessage,
+            target.authorizedMounts.map((m) => m.hostPath),
+          );
+          target.updatedAt = nowIso;
+        }
+      });
+    }
+
+    this.safeBroadcastState(`runtime-unexpected-exit:${profileId}`);
+  }
+
+  private isLocalPortListening(port: number, timeoutMs = 200): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      sock.unref();
+      let settled = false;
+      const finish = (listening: boolean): void => {
+        if (settled) return;
+        settled = true;
+        sock.removeAllListeners();
+        sock.destroy();
+        resolve(listening);
+      };
+      sock.setTimeout(timeoutMs, () => finish(false));
+      sock.once('connect', () => finish(true));
+      sock.once('error', () => finish(false));
+    });
+  }
+
+  private async resolveProfileMixedPortForTranslation(profileId: string): Promise<number | null> {
+    if (this.isShuttingDown || this.pendingProfileDeletions.has(profileId)) {
+      return null;
+    }
+    const state = this.store.getState();
+    const profile = state.profiles.find((p) => p.id === profileId);
+    if (!profile || !profile.proxy.targetId) {
+      return null;
+    }
+
+    let strictNodeIds: Set<string>;
+    try {
+      strictNodeIds = this.assertBoundProxyNodesRehydratableStrict(state, profile);
+    } catch {
+      return null;
+    }
+
+    if (await this.isLocalPortListening(profile.proxy.dedicatedMixedPort)) {
+      return profile.proxy.dedicatedMixedPort;
+    }
+
+    try {
+      await this.syncMihomoSidecar({ strictNodeIds, targetProfile: profile });
+      if (await this.isLocalPortListening(profile.proxy.dedicatedMixedPort)) {
+        return profile.proxy.dedicatedMixedPort;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   private migratePlaintextNodeSecretsIfNeeded(): void {
@@ -5368,6 +5636,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     // Steps 3 & 4: Lima host download cache & Guest VM caches (delegated to runtimeManager when present)
     const runtimeWithStorage = this.runtimeManager as RuntimeStorageCapable;
+    const stoppedProfileIds = state.profiles
+      .filter((p) => p.status === 'stopped' && !this.isProfileRuntimeBusy(p.id))
+      .map((p) => p.id);
+    const knownProfileIdsList = Array.from(knownProfileIds);
+
     if (!input.limaDownloadCache && !input.guestVmCaches) {
       steps.push({
         id: 'lima-cache',
@@ -5381,12 +5654,68 @@ export class DeckService implements ClaudeDeckBridgeApi {
         reclaimedBytes: 0,
         detail: 'Guest VM cache compaction was not requested.',
       });
+    } else if (
+      input.guestVmCaches &&
+      typeof runtimeWithStorage.pruneLimaGuestCaches === 'function'
+    ) {
+      try {
+        let limaStatus: 'pruned' | 'skipped' | 'failed' = 'skipped';
+        let limaReclaimedBytes = 0;
+        let limaDetail = 'Lima download cache prune was not requested.';
+        if (input.limaDownloadCache) {
+          if (typeof runtimeWithStorage.pruneStorageCaches === 'function') {
+            const limaOnly = await runtimeWithStorage.pruneStorageCaches({
+              limaDownloadCache: true,
+              guestVmCaches: false,
+              knownProfileIds: knownProfileIdsList,
+            });
+            limaStatus = limaOnly.limaStatus;
+            limaReclaimedBytes = limaOnly.limaReclaimedBytes;
+            limaDetail = limaOnly.limaDetail;
+          } else {
+            limaDetail = 'Lima download cache prune is not supported in this mode.';
+          }
+        }
+        const guestPrune = await runtimeWithStorage.pruneLimaGuestCaches({
+          knownProfileIds: knownProfileIdsList,
+          stoppedProfileIds,
+        });
+        steps.push({
+          id: 'lima-cache',
+          status: limaStatus,
+          reclaimedBytes: Math.max(0, Math.trunc(limaReclaimedBytes)),
+          detail: this.redactErrorForState(limaDetail),
+        });
+        steps.push({
+          id: 'vm-disk',
+          status: guestPrune.guestStatus,
+          reclaimedBytes: Math.max(0, Math.trunc(guestPrune.guestReclaimedBytes)),
+          detail: this.redactErrorForState(guestPrune.guestDetail),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        steps.push({
+          id: 'lima-cache',
+          status: input.limaDownloadCache ? 'failed' : 'skipped',
+          reclaimedBytes: 0,
+          detail: input.limaDownloadCache
+            ? this.redactErrorForState(`Lima cache prune failed: ${msg}`)
+            : 'Lima download cache prune was not requested.',
+        });
+        steps.push({
+          id: 'vm-disk',
+          status: 'failed',
+          reclaimedBytes: 0,
+          detail: this.redactErrorForState(`Guest VM cache compaction failed: ${msg}`),
+        });
+      }
     } else if (typeof runtimeWithStorage.pruneStorageCaches === 'function') {
       try {
         const vmPrune = await runtimeWithStorage.pruneStorageCaches({
           limaDownloadCache: input.limaDownloadCache,
           guestVmCaches: input.guestVmCaches,
-          knownProfileIds: Array.from(knownProfileIds),
+          knownProfileIds: knownProfileIdsList,
+          ...(input.guestVmCaches ? { stoppedProfileIds } : {}),
         });
         steps.push({
           id: 'lima-cache',
@@ -5464,6 +5793,25 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   public async writeClipboardText(_text: string): Promise<void> {
     // Handled directly by Electron main process clipboard IPC in desktop runtime
+  }
+
+  public async controlVncDesktop(
+    rawInput: VncTranslatorControlCommand,
+  ): Promise<VncTranslatorControlResult> {
+    const parsed = VncTranslatorControlCommandSchema.parse(rawInput);
+    if (parsed.action === 'dock-companion') {
+      const res = await this.openVncPopoutWindow(parsed.profileId);
+      return {
+        ok: res.opened,
+        deliveredToPopout: res.opened,
+        companionOpened: res.opened,
+      };
+    }
+    return {
+      ok: true,
+      deliveredToPopout: false,
+      companionOpened: false,
+    };
   }
 
   private async syncMihomoSidecarSafe(): Promise<void> {

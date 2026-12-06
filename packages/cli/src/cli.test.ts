@@ -33,7 +33,11 @@ import {
   type BackupExportReport,
   type BackupVerifyReport,
   type BatchVerifyReport,
+  type CliAskReport,
+  type CliExecReport,
+  type CliTranslateReport,
   type DoctorReport,
+  type GuestClaudeExecRequest,
   type ProfileInspectionReport,
   type ProfileListItem,
   type PruneReport,
@@ -138,6 +142,7 @@ interface StateFixtureInput {
   proxySources?: ProxySource[];
   proxyNodes?: ProxyNode[];
   proxyChains?: ProxyChain[];
+  translationSettings?: Record<string, unknown>;
 }
 
 function generateUniqueTestFingerprint(
@@ -262,13 +267,17 @@ function makeProfile(overrides: {
   };
 }
 
-function makeSecretBearingProxyNode(id = 'node-us-1', name = 'US-SiliconValley'): ProxyNode {
+function makeSecretBearingProxyNode(
+  id = 'node-us-1',
+  name = 'US-SiliconValley',
+  server = '203.0.113.50',
+): ProxyNode {
   return {
     id,
     name,
     sourceId: 'src-sub-1',
     protocol: 'vless',
-    server: '203.0.113.50',
+    server,
     port: 443,
     tls: true,
     sni: 'cdn.example.com',
@@ -316,6 +325,9 @@ describe('@claudedeck/cli', () => {
       proxySources: fixture.proxySources ?? [makeProxySource()],
       proxyNodes: fixture.proxyNodes ?? [makeSecretBearingProxyNode()],
       proxyChains: fixture.proxyChains ?? [],
+      ...(fixture.translationSettings !== undefined
+        ? { translationSettings: fixture.translationSettings }
+        : {}),
     };
     await fsp.mkdir(dataDir, { recursive: true });
     await fsp.writeFile(path.join(dataDir, 'state.json'), JSON.stringify(payload, null, 2), 'utf8');
@@ -390,6 +402,10 @@ describe('@claudedeck/cli', () => {
       expect(helpRes.stdout).toContain('doctor');
       expect(helpRes.stdout).toContain('verify');
       expect(helpRes.stdout).toContain('verify --all');
+      expect(helpRes.stdout).toContain('translate');
+      expect(helpRes.stdout).toContain('ask');
+      expect(helpRes.stdout).toContain('shell');
+      expect(helpRes.stdout).toContain('exec');
       expect(helpRes.stdout).toContain('prune');
       expect(helpRes.stdout).toContain('backup export');
       expect(helpRes.stdout).toContain('backup verify');
@@ -399,15 +415,15 @@ describe('@claudedeck/cli', () => {
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
       expect(verRes.stdout).toBe(`claude-vm v${CLI_VERSION}\n`);
-      expect(CLI_VERSION).toBe('0.1.4');
+      expect(CLI_VERSION).toBe('0.1.5');
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);
       expect(badRes.stderr).toContain('Unknown command');
     });
 
-    it('keeps CLI_VERSION === 0.1.4 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
-      expect(CLI_VERSION).toBe('0.1.4');
+    it('keeps CLI_VERSION === 0.1.5 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
+      expect(CLI_VERSION).toBe('0.1.5');
 
       const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
       const relativePackageJsonPaths = [
@@ -440,7 +456,7 @@ describe('@claudedeck/cli', () => {
           name?: string;
           version?: string;
         };
-        expect(parsed.version, `${relPath} version`).toBe('0.1.4');
+        expect(parsed.version, `${relPath} version`).toBe('0.1.5');
         expect(parsed.version, `${relPath} matches CLI_VERSION`).toBe(CLI_VERSION);
       }
     });
@@ -553,8 +569,8 @@ describe('@claudedeck/cli', () => {
       await writeStateFixture(dataDir, {
         profiles: [p1, p2],
         proxyNodes: [
-          makeSecretBearingProxyNode('node-us-1', 'US-SiliconValley'),
-          makeSecretBearingProxyNode('node-gb-1', 'GB-London'),
+          makeSecretBearingProxyNode('node-us-1', 'US-SiliconValley', '203.0.113.50'),
+          makeSecretBearingProxyNode('node-gb-1', 'GB-London', '198.51.100.88'),
         ],
       });
 
@@ -719,12 +735,15 @@ describe('@claudedeck/cli', () => {
       expect(report.artifacts['lima-base.yaml']).toContain('loadDotSSHPubKeys: false');
       expect(report.artifacts['lima-base.yaml']).toContain('enabled: false');
 
-      // Verify chromium-flags.json contains proxy-server & host-resolver-rules
+      // Verify chromium-flags.json contains proxy-server & gateway-excluding host-resolver-rules
       expect(report.artifacts['chromium-flags.json'].args).toContain(
         `--proxy-server=socks5://${report.network.proxyGatewayIp}:24105`,
       );
       expect(report.artifacts['chromium-flags.json'].args).toContain(
-        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+        '--proxy-bypass-list=<-loopback>',
+      );
+      expect(report.artifacts['chromium-flags.json'].args).toContain(
+        `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ${report.network.proxyGatewayIp}`,
       );
 
       // Text output also contains /workspace/projects/backend-api and zero secrets or raw host paths
@@ -3342,6 +3361,671 @@ describe('@claudedeck/cli', () => {
       expect((await fsp.lstat(symMihomo)).isSymbolicLink()).toBe(true);
       expect((await fsp.lstat(symTmp)).isSymbolicLink()).toBe(true);
       expect((await fsp.lstat(symCache)).isSymbolicLink()).toBe(true);
+    });
+
+    it('preserves live <workDir>/mihomo.pid runtime directories and Electron SingletonLock partitions', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-prune-live-locks-');
+      const userDataDir = path.join(fakeHome, 'Library', 'Application Support', 'Claude-VM');
+      const dataDir = path.join(userDataDir, 'claude-vm-data');
+      const partitionsDir = path.join(userDataDir, 'Partitions');
+      const isolatedTmpDir = path.join(fakeHome, 'tmp');
+      await fsp.mkdir(isolatedTmpDir, { recursive: true });
+
+      const stoppedProfile = makeProfile({
+        id: '12345678-1234-4234-8234-1234567890ab',
+        name: 'Stopped-With-Live-Locks',
+        status: 'stopped',
+        mixedPort: 24540,
+        dnsPort: 34540,
+      });
+      await writeStateFixture(dataDir, { profiles: [stoppedProfile] });
+
+      // 1. Live mihomo workDir inside <dataDir>/mihomo/instance-24540 vs dead instance-24599
+      const liveInstanceDir = path.join(dataDir, 'mihomo', 'instance-24540');
+      const deadInstanceDir = path.join(dataDir, 'mihomo', 'instance-24599');
+      await fsp.mkdir(liveInstanceDir, { recursive: true });
+      await fsp.mkdir(deadInstanceDir, { recursive: true });
+      await fsp.writeFile(path.join(liveInstanceDir, 'mihomo.pid'), `${process.pid}\n`, 'utf8');
+      await fsp.writeFile(path.join(liveInstanceDir, 'config.yaml'), 'live-keep', 'utf8');
+      await fsp.writeFile(path.join(deadInstanceDir, 'mihomo.pid'), '999999\n', 'utf8');
+      await fsp.writeFile(path.join(deadInstanceDir, 'config.yaml'), 'dead-prune', 'utf8');
+
+      // 2. Electron SingletonLock symlink (`<hostname>-<pid>`) on userDataDir blocks browser-cache deletion
+      const partCacheDir = path.join(
+        partitionsDir,
+        `claudedeck-p-${stoppedProfile.id}`,
+        'Cache',
+      );
+      await fsp.mkdir(partCacheDir, { recursive: true });
+      await fsp.writeFile(path.join(partCacheDir, 'index'), 'active-electron-cache', 'utf8');
+      const singletonLockPath = path.join(userDataDir, 'SingletonLock');
+      await fsp.symlink(`${os.hostname()}-${process.pid}`, singletonLockPath);
+
+      const lockedRes = await runCliCommand(
+        ['prune', '--yes', '--include-browser-cache', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        },
+      );
+      expect(lockedRes.exitCode).toBe(0);
+      const lockedReport = JSON.parse(lockedRes.stdout) as PruneReport;
+      expect(lockedReport.ok).toBe(true);
+      expect(fs.existsSync(liveInstanceDir)).toBe(true);
+      expect(fs.existsSync(deadInstanceDir)).toBe(false);
+      expect(fs.existsSync(partCacheDir)).toBe(true);
+
+      // Removing SingletonLock allows stopped browser cache to be pruned while live mihomo.pid stays protected
+      await fsp.unlink(singletonLockPath);
+      const unlockedRes = await runCliCommand(
+        ['prune', '--yes', '--include-browser-cache', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        },
+      );
+      expect(unlockedRes.exitCode).toBe(0);
+      expect(fs.existsSync(partCacheDir)).toBe(false);
+      expect(fs.existsSync(liveInstanceDir)).toBe(true);
+    });
+  });
+
+  describe('v0.1.5 CLI translation, non-TUI ask, clean-room shell/exec & parity checks', () => {
+    function createMockGoogleTranslatorFetch(callLog: Array<{ url: string; targetLang: string }>) {
+      return async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.startsWith('https://translate-pa.googleapis.com/v1/translateHtml')) {
+          const parsedBody = JSON.parse(String(init?.body ?? '[]')) as [
+            [string[], string, string],
+            string,
+          ];
+          const texts = parsedBody[0]?.[0] ?? [];
+          const targetLang = parsedBody[0]?.[2] ?? 'zh-CN';
+          callLog.push({ url, targetLang });
+
+          const translated = texts.map((line) => {
+            if (targetLang === 'en') {
+              return line
+                .replace(/请检查文件/g, 'Please inspect file')
+                .replace(/并使用参数/g, 'and pass flag')
+                .replace(/读取环境变量/g, 'reading env');
+            }
+            return line
+              .replace(/Updated module in/g, '已更新模块位于')
+              .replace(/All checks passed with/g, '所有检查均已通过，携带参数');
+          });
+          return new Response(JSON.stringify([translated, texts.map(() => 'auto')]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected translation URL in test: ${url}`);
+      };
+    }
+
+    it('translates rich text via profile dedicated proxy preserving fenced code, inline code, /workspace/projects paths, --flags, $ENV & ANSI, and fails closed when proxy port is down', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-translate-');
+      const downPort = await getUnusedLocalPort();
+
+      // Start a real local HTTP proxy + local mock DeepSeek upstream to verify createProfileProxyFetch end-to-end
+      let proxyHits = 0;
+      const upstreamServer = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            messages?: Array<{ role: string; content: string }>;
+          };
+          const userMsg = parsed.messages?.find((m) => m.role === 'user')?.content ?? '[]';
+          const items = JSON.parse(userMsg) as Array<{ id: number; text: string }>;
+          const out = items.map((item) => ({
+            id: item.id,
+            translation: item.text.replace(/Refactor authentication in/g, '重构认证逻辑于'),
+          }));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify(out) } }],
+            }),
+          );
+        });
+      });
+      serversToClose.push(upstreamServer);
+      const upstreamPort = await listenOnRandomLocalPort(upstreamServer);
+
+      const proxyServer = http.createServer((req, res) => {
+        proxyHits += 1;
+        const target = new URL(req.url ?? 'http://127.0.0.1');
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const proxyReq = http.request(
+            {
+              hostname: target.hostname,
+              port: Number(target.port),
+              path: `${target.pathname}${target.search}`,
+              method: req.method,
+              headers: req.headers,
+            },
+            (upRes) => {
+              res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+              upRes.pipe(res);
+            },
+          );
+          proxyReq.end(Buffer.concat(chunks));
+        });
+      });
+      serversToClose.push(proxyServer);
+      const liveMixedPort = await listenOnRandomLocalPort(proxyServer);
+
+      const liveProfile = makeProfile({
+        id: '77771111-1111-4111-8111-111111111111',
+        name: 'Translate-Live',
+        mixedPort: liveMixedPort,
+        dnsPort: 34601,
+      });
+      const downProfile = makeProfile({
+        id: '77772222-2222-4222-8222-222222222222',
+        name: 'Translate-Down',
+        mixedPort: downPort,
+        dnsPort: 34602,
+        existingProfiles: [liveProfile],
+      });
+      const unboundProfile = makeProfile({
+        id: '77773333-3333-4333-8333-333333333333',
+        name: 'Translate-Unbound',
+        mixedPort: liveMixedPort + 1,
+        dnsPort: 34603,
+        proxyTargetId: null,
+        existingProfiles: [liveProfile, downProfile],
+      });
+
+      await writeStateFixture(dataDir, {
+        profiles: [liveProfile, downProfile, unboundProfile],
+        translationSettings: {
+          engine: 'google',
+          deepseekApiHost: `http://127.0.0.1:${upstreamPort}/v1`,
+          deepseekModel: 'deepseek-chat',
+          ollamaApiHost: 'http://127.0.0.1:11434/v1',
+          allowLocalOllama: true,
+        },
+      });
+
+      // 1. Fail-closed when profile dedicatedMixedPort is unreachable
+      const googleCalls: Array<{ url: string; targetLang: string }> = [];
+      const downRes = await runCliCommand(
+        ['translate', 'Translate-Down', '--json', '--', 'Hello world'],
+        {
+          dataDir,
+          translatorFetchOverride: createMockGoogleTranslatorFetch(googleCalls),
+        },
+      );
+      expect(downRes.exitCode).toBe(1);
+      const downReport = JSON.parse(downRes.stdout) as CliTranslateReport;
+      expect(downReport.ok).toBe(false);
+      expect(downReport.error).toMatch(/Fail-closed.*unreachable/i);
+      expect(googleCalls).toHaveLength(0);
+
+      // 2. Fail-closed when profile has no bound proxy
+      const unboundRes = await runCliCommand(
+        ['translate', 'Translate-Unbound', '--', 'Hello world'],
+        {
+          dataDir,
+          translatorFetchOverride: createMockGoogleTranslatorFetch(googleCalls),
+        },
+      );
+      expect(unboundRes.exitCode).toBe(1);
+      expect(unboundRes.stderr).toMatch(/Fail-closed.*no bound proxy/i);
+
+      // 3. Preserves fenced code, inline code, /workspace/projects/..., --flags, $ENV, and ANSI escapes
+      const richInput = [
+        '\u001b[32m请检查文件\u001b[0m /workspace/projects/demo-app/src/auth.ts 并使用参数 --strict-check 读取环境变量 $CLAUDE_ENV_MODE 以及 `pnpm test`',
+        '```ts',
+        'export const token = process.env.SECRET_TOKEN;',
+        '```',
+      ].join('\n');
+
+      const richRes = await runCliCommand(
+        ['translate', 'Translate-Live', '--direction', 'input', '--json', '--', richInput],
+        {
+          dataDir,
+          translatorFetchOverride: createMockGoogleTranslatorFetch(googleCalls),
+        },
+      );
+      expect(richRes.exitCode).toBe(0);
+      const richReport = JSON.parse(richRes.stdout) as CliTranslateReport;
+      expect(richReport.ok).toBe(true);
+      expect(richReport.translated).toBe(true);
+      expect(richReport.direction).toBe('input');
+      expect(richReport.protectedCount).toBeGreaterThanOrEqual(5);
+      expect(richReport.text).toContain('Please inspect file');
+      expect(richReport.text).toContain('/workspace/projects/demo-app/src/auth.ts');
+      expect(richReport.text).toContain('--strict-check');
+      expect(richReport.text).toContain('$CLAUDE_ENV_MODE');
+      expect(richReport.text).toContain('`pnpm test`');
+      expect(richReport.text).toContain('\u001b[32m');
+      expect(richReport.text).toContain('export const token = process.env.SECRET_TOKEN;');
+
+      // 4. End-to-end real proxyFetch through 127.0.0.1:<liveMixedPort>
+      const e2eProxyRes = await runCliCommand(
+        [
+          'translate',
+          'Translate-Live',
+          '--engine',
+          'deepseek',
+          '--',
+          'Refactor authentication in /workspace/projects/api/index.ts with --dry-run',
+        ],
+        {
+          dataDir,
+          allowPrivateTestUpstream: true,
+          env: { CLAUDE_VM_DEEPSEEK_API_KEY: 'sk-test-deepseek-host-only-secret' },
+        },
+      );
+      expect(e2eProxyRes.exitCode).toBe(0);
+      expect(proxyHits).toBeGreaterThan(0);
+      expect(e2eProxyRes.stdout).toContain('重构认证逻辑于');
+      expect(e2eProxyRes.stdout).toContain('/workspace/projects/api/index.ts');
+      expect(e2eProxyRes.stdout).toContain('--dry-run');
+
+      // 5. Loopback Ollama 127.0.0.1:11434 works even when mixedPort is down (while bound proxy is configured)
+      const ollamaRes = await runCliCommand(
+        ['translate', 'Translate-Down', '--engine', 'ollama', '--', 'Refactor authentication in `main.ts`'],
+        {
+          dataDir,
+          translatorFetchOverride: async (url: string, init?: RequestInit) => {
+            expect(url).toBe('http://127.0.0.1:11434/v1/chat/completions');
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              messages: Array<{ role: string; content: string }>;
+            };
+            const userArr = JSON.parse(
+              body.messages.find((m) => m.role === 'user')?.content ?? '[]',
+            ) as Array<{ id: number; text: string }>;
+            const out = userArr.map((x) => ({
+              id: x.id,
+              translation: x.text.replace('Refactor authentication in', '本地模型重构认证于'),
+            }));
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          },
+        },
+      );
+      expect(ollamaRes.exitCode).toBe(0);
+      expect(ollamaRes.stdout).toContain('本地模型重构认证于');
+      expect(ollamaRes.stdout).toContain('`main.ts`');
+    });
+
+    it('runs non-TUI bidirectional claude-vm ask via mocked guest runner without leaking translation keys or host env, and fails closed when proxy port is down', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-ask-home-');
+      const dataDir = path.join(fakeHome, 'data');
+      const limaRootDir = await makeTempDir('claudedeck-cli-ask-lima-');
+      const downPort = await getUnusedLocalPort();
+
+      const tcpListener = net.createServer((sock) => sock.end());
+      serversToClose.push(tcpListener);
+      const liveMixedPort = await listenOnRandomLocalPort(tcpListener);
+
+      const askProfile = makeProfile({
+        id: '88881111-2222-4333-8444-555566667777',
+        name: 'Ask-US',
+        runtimeMode: 'local-vm',
+        mixedPort: liveMixedPort,
+        dnsPort: 34610,
+      });
+      const downAskProfile = makeProfile({
+        id: '88889999-2222-4333-8444-555566667777',
+        name: 'Ask-Down',
+        runtimeMode: 'local-vm',
+        mixedPort: downPort,
+        dnsPort: 34611,
+        existingProfiles: [askProfile],
+      });
+      await writeStateFixture(dataDir, { profiles: [askProfile, downAskProfile] });
+
+      const googleCalls: Array<{ url: string; targetLang: string }> = [];
+      const capturedGuestCalls: GuestClaudeExecRequest[] = [];
+
+      // 1. Fail-closed when proxy port is down: NEVER invokes guest Claude runner even with --engine ollama
+      const blockedAsk = await runCliCommand(
+        ['ask', 'Ask-Down', '--engine', 'ollama', '--', '请检查文件 `a.ts`'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          limaHomeDir: limaRootDir,
+          execGuestClaudeImpl: async (req) => {
+            capturedGuestCalls.push(req);
+            return { stdout: 'should-never-run', exitCode: 0 };
+          },
+        },
+      );
+      expect(blockedAsk.exitCode).toBe(1);
+      expect(blockedAsk.stderr).toMatch(/Fail-closed.*unreachable/i);
+      expect(capturedGuestCalls).toHaveLength(0);
+
+      // 2. Bidirectional zh -> en -> guest `claude -p -- <prompt>` -> zh-CN with --bilingual & --json
+      const promptWithCodeAndFlags = [
+        '请检查文件 /workspace/projects/core/src/server.ts 并使用参数 --max-turns',
+        '```sh',
+        'pnpm --filter @claudedeck/cli test',
+        '```',
+      ].join('\n');
+
+      const askJsonRes = await runCliCommand(
+        ['ask', 'Ask-US', '--bilingual', '--json', '--', promptWithCodeAndFlags],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          limaHomeDir: limaRootDir,
+          limactlPath: '/opt/homebrew/bin/limactl',
+          env: {
+            CLAUDE_VM_DEEPSEEK_API_KEY: 'sk-host-translator-secret-NEVER-IN-GUEST',
+            ANTHROPIC_API_KEY: 'sk-host-anthropic-secret-NEVER-IN-GUEST',
+          },
+          translatorFetchOverride: createMockGoogleTranslatorFetch(googleCalls),
+          execGuestClaudeImpl: async (req) => {
+            capturedGuestCalls.push(req);
+            return {
+              stdout: [
+                'Updated module in /workspace/projects/core/src/server.ts.',
+                'All checks passed with --max-turns and $NODE_ENV.',
+                '```ts',
+                'const ok = true;',
+                '```',
+              ].join('\n'),
+              stderr: '',
+              exitCode: 0,
+            };
+          },
+        },
+      );
+
+      expect(askJsonRes.exitCode).toBe(0);
+      expect(capturedGuestCalls).toHaveLength(1);
+      const guestCall = capturedGuestCalls[0]!;
+
+      // Verify exact non-interactive Lima clean-room argv (`shell: false`, `-p -- <effectivePrompt>`)
+      expect(guestCall.binary).toBe('/opt/homebrew/bin/limactl');
+      expect(guestCall.args.slice(0, 10)).toEqual([
+        'shell',
+        '--workdir',
+        '/',
+        'claudedeck-base',
+        '--',
+        'sudo',
+        '-n',
+        `/var/lib/claudedeck/${askProfile.id}/bin/claudedeck-code-shell`,
+        '-p',
+        '--',
+      ]);
+      expect(guestCall.prompt).toContain('Please inspect file /workspace/projects/core/src/server.ts and pass flag --max-turns');
+      expect(guestCall.prompt).toContain('pnpm --filter @claudedeck/cli test');
+
+      // Verify ZERO translation keys or host secrets in Lima/guest env
+      expect(guestCall.env.LIMA_HOME).toBe(path.join(limaRootDir, 'lima'));
+      const serializedEnv = JSON.stringify(guestCall.env);
+      expect(serializedEnv).not.toContain('sk-host-translator-secret-NEVER-IN-GUEST');
+      expect(serializedEnv).not.toContain('sk-host-anthropic-secret-NEVER-IN-GUEST');
+      expect(serializedEnv).not.toContain('CLAUDE_VM_DEEPSEEK_API_KEY');
+      expect(serializedEnv).not.toContain('ANTHROPIC_API_KEY');
+
+      const askReport = JSON.parse(askJsonRes.stdout) as CliAskReport;
+      expect(askReport.ok).toBe(true);
+      expect(askReport.inputTranslated).toBe(true);
+      expect(askReport.outputTranslated).toBe(true);
+      expect(askReport.bilingual).toBe(true);
+      expect(askReport.translatedOutput).toContain('已更新模块位于 /workspace/projects/core/src/server.ts.');
+      expect(askReport.translatedOutput).toContain('--max-turns');
+      expect(askReport.translatedOutput).toContain('$NODE_ENV');
+      expect(askReport.translatedOutput).toContain('const ok = true;');
+      expect(askReport.output).toContain('Updated module in /workspace/projects/core/src/server.ts.');
+      expect(askReport.output).toContain('--- [中文译文] ---');
+      expect(askReport.output).toContain('已更新模块位于 /workspace/projects/core/src/server.ts.');
+
+      // 3. Verify --no-translate-input and --no-translate-output bypass translation cleanly
+      const prevGoogleCount = googleCalls.length;
+      const passthroughAsk = await runCliCommand(
+        ['ask', 'Ask-US', '--no-translate-input', '--no-translate-output', '--', 'Raw prompt --flag'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          limaHomeDir: limaRootDir,
+          translatorFetchOverride: createMockGoogleTranslatorFetch(googleCalls),
+          execGuestClaudeImpl: async (req) => {
+            expect(req.prompt).toBe('Raw prompt --flag');
+            return { stdout: 'Raw English Output\n', exitCode: 0 };
+          },
+        },
+      );
+      expect(passthroughAsk.exitCode).toBe(0);
+      expect(passthroughAsk.stdout).toBe('Raw English Output\n');
+      expect(googleCalls.length).toBe(prevGoogleCount);
+    });
+
+    it('verifies proxy reachability fail-closed for claude-vm shell and claude-vm exec using mocked spawnImpl/execFileImpl (never touching real limactl)', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-shell-exec-');
+      const dataDir = path.join(fakeHome, 'data');
+      const limaRootDir = await makeTempDir('claudedeck-cli-shell-lima-');
+      const downPort = await getUnusedLocalPort();
+
+      const tcpListener = net.createServer((sock) => sock.end());
+      serversToClose.push(tcpListener);
+      const liveMixedPort = await listenOnRandomLocalPort(tcpListener);
+
+      const liveProfile = makeProfile({
+        id: '99991111-2222-4333-8444-555566667777',
+        name: 'Shell-Live',
+        runtimeMode: 'local-vm',
+        mixedPort: liveMixedPort,
+        dnsPort: 34620,
+      });
+      const downProfile = makeProfile({
+        id: '99992222-2222-4333-8444-555566667777',
+        name: 'Shell-Down',
+        runtimeMode: 'local-vm',
+        mixedPort: downPort,
+        dnsPort: 34621,
+        existingProfiles: [liveProfile],
+      });
+      await writeStateFixture(dataDir, { profiles: [liveProfile, downProfile] });
+
+      let spawnCalls = 0;
+      const blockedShell = await runCliCommand(['shell', 'Shell-Down'], {
+        dataDir,
+        homeDir: fakeHome,
+        limaHomeDir: limaRootDir,
+        spawnImpl: async () => {
+          spawnCalls += 1;
+          return { exitCode: 0 };
+        },
+      });
+      expect(blockedShell.exitCode).toBe(1);
+      expect(blockedShell.stderr).toMatch(/Fail-closed.*unreachable/i);
+      expect(spawnCalls).toBe(0);
+
+      let capturedSpawnArgs: readonly string[] = [];
+      let capturedSpawnShell: boolean | undefined;
+      const okShell = await runCliCommand(['shell', 'Shell-Live', '--', '--continue'], {
+        dataDir,
+        homeDir: fakeHome,
+        limaHomeDir: limaRootDir,
+        limactlPath: '/opt/homebrew/bin/limactl',
+        spawnImpl: async (_bin, args, opts) => {
+          spawnCalls += 1;
+          capturedSpawnArgs = args;
+          capturedSpawnShell = opts.shell;
+          expect(opts.stdio).toBe('inherit');
+          expect(opts.env.LIMA_HOME).toBe(path.join(limaRootDir, 'lima'));
+          return { exitCode: 0 };
+        },
+      });
+      expect(okShell.exitCode).toBe(0);
+      expect(spawnCalls).toBe(1);
+      expect(capturedSpawnShell).toBe(false);
+      expect(capturedSpawnArgs).toEqual([
+        'shell',
+        '--workdir',
+        '/',
+        'claudedeck-base',
+        '--',
+        'sudo',
+        '-n',
+        `/var/lib/claudedeck/${liveProfile.id}/bin/claudedeck-code-shell`,
+        '--continue',
+      ]);
+
+      // `claude-vm exec`: fail-closed when proxy port is down
+      let execCalls = 0;
+      const blockedExec = await runCliCommand(['exec', 'Shell-Down', '--', 'git', 'status'], {
+        dataDir,
+        homeDir: fakeHome,
+        limaHomeDir: limaRootDir,
+        execFileImpl: async () => {
+          execCalls += 1;
+          return { stdout: '', stderr: '', exitCode: 0 };
+        },
+      });
+      expect(blockedExec.exitCode).toBe(1);
+      expect(blockedExec.stderr).toMatch(/Fail-closed.*unreachable/i);
+      expect(execCalls).toBe(0);
+
+      // `claude-vm exec --json -- git status --short`: executes with shell: false inside namespace
+      const okExecJson = await runCliCommand(
+        ['exec', 'Shell-Live', '--json', '--', 'git', 'status', '--short'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          limaHomeDir: limaRootDir,
+          limactlPath: '/opt/homebrew/bin/limactl',
+          execFileImpl: async (bin, args, opts) => {
+            execCalls += 1;
+            expect(bin).toBe('/opt/homebrew/bin/limactl');
+            expect(opts.shell).toBe(false);
+            expect(args).toContain(`cd_prof_${liveProfile.id.replace(/-/g, '').slice(0, 8)}`);
+            expect(args).toContain(`/var/lib/claudedeck/${liveProfile.id}/bin/claudedeck-code-shell`);
+            expect(args.slice(-4)).toEqual(['--', 'git', 'status', '--short']);
+            return { stdout: 'M src/index.ts\n', stderr: '', exitCode: 0 };
+          },
+        },
+      );
+      expect(okExecJson.exitCode).toBe(0);
+      expect(execCalls).toBe(1);
+      const execReport = JSON.parse(okExecJson.stdout) as CliExecReport;
+      expect(execReport.ok).toBe(true);
+      expect(execReport.command).toEqual(['git', 'status', '--short']);
+      expect(execReport.stdout).toBe('M src/index.ts\n');
+    });
+
+    it('includes shell-safe claudeCodeLaunchCmd in inspect, passes proxyNodes/proxyChains in audit, and checks Node >=22 + win32 wsl.exe --status in doctor', async () => {
+      const tempRoot = await makeTempDir('claudedeck-cli-parity-');
+      const dataDir = path.join(tempRoot, 'data');
+      const spacedLimaDir = path.join(tempRoot, "Lima Home's Dir", 'lima');
+      const spacedLimactl = '/Applications/Claude VM.app/Contents/Resources/bin/limactl';
+
+      const p1 = makeProfile({
+        id: 'aaaa7777-1111-4111-8111-111111111111',
+        name: 'Parity-1',
+        runtimeMode: 'local-vm',
+        mixedPort: 24630,
+        dnsPort: 34630,
+        proxyTargetId: 'node-shared-a',
+        email: 'p1@example.com',
+      });
+      const p2 = makeProfile({
+        id: 'bbbb7777-2222-4222-8222-222222222222',
+        name: 'Parity-2',
+        runtimeMode: 'remote-vps',
+        mixedPort: 24631,
+        dnsPort: 34631,
+        proxyTargetId: 'node-shared-b',
+        exitIp: '203.0.113.99',
+        email: 'p2@example.com',
+        existingProfiles: [p1],
+      });
+
+      // Two distinct node IDs pointing to the SAME upstream server:port (203.0.113.77:443)
+      await writeStateFixture(dataDir, {
+        profiles: [p1, p2],
+        proxyNodes: [
+          makeSecretBearingProxyNode('node-shared-a', 'Node-A', '203.0.113.77'),
+          makeSecretBearingProxyNode('node-shared-b', 'Node-B', '203.0.113.77'),
+        ],
+      });
+
+      // 1. inspect: shell-safe claudeCodeLaunchCmd for local-vm, null for remote-vps
+      const inspectVmRes = await runCliCommand(['inspect', 'Parity-1', '--json'], {
+        dataDir,
+        limaHomeDir: spacedLimaDir,
+        limactlPath: spacedLimactl,
+      });
+      expect(inspectVmRes.exitCode).toBe(0);
+      const inspectVmReport = JSON.parse(inspectVmRes.stdout) as ProfileInspectionReport;
+      expect(inspectVmReport.claudeCodeLaunchCmd).toContain('env LIMA_HOME=');
+      expect(inspectVmReport.claudeCodeLaunchCmd).toContain("'\\''");
+      expect(inspectVmReport.claudeCodeLaunchCmd).toContain(
+        `'/var/lib/claudedeck/${p1.id}/bin/claudedeck-code-shell'`,
+      );
+
+      const inspectRemoteRes = await runCliCommand(['inspect', 'Parity-2', '--json'], {
+        dataDir,
+      });
+      expect(inspectRemoteRes.exitCode).toBe(0);
+      const inspectRemoteReport = JSON.parse(inspectRemoteRes.stdout) as ProfileInspectionReport;
+      expect(inspectRemoteReport.claudeCodeLaunchCmd).toBeNull();
+
+      // 2. audit: detects shared upstream server:port across distinct proxy node IDs
+      const auditRes = await runCliCommand(['audit', '--json'], { dataDir });
+      const auditReport = FleetAuditReportSchema.parse(JSON.parse(auditRes.stdout));
+      expect(
+        auditReport.findings.some((f) => f.id.startsWith('collision-proxy-upstream-')),
+      ).toBe(true);
+
+      // 3. doctor: fails closed when Node < 22 and probes wsl.exe --status cleanly on win32
+      const oldNodeRes = await runCliCommand(['doctor', '--json', '--data-dir', dataDir], {
+        nodeVersion: '20.18.1',
+      });
+      expect(oldNodeRes.exitCode).toBe(1);
+      const oldNodeReport = JSON.parse(oldNodeRes.stdout) as DoctorReport;
+      expect(oldNodeReport.checks.find((c) => c.id === 'node-runtime')?.status).toBe('fail');
+      expect(oldNodeReport.checks.find((c) => c.id === 'node-runtime')?.summary).toContain(
+        'v22.0.0',
+      );
+
+      const fakeSys32 = path.join(tempRoot, 'win-sys32');
+      await fsp.mkdir(fakeSys32, { recursive: true });
+      const fakeWslExe = path.join(fakeSys32, 'wsl.exe');
+      await fsp.writeFile(fakeWslExe, 'MZ-stub', { mode: 0o755 });
+
+      let wslProbed = false;
+      const winWslRes = await runCliCommand(['doctor', '--json', '--data-dir', dataDir], {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\Alice',
+        nodeVersion: '22.14.0',
+        windowsSystem32Dir: fakeSys32,
+        execFileImpl: async (bin, args, opts) => {
+          if (bin.endsWith('wsl.exe')) {
+            wslProbed = true;
+            expect(args).toEqual(['--status']);
+            expect(opts.shell).toBe(false);
+            // Simulate UTF-16LE NUL-interleaved wsl.exe output
+            return {
+              stdout: Buffer.from('Default Version: 2\r\n', 'utf16le').toString('latin1'),
+              stderr: '',
+              exitCode: 0,
+            };
+          }
+          return { stdout: '', stderr: '', exitCode: 0 };
+        },
+      });
+      expect(winWslRes.exitCode).toBe(0);
+      expect(wslProbed).toBe(true);
+      const winWslReport = JSON.parse(winWslRes.stdout) as DoctorReport;
+      const wslCheck = winWslReport.checks.find((c) => c.id === 'wsl-runtime');
+      expect(wslCheck?.status).toBe('pass');
+      expect(wslCheck?.detail).toContain('Default Version: 2');
+      expect(winWslReport.checks.find((c) => c.id === 'node-runtime')?.summary).toContain('>=22');
     });
   });
 });

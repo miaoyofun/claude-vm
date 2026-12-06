@@ -11,6 +11,7 @@ import {
   Folder,
   FolderLock,
   Globe,
+  Languages,
   Monitor,
   Play,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
   copyConsoleTextToClipboard,
 } from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
+import { TranslationDrawer } from './TranslationDrawer.js';
 import { VncCanvasViewer } from './VncCanvasViewer.js';
 
 export interface ActiveWorkbenchViewProps {
@@ -599,6 +601,15 @@ export function ActiveWorkbenchView({
   const [diagCopyFeedback, setDiagCopyFeedback] = useState('');
   const [diagCopied, setDiagCopied] = useState(false);
   const [copiedLaunchCmd, setCopiedLaunchCmd] = useState(false);
+  const [openingTerminalProfileId, setOpeningTerminalProfileId] = useState<string | null>(null);
+  const [terminalFeedback, setTerminalFeedback] = useState<{
+    profileId: string;
+    tone: 'ok' | 'error';
+    message: string;
+    launcherPath: string | null;
+  } | null>(null);
+  const [headerTranslatorOpen, setHeaderTranslatorOpen] = useState(false);
+  const [authBrowserTranslatorOpen, setAuthBrowserTranslatorOpen] = useState(true);
 
   // Isolated Anti-Detect Window state (scoped per profile ID so switching profiles never leaks state or freezes controls)
   const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
@@ -610,11 +621,14 @@ export function ActiveWorkbenchView({
   // Jailed Project File Explorer state
   const [selectedMountAlias, setSelectedMountAlias] = useState<string | null>(null);
   const [explorerRelPath, setExplorerRelPath] = useState('');
+  const [explorerFilterQuery, setExplorerFilterQuery] = useState('');
   const [dirEntries, setDirEntries] = useState<JailedMountDirEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
   const [filePreview, setFilePreview] = useState<JailedMountFilePreview | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [explorerError, setExplorerError] = useState<string | null>(null);
+  const [copiedGuestPath, setCopiedGuestPath] = useState(false);
+  const [copiedFileContent, setCopiedFileContent] = useState(false);
 
   const baseTabId = useId();
   const profileTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -623,10 +637,13 @@ export function ActiveWorkbenchView({
   const dirReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
   const busyWindowProfileIdsRef = useRef<Set<string>>(new Set());
+  const openingTerminalIdsRef = useRef<Set<string>>(new Set());
   const prevProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const diagCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cmdCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const guestPathCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fileContentCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDiagAnnounceRef = useRef('');
 
   activeProfileIdRef.current = activeProfile?.id ?? null;
@@ -642,6 +659,20 @@ export function ActiveWorkbenchView({
     if (cmdCopyTimerRef.current !== null) {
       globalThis.clearTimeout(cmdCopyTimerRef.current);
       cmdCopyTimerRef.current = null;
+    }
+  };
+
+  const clearGuestPathCopyTimer = () => {
+    if (guestPathCopyTimerRef.current !== null) {
+      globalThis.clearTimeout(guestPathCopyTimerRef.current);
+      guestPathCopyTimerRef.current = null;
+    }
+  };
+
+  const clearFileContentCopyTimer = () => {
+    if (fileContentCopyTimerRef.current !== null) {
+      globalThis.clearTimeout(fileContentCopyTimerRef.current);
+      fileContentCopyTimerRef.current = null;
     }
   };
 
@@ -683,6 +714,8 @@ export function ActiveWorkbenchView({
       activeProfileIdRef.current = null;
       clearDiagCopyTimer();
       clearCmdCopyTimer();
+      clearGuestPathCopyTimer();
+      clearFileContentCopyTimer();
     };
   }, []);
 
@@ -719,11 +752,16 @@ export function ActiveWorkbenchView({
     fileReqSeqRef.current += 1;
     setSelectedMountAlias(null);
     setExplorerRelPath('');
+    setExplorerFilterQuery('');
     setDirEntries([]);
     setLoadingDir(false);
     setFilePreview(null);
     setLoadingFile(false);
     setExplorerError(null);
+    clearGuestPathCopyTimer();
+    clearFileContentCopyTimer();
+    setCopiedGuestPath(false);
+    setCopiedFileContent(false);
 
     if (profileChanged || !activeProfile) {
       telemetryReqSeqRef.current += 1;
@@ -731,6 +769,7 @@ export function ActiveWorkbenchView({
       setDiagnostics(null);
       setIsolatedWindowInfo(null);
       setWindowError(null);
+      setTerminalFeedback(null);
       clearDiagCopyTimer();
       clearCmdCopyTimer();
       setDiagCopied(false);
@@ -880,12 +919,19 @@ export function ActiveWorkbenchView({
     const reqId = ++dirReqSeqRef.current;
     fileReqSeqRef.current += 1;
     const targetProfileId = activeProfile.id;
+    if (selectedMountAlias !== guestAlias) {
+      setExplorerFilterQuery('');
+    }
     setSelectedMountAlias(guestAlias);
     setExplorerRelPath(relativePath);
     setLoadingDir(true);
     setLoadingFile(false);
     setExplorerError(null);
     setFilePreview(null);
+    clearGuestPathCopyTimer();
+    clearFileContentCopyTimer();
+    setCopiedGuestPath(false);
+    setCopiedFileContent(false);
     try {
       const entries = await api.listJailedMountDir({
         profileId: targetProfileId,
@@ -919,6 +965,8 @@ export function ActiveWorkbenchView({
     const targetProfileId = activeProfile.id;
     setLoadingFile(true);
     setExplorerError(null);
+    clearFileContentCopyTimer();
+    setCopiedFileContent(false);
     try {
       const preview = await api.readJailedMountFile({
         profileId: targetProfileId,
@@ -1069,6 +1117,10 @@ export function ActiveWorkbenchView({
     activeProfile && windowError && windowError.profileId === activeProfile.id
       ? windowError.message
       : null;
+  const activeTerminalFeedback =
+    activeProfile && terminalFeedback && terminalFeedback.profileId === activeProfile.id
+      ? terminalFeedback
+      : null;
   const isActiveWindowBusy = activeProfile
     ? busyWindowProfileIds.has(activeProfile.id)
     : false;
@@ -1076,6 +1128,115 @@ export function ActiveWorkbenchView({
     activeProfile && runningProfiles.some((p) => p.id === activeProfile.id),
   );
   const profilePanelId = `${baseTabId}-prof-panel`;
+
+  const handleOpenHostTerminal = async () => {
+    if (!activeProfile) return;
+    const targetProfile = activeProfile;
+    const targetProfileId = targetProfile.id;
+    if (openingTerminalIdsRef.current.has(targetProfileId)) return;
+
+    const sensitiveTokens: string[] = [];
+    for (const m of targetProfile.authorizedMounts) {
+      if (m.hostPath) {
+        sensitiveTokens.push(...deriveSensitivePathPrefixes(m.hostPath));
+      }
+    }
+    if (activeRuntimeInfo?.vncWsToken) {
+      sensitiveTokens.push(activeRuntimeInfo.vncWsToken);
+    }
+    if (activeRuntimeInfo?.vncAuthPassword) {
+      sensitiveTokens.push(activeRuntimeInfo.vncAuthPassword);
+    }
+    if (activeRuntimeInfo?.bundleDir) {
+      sensitiveTokens.push(...deriveSensitivePathPrefixes(activeRuntimeInfo.bundleDir));
+    }
+
+    if (typeof api.openHostTerminal !== 'function') {
+      setTerminalFeedback({
+        profileId: targetProfileId,
+        tone: 'error',
+        message: 'Current Electron bridge does not expose openHostTerminal.',
+        launcherPath: null,
+      });
+      return;
+    }
+
+    openingTerminalIdsRef.current.add(targetProfileId);
+    setOpeningTerminalProfileId(targetProfileId);
+    setTerminalFeedback((prev) => (prev?.profileId === targetProfileId ? null : prev));
+    try {
+      const res = await api.openHostTerminal(targetProfileId);
+      if (activeProfileIdRef.current === targetProfileId) {
+        setTerminalFeedback({
+          profileId: targetProfileId,
+          tone: 'ok',
+          message: t(
+            '已在宿主机终端启动净室 Claude Code 会话',
+            'Launched clean-room Claude Code session in host terminal',
+          ),
+          launcherPath: res.launcherPath ? redactHostHomeForDisplay(res.launcherPath) : null,
+        });
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const sanitizedMsg =
+        sanitizeDiagnosticText(rawMsg, sensitiveTokens) ??
+        t('无法打开宿主机终端', 'Failed to open host terminal');
+      if (activeProfileIdRef.current === targetProfileId) {
+        setTerminalFeedback({
+          profileId: targetProfileId,
+          tone: 'error',
+          message: sanitizedMsg,
+          launcherPath: null,
+        });
+      }
+    } finally {
+      openingTerminalIdsRef.current.delete(targetProfileId);
+      setOpeningTerminalProfileId((prev) => (prev === targetProfileId ? null : prev));
+    }
+  };
+
+  const handleCopyGuestPath = async (guestPath: string) => {
+    try {
+      await copyConsoleTextToClipboard(guestPath);
+      clearGuestPathCopyTimer();
+      setCopiedGuestPath(true);
+      guestPathCopyTimerRef.current = globalThis.setTimeout(() => {
+        guestPathCopyTimerRef.current = null;
+        setCopiedGuestPath(false);
+      }, 2200);
+    } catch (err) {
+      setCopiedGuestPath(false);
+      setExplorerError(
+        err instanceof ClipboardUnavailableError
+          ? t('剪贴板不可用，无法复制容器路径', 'Clipboard API unavailable; cannot copy guest path')
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    }
+  };
+
+  const handleCopyPreviewContent = async (content: string) => {
+    try {
+      await copyConsoleTextToClipboard(content);
+      clearFileContentCopyTimer();
+      setCopiedFileContent(true);
+      fileContentCopyTimerRef.current = globalThis.setTimeout(() => {
+        fileContentCopyTimerRef.current = null;
+        setCopiedFileContent(false);
+      }, 2200);
+    } catch (err) {
+      setCopiedFileContent(false);
+      setExplorerError(
+        err instanceof ClipboardUnavailableError
+          ? t('剪贴板不可用，无法复制文件内容', 'Clipboard API unavailable; cannot copy file content')
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    }
+  };
 
   const handleCopyRedactedDiagnostics = async () => {
     if (!activeProfile) return;
@@ -1148,6 +1309,23 @@ export function ActiveWorkbenchView({
   };
 
   const parentExplorerRelPath = breadcrumbSegments.slice(0, -1).join('/');
+  const filteredDirEntries = explorerFilterQuery.trim()
+    ? dirEntries.filter((entry) =>
+        entry.name.toLowerCase().includes(explorerFilterQuery.trim().toLowerCase()),
+      )
+    : dirEntries;
+  const activeExplorerGuestPath = selectedMountAlias
+    ? (filePreview?.guestPath ??
+      (explorerRelPath
+        ? `/workspace/projects/${selectedMountAlias}/${explorerRelPath}`
+        : `/workspace/projects/${selectedMountAlias}`))
+    : '';
+  const isTranslatorToggleActive =
+    activeSurface === 'claude-code'
+      ? true
+      : activeSurface === 'auth-browser'
+        ? authBrowserTranslatorOpen
+        : headerTranslatorOpen;
 
   return (
     <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
@@ -1171,6 +1349,31 @@ export function ActiveWorkbenchView({
         </div>
         {activeProfile ? (
           <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--sm"
+              data-testid="workbench-translation-toggle-btn"
+              aria-pressed={isTranslatorToggleActive}
+              onClick={() => {
+                if (activeSurface === 'claude-code') {
+                  return;
+                }
+                if (activeSurface === 'auth-browser') {
+                  setAuthBrowserTranslatorOpen((prev) => !prev);
+                } else {
+                  setHeaderTranslatorOpen((prev) => !prev);
+                }
+              }}
+            >
+              <Languages size={13} aria-hidden="true" />
+              {isEn ? (
+                'I/O Translator'
+              ) : (
+                <>
+                  双向翻译助手<span className="sr-only"> (I/O Translator)</span>
+                </>
+              )}
+            </button>
             <button
               type="button"
               className="btn btn--sm"
@@ -1289,6 +1492,21 @@ export function ActiveWorkbenchView({
             activeProfileIsRunning ? `${baseTabId}-prof-${activeProfile.id}` : undefined
           }
         >
+          {/* Header-toggled Translation Drawer when on non-auth-browser / non-claude-code surfaces */}
+          {headerTranslatorOpen &&
+          activeSurface !== 'auth-browser' &&
+          activeSurface !== 'claude-code' ? (
+            <div style={{ marginBlockEnd: '0.75rem' }}>
+              <TranslationDrawer
+                profileId={activeProfile.id}
+                profileName={activeProfile.name}
+                surface="isolated-web"
+                api={api}
+                allowSettingsModal={true}
+              />
+            </div>
+          ) : null}
+
           {/* Workbench Surface Sub-Tabs */}
           <div
             role="tablist"
@@ -1467,9 +1685,21 @@ export function ActiveWorkbenchView({
                     )}
                   </span>
                 </div>
-                <span className="badge badge--cyan">
-                  Lang: {activeProfile.geo.resolvedBrowserLang}
-                </span>
+                <div className="toolbar-group">
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    data-testid="auth-browser-translation-toggle-btn"
+                    aria-pressed={authBrowserTranslatorOpen}
+                    onClick={() => setAuthBrowserTranslatorOpen((prev) => !prev)}
+                  >
+                    <Languages size={13} aria-hidden="true" />
+                    {t('双向翻译助手', 'I/O Translator')}
+                  </button>
+                  <span className="badge badge--cyan">
+                    Lang: {activeProfile.geo.resolvedBrowserLang}
+                  </span>
+                </div>
               </div>
 
               <IsolatedWindowControlBar
@@ -1481,6 +1711,16 @@ export function ActiveWorkbenchView({
                 onOpen={(target) => void handleOpenIsolatedWindow(target)}
                 onClose={() => void handleCloseIsolatedWindow()}
               />
+
+              {activeSurface === 'auth-browser' && authBrowserTranslatorOpen ? (
+                <TranslationDrawer
+                  profileId={activeProfile.id}
+                  profileName={activeProfile.name}
+                  surface="isolated-web"
+                  api={api}
+                  allowSettingsModal={true}
+                />
+              ) : null}
 
               <pre className="code-pre">
                 {[
@@ -1547,32 +1787,114 @@ export function ActiveWorkbenchView({
                         'Run the command below in a host terminal to enter this profile isolated netns and /workspace/projects clean-room Claude Code CLI:',
                       )}
                     </span>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      data-testid="copy-claude-code-cmd-btn"
-                      onClick={() => void handleCopyClaudeCodeCmd(activeRuntimeInfo.claudeCodeLaunchCmd!)}
-                    >
-                      {copiedLaunchCmd ? (
-                        <>
-                          <Check size={12} aria-hidden="true" />
-                          {t('已复制', 'Copied')}
-                        </>
-                      ) : (
-                        <>
-                          <Copy size={12} aria-hidden="true" />
-                          {isEn ? (
-                            'Copy'
+                    <div className="toolbar-group">
+                      {activeProfile.runtimeMode !== 'remote-vps' &&
+                      activeProfile.runtimeMode !== 'preview-sandbox' ? (
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--primary"
+                          data-testid="open-host-terminal-btn"
+                          disabled={
+                            openingTerminalProfileId === activeProfile.id ||
+                            isActiveBusy ||
+                            activeProfile.status !== 'running'
+                          }
+                          onClick={() => void handleOpenHostTerminal()}
+                        >
+                          <Terminal size={12} aria-hidden="true" />
+                          {openingTerminalProfileId === activeProfile.id ? (
+                            t('启动中...', 'Opening...')
+                          ) : isEn ? (
+                            'Open in Terminal'
                           ) : (
                             <>
-                              复制命令<span className="sr-only"> (Copy)</span>
+                              在终端打开<span className="sr-only"> (Open in Terminal)</span>
                             </>
                           )}
-                        </>
-                      )}
-                    </button>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        data-testid="copy-claude-code-cmd-btn"
+                        onClick={() =>
+                          void handleCopyClaudeCodeCmd(activeRuntimeInfo.claudeCodeLaunchCmd!)
+                        }
+                      >
+                        {copiedLaunchCmd ? (
+                          <>
+                            <Check size={12} aria-hidden="true" />
+                            {t('已复制', 'Copied')}
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={12} aria-hidden="true" />
+                            {isEn ? (
+                              'Copy'
+                            ) : (
+                              <>
+                                复制命令<span className="sr-only"> (Copy)</span>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <pre className="code-pre">{activeRuntimeInfo.claudeCodeLaunchCmd}</pre>
+                </div>
+              ) : activeProfile.runtimeMode !== 'remote-vps' &&
+                activeProfile.runtimeMode !== 'preview-sandbox' ? (
+                <div className="toolbar-group">
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary"
+                    data-testid="open-host-terminal-btn"
+                    disabled={
+                      openingTerminalProfileId === activeProfile.id ||
+                      isActiveBusy ||
+                      activeProfile.status !== 'running'
+                    }
+                    onClick={() => void handleOpenHostTerminal()}
+                  >
+                    <Terminal size={12} aria-hidden="true" />
+                    {openingTerminalProfileId === activeProfile.id ? (
+                      t('启动中...', 'Opening...')
+                    ) : isEn ? (
+                      'Open in Terminal'
+                    ) : (
+                      <>
+                        在终端打开<span className="sr-only"> (Open in Terminal)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : null}
+
+              {activeTerminalFeedback ? (
+                <div
+                  role={activeTerminalFeedback.tone === 'error' ? 'alert' : 'status'}
+                  data-testid="host-terminal-feedback"
+                  className={
+                    activeTerminalFeedback.tone === 'error'
+                      ? 'alert alert--error'
+                      : 'alert alert--ok'
+                  }
+                >
+                  {activeTerminalFeedback.tone === 'error' ? (
+                    <AlertTriangle size={15} aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 size={15} aria-hidden="true" />
+                  )}
+                  <span>
+                    {activeTerminalFeedback.message}
+                    {activeTerminalFeedback.launcherPath ? (
+                      <>
+                        {' · '}
+                        <code className="mono">{activeTerminalFeedback.launcherPath}</code>
+                      </>
+                    ) : null}
+                  </span>
                 </div>
               ) : null}
 
@@ -1595,6 +1917,24 @@ export function ActiveWorkbenchView({
                   )}
                 </p>
               )}
+
+              {activeSurface === 'claude-code' ? (
+                <div className="cell-stack" style={{ gap: '0.5rem' }}>
+                  <div className="translation-preview-hint" role="note">
+                    {t(
+                      '交互式 TUI 保持零标准输出注入（保护 ANSI 光标与 diff 布局）；可在此编写中文提示词转英文，或粘贴终端英文输出按段落译为中文',
+                      'Interactive TUI keeps zero stdout injection (preserving ANSI cursor & diff layout); compose Chinese prompts to English here, or paste English CLI output for paragraph-level Chinese translation.',
+                    )}
+                  </div>
+                  <TranslationDrawer
+                    profileId={activeProfile.id}
+                    profileName={activeProfile.name}
+                    surface="claude-code"
+                    api={api}
+                    allowSettingsModal={true}
+                  />
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -1742,19 +2082,54 @@ export function ActiveWorkbenchView({
                             })}
                           </nav>
                         </div>
-                        <span className="badge badge--ok">
-                          <ShieldCheck size={11} aria-hidden="true" />{' '}
-                          {isEn ? (
-                            'Host path redacted · Jailed read-only explorer'
-                          ) : (
-                            <>
-                              宿主机路径已脱敏 · 沙箱只读浏览
-                              <span className="sr-only">
-                                Host path redacted · Jailed read-only explorer
-                              </span>
-                            </>
-                          )}
-                        </span>
+                        <div className="toolbar-group">
+                          <input
+                            type="search"
+                            className="input input--compact"
+                            data-testid="explorer-filter-input"
+                            aria-label={t('搜索文件名', 'Filter files')}
+                            placeholder={t('搜索文件名...', 'Filter files...')}
+                            value={explorerFilterQuery}
+                            onChange={(e) => setExplorerFilterQuery(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            data-testid="explorer-copy-guest-path-btn"
+                            onClick={() => void handleCopyGuestPath(activeExplorerGuestPath)}
+                          >
+                            {copiedGuestPath ? (
+                              <>
+                                <Check size={12} aria-hidden="true" />
+                                {t('已复制路径', 'Copied Path')}
+                              </>
+                            ) : (
+                              <>
+                                <Copy size={12} aria-hidden="true" />
+                                {isEn ? (
+                                  'Copy Guest Path'
+                                ) : (
+                                  <>
+                                    复制容器路径<span className="sr-only"> (Copy Guest Path)</span>
+                                  </>
+                                )}
+                              </>
+                            )}
+                          </button>
+                          <span className="badge badge--ok">
+                            <ShieldCheck size={11} aria-hidden="true" />{' '}
+                            {isEn ? (
+                              'Host path redacted · Jailed read-only explorer'
+                            ) : (
+                              <>
+                                宿主机路径已脱敏 · 沙箱只读浏览
+                                <span className="sr-only">
+                                  Host path redacted · Jailed read-only explorer
+                                </span>
+                              </>
+                            )}
+                          </span>
+                        </div>
                       </div>
 
                       {explorerError ? (
@@ -1774,8 +2149,12 @@ export function ActiveWorkbenchView({
                             <span className="field__hint">
                               {t('目录为空', 'Empty directory')}
                             </span>
+                          ) : filteredDirEntries.length === 0 ? (
+                            <span className="field__hint">
+                              {t('无匹配文件', 'No matching files')}
+                            </span>
                           ) : (
-                            dirEntries.map((entry) => {
+                            filteredDirEntries.map((entry) => {
                               const isSelectedFile =
                                 filePreview?.guestPath === entry.guestPath;
                               return (
@@ -1860,15 +2239,46 @@ export function ActiveWorkbenchView({
                                       )}
                                     </span>
                                   ) : (
-                                    <span className="badge badge--ok">
-                                      {isEn ? (
-                                        'UTF-8 TEXT'
-                                      ) : (
-                                        <>
-                                          UTF-8 文本<span className="sr-only">UTF-8 TEXT</span>
-                                        </>
-                                      )}
-                                    </span>
+                                    <>
+                                      <span className="badge badge--ok">
+                                        {isEn ? (
+                                          'UTF-8 TEXT'
+                                        ) : (
+                                          <>
+                                            UTF-8 文本<span className="sr-only">UTF-8 TEXT</span>
+                                          </>
+                                        )}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="btn btn--sm"
+                                        data-testid="explorer-copy-file-content-btn"
+                                        onClick={() =>
+                                          void handleCopyPreviewContent(
+                                            filePreview.textContent ?? '',
+                                          )
+                                        }
+                                      >
+                                        {copiedFileContent ? (
+                                          <>
+                                            <Check size={12} aria-hidden="true" />
+                                            {t('已复制', 'Copied')}
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy size={12} aria-hidden="true" />
+                                            {isEn ? (
+                                              'Copy Content'
+                                            ) : (
+                                              <>
+                                                复制内容
+                                                <span className="sr-only"> (Copy Content)</span>
+                                              </>
+                                            )}
+                                          </>
+                                        )}
+                                      </button>
+                                    </>
                                   )}
                                 </div>
                               </div>

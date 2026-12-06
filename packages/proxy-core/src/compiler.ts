@@ -45,6 +45,7 @@ const RESERVED_MIHOMO_OUTBOUNDS = new Set([
   'compatible',
   'global',
   '__dns-hijack__',
+  '__dns-egress__',
 ]);
 
 export function allocateDedicatedPorts(
@@ -376,8 +377,8 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
   const usedMixedPorts = new Set<number>();
   const usedDnsPorts = new Set<number>();
   const listeners: Array<Record<string, unknown>> = [];
-  const isSingleProfileBinding = params.profileBindings.length === 1;
-  let singleResolvedTarget: string | null = null;
+  const activeTargetSet = new Set<string>();
+  const activeTargetNames: string[] = [];
   let needsDnsHijackOutbound = false;
 
   for (let i = 0; i < params.profileBindings.length; i++) {
@@ -465,8 +466,11 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     }
 
     let dnsListenerProxy = resolvedTarget;
-    if (isSingleProfileBinding && resolvedTarget !== 'REJECT') {
-      singleResolvedTarget = resolvedTarget;
+    if (resolvedTarget !== 'REJECT') {
+      if (!activeTargetSet.has(resolvedTarget)) {
+        activeTargetSet.add(resolvedTarget);
+        activeTargetNames.push(resolvedTarget);
+      }
       if (targetLacksEndToEndUdp) {
         needsDnsHijackOutbound = true;
         dnsListenerProxy = '__dns-hijack__';
@@ -500,14 +504,34 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     });
   }
 
-  const hasActiveBindings = params.profileBindings.length > 0;
-  const dnsNameservers =
-    singleResolvedTarget !== null
+  const hasActiveProxyEgress = activeTargetNames.length > 0;
+  const proxyGroups: Array<Record<string, unknown>> =
+    activeTargetNames.length >= 2
       ? [
-          `https://1.1.1.1/dns-query#${singleResolvedTarget}`,
-          `https://8.8.8.8/dns-query#${singleResolvedTarget}`,
+          {
+            name: '__dns-egress__',
+            type: 'fallback',
+            proxies: activeTargetNames,
+            url: 'https://cp.cloudflare.com/generate_204',
+            interval: 300,
+          },
         ]
-      : ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];
+      : [];
+
+  const dnsEgressTarget =
+    activeTargetNames.length >= 2
+      ? '__dns-egress__'
+      : activeTargetNames.length === 1
+        ? activeTargetNames[0]!
+        : null;
+
+  const dnsNameservers =
+    dnsEgressTarget !== null
+      ? [
+          `https://1.1.1.1/dns-query#${dnsEgressTarget}`,
+          `https://8.8.8.8/dns-query#${dnsEgressTarget}`,
+        ]
+      : ['127.0.0.1'];
 
   const configObject: Record<string, unknown> = {
     'allow-lan': false,
@@ -522,25 +546,32 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
       : {}),
     ...(params.secret !== undefined ? { secret: params.secret } : {}),
     dns: {
-      enable: hasActiveBindings,
+      enable: hasActiveProxyEgress,
       ipv6: false,
       'enhanced-mode': 'fake-ip',
       'fake-ip-range': '198.18.0.1/16',
       'use-hosts': false,
       'use-system-hosts': false,
       'respect-rules': true,
-      'default-nameserver': ['1.1.1.1', '8.8.8.8', '9.9.9.9'],
-      'proxy-server-nameserver': [
-        'https://1.1.1.1/dns-query',
-        'https://8.8.8.8/dns-query',
-        'https://9.9.9.9/dns-query',
-        'tls://1.1.1.1:853',
-      ],
+      'default-nameserver': hasActiveProxyEgress
+        ? ['1.1.1.1', '8.8.8.8', '9.9.9.9']
+        : ['127.0.0.1'],
+      ...(hasActiveProxyEgress
+        ? {
+            'proxy-server-nameserver': [
+              'https://1.1.1.1/dns-query',
+              'https://8.8.8.8/dns-query',
+              'https://9.9.9.9/dns-query',
+              'tls://1.1.1.1:853',
+            ],
+          }
+        : {}),
       nameserver: dnsNameservers,
     },
     proxies,
+    ...(proxyGroups.length > 0 ? { 'proxy-groups': proxyGroups } : {}),
     listeners,
-    rules: ['MATCH,REJECT'],
+    rules: ['DST-PORT,53,REJECT', 'MATCH,REJECT'],
   };
 
   const yaml = YAML.stringify(configObject);

@@ -6,6 +6,7 @@ import { WsVncBridge } from '@claudedeck/tunnel';
 import {
   MAX_CUT_TEXT_BYTES,
   MAX_FRAMEBUFFER_PIXELS,
+  RETAINED_HIGH_WATER_BYTES,
   RFB_ENCODING_COPY_RECT,
   RFB_ENCODING_DESKTOP_SIZE,
   RFB_ENCODING_EXTENDED_CLIPBOARD,
@@ -1607,7 +1608,9 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     client.close();
   });
 
-  it('retains CompactingByteBuffer up to 16 MiB across QHD frames, shrinks > 16 MiB down to 1 MiB, and fills alpha via 32-bit view', () => {
+  it('retains CompactingByteBuffer up to 40 MiB across 4K UHD frames, shrinks > 40 MiB down to 1 MiB, and fills alpha via 32-bit view', () => {
+    expect(RETAINED_HIGH_WATER_BYTES).toBe(40 * 1024 * 1024);
+
     const rawRects: RfbRawRect[] = [];
     const client = new RfbClient({
       send: () => {},
@@ -1619,31 +1622,34 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
         asciiBytes('RFB 003.008\n'),
         new Uint8Array([1, 1]),
         new Uint8Array([0, 0, 0, 0]),
-        buildServerInit(2560, 2048, 'HiDPI-Buffer-Test'),
+        buildServerInit(4096, 2800, '4K-UHD-Buffer-Test'),
       ),
     );
 
     const internalBuffer = Reflect.get(client, 'buffer') as { buf: Uint8Array };
 
-    // 1. 1024x1024 frame (4 MiB <= 16 MiB) is retained across frames without shrinking to 8 KiB
-    const fourMbFrame = buildFramebufferUpdate(
-      buildRawRect(0, 0, 1024, 1024, new Uint8Array(1024 * 1024 * 4)),
+    // 1. Full 4K UHD 3840x2160 frame (33,177,600 bytes ≈ 31.64 MiB <= 40 MiB) is retained across frames without thrashing
+    const fourKFrame = buildFramebufferUpdate(
+      buildRawRect(0, 0, 3840, 2160, new Uint8Array(3840 * 2160 * 4)),
     );
-    client.feed(fourMbFrame);
+    // Feed first 4K frame fragmented across two chunks (22 MiB + ~11.18 MiB) to verify doubling cap clamps at 40 MiB
+    const splitPoint = 22 * 1024 * 1024;
+    client.feed(fourKFrame.subarray(0, splitPoint));
+    client.feed(fourKFrame.subarray(splitPoint));
     const retainedBacking = internalBuffer.buf.buffer;
-    expect(internalBuffer.buf.byteLength).toBeGreaterThanOrEqual(4 * 1024 * 1024);
-    expect(internalBuffer.buf.byteLength).toBeLessThanOrEqual(16 * 1024 * 1024);
+    expect(internalBuffer.buf.byteLength).toBeGreaterThanOrEqual(fourKFrame.byteLength);
+    expect(internalBuffer.buf.byteLength).toBeLessThanOrEqual(RETAINED_HIGH_WATER_BYTES);
 
-    // Second 1024x1024 frame reuses the exact same ArrayBuffer with zero reallocation!
-    client.feed(fourMbFrame);
+    // Second 4K UHD frame reuses the exact same ArrayBuffer with zero reallocation!
+    client.feed(fourKFrame);
     expect(internalBuffer.buf.buffer).toBe(retainedBacking);
     expect(rawRects).toHaveLength(2);
 
-    // 2. > 16 MiB frame (2560x2048x4 = 20 MiB) shrinks down to 1 MiB once consumed
-    const twentyMbFrame = buildFramebufferUpdate(
-      buildRawRect(0, 0, 2560, 2048, new Uint8Array(2560 * 2048 * 4)),
+    // 2. > 40 MiB frame (4096x2800x4 = 45,875,200 bytes ≈ 43.75 MiB) shrinks down to 1 MiB once consumed
+    const overFortyMbFrame = buildFramebufferUpdate(
+      buildRawRect(0, 0, 4096, 2800, new Uint8Array(4096 * 2800 * 4)),
     );
-    client.feed(twentyMbFrame);
+    client.feed(overFortyMbFrame);
     expect(rawRects).toHaveLength(3);
     expect(internalBuffer.buf.byteLength).toBe(1024 * 1024);
 
@@ -1660,6 +1666,40 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
 
     client.close();
     expect(internalBuffer.buf.byteLength).toBe(8192);
+  });
+
+  it('maps distinct Right-hand modifiers and macOS Option (Alt) symbol/dead-key chords while preserving 1-arg compatibility', () => {
+    // 1-arg backward compatibility
+    expect(mapDomKeyToX11Keysym('Shift')).toBe(0xffe1);
+    expect(mapDomKeyToX11Keysym('Control')).toBe(0xffe3);
+    expect(mapDomKeyToX11Keysym('Meta')).toBe(0xffe7);
+    expect(mapDomKeyToX11Keysym('Alt')).toBe(0xffe9);
+    expect(mapDomKeyToX11Keysym('Dead')).toBeNull();
+
+    // Left vs Right physical modifier codes
+    expect(mapDomKeyToX11Keysym('Shift', 'ShiftLeft')).toBe(0xffe1);
+    expect(mapDomKeyToX11Keysym('Shift', 'ShiftRight')).toBe(0xffe2);
+    expect(mapDomKeyToX11Keysym('Control', 'ControlLeft')).toBe(0xffe3);
+    expect(mapDomKeyToX11Keysym('Control', 'ControlRight')).toBe(0xffe4);
+    expect(mapDomKeyToX11Keysym('Meta', 'MetaLeft')).toBe(0xffe7);
+    expect(mapDomKeyToX11Keysym('Meta', 'MetaRight')).toBe(0xffe8);
+    expect(mapDomKeyToX11Keysym('Alt', 'AltLeft')).toBe(0xffe9);
+    expect(mapDomKeyToX11Keysym('Alt', 'AltRight')).toBe(0xffea);
+    expect(mapDomKeyToX11Keysym('AltGraph', 'AltRight')).toBe(0xffea);
+
+    // macOS Option (Alt) terminal chords: Alt+F ('ƒ'), Alt+B ('∫'), Alt+D ('∂'), Alt+. ('≥'), Alt+Dead ('KeyN'/'KeyE')
+    expect(mapDomKeyToX11Keysym('ƒ', 'KeyF', { altKey: true })).toBe(0x66);
+    expect(mapDomKeyToX11Keysym('Ï', 'KeyF', { altKey: true, shiftKey: true })).toBe(0x46);
+    expect(mapDomKeyToX11Keysym('∫', 'KeyB', { altKey: true })).toBe(0x62);
+    expect(mapDomKeyToX11Keysym('∂', 'KeyD', { altKey: true })).toBe(0x64);
+    expect(mapDomKeyToX11Keysym('≥', 'Period', { altKey: true })).toBe(0x2e);
+    expect(mapDomKeyToX11Keysym('™', 'Digit2', { altKey: true })).toBe(0x32);
+    expect(mapDomKeyToX11Keysym('Dead', 'KeyN', { altKey: true })).toBe(0x6e);
+    expect(mapDomKeyToX11Keysym('Dead', 'KeyE', { altKey: true })).toBe(0x65);
+
+    // Non-Alt international characters remain intact when altKey is false
+    expect(mapDomKeyToX11Keysym('ö', 'Semicolon', { altKey: false })).toBe(0xf6);
+    expect(mapDomKeyToX11Keysym('中', 'KeyZ', { altKey: false })).toBe(0x01004e2d);
   });
 
   it('decodes 1-byte fragmented RFC 6143 §7.7.4 Hextile multi-tile rectangles (Raw, Background, Foreground, Monochrome & Colored Subrects, edge tiles) and rejects out-of-bounds subrects', async () => {

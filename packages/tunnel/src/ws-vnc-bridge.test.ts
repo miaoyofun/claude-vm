@@ -286,9 +286,13 @@ describe('WsVncBridge', () => {
     const closedPort = (tempServer.address() as net.AddressInfo).port;
     await new Promise<void>((resolve) => tempServer.close(() => resolve()));
 
+    const unreachableErrors: Error[] = [];
     const bridge = new WsVncBridge({
       targetPort: closedPort,
       maxConnections: 1,
+      onTargetUnreachable: (err) => {
+        unreachableErrors.push(err);
+      },
     });
     bridges.push(bridge);
     const endpoint = await bridge.start();
@@ -306,6 +310,7 @@ describe('WsVncBridge', () => {
     // Wait for session cleanup after TCP ECONNREFUSED
     await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
     expect(bridge.getActiveConnectionCount()).toBe(0);
+    expect(unreachableErrors).toHaveLength(1);
     await bridge.stop();
   });
 
@@ -503,12 +508,16 @@ describe('WsVncBridge', () => {
   });
 
   it('releases maxConnections slot promptly when outbound TCP connect times out', async () => {
+    const timeoutErrors: Array<Error & { code?: string }> = [];
     const bridge = new WsVncBridge({
       targetHost: '192.0.2.1',
       targetPort: 5902,
       allowNonLoopbackTarget: true,
       maxConnections: 1,
       connectTimeoutMs: 120,
+      onTargetUnreachable: (err) => {
+        timeoutErrors.push(err as Error & { code?: string });
+      },
     });
     bridges.push(bridge);
     const endpoint = await bridge.start();
@@ -550,6 +559,8 @@ describe('WsVncBridge', () => {
 
       expect(destroyedCount).toBe(1);
       expect(bridge.getActiveConnectionCount()).toBe(0);
+      expect(timeoutErrors).toHaveLength(1);
+      expect(timeoutErrors[0]?.code).toBe('ETIMEDOUT');
     } finally {
       spy.mockRestore();
     }
@@ -1029,19 +1040,27 @@ describe('WsVncBridge', () => {
     bridges.push(bridge);
     const endpoint = await bridge.start();
 
-    // 1. Subprotocol auth: exact claudedeck-vnc-v1.<token> echoes negotiated subprotocol and bridges RFB
+    // 1. Subprotocol auth: [subprotoToken, 'binary'] and ['binary', subprotoToken] BOTH echo ONLY 'binary'
+    //    (NEVER echoing the secret claudedeck-vnc-v1.<token> back in HTTP 101 response headers!)
     const subprotoToken = `${VNC_WS_AUTH_PROTOCOL_PREFIX}${endpoint.token}`;
-    const wsSubproto = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    let upgradeResponseProtocolHeader = '';
+    const wsSubproto = new WebSocket(endpoint.wsUrl, [subprotoToken, 'binary']);
+    wsSubproto.once('upgrade', (res) => {
+      const h = res.headers['sec-websocket-protocol'];
+      upgradeResponseProtocolHeader = Array.isArray(h) ? h.join(',') : (h ?? '');
+    });
     openSockets.push(wsSubproto);
     const g1 = waitForNextWsMessage(wsSubproto);
     await new Promise<void>((resolve, reject) => {
       wsSubproto.once('open', () => resolve());
       wsSubproto.once('error', reject);
     });
-    expect(wsSubproto.protocol).toBe(subprotoToken);
+    expect(wsSubproto.protocol).toBe('binary');
+    expect(upgradeResponseProtocolHeader).toBe('binary');
+    expect(upgradeResponseProtocolHeader).not.toContain(endpoint.token);
     expect((await g1).toString('ascii')).toBe('RFB 003.008\n');
 
-    // 2. Subprotocol auth combined with 'binary' + query string auth with 'binary'
+    // 2. Subprotocol auth with ['binary', subprotoToken] + query string auth with ['binary']
     const wsBinarySub = new WebSocket(endpoint.wsUrl, ['binary', subprotoToken]);
     openSockets.push(wsBinarySub);
     const g2 = waitForNextWsMessage(wsBinarySub);
@@ -1099,7 +1118,7 @@ describe('WsVncBridge', () => {
     }
 
     // 5. 4 MiB Extended Clipboard frame succeeds while > 4.5 MiB frame triggers maxPayload termination
-    const ws4MiB = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    const ws4MiB = new WebSocket(endpoint.wsUrl, ['binary', subprotoToken]);
     openSockets.push(ws4MiB);
     const g4 = waitForNextWsMessage(ws4MiB);
     await new Promise<void>((resolve, reject) => {
@@ -1126,7 +1145,7 @@ describe('WsVncBridge', () => {
     ws4MiB.close();
     await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
 
-    const wsOversized = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    const wsOversized = new WebSocket(endpoint.wsUrl, ['binary', subprotoToken]);
     openSockets.push(wsOversized);
     wsOversized.on('error', () => {
       // ignore ECONNRESET if server terminates mid-write of 5 MiB frame
@@ -1165,7 +1184,7 @@ describe('WsVncBridge', () => {
       .spyOn(net, 'createConnection')
       .mockReturnValueOnce(fakeConnectingTcp as unknown as net.Socket);
     try {
-      const wsPausedCheck = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+      const wsPausedCheck = new WebSocket(endpoint.wsUrl, ['binary', subprotoToken]);
       openSockets.push(wsPausedCheck);
       await new Promise<void>((resolve, reject) => {
         wsPausedCheck.once('open', () => resolve());

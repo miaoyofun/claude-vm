@@ -6912,6 +6912,7 @@ describe('DeckStateStore & DeckService', () => {
         limaDownloadCache: true,
         guestVmCaches: true,
         knownProfileIds: [liveProfile.id],
+        stoppedProfileIds: [liveProfile.id],
       });
 
       // Pruned targets removed
@@ -7273,6 +7274,252 @@ describe('DeckStateStore & DeckService', () => {
       }
     } finally {
       fs.rmSync(volatileMihomoDir, { recursive: true, force: true });
+      await service.shutdown();
+    }
+  });
+
+  it('integrates openHostTerminal, onRuntimeUnexpectedExit, pruneLimaGuestCaches stoppedProfileIds, upstream proxy fleet audit, and TranslationService in DeckService', async () => {
+    const fakeHome = makeWorkspaceTemp('wave2b-deck-integration-');
+    const dataDir = path.join(fakeHome, 'claude-vm-data');
+
+    let unexpectedExitCallback: ((profileId: string, reason: string) => void) | undefined;
+    let capturedGuestPruneOpts:
+      | { knownProfileIds?: readonly string[]; stoppedProfileIds?: readonly string[] }
+      | undefined;
+    const liveRuntimes = new Map<string, RuntimeInstanceInfo>();
+    const broadcastedReasons: string[] = [];
+    const closedPopouts: string[] = [];
+
+    const runtimeStub: RuntimeDriverLike & {
+      pruneLimaGuestCaches(opts?: {
+        knownProfileIds?: readonly string[];
+        stoppedProfileIds?: readonly string[];
+      }): Promise<{
+        limaReclaimedBytes: number;
+        guestReclaimedBytes: number;
+        limaStatus: 'skipped';
+        limaDetail: string;
+        guestStatus: 'pruned';
+        guestDetail: string;
+      }>;
+    } = {
+      setOnRuntimeUnexpectedExit(handler) {
+        unexpectedExitCallback = handler;
+      },
+      async start(profile) {
+        const info: RuntimeInstanceInfo = {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['claude-code'],
+          vncEndpoint: 'vnc://127.0.0.1:5902',
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          claudeCodeLaunchCmd: `env LIMA_HOME='${fakeHome}/lima' '/opt/homebrew/bin/limactl' shell claudedeck-base`,
+          codeSessionId: 'sess-wave2b',
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: `${fakeHome}/runtimes/${profile.id}`,
+          startedAt: new Date().toISOString(),
+        };
+        liveRuntimes.set(profile.id, info);
+        return info;
+      },
+      async stop(profileId) {
+        liveRuntimes.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'local-vm',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface(profileId) {
+        return liveRuntimes.get(profileId)!;
+      },
+      getStatus(profileId) {
+        return liveRuntimes.get(profileId) ?? null;
+      },
+      async launchHostTerminal(profileId) {
+        return {
+          launched: true,
+          launcherPath: `${fakeHome}/runtimes/${profileId}/launch-claude-code.command`,
+          commandPreview: `env LIMA_HOME='${fakeHome}/lima' '/opt/homebrew/bin/limactl' shell claudedeck-base`,
+        };
+      },
+      async pruneLimaGuestCaches(opts) {
+        capturedGuestPruneOpts = opts;
+        return {
+          limaReclaimedBytes: 0,
+          guestReclaimedBytes: 4096,
+          limaStatus: 'skipped',
+          limaDetail: 'Skipped',
+          guestStatus: 'pruned',
+          guestDetail: `Compacted guest caches under ${fakeHome}/lima`,
+        };
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      homeDir: fakeHome,
+      mihomoManager: createStubMihomo(),
+      runtimeManager: runtimeStub,
+      vncPopoutCloser: (id) => closedPopouts.push(id),
+      onStateBroadcast: (reason) => broadcastedReasons.push(reason),
+      translationOptions: {
+        allowHostAutoDiscovery: false,
+      },
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.201',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Seattle',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 12,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      // Import two distinct proxy nodes pointing to the SAME upstream exit server:port
+      const proxies = await service.importProxyContent({
+        sourceName: 'Shared-Upstream-Check',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'socks5://user1:pass1@shared-exit.example.net:1080#Node-One',
+          'socks5://user2:pass2@shared-exit.example.net:1080#Node-Two',
+        ].join('\n'),
+        deduplicate: false,
+      });
+      expect(proxies.nodes).toHaveLength(2);
+
+      const profileRunning = await service.createProfile({
+        name: 'Profile-Running-Terminal',
+        group: 'Wave2B',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: proxies.nodes[0]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      const profileStopped = await service.createProfile({
+        name: 'Profile-Stopped-Cache',
+        group: 'Wave2B',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: proxies.nodes[1]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      // 1. runFleetIsolationAudit passes proxyNodes & proxyChains to detect shared upstream endpoint
+      const audit = await service.runFleetIsolationAudit();
+      expect(
+        audit.findings.some((f) => f.id.startsWith('collision-proxy-upstream-')),
+      ).toBe(true);
+
+      // 2. openHostTerminal rejects when runtime is stopped, succeeds & redacts homeDir when running
+      await expect(service.openHostTerminal(profileRunning.id)).rejects.toThrow(
+        /runtime is not running/i,
+      );
+
+      await service.startProfileRuntime(profileRunning.id);
+      const termRes = await service.openHostTerminal(profileRunning.id);
+      expect(termRes.launched).toBe(true);
+      expect(termRes.profileId).toBe(profileRunning.id);
+      expect(termRes.launcherPath).toContain('~/runtimes/');
+      expect(termRes.launcherPath).not.toContain(fakeHome);
+      expect(termRes.commandPreview).toContain('~/lima');
+      expect(termRes.commandPreview).not.toContain(fakeHome);
+
+      // 3. pruneCaches passes ONLY stoppedProfileIds (status === 'stopped') to pruneLimaGuestCaches
+      await service.pruneCaches({ limaDownloadCache: false, guestVmCaches: true });
+      expect(capturedGuestPruneOpts).toEqual({
+        knownProfileIds: [profileRunning.id, profileStopped.id],
+        stoppedProfileIds: [profileStopped.id],
+      });
+
+      // 4. onRuntimeUnexpectedExit marks running profile as 'error' with redacted lastError & broadcasts state change
+      liveRuntimes.set(profileRunning.id, {
+        ...liveRuntimes.get(profileRunning.id)!,
+        status: 'error',
+      });
+      unexpectedExitCallback?.(
+        profileRunning.id,
+        `Guest VNC crashed under ${fakeHome}/lima/claudedeck-base`,
+      );
+      await vi.waitFor(() => {
+        expect(
+          broadcastedReasons.includes(`runtime-unexpected-exit:${profileRunning.id}`),
+        ).toBe(true);
+      });
+      expect(closedPopouts).toContain(profileRunning.id);
+      const profilesAfterCrash = await service.listProfiles();
+      const crashed = profilesAfterCrash.find((p) => p.id === profileRunning.id)!;
+      expect(crashed.status).toBe('error');
+      expect(crashed.lastError).toContain('Guest VNC crashed');
+      expect(crashed.lastError).not.toContain(fakeHome);
+
+      // 5. TranslationService methods exposed on DeckService
+      const txState = await service.updateTranslationSettings({
+        deepseekApiKey: 'sk-deck-vault-key',
+        isolatedSidePanelOpen: false,
+      });
+      expect(txState.secretPresence.hasDeepseekApiKey).toBe(true);
+      expect(txState.settings.isolatedSidePanelOpen).toBe(false);
+      expect((await service.getTranslationState()).settings.isolatedSidePanelOpen).toBe(false);
+
+      // Unbound profile fails closed when attempting cloud translation via DeckService
+      const unbound = await service.createProfile({
+        name: 'Profile-Unbound-Tx',
+        group: 'Wave2B',
+        tags: [],
+        notes: '',
+        accentColor: '#f59e0b',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+      await expect(
+        service.translateText({
+          profileId: unbound.id,
+          text: '你好',
+          direction: 'input',
+          surface: 'manual',
+        }),
+      ).rejects.toThrow(/专属代理端口未就绪/);
+      expect((await service.getProfileTranslationStream(unbound.id)).blocks).toHaveLength(1);
+      await service.clearProfileTranslationStream(unbound.id, true);
+      expect((await service.getProfileTranslationStream(unbound.id)).blocks).toEqual([]);
+    } finally {
       await service.shutdown();
     }
   });

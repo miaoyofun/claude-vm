@@ -25,6 +25,7 @@ import {
   randomIntUniform,
   randomStringFromAlphabet,
   rotateFingerprintIdentity,
+  selectCoherentHardwareForExplicitHostname,
 } from './index.js';
 
 describe('@claudedeck/fingerprint', () => {
@@ -314,6 +315,66 @@ describe('@claudedeck/fingerprint', () => {
       expect(() => generateFingerprint({ hostname: 'THIS-HOSTNAME-IS-TOO-LONG' })).toThrow();
       expect(() => generateFingerprint({ screenWidth: 640, screenHeight: 480 })).toThrow();
       expect(() => generateFingerprint({ screenWidth: 3840, screenHeight: 2401 })).toThrow();
+    });
+
+    it('aligns SMBIOS hardware category and exact model when explicit hostname is provided', () => {
+      const catalogByVendorModel = new Map(
+        HARDWARE_CATALOG.map((entry) => [`${entry.vendor}::${entry.model}`, entry]),
+      );
+
+      // 1. LAPTOP-* (uppercase & lowercase) strictly selects laptop catalog entries
+      for (let i = 0; i < 60; i += 1) {
+        const host = i % 2 === 0 ? 'LAPTOP-ABC1234' : 'laptop-7q9m2k1';
+        const hw = selectCoherentHardwareForExplicitHostname(host);
+        expect(hw.category).toBe('laptop');
+
+        const fp = generateFingerprint({ hostname: host });
+        const matched = catalogByVendorModel.get(`${fp.smbios.vendor}::${fp.smbios.productModel}`);
+        expect(matched?.category).toBe('laptop');
+      }
+
+      // 2. DESKTOP-* (uppercase & lowercase) strictly selects desktop catalog entries
+      for (let i = 0; i < 60; i += 1) {
+        const host = i % 2 === 0 ? 'DESKTOP-XYZ9876' : 'desktop-4n8k2p9';
+        const hw = selectCoherentHardwareForExplicitHostname(host);
+        expect(hw.category).toBe('desktop');
+
+        const fp = generateFingerprint({ hostname: host });
+        const matched = catalogByVendorModel.get(`${fp.smbios.vendor}::${fp.smbios.productModel}`);
+        expect(matched?.category).toBe('desktop');
+      }
+
+      // 3. Every catalog <SHORTCODE>-* (upper & lower) selects its exact vendor + model
+      for (const entry of HARDWARE_CATALOG) {
+        const upperHost = `${entry.shortCode}-A1B2C3`.toUpperCase();
+        const lowerHost = `${entry.shortCode}-a1b2c3`.toLowerCase();
+
+        expect(selectCoherentHardwareForExplicitHostname(upperHost)).toEqual(entry);
+        expect(selectCoherentHardwareForExplicitHostname(lowerHost)).toEqual(entry);
+
+        const fp = generateFingerprint({ hostname: upperHost });
+        expect(fp.smbios.vendor).toBe(entry.vendor);
+        expect(fp.smbios.productModel).toBe(entry.model);
+      }
+
+      // 4. Shortcode aliases X1C11-* and X1C12-* align with ThinkPad X1 Carbon Gen 11 / Gen 12
+      const x1c11Fp = generateFingerprint({ hostname: 'X1C11-CUSTOM1' });
+      expect(x1c11Fp.smbios.vendor).toBe('Lenovo');
+      expect(x1c11Fp.smbios.productModel).toBe('ThinkPad X1 Carbon Gen 11');
+
+      const x1c12Fp = generateFingerprint({ hostname: 'x1c12-custom2' });
+      expect(x1c12Fp.smbios.vendor).toBe('Lenovo');
+      expect(x1c12Fp.smbios.productModel).toBe('ThinkPad X1 Carbon Gen 12');
+
+      // 5. Arbitrary non-matching custom hostnames fall back cleanly to HARDWARE_CATALOG
+      for (const customHost of ['DEVBOX-ALPHA01', 'WORKNODE99']) {
+        const hw = selectCoherentHardwareForExplicitHostname(customHost);
+        expect(HARDWARE_CATALOG).toContainEqual(hw);
+        const fp = generateFingerprint({ hostname: customHost });
+        expect(
+          catalogByVendorModel.has(`${fp.smbios.vendor}::${fp.smbios.productModel}`),
+        ).toBe(true);
+      }
     });
 
     it('guarantees fleet-wide zero collision when passing existingFingerprints via 2nd argument or options', () => {

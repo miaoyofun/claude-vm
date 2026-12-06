@@ -377,7 +377,9 @@ describe('@claudedeck/server', () => {
     expect(helpOut).toContain('CLAUDE_VM_TUNNEL_TOKEN_FILE');
   });
 
-  it('validates deploy/install-vps.sh provisioning (--no-start) and boots server with generated token & SAN TLS cert', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'validates deploy/install-vps.sh provisioning (--no-start) and boots server with generated token & SAN TLS cert',
+    async () => {
     const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-vps-deploy-'));
     tempDirs.push(tmpDir);
     const dataDir = path.join(tmpDir, 'data');
@@ -525,7 +527,8 @@ describe('@claudedeck/server', () => {
         '--no-start',
       ]),
     ).rejects.toMatchObject({ code: 1 });
-  });
+    },
+  );
 
   it('brackets IPv6 advertised hosts, respects CLAUDEDECK_PUBLIC_PORT, enforces strict port regex and fail-closed partial cert/key checks, and validates deploy manifests', async () => {
     // 1. Strict --port and CLAUDEDECK_PORT validation
@@ -871,12 +874,44 @@ describe('@claudedeck/server', () => {
     expect((await client.ping()).pong).toBe(true);
     await client.close();
 
-    // 3. Symlinked dataDir is rejected fail-closed
+    // 3. Symlinked dataDir AND symlinked ancestor components are rejected fail-closed
     const symlinkDir = path.join(tmpRoot, 'symlink-state');
     await fs.promises.symlink(bootstrapDataDir, symlinkDir);
     await expect(
       startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: symlinkDir }),
     ).rejects.toThrow(/symlink/i);
+
+    const nestedUnderSymlinkAncestor = path.join(symlinkDir, 'nested', 'daemon-state');
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: nestedUnderSymlinkAncestor }),
+    ).rejects.toThrow(/symlink/i);
+    expect(fs.existsSync(path.join(bootstrapDataDir, 'nested'))).toBe(false);
+
+    // 3b. Rejects Windows UNC/device paths and raw os.tmpdir() / os.homedir() directly as dataDir
+    for (const uncPath of [
+      '\\\\evil-smb\\share\\claude-vm-data',
+      '\\\\?\\C:\\claude-vm-data',
+      '\\\\.\\PhysicalDrive0',
+      '//evil-smb/share/claude-vm-data',
+    ]) {
+      await expect(
+        startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: uncPath }),
+      ).rejects.toThrow(/UNC|device/i);
+    }
+
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: os.tmpdir() }),
+    ).rejects.toThrow(/os\.tmpdir\(\)|os\.homedir\(\)/i);
+    await expect(
+      startRemoteServer({
+        host: '127.0.0.1',
+        port: 0,
+        dataDir: path.join(os.tmpdir(), 'transient-child', '..'),
+      }),
+    ).rejects.toThrow(/os\.tmpdir\(\)|os\.homedir\(\)/i);
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: os.homedir() }),
+    ).rejects.toThrow(/os\.tmpdir\(\)|os\.homedir\(\)/i);
 
     // 4. Explicit --token-file or --cert/--key pointing to missing files MUST still fail closed!
     const missingExplicitTokenCfg = parseServerCliArgs(

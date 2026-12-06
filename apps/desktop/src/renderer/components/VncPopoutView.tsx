@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import type { Profile, RuntimeInstanceInfo } from '@claudedeck/shared';
+import {
+  resolveEffectiveDisplayScale,
+  type Profile,
+  type RuntimeInstanceInfo,
+} from '@claudedeck/shared';
 import { getBridgeApi } from '../bridge/mock-bridge.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { VncCanvasViewer } from './VncCanvasViewer.js';
@@ -304,6 +308,8 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
         runtimeMode={profile.runtimeMode}
         screenWidth={profile.fingerprint.display.screenWidth}
         screenHeight={profile.fingerprint.display.screenHeight}
+        pixelRatio={resolveEffectiveDisplayScale(profile.fingerprint.display)}
+        api={api}
         isRunning={profile.status === 'running' && runtimeInfo.status === 'running'}
         autoConnect={true}
         reconnectSignal={reconnectSignal}

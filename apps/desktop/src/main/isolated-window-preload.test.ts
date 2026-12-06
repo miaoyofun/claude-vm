@@ -14,6 +14,9 @@ const mockExecuteJavaScript = vi.fn<(code: string, userGesture?: boolean) => Pro
   async () => undefined,
 );
 const mockExposeInMainWorld = vi.fn();
+const mockIpcInvoke = vi.fn<(channel: string, ...args: unknown[]) => Promise<unknown>>(
+  async () => null,
+);
 
 vi.mock('electron', () => ({
   webFrame: {
@@ -21,6 +24,9 @@ vi.mock('electron', () => ({
   },
   contextBridge: {
     exposeInMainWorld: mockExposeInMainWorld,
+  },
+  ipcRenderer: {
+    invoke: mockIpcInvoke,
   },
 }));
 
@@ -2370,5 +2376,1142 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       { deviceId: '', kind: 'videoinput', label: '', groupId: '' },
       { deviceId: '', kind: 'audiooutput', label: '', groupId: '' },
     ]);
+  });
+
+  it('guards createImageBitmap, GPUQueue.prototype.copyExternalImageToTexture, and VideoFrame(ImageBitmap|ctx2d) without XOR double-perturbation', async () => {
+    const W = 4;
+    const H = 2;
+    const basePixels = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i += 1) {
+      basePixels[i * 4] = 60 + i * 7;
+      basePixels[i * 4 + 1] = 110 + i * 5;
+      basePixels[i * 4 + 2] = 170 + i * 3;
+      basePixels[i * 4 + 3] = 255;
+    }
+
+    const buildGraphicsSandbox = () => {
+      class MockImageBitmap {
+        constructor(
+          public readonly width: number,
+          public readonly height: number,
+          public readonly pixels: Uint8ClampedArray,
+        ) {}
+      }
+      class MockCtx2D {
+        constructor(public readonly canvas: MockCanvas) {}
+        getImageData(_sx: number, _sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          out.set(this.canvas.pixels.subarray(0, sw * sh * 4));
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }) {
+          this.canvas.pixels.set(img.data);
+        }
+        drawImage(src: { pixels: Uint8ClampedArray }) {
+          this.canvas.pixels.set(src.pixels);
+        }
+      }
+      class MockCanvas {
+        public width = W;
+        public height = H;
+        public pixels = new Uint8ClampedArray(basePixels);
+        getContext(type: string) {
+          if (type === '2d') return new MockCtx2D(this);
+          return null;
+        }
+        toDataURL() {
+          return 'data:image/raw,' + Buffer.from(this.pixels).toString('hex');
+        }
+      }
+      class MockOffCtx2D {
+        constructor(public readonly canvas: MockOffscreen) {}
+        getImageData(_sx: number, _sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          out.set(this.canvas.pixels.subarray(0, sw * sh * 4));
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }) {
+          this.canvas.pixels.set(img.data);
+        }
+        drawImage(src: { pixels: Uint8ClampedArray }) {
+          this.canvas.pixels.set(src.pixels);
+        }
+      }
+      class MockOffscreen {
+        public pixels: Uint8ClampedArray;
+        constructor(public width = W, public height = H) {
+          this.pixels = new Uint8ClampedArray(width * height * 4);
+          if (width === W && height === H) this.pixels.set(basePixels);
+        }
+        getContext(type: string) {
+          if (type === '2d') return new MockOffCtx2D(this);
+          return null;
+        }
+      }
+      const gpuCopiedSources: Array<{ pixels: number[] }> = [];
+      class MockGPUQueue {
+        copyExternalImageToTexture(srcSpec: { source: { pixels: Uint8ClampedArray } }) {
+          gpuCopiedSources.push({ pixels: Array.from(srcSpec.source.pixels) });
+        }
+      }
+      const videoFrameSources: Array<{ pixels: number[] }> = [];
+      class MockVideoFrame {
+        constructor(src: { pixels: Uint8ClampedArray }) {
+          videoFrameSources.push({ pixels: Array.from(src.pixels) });
+        }
+      }
+      const rawCreateImageBitmap = vi.fn(
+        async (src: { width: number; height: number; pixels: Uint8ClampedArray }) =>
+          new MockImageBitmap(src.width, src.height, new Uint8ClampedArray(src.pixels)),
+      );
+
+      const win: Record<string, unknown> = {
+        screen: { width: 1920, height: 1080 },
+        devicePixelRatio: 1,
+        createImageBitmap: rawCreateImageBitmap,
+        VideoFrame: MockVideoFrame,
+      };
+      win.window = win;
+      win.top = win;
+      win.parent = win;
+
+      const ctxObj: Record<string, unknown> = {
+        window: win,
+        document: {
+          createElement(tag: string) {
+            if (tag === 'canvas') return new MockCanvas();
+            return {};
+          },
+        },
+        HTMLCanvasElement: MockCanvas,
+        CanvasRenderingContext2D: MockCtx2D,
+        OffscreenCanvas: MockOffscreen,
+        OffscreenCanvasRenderingContext2D: MockOffCtx2D,
+        ImageBitmap: MockImageBitmap,
+        GPUQueue: MockGPUQueue,
+        VideoFrame: MockVideoFrame,
+        createImageBitmap: rawCreateImageBitmap,
+        DOMException,
+      };
+      const vmCtx = vm.createContext(ctxObj);
+      win.Function = vm.runInContext('Function', vmCtx);
+      return {
+        vmCtx,
+        MockCanvas,
+        MockCtx2D,
+        MockOffscreen,
+        MockOffCtx2D,
+        MockImageBitmap,
+        MockGPUQueue,
+        gpuCopiedSources,
+        videoFrameSources,
+      };
+    };
+
+    // 1. block-readback mode rejects createImageBitmap & throws SecurityError on copyExternalImageToTexture / VideoFrame
+    const blockedScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    const blockedEnv = buildGraphicsSandbox();
+    vm.runInContext(blockedScript!, blockedEnv.vmCtx);
+
+    await expect(
+      vm.runInContext('createImageBitmap(new HTMLCanvasElement())', blockedEnv.vmCtx),
+    ).rejects.toMatchObject({ name: 'SecurityError' });
+    await expect(
+      vm.runInContext(
+        'createImageBitmap(new HTMLCanvasElement().getContext("2d"))',
+        blockedEnv.vmCtx,
+      ),
+    ).rejects.toMatchObject({ name: 'SecurityError' });
+    await expect(
+      vm.runInContext('createImageBitmap(new OffscreenCanvas())', blockedEnv.vmCtx),
+    ).rejects.toMatchObject({ name: 'SecurityError' });
+
+    const gpuBlockedErr = vm.runInContext(
+      `(() => {
+        try {
+          new GPUQueue().copyExternalImageToTexture({ source: new HTMLCanvasElement().getContext('2d') }, {}, [4, 2]);
+          return null;
+        } catch (err) {
+          return { name: err.name, stack: String(err.stack || '') };
+        }
+      })()`,
+      blockedEnv.vmCtx,
+    ) as { name: string; stack: string };
+    expect(gpuBlockedErr.name).toBe('SecurityError');
+    expect(gpuBlockedErr.stack).not.toMatch(/patchedCopyExternal|makeReadbackError/);
+
+    expect(() =>
+      vm.runInContext('new VideoFrame(new HTMLCanvasElement().getContext("2d"))', blockedEnv.vmCtx),
+    ).toThrow(/Tainted canvases may not be exported/i);
+
+    // 2. noiseSeed > 0 mode perturbs once and tracks ImageBitmap in WeakSet so downstream VideoFrame/WebGPU never XOR-cancels
+    const noiseScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      noiseSeed: 0x55aa33cc,
+    });
+    const noiseEnv = buildGraphicsSandbox();
+    vm.runInContext(noiseScript!, noiseEnv.vmCtx);
+
+    const expectedPerturbed = Array.from(
+      Buffer.from(
+        (vm.runInContext('new HTMLCanvasElement().toDataURL()', noiseEnv.vmCtx) as string).slice(
+          'data:image/raw,'.length,
+        ),
+        'hex',
+      ),
+    );
+    expect(expectedPerturbed).not.toEqual(Array.from(basePixels));
+
+    const bmpFromCanvas = (await vm.runInContext(
+      'createImageBitmap(new HTMLCanvasElement().getContext("2d"))',
+      noiseEnv.vmCtx,
+    )) as { pixels: Uint8ClampedArray };
+    expect(Array.from(bmpFromCanvas.pixels)).toEqual(expectedPerturbed);
+
+    // Passing already-perturbed ImageBitmap into VideoFrame & GPUQueue preserves exact perturbed bytes (no double-XOR!)
+    noiseEnv.vmCtx.bmpFromCanvas = bmpFromCanvas;
+    vm.runInContext('new VideoFrame(bmpFromCanvas)', noiseEnv.vmCtx);
+    vm.runInContext(
+      'new GPUQueue().copyExternalImageToTexture({ source: bmpFromCanvas }, {}, [4, 2])',
+      noiseEnv.vmCtx,
+    );
+    expect(noiseEnv.videoFrameSources[0]!.pixels).toEqual(expectedPerturbed);
+    expect(noiseEnv.gpuCopiedSources[0]!.pixels).toEqual(expectedPerturbed);
+
+    // Passing an unperturbed raw ImageBitmap into VideoFrame & GPUQueue perturbs it cleanly
+    const rawBmp = new noiseEnv.MockImageBitmap(W, H, new Uint8ClampedArray(basePixels));
+    noiseEnv.vmCtx.rawBmp = rawBmp;
+    vm.runInContext('new VideoFrame(rawBmp)', noiseEnv.vmCtx);
+    vm.runInContext(
+      'new GPUQueue().copyExternalImageToTexture({ source: rawBmp }, {}, [4, 2])',
+      noiseEnv.vmCtx,
+    );
+    expect(noiseEnv.videoFrameSources[1]!.pixels).toEqual(expectedPerturbed);
+    expect(noiseEnv.gpuCopiedSources[1]!.pixels).toEqual(expectedPerturbed);
+
+    // Native masking check
+    expect(vm.runInContext('Function.prototype.toString.call(createImageBitmap)', noiseEnv.vmCtx)).toBe(
+      'function createImageBitmap() { [native code] }',
+    );
+    expect(
+      vm.runInContext(
+        'Function.prototype.toString.call(GPUQueue.prototype.copyExternalImageToTexture)',
+        noiseEnv.vmCtx,
+      ),
+    ).toBe('function copyExternalImageToTexture() { [native code] }');
+  });
+
+  it('synchronously patches newly inserted same-origin iframes across DOM mutators before window.frames[i] reads, aligns Worker Intl.* & speechSynthesis, and enforces prototype-backed MediaDeviceInfo, audioSinkName, P3 colorDepth, and SwiftShader caps', async () => {
+    // 1. Synchronous DOM mutator iframe realm patching via window.frames[i] (never touching iframe.contentWindow!)
+    const domScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-GB',
+      acceptLanguage: 'en-GB,en;q=0.9',
+      hardwareConcurrency: 10,
+      deviceMemory: 16,
+      noiseSeed: 0x31415926,
+      webglVendor: 'Google Inc. (Google)',
+      webglRenderer:
+        'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+      audioSinkName: 'usb_focusrite_scarlett_4i4_4g',
+      realmGuardToken: '0123456789abcdef0123456789abcdef',
+    });
+    expect(domScript).toBeTruthy();
+
+    const framesArray: Array<Record<string, unknown>> = [];
+    const makeFreshChildFrameWindow = (topWin: Record<string, unknown>) => {
+      class FrameNavigator {
+        get webdriver() {
+          return true;
+        }
+        get language() {
+          return 'zh-CN';
+        }
+      }
+      class FrameScreen {}
+      const childWin: Record<string, unknown> = {
+        navigator: new FrameNavigator(),
+        screen: new FrameScreen(),
+        devicePixelRatio: 1,
+      };
+      const childVm = vm.createContext({
+        window: childWin,
+        Navigator: FrameNavigator,
+        Screen: FrameScreen,
+        navigator: childWin.navigator,
+      });
+      childWin.window = childWin;
+      childWin.top = topWin;
+      childWin.parent = topWin;
+      for (const k of ['Object', 'Function', 'TypeError', 'Error', 'WeakMap', 'WeakSet', 'Symbol', 'Reflect', 'Math', 'Number', 'String', 'Array', 'Promise']) {
+        childWin[k] = vm.runInContext(k, childVm);
+      }
+      childWin.Navigator = FrameNavigator;
+      childWin.Screen = FrameScreen;
+      return childWin;
+    };
+
+    const cwBackingMap = new WeakMap<object, Record<string, unknown> | null>();
+
+    class MockNode {
+      public childNodes: MockNode[] = [];
+      public parentNode: MockNode | null = null;
+      public nodeName = '#node';
+      appendChild(child: MockNode) {
+        if (child.nodeName === '#document-fragment') {
+          for (const c of [...child.childNodes]) {
+            this.appendChild(c);
+          }
+          child.childNodes.length = 0;
+          return child;
+        }
+        child.parentNode = this;
+        this.childNodes.push(child);
+        onNodeConnected(child);
+        return child;
+      }
+      insertBefore(child: MockNode, _ref: MockNode | null) {
+        return this.appendChild(child);
+      }
+      replaceChild(newChild: MockNode, _oldChild: MockNode) {
+        return this.appendChild(newChild);
+      }
+    }
+
+    class MockElement extends MockNode {
+      public tagName: string;
+      public override nodeName: string;
+      public override childNodes: MockNode[] = [];
+      private rawHtml = '';
+      constructor(tag = 'DIV') {
+        super();
+        this.tagName = tag.toUpperCase();
+        this.nodeName = this.tagName;
+      }
+      append(...nodes: MockNode[]) {
+        for (const n of nodes) this.appendChild(n);
+      }
+      prepend(...nodes: MockNode[]) {
+        for (const n of nodes) this.appendChild(n);
+      }
+      before(...nodes: MockNode[]) {
+        for (const n of nodes) (this.parentNode ?? this).appendChild(n);
+      }
+      after(...nodes: MockNode[]) {
+        for (const n of nodes) (this.parentNode ?? this).appendChild(n);
+      }
+      replaceWith(...nodes: MockNode[]) {
+        for (const n of nodes) (this.parentNode ?? this).appendChild(n);
+      }
+      insertAdjacentElement(_pos: string, el: MockElement) {
+        this.appendChild(el);
+        return el;
+      }
+      insertAdjacentHTML(_pos: string, html: string) {
+        if (/<iframe/i.test(html)) {
+          this.appendChild(new MockIFrameElement());
+        }
+      }
+      get innerHTML() {
+        return this.rawHtml;
+      }
+      set innerHTML(val: string) {
+        this.rawHtml = val;
+        this.childNodes = [];
+        if (/<iframe/i.test(val)) {
+          this.appendChild(new MockIFrameElement());
+        }
+      }
+    }
+
+    class MockIFrameElement extends MockElement {
+      constructor() {
+        super('IFRAME');
+        cwBackingMap.set(this, null);
+      }
+      get contentWindow() {
+        return cwBackingMap.get(this) ?? null;
+      }
+      get contentDocument() {
+        return null;
+      }
+    }
+
+    let hostWinRef: Record<string, unknown> = {};
+    const onNodeConnected = (node: MockNode): void => {
+      if (node instanceof MockIFrameElement && !cwBackingMap.get(node)) {
+        const cw = makeFreshChildFrameWindow(hostWinRef);
+        cwBackingMap.set(node, cw);
+        framesArray.push(cw);
+      }
+    };
+
+    class MockMediaDeviceInfo {}
+    class MockInputDeviceInfo {}
+    class MockMediaDevices {
+      async enumerateDevices() {
+        return [];
+      }
+    }
+    class MockSpeechSynthesisVoice {}
+    class MockSpeechSynthesis {
+      getVoices() {
+        return [
+          { name: 'Tingting', voiceURI: 'com.apple.voice.compact.zh-CN.Tingting', lang: 'zh-CN', localService: true, default: true },
+          { name: 'Siri Personal Voice', voiceURI: 'com.apple.siri', lang: 'zh-CN', localService: true, default: false },
+        ];
+      }
+      speak() {
+        throw new Error('Host macOS TTS must never be invoked!');
+      }
+    }
+    class MockAudioDestinationNode {
+      get maxChannelCount() {
+        return 2;
+      }
+    }
+    class MockSwiftWebGL2 {
+      getParameter(pname: number) {
+        if (pname === 0x9245) return 'Host Apple';
+        if (pname === 0x9246) return 'Host Apple M4 Max';
+        if (pname === 0x0d33) return 16384;
+        if (pname === 0x851c) return 16384;
+        if (pname === 0x84e8) return 16384;
+        if (pname === 0x8073) return 16384;
+        if (pname === 0x0d3a) return new Int32Array([16384, 16384]);
+        return 1;
+      }
+      getSupportedExtensions() {
+        return ['EXT_color_buffer_float', 'WEBGL_provoking_vertex', 'OES_texture_float_linear'];
+      }
+      getExtension(name: string) {
+        if (name === 'WEBGL_provoking_vertex') return { FIRST_VERTEX_CONVENTION_WEBGL: 0x8e4d };
+        return { ok: name };
+      }
+    }
+
+    let p3WideGamut = true;
+    class MockNavigator {
+      get userAgent() {
+        return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
+      }
+      get mediaDevices() {
+        return new MockMediaDevices();
+      }
+    }
+
+    const bodyEl = new MockElement('BODY');
+    hostWinRef = {
+      screen: { width: 2560, height: 1600 },
+      navigator: new MockNavigator(),
+      speechSynthesis: new MockSpeechSynthesis(),
+      frames: framesArray,
+      devicePixelRatio: 1,
+      innerWidth: 1920,
+      innerHeight: 1080,
+      matchMedia: (query: string) => ({
+        matches: query === '(min-color: 10)' ? p3WideGamut : false,
+      }),
+    };
+    hostWinRef.window = hostWinRef;
+    hostWinRef.top = hostWinRef;
+    hostWinRef.parent = hostWinRef;
+
+    const clonedIntl = Object.create(
+      Object.getPrototypeOf(Intl),
+      Object.getOwnPropertyDescriptors(Intl),
+    ) as typeof Intl;
+
+    const vmCtx = vm.createContext({
+      window: hostWinRef,
+      document: { body: bodyEl },
+      Node: MockNode,
+      Element: MockElement,
+      HTMLIFrameElement: MockIFrameElement,
+      Navigator: MockNavigator,
+      navigator: hostWinRef.navigator,
+      MediaDevices: MockMediaDevices,
+      MediaDeviceInfo: MockMediaDeviceInfo,
+      InputDeviceInfo: MockInputDeviceInfo,
+      SpeechSynthesis: MockSpeechSynthesis,
+      SpeechSynthesisVoice: MockSpeechSynthesisVoice,
+      AudioDestinationNode: MockAudioDestinationNode,
+      WebGL2RenderingContext: MockSwiftWebGL2,
+      Int32Array,
+      BigInt,
+      Date,
+      Intl: clonedIntl,
+    });
+    for (const k of ['Object', 'Function', 'TypeError', 'Error', 'WeakMap', 'WeakSet', 'Symbol', 'Reflect', 'Math', 'Number', 'String', 'Array', 'Promise']) {
+      hostWinRef[k] = vm.runInContext(k, vmCtx);
+    }
+
+    vm.runInContext(domScript!, vmCtx);
+
+    // Insert iframes via appendChild(DocumentFragment), Element.append, insertAdjacentHTML, and innerHTML setter — read ONLY via window.frames[i]
+    const frag = Object.assign(new MockNode(), { nodeName: '#document-fragment' });
+    frag.childNodes.push(new MockIFrameElement());
+    bodyEl.appendChild(frag);
+    bodyEl.append(new MockIFrameElement());
+    bodyEl.insertAdjacentHTML('beforeend', '<iframe sandbox="allow-same-origin"></iframe>');
+    const containerDiv = new MockElement('DIV');
+    bodyEl.appendChild(containerDiv);
+    containerDiv.innerHTML = '<iframe sandbox="allow-same-origin"></iframe>';
+
+    expect(framesArray).toHaveLength(4);
+    for (const frameWin of framesArray) {
+      const fNav = frameWin.navigator as { webdriver: boolean; language: string; hardwareConcurrency: number };
+      const fScreen = frameWin.screen as { width: number; height: number };
+      expect(fNav.webdriver).toBe(false);
+      expect(fNav.language).toBe('en-GB');
+      expect(fNav.hardwareConcurrency).toBe(10);
+      expect(fScreen.width).toBe(1920);
+      expect(fScreen.height).toBe(1080);
+    }
+
+    // 2. Intl.* default locale alignment ('en-GB' stays 'en-GB', never 'en-US' or 'zh-CN') + Date/Number/BigInt/String locale methods
+    const intlLocales = vm.runInContext(
+      `({
+        dtf: new Intl.DateTimeFormat().resolvedOptions().locale,
+        dtfEmptyArr: new Intl.DateTimeFormat([]).resolvedOptions().locale,
+        dtfExplicit: new Intl.DateTimeFormat('en-US').resolvedOptions().locale,
+        nf: new Intl.NumberFormat().resolvedOptions().locale,
+        collator: new Intl.Collator().resolvedOptions().locale,
+        pr: new Intl.PluralRules().resolvedOptions().locale,
+        rtf: new Intl.RelativeTimeFormat().resolvedOptions().locale,
+        lf: new Intl.ListFormat().resolvedOptions().locale,
+        seg: new Intl.Segmenter().resolvedOptions().locale,
+        dn: new Intl.DisplayNames(undefined, { type: 'region' }).resolvedOptions().locale,
+        dateStr: new Date(Date.UTC(2026, 0, 20)).toLocaleDateString(undefined, { timeZone: 'UTC' }),
+        numStr: (1234.5).toLocaleString(),
+        bigStr: (12345n).toLocaleString(),
+        cmp: 'a'.localeCompare('b'),
+      })`,
+      vmCtx,
+    ) as Record<string, unknown>;
+    expect(intlLocales.dtf).toBe('en-GB');
+    expect(intlLocales.dtfEmptyArr).toBe('en-GB');
+    expect(intlLocales.dtfExplicit).toBe('en-US');
+    expect(intlLocales.nf).toBe('en-GB');
+    expect(intlLocales.collator).toBe('en-GB');
+    expect(intlLocales.pr).toBe('en-GB');
+    expect(intlLocales.rtf).toBe('en-GB');
+    expect(intlLocales.lf).toBe('en-GB');
+    expect(intlLocales.seg).toBe('en-GB');
+    expect(intlLocales.dn).toBe('en-GB');
+    expect(intlLocales.dateStr).toBe('20/01/2026');
+    expect(typeof intlLocales.numStr).toBe('string');
+    expect(typeof intlLocales.bigStr).toBe('string');
+    expect(intlLocales.cmp).toBe(-1);
+
+    // PluralRules without 'new' and DisplayNames with 0 args still throw TypeError natively
+    expect(() => vm.runInContext('Intl.PluralRules()', vmCtx)).toThrow();
+    expect(() => vm.runInContext('new Intl.DisplayNames()', vmCtx)).toThrow();
+
+    // 3. speechSynthesis.getVoices() & speak() prototype-backed virtualization (zero host Tingting / Siri leak)
+    const voicesInfo = await vm.runInContext(
+      `(async () => {
+        const voices = window.speechSynthesis.getVoices();
+        let started = false;
+        let ended = false;
+        window.speechSynthesis.speak({
+          text: 'probe',
+          onstart: () => { started = true; },
+          onend: () => { ended = true; },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        return {
+          names: voices.map((v) => v.name),
+          langs: voices.map((v) => v.lang),
+          defaults: voices.filter((v) => v.default).map((v) => v.lang),
+          ownProps: voices.map((v) => Object.getOwnPropertyNames(v)),
+          allInstances: voices.every((v) => v instanceof SpeechSynthesisVoice),
+          started,
+          ended,
+        };
+      })()`,
+      vmCtx,
+    ) as {
+      names: string[];
+      langs: string[];
+      defaults: string[];
+      ownProps: string[][];
+      allInstances: boolean;
+      started: boolean;
+      ended: boolean;
+    };
+    expect(voicesInfo.names).not.toContain('Tingting');
+    expect(voicesInfo.names.some((n) => /siri/i.test(n))).toBe(false);
+    expect(voicesInfo.langs.some((l) => l.startsWith('zh'))).toBe(false);
+    expect(voicesInfo.defaults).toEqual(['en-GB']);
+    expect(voicesInfo.ownProps.every((props) => props.length === 0)).toBe(true);
+    expect(voicesInfo.allInstances).toBe(true);
+    expect(voicesInfo.started).toBe(true);
+    expect(voicesInfo.ended).toBe(true);
+
+    // 4. Prototype-backed MediaDeviceInfo + InputDeviceInfo.prototype.getCapabilities() + AudioDestinationNode.maxChannelCount=4 + audioSinkName seed mixing
+    const mediaCheck = (await vm.runInContext(
+      `(async () => {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        let protoIllegal = false;
+        try {
+          InputDeviceInfo.prototype.getCapabilities();
+        } catch (e) {
+          protoIllegal = e instanceof TypeError;
+        }
+        return {
+          ownProps: devs.map((d) => Object.getOwnPropertyNames(d)),
+          isMediaInfo: devs.every((d) => d instanceof MediaDeviceInfo),
+          inputCaps: [devs[0].getCapabilities(), devs[1].getCapabilities()],
+          outputHasGetCaps: 'getCapabilities' in devs[2],
+          protoIllegal,
+          maxChannels: new AudioDestinationNode().maxChannelCount,
+        };
+      })()`,
+      vmCtx,
+    )) as {
+      ownProps: string[][];
+      isMediaInfo: boolean;
+      inputCaps: unknown[];
+      outputHasGetCaps: boolean;
+      protoIllegal: boolean;
+      maxChannels: number;
+    };
+    expect(mediaCheck.ownProps).toEqual([[], [], []]);
+    expect(mediaCheck.isMediaInfo).toBe(true);
+    expect(mediaCheck.inputCaps).toEqual([{}, {}]);
+    expect(mediaCheck.outputHasGetCaps).toBe(false);
+    expect(mediaCheck.protoIllegal).toBe(true);
+    expect(mediaCheck.maxChannels).toBe(4);
+
+    // Distinct audioSinkName produces distinct deterministic AudioBuffer perturbation under same noiseSeed
+    const scriptSinkA = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      noiseSeed: 0x1234abcd,
+      audioSinkName: 'usb_focusrite_scarlett_solo_4g',
+    });
+    const scriptSinkB = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      noiseSeed: 0x1234abcd,
+      audioSinkName: 'usb_steinberg_ur24c',
+    });
+    const sbSinkA = createDomSandbox().sandbox;
+    const sbSinkB = createDomSandbox().sandbox;
+    vm.runInNewContext(scriptSinkA!, sbSinkA);
+    vm.runInNewContext(scriptSinkB!, sbSinkB);
+    expect(Array.from(new sbSinkA.AudioBuffer(64, 1, 0.3).getChannelData(0))).not.toEqual(
+      Array.from(new sbSinkB.AudioBuffer(64, 1, 0.3).getChannelData(0)),
+    );
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 1920,
+        screenHeight: 1080,
+        pixelRatio: 2,
+        webgl: 'native',
+        canvas: 'native',
+        audioSinkName: 'evil";alert(1);//',
+      }),
+    ).toBeNull();
+
+    // 5. Screen colorDepth P3 coherence (30 when min-color:10 matches, 24 otherwise), clamped outerWidth/outerHeight, and SwiftShader WebGL caps
+    const screenTarget = hostWinRef.screen as { colorDepth: number; pixelDepth: number };
+    expect(screenTarget.colorDepth).toBe(30);
+    expect(screenTarget.pixelDepth).toBe(30);
+    p3WideGamut = false;
+    expect(screenTarget.colorDepth).toBe(24);
+    expect(screenTarget.pixelDepth).toBe(24);
+    expect(hostWinRef.outerWidth).toBe(1920);
+    expect(hostWinRef.outerHeight).toBe(1080);
+
+    const swiftCaps = vm.runInContext(
+      `(() => {
+        const gl = new WebGL2RenderingContext();
+        return {
+          vendor: gl.getParameter(0x9245),
+          maxTex: gl.getParameter(0x0d33),
+          maxCube: gl.getParameter(0x851c),
+          maxRbo: gl.getParameter(0x84e8),
+          max3d: gl.getParameter(0x8073),
+          viewport: Array.from(gl.getParameter(0x0d3a)),
+          exts: gl.getSupportedExtensions(),
+          provokingExt: gl.getExtension('WEBGL_provoking_vertex'),
+          floatExt: gl.getExtension('EXT_color_buffer_float'),
+        };
+      })()`,
+      vmCtx,
+    ) as {
+      vendor: string;
+      maxTex: number;
+      maxCube: number;
+      maxRbo: number;
+      max3d: number;
+      viewport: number[];
+      exts: string[];
+      provokingExt: unknown;
+      floatExt: unknown;
+    };
+    expect(swiftCaps.vendor).toBe('Google Inc. (Google)');
+    expect(swiftCaps.maxTex).toBe(8192);
+    expect(swiftCaps.maxCube).toBe(8192);
+    expect(swiftCaps.maxRbo).toBe(8192);
+    expect(swiftCaps.max3d).toBe(8192);
+    expect(swiftCaps.viewport).toEqual([8192, 8192]);
+    expect(swiftCaps.exts).toEqual(['EXT_color_buffer_float', 'OES_texture_float_linear']);
+    expect(swiftCaps.provokingExt).toBeNull();
+    expect(swiftCaps.floatExt).toEqual({ ok: 'EXT_color_buffer_float' });
+  });
+});
+
+describe('Zero-DOM-Injection claude.ai Isolated-World I/O Translator Bridge', () => {
+  interface JsdomWindowInstance {
+    top: unknown;
+    location: { protocol: string; hostname: string; pathname: string };
+    document: {
+      documentElement: { children: { length: number }; attributes: { length: number } };
+      body: {
+        innerHTML: string;
+        children: { length: number };
+        attributes: { length: number };
+        appendChild(node: unknown): unknown;
+      };
+      querySelector(sel: string): unknown;
+      querySelectorAll(sel: string): ArrayLike<unknown>;
+      createElement(tag: string): {
+        className: string;
+        textContent: string | null;
+        innerHTML: string;
+        setAttribute(k: string, v: string): void;
+      };
+    };
+    KeyboardEvent: new (type: string, init?: Record<string, unknown>) => {
+      readonly defaultPrevented: boolean;
+      readonly isTrusted: boolean;
+    };
+    CompositionEvent: new (type: string, init?: Record<string, unknown>) => unknown;
+    InputEvent: new (type: string, init?: Record<string, unknown>) => unknown;
+    Event: new (type: string, init?: Record<string, unknown>) => unknown;
+    MutationObserver: new (cb: () => void) => {
+      observe(target: unknown, opts?: Record<string, unknown>): void;
+      disconnect(): void;
+    };
+    HTMLTextAreaElement: { prototype: object };
+    getSelection(): { selectAllChildren(node: unknown): void } | null;
+    addEventListener(type: string, fn: (e: unknown) => void, opts?: unknown): void;
+    removeEventListener(type: string, fn: (e: unknown) => void, opts?: unknown): void;
+    dispatchEvent(ev: unknown): boolean;
+    claudedeck?: unknown;
+  }
+
+  interface JsdomConstructor {
+    new (html?: string, options?: { url?: string }): {
+      window: JsdomWindowInstance;
+    };
+  }
+
+  async function loadJsdom(): Promise<JsdomConstructor> {
+    const mod = (await import('jsdom' as string)) as { JSDOM: JsdomConstructor };
+    return mod.JSDOM;
+  }
+
+  it('strictly activates only for top-level claude.ai / *.claude.ai origins and never mutates DOM or exposes window.claudedeck', async () => {
+    const JSDOM = await loadJsdom();
+    const preloadMod = await import('../preload/isolated-window-preload.js');
+
+    expect(preloadMod.hasTranslatableCjkInput('Hello Claude 123!')).toBe(false);
+    expect(preloadMod.hasTranslatableCjkInput('   ')).toBe(false);
+    expect(preloadMod.hasTranslatableCjkInput('请帮我重构这个函数')).toBe(true);
+
+    const ipcSpy = vi.fn(async () => ({ enabled: true, inputEnabled: true, outputEnabled: true }));
+
+    // Non-claude.ai origins MUST stay inactive
+    for (const disallowedUrl of [
+      'https://ip.sb/',
+      'https://claude.ai.evil.example/',
+      'http://claude.ai/new',
+    ]) {
+      const dom = new JSDOM('<!doctype html><body><textarea></textarea></body>', {
+        url: disallowedUrl,
+      });
+      const handle = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+        win: dom.window as unknown as Parameters<
+          typeof preloadMod.installClaudeWebIsolatedTranslatorBridge
+        >[0] extends infer O
+          ? O extends { win?: infer W }
+            ? W
+            : never
+          : never,
+        ipcInvoke: ipcSpy,
+      });
+      expect(handle.active).toBe(false);
+    }
+
+    // Subframe (window.top !== window) MUST stay inactive even on https://claude.ai
+    const iframeDom = new JSDOM('<!doctype html><body></body>', { url: 'https://claude.ai/embed' });
+    const fakeSubframeWin = Object.create(iframeDom.window) as JsdomWindowInstance;
+    Object.defineProperty(fakeSubframeWin, 'top', { value: {} });
+    const subframeHandle = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+      win: fakeSubframeWin as unknown as never,
+      ipcInvoke: ipcSpy,
+    });
+    expect(subframeHandle.active).toBe(false);
+    expect(ipcSpy).not.toHaveBeenCalled();
+
+    // Top-level https://claude.ai and https://beta.claude.ai activate with zero DOM/Main-World mutation
+    const claudeDom = new JSDOM(
+      '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+      { url: 'https://beta.claude.ai/new' },
+    );
+    const htmlChildCountBefore = claudeDom.window.document.documentElement.children.length;
+    const bodyChildCountBefore = claudeDom.window.document.body.children.length;
+    const activeHandle = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+      win: claudeDom.window as unknown as never,
+      ipcInvoke: ipcSpy,
+    });
+    expect(activeHandle.active).toBe(true);
+    expect(claudeDom.window.claudedeck).toBeUndefined();
+    expect(mockExposeInMainWorld).not.toHaveBeenCalled();
+    expect(claudeDom.window.document.documentElement.children.length).toBe(htmlChildCountBefore);
+    expect(claudeDom.window.document.body.children.length).toBe(bodyChildCountBefore);
+    activeHandle.dispose();
+  });
+
+  it('enforces IME composition guards, untrusted event rejection, Two-Enter Preview default, manual edit invalidation, autoSendAfterTranslate, and fail-open config cache', async () => {
+    const JSDOM = await loadJsdom();
+    const preloadMod = await import('../preload/isolated-window-preload.js');
+
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <div contenteditable="true" class="ProseMirror"><p>请把这段话翻译成地道英文</p></div>
+        <textarea id="fallback-box"></textarea>
+        <button aria-label="Send message">Send</button>
+      </body></html>`,
+      { url: 'https://claude.ai/new' },
+    );
+
+    let fakeNow = 10_000;
+    let currentConfig = {
+      enabled: true,
+      inputEnabled: true,
+      outputEnabled: true,
+      autoSendAfterTranslate: false,
+    };
+    let rejectConfigNext = false;
+
+    const ipcCalls: Array<{ channel: string; payload: unknown }> = [];
+    const ipcInvoke = vi.fn(async (channel: string, payload?: unknown) => {
+      ipcCalls.push({ channel, payload });
+      if (channel === preloadMod.ISOLATED_TRANSLATOR_IPC_CHANNELS.GET_CONFIG) {
+        if (rejectConfigNext) {
+          rejectConfigNext = false;
+          throw new Error('IPC channel offline');
+        }
+        return { ...currentConfig };
+      }
+      if (channel === preloadMod.ISOLATED_TRANSLATOR_IPC_CHANNELS.TRANSLATE_INPUT) {
+        const text = String((payload as { text?: string })?.text ?? '').trim();
+        return {
+          translated: true,
+          text: `Translated: ${text}`,
+        };
+      }
+      return null;
+    });
+
+    // 1. Default checkTrusted rejects synthetic untrusted KeyboardEvent from Main-World scripts
+    const defaultBridge = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+      win: dom.window as unknown as never,
+      ipcInvoke,
+      now: () => fakeNow,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const proseEditor = dom.window.document.querySelector('.ProseMirror') as {
+      textContent: string | null;
+      dispatchEvent(ev: unknown): boolean;
+    };
+    const sendBtn = dom.window.document.querySelector('button[aria-label="Send message"]') as {
+      addEventListener(t: string, cb: () => void): void;
+    };
+    let sendClicks = 0;
+    sendBtn.addEventListener('click', () => {
+      sendClicks += 1;
+    });
+
+    const untrustedEnter = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    proseEditor.dispatchEvent(untrustedEnter);
+    expect(untrustedEnter.isTrusted).toBe(false);
+    expect(untrustedEnter.defaultPrevented).toBe(false);
+    defaultBridge.dispose();
+
+    // 2. Trusted physical Enter lifecycle with IME, modifiers, Two-Enter Preview, manual edit, and Auto-Send
+    const trustedEvents = new WeakSet<object>();
+    const makeTrustedEnter = (init: Record<string, unknown> = {}) => {
+      const ev = new dom.window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      });
+      trustedEvents.add(ev);
+      return ev;
+    };
+
+    const rafCallbacks: Array<() => void> = [];
+    (dom.window as unknown as { requestAnimationFrame: (cb: () => void) => number }).requestAnimationFrame =
+      (cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      };
+
+    ipcCalls.length = 0;
+    const bridge = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+      win: dom.window as unknown as never,
+      ipcInvoke,
+      now: () => fakeNow,
+      isTrustedEvent: (ev) => trustedEvents.has(ev),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Shift+Enter, isComposing=true, keyCode=229, and <=40ms post-compositionend MUST NOT preventDefault
+    const shiftEnter = makeTrustedEnter({ shiftKey: true });
+    proseEditor.dispatchEvent(shiftEnter);
+    expect(shiftEnter.defaultPrevented).toBe(false);
+
+    const composingEnter = makeTrustedEnter({ isComposing: true });
+    proseEditor.dispatchEvent(composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(false);
+
+    const ime229Enter = makeTrustedEnter({ keyCode: 229 });
+    proseEditor.dispatchEvent(ime229Enter);
+    expect(ime229Enter.defaultPrevented).toBe(false);
+
+    proseEditor.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }));
+    fakeNow += 25; // <= 40ms cooldown window!
+    const postImeEnter = makeTrustedEnter();
+    proseEditor.dispatchEvent(postImeEnter);
+    expect(postImeEnter.defaultPrevented).toBe(false);
+
+    // Advance past 40ms IME cooldown -> 1st Enter intercepts CJK text and previews English WITHOUT clicking Send
+    fakeNow += 50;
+    const firstEnter = makeTrustedEnter();
+    proseEditor.dispatchEvent(firstEnter);
+    expect(firstEnter.defaultPrevented).toBe(true);
+
+    // Rapid duplicate Enter while translation is in-flight is also prevented without duplicate IPC
+    const duplicateInFlightEnter = makeTrustedEnter();
+    proseEditor.dispatchEvent(duplicateInFlightEnter);
+    expect(duplicateInFlightEnter.defaultPrevented).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(proseEditor.textContent).toBe('Translated: 请把这段话翻译成地道英文');
+    });
+    expect(
+      ipcCalls.filter((c) => c.channel === preloadMod.ISOLATED_TRANSLATOR_IPC_CHANNELS.TRANSLATE_INPUT),
+    ).toHaveLength(1);
+    expect(sendClicks).toBe(0);
+
+    // 2nd Enter on previewed English text submits natively (defaultPrevented === false)!
+    const secondEnter = makeTrustedEnter();
+    proseEditor.dispatchEvent(secondEnter);
+    expect(secondEnter.defaultPrevented).toBe(false);
+
+    // <textarea> path + manual edit invalidation + autoSendAfterTranslate=true
+    fakeNow += 2000; // expire 1.5s config TTL
+    currentConfig = {
+      enabled: true,
+      inputEnabled: true,
+      outputEnabled: true,
+      autoSendAfterTranslate: false,
+    };
+    const textarea = dom.window.document.querySelector('#fallback-box') as {
+      value: string;
+      dispatchEvent(ev: unknown): boolean;
+    };
+    textarea.value = '检查内存泄漏';
+    textarea.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const taEnter1 = makeTrustedEnter();
+    textarea.dispatchEvent(taEnter1);
+    expect(taEnter1.defaultPrevented).toBe(true);
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe('Translated: 检查内存泄漏');
+    });
+
+    // User manually appends new Chinese text -> invalidates lastPreviewedText so next Enter translates again!
+    textarea.value = 'Translated: 检查内存泄漏，并生成报告';
+    textarea.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true }));
+    fakeNow += 2000;
+    currentConfig = {
+      enabled: true,
+      inputEnabled: true,
+      outputEnabled: true,
+      autoSendAfterTranslate: true,
+    };
+    textarea.dispatchEvent(new dom.window.Event('focusin', { bubbles: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const taAutoSendEnter = makeTrustedEnter();
+    textarea.dispatchEvent(taAutoSendEnter);
+    expect(taAutoSendEnter.defaultPrevented).toBe(true);
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe('Translated: Translated: 检查内存泄漏，并生成报告');
+      expect(rafCallbacks.length).toBeGreaterThan(0);
+    });
+    while (rafCallbacks.length > 0) {
+      rafCallbacks.shift()?.();
+    }
+    expect(sendClicks).toBe(1);
+
+    // Fail-open when GET_CONFIG rejects after TTL expiry: typing/Enter never breaks!
+    fakeNow += 2000;
+    rejectConfigNext = true;
+    textarea.value = '离线回退测试';
+    textarea.dispatchEvent(new dom.window.Event('focusin', { bubbles: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    const failOpenEnter = makeTrustedEnter();
+    textarea.dispatchEvent(failOpenEnter);
+    expect(failOpenEnter.defaultPrevented).toBe(false);
+
+    bridge.dispose();
+  });
+
+  it('extracts assistant Markdown (fenced code + paragraphs, ignoring user bubbles) and streams throttled 350ms + 700ms settled updates with zero DOM injection', async () => {
+    vi.useFakeTimers();
+    try {
+      const JSDOM = await loadJsdom();
+      const preloadMod = await import('../preload/isolated-window-preload.js');
+
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <main id="chat">
+            <div data-testid="user-message"><p>请用 TypeScript 写一个二分查找</p></div>
+          </main>
+        </body></html>`,
+        { url: 'https://claude.ai/chat/session-42' },
+      );
+
+      let fakeNow = 50_000;
+      const pushedOutputs: Array<{ streamKey: string; fullText: string; isStreaming: boolean }> = [];
+      const ipcInvoke = vi.fn(async (channel: string, payload?: unknown) => {
+        if (channel === preloadMod.ISOLATED_TRANSLATOR_IPC_CHANNELS.GET_CONFIG) {
+          return {
+            enabled: true,
+            inputEnabled: true,
+            outputEnabled: true,
+            autoSendAfterTranslate: false,
+          };
+        }
+        if (channel === preloadMod.ISOLATED_TRANSLATOR_IPC_CHANNELS.PUSH_OUTPUT) {
+          pushedOutputs.push(
+            payload as { streamKey: string; fullText: string; isStreaming: boolean },
+          );
+        }
+        return null;
+      });
+
+      const bridge = preloadMod.installClaudeWebIsolatedTranslatorBridge({
+        win: dom.window as unknown as never,
+        ipcInvoke,
+        now: () => fakeNow,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // User prompt bubble alone produces null snapshot (never translated as assistant output!)
+      expect(
+        preloadMod.extractClaudeAssistantMarkdownSnapshot(
+          dom.window.document as unknown as never,
+          '/chat/session-42',
+        ),
+      ).toBeNull();
+
+      // Append streaming assistant turn with heading, paragraph, list, Copy button chrome, and fenced code block
+      const chatMain = dom.window.document.querySelector('#chat') as {
+        appendChild(node: unknown): void;
+      };
+      const turnEl = dom.window.document.createElement('div');
+      turnEl.setAttribute('data-is-streaming', 'true');
+      turnEl.className = 'font-claude-message';
+      turnEl.innerHTML =
+        '<h2>Binary Search</h2><p>Here is the helper:</p><button>Copy</button><pre><code class="language-ts">export function bsearch(arr: number[]) {\n  return arr.length;\n}</code></pre>';
+      chatMain.appendChild(turnEl);
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pushedOutputs).toHaveLength(1);
+      expect(pushedOutputs[0]).toEqual({
+        streamKey: '/chat/session-42::turn-1',
+        fullText:
+          '## Binary Search\n\nHere is the helper:\n\n```ts\nexport function bsearch(arr: number[]) {\n  return arr.length;\n}\n```',
+        isStreaming: true,
+      });
+
+      // Stream second chunk within 350ms throttle window -> held until 350ms elapses
+      fakeNow += 100;
+      turnEl.innerHTML += '<ul><li>O(log n) time</li><li>O(1) space</li></ul>';
+      await vi.advanceTimersByTimeAsync(100);
+      expect(pushedOutputs).toHaveLength(1);
+
+      fakeNow += 300;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(pushedOutputs).toHaveLength(2);
+      expect(pushedOutputs[1]!.isStreaming).toBe(true);
+      expect(pushedOutputs[1]!.fullText).toContain('- O(log n) time\n- O(1) space');
+
+      // Flip data-is-streaming="false" and advance 700ms idle settle -> final push transitions isStreaming: true -> false
+      fakeNow += 400;
+      turnEl.setAttribute('data-is-streaming', 'false');
+      await vi.advanceTimersByTimeAsync(750);
+      expect(pushedOutputs.at(-1)).toEqual({
+        streamKey: '/chat/session-42::turn-1',
+        fullText: pushedOutputs[1]!.fullText,
+        isStreaming: false,
+      });
+
+      // Verify zero foreign DOM nodes or attributes were added to documentElement or body
+      expect(dom.window.document.documentElement.attributes.length).toBe(0);
+      expect(dom.window.document.body.attributes.length).toBe(0);
+      expect(dom.window.document.body.children.length).toBe(1);
+
+      bridge.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -9,6 +9,20 @@ export function normalizeHostnameForGuard(hostname: string): string {
 }
 
 /**
+ * Normalizes a hostname or IP literal into a canonical host token for endpoint deduplication/correlation.
+ * Expands IPv6 literals to canonical 8-hextet lowercase form so `[2001:0db8::1]` matches `2001:db8:0:0:0:0:0:1`.
+ */
+export function canonicalizeEndpointHost(hostname: string): string {
+  const norm = normalizeHostnameForGuard(hostname).split('%')[0] ?? '';
+  if (!norm) return '';
+  const v6 = expandIpv6Groups(norm);
+  if (v6 !== null) {
+    return `[${v6.map((g) => g.toString(16)).join(':')}]`;
+  }
+  return norm;
+}
+
+/**
  * Parses standard dotted-quad IPv4 addresses into 4 octets, or returns null.
  */
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
@@ -34,7 +48,7 @@ function isForbiddenIpv4Octets(a: number, b: number, c: number): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, TEST-NET-1
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (FakeIP / benchmarking)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (RFC 2544 benchmark / Mihomo FakeIP)
   if (a >= 224) return true; // multicast / reserved / broadcast
   return false;
 }
@@ -171,6 +185,14 @@ export function isForbiddenPrivateIp(rawIp: string): boolean {
     return false;
   }
 
+  const obfuscatedIpv4 = parseObfuscatedIpv4ToUint32(cleaned);
+  if (obfuscatedIpv4 !== null) {
+    const a = (obfuscatedIpv4 >>> 24) & 0xff;
+    const b = (obfuscatedIpv4 >>> 16) & 0xff;
+    const c = (obfuscatedIpv4 >>> 8) & 0xff;
+    return isForbiddenIpv4Octets(a, b, c);
+  }
+
   return false;
 }
 
@@ -294,13 +316,14 @@ function isLoopbackOrUnspecifiedHost(host: string): boolean {
 }
 
 /**
- * Returns true if `(server, port)` points back to local Clash/Mihomo/ClaudeDeck listener ports
- * on host loopback, preventing proxy self-loops.
+ * Returns true if `(server, port)` points back to local VNC/Clash/Mihomo/ClaudeDeck listener ports
+ * on host loopback, preventing proxy self-loops and local VNC socket capture.
  */
 export function isSelfReferentialProxyLoopback(server: string, port: number): boolean {
   const host = normalizeHostnameForGuard(server).split('%')[0] ?? '';
   if (!isLoopbackOrUnspecifiedHost(host)) return false;
 
+  if (port >= 5900 && port <= 6500) return true;
   if (port >= 7890 && port <= 7899) return true;
   if (port === 9090 || port === 9097) return true;
   if (port >= 24100 && port <= 28999) return true;
