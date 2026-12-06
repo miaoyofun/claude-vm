@@ -8,6 +8,7 @@ export {
   runCliCommand,
   runDoctor,
   runFleetAudit,
+  runPrune,
   type BackupExportReport,
   type BackupVerifiedProfileSummary,
   type BackupVerifyReport,
@@ -19,10 +20,15 @@ export {
   type DoctorCheck,
   type DoctorCheckStatus,
   type DoctorReport,
+  type InspectedDisplaySummary,
   type InspectedMountEntry,
   type ParsedCliArgs,
   type ProfileInspectionReport,
   type ProfileListItem,
+  type PruneItemCategory,
+  type PruneReport,
+  type PruneReportItem,
+  type RunPruneOptions,
 } from './commands.js';
 
 export {

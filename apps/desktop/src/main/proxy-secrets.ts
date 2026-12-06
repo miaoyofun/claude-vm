@@ -201,6 +201,8 @@ export function extractAndStripNodeSecrets(
     if (isSensitiveOutboundKey(key)) {
       if (hasNonEmptySecretValue(value)) {
         secretPayload[key] = cloneSafeValue(value);
+      } else if (value === '' || Array.isArray(value) || isPlainRecord(value)) {
+        sanitizedOutbound[key] = cloneSafeValue(value);
       }
       continue;
     }

@@ -41,20 +41,26 @@ export {
 export {
   compileMihomoConfig,
   allocateDedicatedPorts,
+  validateProxyChainCompatibility,
   type CompileMihomoParams,
   type CompileMihomoConfigParams,
+  type CompileMihomoResult,
+  type ProxyChainCompatibilityResult,
 } from './compiler.js';
 
 export {
   verifyExitThroughProxy,
   probeNodeTcpLatency,
+  extractGeoPayload,
   type VerifyExitOptions,
+  type VerifyEgressOptions,
   type ProbeNodeTcpLatencyOptions,
 } from './verifier.js';
 
 export {
   MihomoSidecarManager,
   type MihomoSidecarOptions,
+  type MihomoUnexpectedExitContext,
   type ApplyMihomoResult,
 } from './sidecar.js';
 

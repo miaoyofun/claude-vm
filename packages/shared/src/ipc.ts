@@ -78,6 +78,9 @@ export const IPC_CHANNELS = {
 
   CLIPBOARD_READ_TEXT: 'claudedeck:clipboard:read-text',
   CLIPBOARD_WRITE_TEXT: 'claudedeck:clipboard:write-text',
+
+  STORAGE_DIAGNOSTICS: 'claudedeck:storage:diagnostics',
+  STORAGE_PRUNE_CACHES: 'claudedeck:storage:prune-caches',
 } as const;
 
 export const CreateProfileInputSchema = z.object({
@@ -141,6 +144,7 @@ export const UpdateProfileInputSchema = z.object({
       screenHeight: z.number().int().min(600).max(2400),
       pixelRatio: z.union([z.literal(1), z.literal(2)]),
     })
+    .nullable()
     .optional(),
   remoteVps: z
     .object({
@@ -397,6 +401,66 @@ export const MihomoInstallResultSchema = z.object({
 });
 export type MihomoInstallResult = z.infer<typeof MihomoInstallResultSchema>;
 
+export const StorageCategoryIdSchema = z.enum([
+  'app-bundle',
+  'user-data',
+  'electron-cache',
+  'mihomo-cache',
+  'lima-cache',
+  'vm-disk',
+]);
+export type StorageCategoryId = z.infer<typeof StorageCategoryIdSchema>;
+
+export const StorageCategoryEntrySchema = z.object({
+  id: StorageCategoryIdSchema,
+  label: z.string(),
+  available: z.boolean(),
+  allocatedBytes: z.number().int().nonnegative(),
+  logicalBytes: z.number().int().nonnegative(),
+  reclaimableBytes: z.number().int().nonnegative(),
+  prunable: z.boolean(),
+  statusNote: z.string().nullable(),
+});
+export type StorageCategoryEntry = z.infer<typeof StorageCategoryEntrySchema>;
+
+export const StorageDiagnosticsReportSchema = z.object({
+  collectedAt: z.string().datetime(),
+  platform: z.string(),
+  arch: z.string(),
+  vmStatus: z.enum(['running', 'stopped', 'not-created', 'unavailable']),
+  guestRootUsedBytes: z.number().int().nonnegative().nullable(),
+  guestRootTotalBytes: z.number().int().nonnegative().nullable(),
+  totalAllocatedBytes: z.number().int().nonnegative(),
+  totalLogicalBytes: z.number().int().nonnegative(),
+  totalReclaimableBytes: z.number().int().nonnegative(),
+  categories: z.array(StorageCategoryEntrySchema),
+});
+export type StorageDiagnosticsReport = z.infer<typeof StorageDiagnosticsReportSchema>;
+
+export const PruneCachesInputSchema = z.object({
+  limaDownloadCache: z.boolean().default(true),
+  guestVmCaches: z.boolean().default(true),
+  electronHttpCache: z.boolean().default(true),
+  mihomoAndScratchCache: z.boolean().default(true),
+});
+export type PruneCachesInput = z.infer<typeof PruneCachesInputSchema>;
+
+export const PruneCachesResultSchema = z.object({
+  prunedAt: z.string().datetime(),
+  reclaimedAllocatedBytes: z.number().int().nonnegative(),
+  reclaimedLogicalBytes: z.number().int().nonnegative(),
+  steps: z.array(
+    z.object({
+      id: z.string(),
+      status: z.enum(['pruned', 'skipped', 'failed']),
+      reclaimedBytes: z.number().int().nonnegative(),
+      detail: z.string(),
+    }),
+  ),
+  diagnostics: StorageDiagnosticsReportSchema,
+});
+export type PruneCachesResult = z.infer<typeof PruneCachesResultSchema>;
+
 export interface ProxiesStateSnapshot {
   sources: ProxySource[];
   nodes: ProxyNode[];
@@ -515,6 +579,10 @@ export interface ClaudeDeckBridgeApi {
 
   readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string>;
   writeClipboardText(text: string, options?: { profileId?: string }): Promise<void>;
+
+  getStorageDiagnostics(): Promise<StorageDiagnosticsReport>;
+  pruneCaches(input?: Partial<PruneCachesInput>): Promise<PruneCachesResult>;
+
   onStateChanged?(listener: () => void): () => void;
 }
 

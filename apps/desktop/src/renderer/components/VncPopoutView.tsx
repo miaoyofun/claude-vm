@@ -44,9 +44,11 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
   const [loading, setLoading] = useState(true);
   const [errorCode, setErrorCode] = useState<VncPopoutErrorCode>(null);
   const [customError, setCustomError] = useState<string | null>(null);
+  const [reconnectSignal, setReconnectSignal] = useState(0);
 
   const initialLoadedRef = useRef(false);
   const runtimeInfoRef = useRef<RuntimeInstanceInfo | null>(null);
+  const prevProfileStatusRef = useRef<Profile['status'] | null>(null);
   const reqSeqRef = useRef(0);
 
   runtimeInfoRef.current = runtimeInfo;
@@ -67,6 +69,7 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
 
   useEffect(() => {
     initialLoadedRef.current = false;
+    prevProfileStatusRef.current = null;
     return () => {
       reqSeqRef.current += 1;
     };
@@ -93,6 +96,14 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
         }
 
         const matched = profiles.find((p) => p.id === profileId) ?? null;
+        const prevProfileStatus = prevProfileStatusRef.current;
+        prevProfileStatusRef.current = matched?.status ?? null;
+        const transitionedToRunning =
+          prevProfileStatus !== null &&
+          prevProfileStatus !== 'running' &&
+          matched?.status === 'running';
+        const hadMountedViewer = Boolean(runtimeInfoRef.current?.vncWsEndpoint);
+
         setProfile(matched);
 
         if (!matched) {
@@ -106,11 +117,15 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
         } else {
           setErrorCode(null);
           setCustomError(null);
+          if (transitionedToRunning && hadMountedViewer) {
+            setReconnectSignal((n) => n + 1);
+          }
           setRuntimeInfo((prev) => {
             // Preserve an already healthy running session on silent background refreshes
             // unless the runtime stopped or VNC endpoint/credentials rotated (e.g. profile restart).
             if (
               silent &&
+              !transitionedToRunning &&
               prev &&
               prev.status === 'running' &&
               prev.vncWsEndpoint &&
@@ -289,8 +304,9 @@ export function VncPopoutView({ profileId }: VncPopoutViewProps) {
         runtimeMode={profile.runtimeMode}
         screenWidth={profile.fingerprint.display.screenWidth}
         screenHeight={profile.fingerprint.display.screenHeight}
-        isRunning={runtimeInfo.status === 'running'}
+        isRunning={profile.status === 'running' && runtimeInfo.status === 'running'}
         autoConnect={true}
+        reconnectSignal={reconnectSignal}
         popoutMode={true}
       />
     </div>

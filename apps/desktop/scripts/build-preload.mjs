@@ -37,8 +37,8 @@ await build({
     outDir: path.join(rootDir, 'dist-electron', 'preload'),
     emptyOutDir: false,
     target: 'es2022',
-    minify: false,
-    sourcemap: true,
+    minify: true,
+    sourcemap: false,
     lib: {
       entry: path.join(rootDir, 'src', 'preload', 'index.ts'),
       formats: ['cjs'],
@@ -61,8 +61,8 @@ await build({
     outDir: path.join(rootDir, 'dist-electron', 'preload'),
     emptyOutDir: false,
     target: 'es2022',
-    minify: false,
-    sourcemap: true,
+    minify: true,
+    sourcemap: false,
     lib: {
       entry: path.join(rootDir, 'src', 'preload', 'isolated-window-preload.ts'),
       formats: ['cjs'],

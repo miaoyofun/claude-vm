@@ -6,12 +6,14 @@ import {
   Cpu,
   FolderLock,
   Globe,
+  HardDrive,
   Info,
   Lock,
   Network,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
@@ -20,8 +22,38 @@ import type {
   HostRuntimeCapabilities,
   Profile,
   ProxiesStateSnapshot,
+  PruneCachesInput,
+  PruneCachesResult,
+  StorageCategoryId,
+  StorageDiagnosticsReport,
 } from '@claudedeck/shared';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+const STORAGE_CATEGORY_LABELS_ZH: Readonly<Record<StorageCategoryId, string>> = {
+  'app-bundle': '应用本体包 (.app)',
+  'user-data': '环境配置、Cookie 与加密凭据库',
+  'electron-cache': 'Electron HTTP 与字节码缓存',
+  'mihomo-cache': 'Mihomo 规则集与临时文件缓存',
+  'lima-cache': 'Lima 系统镜像下载缓存',
+  'vm-disk': '隔离 Linux 虚拟机稀疏磁盘',
+};
+
+const STORAGE_CATEGORY_LABELS_EN: Readonly<Record<StorageCategoryId, string>> = {
+  'app-bundle': 'Application Bundle (.app)',
+  'user-data': 'Profiles, Cookies & Encrypted Vault',
+  'electron-cache': 'Electron HTTP & Code Cache',
+  'mihomo-cache': 'Mihomo Rule-Set & Scratch Cache',
+  'lima-cache': 'Lima Image Download Cache',
+  'vm-disk': 'Isolated Linux VM Sparse Disk',
+};
 
 export interface SecurityGuardrailsViewProps {
   profiles: readonly Profile[];
@@ -51,14 +83,81 @@ export function SecurityGuardrailsView({
     message: string;
   } | null>(null);
   const auditReqSeqRef = useRef(0);
+  const storageReqSeqRef = useRef(0);
   const localBatchVerifyingRef = useRef(false);
+  const pruningRef = useRef(false);
   const isBatchVerifying = batchVerifying || localBatchVerifying;
+
+  // Storage & Cache Hygiene state
+  const [storageReport, setStorageReport] = useState<StorageDiagnosticsReport | null>(null);
+  const [scanningStorage, setScanningStorage] = useState(false);
+  const [pruningStorage, setPruningStorage] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [pruneResult, setPruneResult] = useState<PruneCachesResult | null>(null);
+  const [pruneSelection, setPruneSelection] = useState<PruneCachesInput>({
+    limaDownloadCache: true,
+    guestVmCaches: true,
+    electronHttpCache: true,
+    mihomoAndScratchCache: true,
+  });
 
   useEffect(() => {
     return () => {
       auditReqSeqRef.current += 1;
+      storageReqSeqRef.current += 1;
     };
   }, []);
+
+  const scanStorageDiagnostics = useCallback(async () => {
+    if (typeof api?.getStorageDiagnostics !== 'function') return;
+    const reqId = ++storageReqSeqRef.current;
+    setScanningStorage(true);
+    setStorageError(null);
+    try {
+      const report = await api.getStorageDiagnostics();
+      if (reqId !== storageReqSeqRef.current) return;
+      setStorageReport(report);
+    } catch (err) {
+      if (reqId !== storageReqSeqRef.current) return;
+      setStorageError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === storageReqSeqRef.current) {
+        setScanningStorage(false);
+      }
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void scanStorageDiagnostics();
+  }, [scanStorageDiagnostics]);
+
+  const handlePruneCaches = async () => {
+    if (pruningRef.current || typeof api?.pruneCaches !== 'function') return;
+    pruningRef.current = true;
+    setPruningStorage(true);
+    setStorageError(null);
+    const reqId = ++storageReqSeqRef.current;
+    try {
+      const result = await api.pruneCaches(pruneSelection);
+      if (reqId === storageReqSeqRef.current) {
+        setPruneResult(result);
+        setStorageReport(result.diagnostics);
+      }
+    } catch (err) {
+      if (reqId === storageReqSeqRef.current) {
+        setStorageError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      pruningRef.current = false;
+      setPruningStorage(false);
+    }
+  };
+
+  const hasSelectedPruneGroup =
+    pruneSelection.limaDownloadCache ||
+    pruneSelection.guestVmCaches ||
+    pruneSelection.electronHttpCache ||
+    pruneSelection.mihomoAndScratchCache;
 
   const runFleetAudit = useCallback(async () => {
     if (!api?.runFleetIsolationAudit) return;
@@ -1005,6 +1104,314 @@ export function SecurityGuardrailsView({
             })}
           </div>
         )}
+      </div>
+
+      {/* Storage & Cache Hygiene Panel */}
+      <div
+        className="card surface-card"
+        aria-label="Storage & Cache Hygiene"
+        data-testid="storage-hygiene-card"
+      >
+        <div className="card__header">
+          <div className="cell-stack" style={{ gap: '0.35rem' }}>
+            <div className="badge-row">
+              <HardDrive size={15} aria-hidden="true" />
+              <h2 className="card__title">
+                {isEn ? (
+                  'Storage & Cache Hygiene'
+                ) : (
+                  <>
+                    存储与缓存清理
+                    <span className="sr-only"> (Storage &amp; Cache Hygiene)</span>
+                  </>
+                )}
+              </h2>
+              <span className="badge badge--ok" data-testid="storage-safety-badge">
+                <ShieldCheck size={11} aria-hidden="true" />{' '}
+                {isEn ? (
+                  'Preserves login Cookies, LocalStorage & Encrypted Vault'
+                ) : (
+                  <>
+                    保留已登录 Cookie、LocalStorage 与加密凭据库
+                    <span className="sr-only">
+                      {' '}
+                      (Preserves login Cookies, LocalStorage &amp; Encrypted Vault)
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+            <span className="field__hint">
+              {t(
+                '透视宿主机实际物理块占用与 APFS 稀疏磁盘逻辑容量，安全回收下载包、规则集与访客系统缓存',
+                'Inspect physical allocated blocks vs virtual logical sparse capacity and safely reclaim transient caches',
+              )}
+            </span>
+          </div>
+
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={scanningStorage || pruningStorage || typeof api?.getStorageDiagnostics !== 'function'}
+              onClick={() => void scanStorageDiagnostics()}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              {scanningStorage ? (
+                t('扫描中...', 'Scanning...')
+              ) : isEn ? (
+                'Scan Storage'
+              ) : (
+                <>
+                  扫描占用<span className="sr-only"> (Scan Storage)</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              disabled={
+                pruningStorage ||
+                scanningStorage ||
+                !hasSelectedPruneGroup ||
+                typeof api?.pruneCaches !== 'function'
+              }
+              onClick={() => void handlePruneCaches()}
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              {pruningStorage ? (
+                t('清理中...', 'Pruning...')
+              ) : isEn ? (
+                'Prune Selected Caches'
+              ) : (
+                <>
+                  一键清理缓存<span className="sr-only"> (Prune Selected Caches)</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {storageError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{storageError}</span>
+          </div>
+        ) : null}
+
+        {pruneResult ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="alert alert--ok"
+            data-testid="storage-prune-result"
+          >
+            <CheckCircle2 size={16} aria-hidden="true" />
+            <span>
+              {t(
+                `缓存清理完成：共释放物理空间 ${formatBytes(pruneResult.reclaimedAllocatedBytes)}（逻辑 ${formatBytes(pruneResult.reclaimedLogicalBytes)}）。`,
+                `Cache prune complete: reclaimed ${formatBytes(pruneResult.reclaimedAllocatedBytes)} physical (${formatBytes(pruneResult.reclaimedLogicalBytes)} logical).`,
+              )}
+            </span>
+          </div>
+        ) : null}
+
+        {storageReport ? (
+          <>
+            <div className="grid-4">
+              <div className="kv-item">
+                <span className="kv-item__key">
+                  {t('实际物理占用 (Allocated)', 'Physical Allocated')}
+                </span>
+                <span className="kv-item__val mono" data-testid="storage-total-allocated">
+                  {formatBytes(storageReport.totalAllocatedBytes)}
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-item__key">
+                  {t('虚拟逻辑容量 (Logical)', 'Virtual Logical Capacity')}
+                </span>
+                <span className="kv-item__val mono" data-testid="storage-total-logical">
+                  {formatBytes(storageReport.totalLogicalBytes)}
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-item__key">
+                  {t('预计可回收缓存', 'Reclaimable Caches')}
+                </span>
+                <span className="kv-item__val">
+                  <span
+                    className={
+                      storageReport.totalReclaimableBytes > 0 ? 'badge badge--cyan mono' : 'badge mono'
+                    }
+                    data-testid="storage-total-reclaimable"
+                  >
+                    {formatBytes(storageReport.totalReclaimableBytes)}
+                  </span>
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-item__key">{t('Lima VM 磁盘状态', 'Lima VM Disk Status')}</span>
+                <span className="kv-item__val">
+                  <span
+                    className={
+                      storageReport.vmStatus === 'running'
+                        ? 'badge badge--ok mono'
+                        : 'badge mono'
+                    }
+                    data-testid="storage-vm-status"
+                  >
+                    VM: {storageReport.vmStatus}
+                  </span>
+                </span>
+              </div>
+            </div>
+
+            <div className="cell-stack" style={{ gap: '0.45rem' }}>
+              {storageReport.categories.map((cat) => (
+                <div
+                  key={cat.id}
+                  className="check-row"
+                  data-testid={`storage-category-${cat.id}`}
+                >
+                  <div className="cell-stack" style={{ gap: '0.2rem' }}>
+                    <div className="badge-row">
+                      <strong>
+                        {isEn
+                          ? STORAGE_CATEGORY_LABELS_EN[cat.id] ?? cat.label
+                          : STORAGE_CATEGORY_LABELS_ZH[cat.id] ?? cat.label}
+                      </strong>
+                      <span className="badge mono">{cat.id}</span>
+                      {!cat.prunable ? (
+                        <span className="badge badge--ok">
+                          {t('受保护', 'Protected')}
+                        </span>
+                      ) : cat.reclaimableBytes > 0 ? (
+                        <span className="badge badge--cyan mono">
+                          {t(
+                            `可清理 ${formatBytes(cat.reclaimableBytes)}`,
+                            `Reclaimable ${formatBytes(cat.reclaimableBytes)}`,
+                          )}
+                        </span>
+                      ) : (
+                        <span className="badge">{t('已净空', 'Clean')}</span>
+                      )}
+                    </div>
+                    {cat.statusNote ? (
+                      <span className="field__hint">{cat.statusNote}</span>
+                    ) : null}
+                  </div>
+                  <div className="badge-row">
+                    <span className="badge mono">
+                      {t('物理', 'Alloc')}: {formatBytes(cat.allocatedBytes)}
+                    </span>
+                    {cat.logicalBytes !== cat.allocatedBytes ? (
+                      <span className="badge mono">
+                        {t('逻辑', 'Logical')}: {formatBytes(cat.logicalBytes)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          <span className="field__hint">
+            {typeof api?.getStorageDiagnostics === 'function'
+              ? t('正在扫描宿主机与隔离虚拟机存储占用...', 'Scanning host and VM storage footprint...')
+              : t('当前桥接环境未挂载存储诊断接口。', 'Storage diagnostics API unavailable on current bridge.')}
+          </span>
+        )}
+
+        <div
+          className="grid-2"
+          role="group"
+          aria-label={t('选择要清理的缓存项', 'Select cache groups to prune')}
+        >
+          <label className="check-row" style={{ cursor: 'pointer' }}>
+            <span className="badge-row">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={pruneSelection.limaDownloadCache}
+                disabled={pruningStorage}
+                onChange={(e) =>
+                  setPruneSelection((prev) => ({
+                    ...prev,
+                    limaDownloadCache: e.target.checked,
+                  }))
+                }
+              />
+              <span>
+                {t('Lima 镜像下载包缓存', 'Lima OS Image Download Cache')}{' '}
+                <code className="mono">(limaDownloadCache)</code>
+              </span>
+            </span>
+          </label>
+
+          <label className="check-row" style={{ cursor: 'pointer' }}>
+            <span className="badge-row">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={pruneSelection.guestVmCaches}
+                disabled={pruningStorage}
+                onChange={(e) =>
+                  setPruneSelection((prev) => ({
+                    ...prev,
+                    guestVmCaches: e.target.checked,
+                  }))
+                }
+              />
+              <span>
+                {t('虚拟机 apt/npm/pip 缓存与稀疏盘回收', 'Guest VM Caches & Sparse fstrim')}{' '}
+                <code className="mono">(guestVmCaches)</code>
+              </span>
+            </span>
+          </label>
+
+          <label className="check-row" style={{ cursor: 'pointer' }}>
+            <span className="badge-row">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={pruneSelection.electronHttpCache}
+                disabled={pruningStorage}
+                onChange={(e) =>
+                  setPruneSelection((prev) => ({
+                    ...prev,
+                    electronHttpCache: e.target.checked,
+                  }))
+                }
+              />
+              <span>
+                {t('Electron HTTP 与代码编译缓存', 'Electron HTTP & Code Cache')}{' '}
+                <code className="mono">(electronHttpCache)</code>
+              </span>
+            </span>
+          </label>
+
+          <label className="check-row" style={{ cursor: 'pointer' }}>
+            <span className="badge-row">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={pruneSelection.mihomoAndScratchCache}
+                disabled={pruningStorage}
+                onChange={(e) =>
+                  setPruneSelection((prev) => ({
+                    ...prev,
+                    mihomoAndScratchCache: e.target.checked,
+                  }))
+                }
+              />
+              <span>
+                {t('Mihomo 规则集与停止态临时包缓存', 'Mihomo Rule-Set & Scratch Cache')}{' '}
+                <code className="mono">(mihomoAndScratchCache)</code>
+              </span>
+            </span>
+          </label>
+        </div>
       </div>
     </section>
   );

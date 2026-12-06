@@ -3,7 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WsVncBridge } from './index.js';
+import { VNC_WS_AUTH_PROTOCOL_PREFIX, WsVncBridge } from './index.js';
 
 async function waitForCondition(
   predicate: () => boolean,
@@ -1014,6 +1014,176 @@ describe('WsVncBridge', () => {
       await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
     } finally {
       createConnSpy.mockRestore();
+    }
+  });
+
+  it('authenticates via Sec-WebSocket-Protocol (claudedeck-vnc-v1.<token>), tightens file:// origin check, caps maxPayload at 4.5 MiB, and pauses ws while tcp.connecting', async () => {
+    const rfb = await startMockRfbServer();
+    servers.push(rfb);
+
+    const bridge = new WsVncBridge({
+      targetPort: rfb.port,
+      maxConnections: 3,
+      maxFailedAuthAttempts: 3,
+    });
+    bridges.push(bridge);
+    const endpoint = await bridge.start();
+
+    // 1. Subprotocol auth: exact claudedeck-vnc-v1.<token> echoes negotiated subprotocol and bridges RFB
+    const subprotoToken = `${VNC_WS_AUTH_PROTOCOL_PREFIX}${endpoint.token}`;
+    const wsSubproto = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    openSockets.push(wsSubproto);
+    const g1 = waitForNextWsMessage(wsSubproto);
+    await new Promise<void>((resolve, reject) => {
+      wsSubproto.once('open', () => resolve());
+      wsSubproto.once('error', reject);
+    });
+    expect(wsSubproto.protocol).toBe(subprotoToken);
+    expect((await g1).toString('ascii')).toBe('RFB 003.008\n');
+
+    // 2. Subprotocol auth combined with 'binary' + query string auth with 'binary'
+    const wsBinarySub = new WebSocket(endpoint.wsUrl, ['binary', subprotoToken]);
+    openSockets.push(wsBinarySub);
+    const g2 = waitForNextWsMessage(wsBinarySub);
+    await new Promise<void>((resolve, reject) => {
+      wsBinarySub.once('open', () => resolve());
+      wsBinarySub.once('error', reject);
+    });
+    expect(wsBinarySub.protocol).toBe('binary');
+    expect((await g2).toString('ascii')).toBe('RFB 003.008\n');
+
+    const wsQueryBinary = new WebSocket(
+      `${endpoint.wsUrl}?token=${encodeURIComponent(endpoint.token)}`,
+      ['binary'],
+    );
+    openSockets.push(wsQueryBinary);
+    const g3 = waitForNextWsMessage(wsQueryBinary);
+    await new Promise<void>((resolve, reject) => {
+      wsQueryBinary.once('open', () => resolve());
+      wsQueryBinary.once('error', reject);
+    });
+    expect(wsQueryBinary.protocol).toBe('binary');
+    expect((await g3).toString('ascii')).toBe('RFB 003.008\n');
+
+    wsSubproto.close();
+    wsBinarySub.close();
+    wsQueryBinary.close();
+    await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+
+    // 3. Invalid subprotocol token is rejected with 401 before upgrade
+    const badProtoStatus = await new Promise<number>((resolve, reject) => {
+      const badWs = new WebSocket(endpoint.wsUrl, [
+        `${VNC_WS_AUTH_PROTOCOL_PREFIX}wrong-subprotocol-token-999999`,
+      ]);
+      badWs.once('unexpected-response', (_req, res) => {
+        const code = res.statusCode ?? 0;
+        res.resume();
+        badWs.terminate();
+        resolve(code);
+      });
+      badWs.once('open', () => {
+        badWs.terminate();
+        reject(new Error('Expected wrong subprotocol token to fail'));
+      });
+      badWs.once('error', reject);
+    });
+    expect(badProtoStatus).toBe(401);
+
+    // 4. Non-exact file:// origins (e.g. file:///etc/passwd or file://evil.host) are rejected with 403
+    for (const badFileOrigin of ['file:///etc/passwd', 'file://evil.example/index.html']) {
+      const status = await expectWsUpgradeRejected(endpoint.wsUrl, {
+        Authorization: `Bearer ${endpoint.token}`,
+        Origin: badFileOrigin,
+      });
+      expect(status).toBe(403);
+    }
+
+    // 5. 4 MiB Extended Clipboard frame succeeds while > 4.5 MiB frame triggers maxPayload termination
+    const ws4MiB = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    openSockets.push(ws4MiB);
+    const g4 = waitForNextWsMessage(ws4MiB);
+    await new Promise<void>((resolve, reject) => {
+      ws4MiB.once('open', () => resolve());
+      ws4MiB.once('error', reject);
+    });
+    expect((await g4).toString('ascii')).toBe('RFB 003.008\n');
+    const fourMiB = Buffer.alloc(4 * 1024 * 1024, 0x58);
+    const echo4MiB = new Promise<number>((resolve, reject) => {
+      let total = 0;
+      const expected = fourMiB.length + 4; // 'ACK:' + 4 MiB
+      const t = setTimeout(() => reject(new Error('Timed out echoing 4 MiB frame')), 5_000);
+      ws4MiB.on('message', (data: WebSocket.RawData) => {
+        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+        total += chunk.length;
+        if (total >= expected) {
+          clearTimeout(t);
+          resolve(total);
+        }
+      });
+    });
+    ws4MiB.send(fourMiB, { binary: true });
+    expect(await echo4MiB).toBeGreaterThanOrEqual(fourMiB.length + 4);
+    ws4MiB.close();
+    await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+
+    const wsOversized = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+    openSockets.push(wsOversized);
+    wsOversized.on('error', () => {
+      // ignore ECONNRESET if server terminates mid-write of 5 MiB frame
+    });
+    await new Promise<void>((resolve, reject) => {
+      wsOversized.once('open', () => resolve());
+      wsOversized.once('error', reject);
+    });
+    const closedOnOversized = new Promise<number>((resolve) => {
+      wsOversized.once('close', (code) => resolve(code));
+    });
+    wsOversized.send(Buffer.alloc(5 * 1024 * 1024, 0x61), { binary: true });
+    const oversizedCloseCode = await closedOnOversized;
+    expect([1006, 1009]).toContain(oversizedCloseCode);
+    await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+
+    // 6. Pauses server WebSocket while tcp.connecting === true and resumes on tcp 'connect'
+    const fakeConnectingTcp = Object.assign(new EventEmitter(), {
+      connecting: true,
+      destroyed: false,
+      writable: true,
+      setNoDelay: () => fakeConnectingTcp,
+      pause: () => fakeConnectingTcp,
+      resume: () => fakeConnectingTcp,
+      write: () => true,
+      destroy: () => {
+        if (!fakeConnectingTcp.destroyed) {
+          fakeConnectingTcp.destroyed = true;
+          fakeConnectingTcp.emit('close');
+        }
+        return fakeConnectingTcp;
+      },
+    });
+
+    const connSpy = vi
+      .spyOn(net, 'createConnection')
+      .mockReturnValueOnce(fakeConnectingTcp as unknown as net.Socket);
+    try {
+      const wsPausedCheck = new WebSocket(endpoint.wsUrl, [subprotoToken]);
+      openSockets.push(wsPausedCheck);
+      await new Promise<void>((resolve, reject) => {
+        wsPausedCheck.once('open', () => resolve());
+        wsPausedCheck.once('error', reject);
+      });
+
+      const serverWss = (bridge as unknown as { wss: { clients: Set<WebSocket> } }).wss;
+      const serverWs = Array.from(serverWss.clients)[0]!;
+      expect(serverWs.isPaused).toBe(true);
+
+      fakeConnectingTcp.connecting = false;
+      fakeConnectingTcp.emit('connect');
+      expect(serverWs.isPaused).toBe(false);
+
+      wsPausedCheck.close();
+      await waitForCondition(() => bridge.getActiveConnectionCount() === 0);
+    } finally {
+      connSpy.mockRestore();
     }
   });
 });

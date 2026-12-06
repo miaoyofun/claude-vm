@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,17 +13,31 @@ import type {
   Profile,
   ProxiesStateSnapshot,
   ResetIdentityMode,
+  UpdateProfileInput,
 } from '@claudedeck/shared';
 import { getBridgeApi, isMockBridgeActive } from './bridge/mock-bridge.js';
-import { AccountPoolView } from './components/AccountPoolView.js';
-import { ActiveWorkbenchView } from './components/ActiveWorkbenchView.js';
 import { BrandLogo } from './components/BrandLogo.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
-import { ProxyPoolView } from './components/ProxyPoolView.js';
-import { SecurityGuardrailsView } from './components/SecurityGuardrailsView.js';
-import { VncPopoutView } from './components/VncPopoutView.js';
 import { LocaleProvider, useUiLanguage } from './i18n/LocaleContext.js';
+
+const AccountPoolView = lazy(() =>
+  import('./components/AccountPoolView.js').then((m) => ({ default: m.AccountPoolView })),
+);
+const ActiveWorkbenchView = lazy(() =>
+  import('./components/ActiveWorkbenchView.js').then((m) => ({ default: m.ActiveWorkbenchView })),
+);
+const ProxyPoolView = lazy(() =>
+  import('./components/ProxyPoolView.js').then((m) => ({ default: m.ProxyPoolView })),
+);
+const SecurityGuardrailsView = lazy(() =>
+  import('./components/SecurityGuardrailsView.js').then((m) => ({
+    default: m.SecurityGuardrailsView,
+  })),
+);
+const VncPopoutView = lazy(() =>
+  import('./components/VncPopoutView.js').then((m) => ({ default: m.VncPopoutView })),
+);
 
 type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'guardrails';
 
@@ -102,7 +116,17 @@ export function App() {
 
   return (
     <LocaleProvider>
-      {popoutProfileId ? <VncPopoutView profileId={popoutProfileId} /> : <AppContent />}
+      {popoutProfileId ? (
+        <Suspense
+          fallback={
+            <div className="vnc-popout-shell vnc-popout-shell--center" data-testid="vnc-popout-shell" />
+          }
+        >
+          <VncPopoutView profileId={popoutProfileId} />
+        </Suspense>
+      ) : (
+        <AppContent />
+      )}
     </LocaleProvider>
   );
 }
@@ -813,6 +837,15 @@ function AppContent() {
     }
   };
 
+  const handleUpdateProfileInline = useCallback(
+    async (input: UpdateProfileInput): Promise<Profile> => {
+      const updated = await api.updateProfile(input);
+      await reloadAll();
+      return updated;
+    },
+    [api, reloadAll],
+  );
+
   const handleProfilesImported = async (imported: Profile[]) => {
     await reloadAll();
     setNotice({
@@ -1068,6 +1101,8 @@ function AppContent() {
             onBatchVerifyEgress={(ids) => void handleBatchVerifyEgress(ids)}
             onVerifyAllEgress={() => void handleVerifyAllProfilesEgress()}
             onRefresh={reloadAll}
+            onUpdateProfile={handleUpdateProfileInline}
+            onNotify={setNotice}
             onBatchLaunchProfiles={(ids) => void handleBatchLaunchProfiles(ids)}
             onBatchStopProfiles={(ids) => void handleBatchStopProfiles(ids)}
             onTileTwoProfiles={(pair) => void handleTileTwoProfiles(pair)}
@@ -1076,55 +1111,65 @@ function AppContent() {
           />
         ) : null}
 
-        {activeSection === 'accounts' ? (
-          <AccountPoolView
-            profiles={profiles}
-            busyProfileIds={busyProfileIds}
-            api={api}
-            onProfilesChanged={reloadAll}
-            onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
-            onOpenWorkbench={(id) => {
-              setSelectedWorkbenchProfileId(id);
-              setActiveSection('workbenches');
-            }}
-            onVerifyEgress={(id) => void handleVerifyEgress(id)}
-            onNotify={setNotice}
-          />
-        ) : null}
+        {activeSection !== 'profiles' ? (
+          <Suspense
+            fallback={
+              <div className="card" role="status" aria-busy="true">
+                <span className="field__hint">{t('正在加载模块...', 'Loading view...')}</span>
+              </div>
+            }
+          >
+            {activeSection === 'accounts' ? (
+              <AccountPoolView
+                profiles={profiles}
+                busyProfileIds={busyProfileIds}
+                api={api}
+                onProfilesChanged={reloadAll}
+                onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
+                onOpenWorkbench={(id) => {
+                  setSelectedWorkbenchProfileId(id);
+                  setActiveSection('workbenches');
+                }}
+                onVerifyEgress={(id) => void handleVerifyEgress(id)}
+                onNotify={setNotice}
+              />
+            ) : null}
 
-        {activeSection === 'proxies' ? (
-          <ProxyPoolView
-            proxiesState={proxiesState}
-            api={api}
-            onProxiesUpdated={(next) => {
-              setProxiesState(next);
-              void reloadAll();
-            }}
-          />
-        ) : null}
+            {activeSection === 'proxies' ? (
+              <ProxyPoolView
+                proxiesState={proxiesState}
+                api={api}
+                onProxiesUpdated={(next) => {
+                  setProxiesState(next);
+                  void reloadAll();
+                }}
+              />
+            ) : null}
 
-        {activeSection === 'workbenches' ? (
-          <ActiveWorkbenchView
-            profiles={profiles}
-            selectedProfileId={selectedWorkbenchProfileId}
-            busyProfileIds={busyProfileIds}
-            api={api}
-            onSelectProfileId={setSelectedWorkbenchProfileId}
-            onLaunchProfile={(id) => void handleLaunchProfile(id)}
-            onStopProfile={(id) => void handleStopProfile(id)}
-            onStateChanged={reloadAll}
-          />
-        ) : null}
+            {activeSection === 'workbenches' ? (
+              <ActiveWorkbenchView
+                profiles={profiles}
+                selectedProfileId={selectedWorkbenchProfileId}
+                busyProfileIds={busyProfileIds}
+                api={api}
+                onSelectProfileId={setSelectedWorkbenchProfileId}
+                onLaunchProfile={(id) => void handleLaunchProfile(id)}
+                onStopProfile={(id) => void handleStopProfile(id)}
+                onStateChanged={reloadAll}
+              />
+            ) : null}
 
-        {activeSection === 'guardrails' ? (
-          <SecurityGuardrailsView
-            profiles={profiles}
-            proxiesState={proxiesState}
-            api={api}
-            batchVerifying={batchVerifying}
-            onVerifyAllEgress={() => void handleVerifyAllProfilesEgress()}
-            onRefresh={reloadAll}
-          />
+            {activeSection === 'guardrails' ? (
+              <SecurityGuardrailsView
+                profiles={profiles}
+                proxiesState={proxiesState}
+                api={api}
+                batchVerifying={batchVerifying}
+                onVerifyAllEgress={() => void handleVerifyAllProfilesEgress()}
+                onRefresh={reloadAll}
+              />
+            ) : null}
+          </Suspense>
         ) : null}
       </main>
 

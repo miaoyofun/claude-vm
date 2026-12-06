@@ -20,14 +20,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'pnpm'
 
       - name: Install NSIS (makensis) for Windows Setup .exe
@@ -41,15 +43,23 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build, typecheck, lint & test
+      - name: Build, typecheck, lint, test & smoke
         run: |
+          bash -n guest/*.sh
           pnpm run build
           pnpm run typecheck
           pnpm run lint
           pnpm test
+          pnpm run smoke
 
       - name: Package macOS (.dmg) & Windows (.exe + Portable .zip)
-        run: node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64 --require-nsis
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          EXPECTED_VERSION="${RAW_TAG#v}"
+          node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64 --require-nsis --expect-version="${EXPECTED_VERSION}"
 
       - name: Verify Release Artifacts & Checksums
         run: |

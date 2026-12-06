@@ -581,10 +581,23 @@ function parseAdvancedUriPreview(
   remark?: string,
 ): ParsedAutoProxyLine {
   const afterScheme = rawLine.slice(`${scheme}://`.length).split('#')[0] ?? '';
+  const mainB64 = (afterScheme.split('?')[0] ?? '').replace(/\/+$/, '').trim();
 
   // Handle vmess://<base64-json> preview & deduplication without leaking plaintext UUIDs
-  if (protocol === 'vmess' && !afterScheme.includes('@') && !afterScheme.includes(':')) {
-    const mainB64 = (afterScheme.split('?')[0] ?? '').replace(/\/+$/, '').trim();
+  if (protocol === 'vmess' && !mainB64.includes('@') && !mainB64.includes(':')) {
+    const vmessQueryStr = afterScheme.includes('?')
+      ? afterScheme.slice(afterScheme.indexOf('?') + 1)
+      : '';
+    const vmessQueryParams = vmessQueryStr ? new URLSearchParams(vmessQueryStr) : null;
+    const rawQueryRemark = (
+      vmessQueryParams?.get('remarks') ??
+      vmessQueryParams?.get('remark') ??
+      ''
+    ).trim();
+    const queryRemark =
+      rawQueryRemark && !hasControlChars(rawQueryRemark)
+        ? rawQueryRemark.slice(0, 120)
+        : undefined;
     const decoded = decodeBase64Utf8Pure(mainB64);
     if (decoded && decoded.trim().startsWith('{')) {
       try {
@@ -612,7 +625,8 @@ function parseAdvancedUriPreview(
                 : undefined;
             const grpcServiceName =
               netType === 'grpc' ? String(obj.path || '').trim() : undefined;
-            const vmessName = remark ?? (String(obj.ps ?? '').trim() || `vmess-${server}:${port}`);
+            const vmessName =
+              remark ?? (String(obj.ps ?? '').trim() || queryRemark || `vmess-${server}:${port}`);
             return {
               lineNumber,
               rawLine,
@@ -648,7 +662,7 @@ function parseAdvancedUriPreview(
       tls: false,
       server: 'vmess-encoded',
       port: 443,
-      remark: remark ?? 'VMess Node',
+      remark: remark ?? queryRemark ?? 'VMess Node',
       normalizedUri: rawLine.trim(),
       dedupKey: `vmess|encoded|${sha256HexPure(afterScheme.trim()).slice(0, 32)}`,
     };

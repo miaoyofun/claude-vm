@@ -494,14 +494,18 @@ kill_verified_runtime_pid() {
   if [[ -z "${cmdline}" ]]; then
     return 0
   fi
-  if [[ "${cmdline}" == *"socat"* || \
-        "${cmdline}" == *"unshare"* || \
-        "${cmdline}" == *"${PROFILE_ID}"* || \
-        "${cmdline}" == *"${NETNS_NAME}"* || \
-        "${cmdline}" == *"${PROXY_GATEWAY_IP}"* || \
-        "${cmdline}" == *"127.0.0.1"* ]]; then
-    pkill -KILL -P "${target_pid}" 2>/dev/null || true
+  if [[ ( "${cmdline}" == *"socat"* && ( "${cmdline}" == *"${PROXY_GATEWAY_IP}"* || "${cmdline}" == *"${GUEST_IP}:${VNC_PORT}"* ) ) || \
+        ( "${cmdline}" == *"unshare"* && ( "${cmdline}" == *"${PROFILE_ID}"* || "${cmdline}" == *"${PROFILE_STATE_DIR}/"* ) ) || \
+        "${cmdline}" == *"${NETNS_NAME}"* ]]; then
+    local child_pids cpid
+    child_pids="$(pgrep -P "${target_pid}" 2>/dev/null || true)"
     kill -KILL "${target_pid}" 2>/dev/null || true
+    pkill -KILL -P "${target_pid}" 2>/dev/null || true
+    for cpid in ${child_pids}; do
+      if [[ "${cpid}" =~ ^[0-9]+$ ]]; then
+        kill -KILL "${cpid}" 2>/dev/null || true
+      fi
+    done
   fi
 }
 
@@ -544,33 +548,6 @@ cleanup_runtime_pid_files() {
   done
 }
 
-# Gracefully signal running guest Electron/Chromium processes inside prior netns so SQLite Cookies flush cleanly
-if ip netns list | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
-  TERM_PIDS=()
-  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
-    if [[ "${ns_pid}" =~ ^[0-9]+$ && -r "/proc/${ns_pid}/cmdline" ]]; then
-      ns_cmd="$({ tr '\0' ' ' < "/proc/${ns_pid}/cmdline"; } 2>/dev/null || true)"
-      if [[ ( "${ns_cmd}" == *"desktop-session-launch"* ) || \
-            ( "${ns_cmd}" == *"claude-desktop"* && "${ns_cmd}" != *"--type="* ) || \
-            ( "${ns_cmd}" == *"/usr/bin/chromium"* && "${ns_cmd}" != *"--type="* ) ]]; then
-        kill -TERM "${ns_pid}" 2>/dev/null || true
-        TERM_PIDS+=("${ns_pid}")
-      fi
-    fi
-  done
-  if (( ${#TERM_PIDS[@]} > 0 )); then
-    for _ in {1..20}; do
-      still_alive=0
-      for tp in "${TERM_PIDS[@]}"; do
-        if kill -0 "${tp}" 2>/dev/null; then still_alive=1; break; fi
-      done
-      (( still_alive == 0 )) && break
-      sleep 0.1
-    done
-    sync 2>/dev/null || true
-  fi
-fi
-
 cleanup_runtime_pid_files
 
 # Create clean network namespace, attach veth directly inside netns (never colliding with root eth0),
@@ -586,6 +563,59 @@ fi
 if ip link show "${VETH_HOST}" >/dev/null 2>&1; then
   ip link del "${VETH_HOST}" 2>/dev/null || true
 fi
+
+# Clear stale Chromium/Electron Singleton* locks in persistent homes after prior netns teardown
+# so rotating GUEST_HOSTNAME (Quick Identity Reset) never locks out Claude Desktop or Chromium
+runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WS_PERSIST_HOME}" PATH="/usr/bin:/bin" \
+  rm -f \
+    "${WS_PERSIST_HOME}/.config/Claude/SingletonLock" \
+    "${WS_PERSIST_HOME}/.config/Claude/SingletonSocket" \
+    "${WS_PERSIST_HOME}/.config/Claude/SingletonCookie" \
+    "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonLock" \
+    "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonSocket" \
+    "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonCookie" 2>/dev/null || true
+runuser -u "${BROWSER_USER}" -- env -i HOME="${BR_PERSIST_HOME}" PATH="/usr/bin:/bin" \
+  rm -f \
+    "${BR_PERSIST_HOME}/.config/chromium/SingletonLock" \
+    "${BR_PERSIST_HOME}/.config/chromium/SingletonSocket" \
+    "${BR_PERSIST_HOME}/.config/chromium/SingletonCookie" 2>/dev/null || true
+
+NS_BG_PID=""
+SOCAT_PROXY_PID=""
+SOCAT_DNS_UDP_PID=""
+SOCAT_DNS_TCP_PID=""
+SOCAT_VNC_PID=""
+BOOTSTRAP_CLEANED=0
+BOOTSTRAP_COMPLETE=0
+
+cleanup_failed_bootstrap() {
+  if (( BOOTSTRAP_CLEANED == 1 )); then
+    return 0
+  fi
+  BOOTSTRAP_CLEANED=1
+  local tracked_pid ns_pid
+  for tracked_pid in "${NS_BG_PID}" "${SOCAT_PROXY_PID}" "${SOCAT_DNS_UDP_PID}" "${SOCAT_DNS_TCP_PID}" "${SOCAT_VNC_PID}"; do
+    if [[ -n "${tracked_pid}" ]]; then
+      kill_verified_runtime_pid "${tracked_pid}" || true
+    fi
+  done
+  cleanup_runtime_pid_files || true
+  if ip netns list 2>/dev/null | awk '{print $1}' | grep -Fxq "${NETNS_NAME}"; then
+    for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
+      if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then
+        kill -KILL "${ns_pid}" 2>/dev/null || true
+      fi
+    done
+    ip netns del "${NETNS_NAME}" 2>/dev/null || true
+  fi
+  if ip link show "${VETH_HOST}" >/dev/null 2>&1; then
+    ip link del "${VETH_HOST}" 2>/dev/null || true
+  fi
+  rm -f "${PROFILE_AUTH_DIR}/boot.ready" "${PROFILE_AUTH_DIR}/vnc.ready" "${PROFILE_AUTH_DIR}/workspace.vncsecret" 2>/dev/null || true
+  rmdir "${RUNTIME_PID_DIR}" 2>/dev/null || true
+}
+
+trap 'if (( BOOTSTRAP_COMPLETE == 0 )); then cleanup_failed_bootstrap; fi' EXIT
 
 ip netns add "${NETNS_NAME}"
 ip link add "${VETH_HOST}" type veth peer name eth0 netns "${NETNS_NAME}"
@@ -1165,6 +1195,19 @@ install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/tmp/xdg-${WOR
 install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/tmp/xdg-${BROWSER_USER}"
 
 # Start isolated PulseAudio with synthetic USB audio sink description for workspaceUser and browserUser without shell eval
+wait_for_pulse_socket() {
+  local sock_path="$1"
+  local attempts=10
+  while (( attempts > 0 )); do
+    if [[ -S "${sock_path}" ]]; then
+      return 0
+    fi
+    sleep 0.05
+    attempts=$((attempts - 1))
+  done
+  return 0
+}
+
 if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; then
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
@@ -1176,6 +1219,8 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
     pulseaudio --daemonize=yes --exit-idle-time=-1 >/dev/null 2>&1 || true
+
+  wait_for_pulse_socket "/tmp/xdg-${WORKSPACE_USER}/pulse/native"
 
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
@@ -1211,6 +1256,8 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
     pulseaudio --daemonize=yes --exit-idle-time=-1 >/dev/null 2>&1 || true
+
+  wait_for_pulse_socket "/tmp/xdg-${BROWSER_USER}/pulse/native"
 
   runuser -u "${BROWSER_USER}" -- env -i \
     HOME="${BROWSER_HOME}" \
@@ -1236,6 +1283,21 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     LC_ALL="${POSIX_LOCALE}" \
     pactl set-default-sink "${AUDIO_SINK_NAME}" >/dev/null 2>&1 || true
 fi
+
+# Clear any stale Singleton* symlinks before launching guest Chromium or Claude Desktop
+runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+  rm -f \
+    "${WORKSPACE_HOME}/.config/Claude/SingletonLock" \
+    "${WORKSPACE_HOME}/.config/Claude/SingletonSocket" \
+    "${WORKSPACE_HOME}/.config/Claude/SingletonCookie" \
+    "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonLock" \
+    "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonSocket" \
+    "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonCookie" 2>/dev/null || true
+runuser -u "${BROWSER_USER}" -- env -i HOME="${BROWSER_HOME}" PATH="/usr/bin:/bin" \
+  rm -f \
+    "${BROWSER_HOME}/.config/chromium/SingletonLock" \
+    "${BROWSER_HOME}/.config/chromium/SingletonSocket" \
+    "${BROWSER_HOME}/.config/chromium/SingletonCookie" 2>/dev/null || true
 
 # Launch Chromium under isolated browserUser after browser X11 socket is ready
 if command -v chromium >/dev/null 2>&1; then
@@ -1270,8 +1332,6 @@ if [[ "${XVNC_STARTED}" -eq 1 ]]; then
   wait_for_x11_socket "${VNC_DISPLAY}" || true
   : > "${HOST_SYNC_AUTH_DIR}/vnc.ready"
   chmod 0600 "${HOST_SYNC_AUTH_DIR}/vnc.ready"
-  umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
-  rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
 
   # Ensure workspaceUser has a minimal Openbox config that maximizes Claude Desktop borderlessly (edge-to-edge)
   OB_CONF_DIR="${WORKSPACE_HOME}/.config/openbox"
@@ -1371,9 +1431,6 @@ FCITX_UI_EOF
       LC_ALL="${POSIX_LOCALE}" \
       openbox >/dev/null 2>&1 &
   fi
-else
-  umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
-  rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
 fi
 
 if command -v claude-desktop >/dev/null 2>&1; then
@@ -1421,14 +1478,33 @@ fi
 cd /workspace/projects
 STOP_REQUESTED=0
 CLAUDE_CHILD_PID=""
-trap 'STOP_REQUESTED=1; if [[ -n "${CLAUDE_CHILD_PID}" ]]; then kill -TERM "${CLAUDE_CHILD_PID}" 2>/dev/null || true; wait "${CLAUDE_CHILD_PID}" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+BACKOFF_SLEEP_PID=""
+trap 'STOP_REQUESTED=1; if [[ -n "${BACKOFF_SLEEP_PID}" ]]; then kill -TERM "${BACKOFF_SLEEP_PID}" 2>/dev/null || true; wait "${BACKOFF_SLEEP_PID}" 2>/dev/null || true; fi; if [[ -n "${CLAUDE_CHILD_PID}" ]]; then kill -TERM "${CLAUDE_CHILD_PID}" 2>/dev/null || true; wait "${CLAUDE_CHILD_PID}" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+rm -f "${HOME}/.config/Claude/SingletonLock" "${HOME}/.config/Claude/SingletonSocket" "${HOME}/.config/Claude/SingletonCookie" 2>/dev/null || true
+RESPAWN_BACKOFF=1
 while (( STOP_REQUESTED == 0 )); do
+  LAUNCH_START="${SECONDS}"
   claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" &
   CLAUDE_CHILD_PID=$!
   wait "${CLAUDE_CHILD_PID}" || true
   CLAUDE_CHILD_PID=""
   (( STOP_REQUESTED == 1 )) && break
-  sleep 1
+  LAUNCH_ELAPSED=$(( SECONDS - LAUNCH_START ))
+  if (( LAUNCH_ELAPSED >= 5 )); then
+    RESPAWN_BACKOFF=1
+    SLEEP_SECS=1
+  else
+    SLEEP_SECS="${RESPAWN_BACKOFF}"
+    case "${RESPAWN_BACKOFF}" in
+      1) RESPAWN_BACKOFF=2 ;;
+      2) RESPAWN_BACKOFF=5 ;;
+      *) RESPAWN_BACKOFF=15 ;;
+    esac
+  fi
+  sleep "${SLEEP_SECS}" &
+  BACKOFF_SLEEP_PID=$!
+  wait "${BACKOFF_SLEEP_PID}" 2>/dev/null || true
+  BACKOFF_SLEEP_PID=""
 done
 LAUNCHER_EOF
   chown root:root "${DESKTOP_LAUNCHER_PATH}"
@@ -1509,13 +1585,39 @@ LAUNCHER_EOF
   fi
 fi
 
-# Keep PID 1 of the profile namespace alive with a scrubbed environment until stopped
-exec env -i PATH="/usr/bin:/bin" sleep infinity
+: > "${HOST_SYNC_AUTH_DIR}/boot.ready"
+chmod 0600 "${HOST_SYNC_AUTH_DIR}/boot.ready"
+umount "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
+rmdir "${HOST_SYNC_AUTH_DIR}" 2>/dev/null || true
+
+# Keep PID 1 of the profile namespace alive with a scrubbed environment and active zombie reaping
+if command -v tini >/dev/null 2>&1; then
+  exec env -i PATH="/usr/bin:/bin" tini -s -- /bin/sleep infinity
+elif command -v python3 >/dev/null 2>&1; then
+  exec env -i PATH="/usr/bin:/bin" python3 -c 'import os, signal, sys
+def reap(*_):
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+        except ChildProcessError:
+            break
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+signal.signal(signal.SIGCHLD, reap)
+reap()
+while True:
+    signal.pause()
+    reap()'
+else
+  exec env -i PATH="/usr/bin:/bin" sleep infinity
+fi
 INNER_EOF
 
 chmod 0700 "${INNER_SCRIPT}"
 
-rm -f "${PROFILE_AUTH_DIR}/vnc.ready" "${PROFILE_AUTH_DIR}/workspace.vncsecret"
+rm -f "${PROFILE_AUTH_DIR}/boot.ready" "${PROFILE_AUTH_DIR}/vnc.ready" "${PROFILE_AUTH_DIR}/workspace.vncsecret"
 
 nohup ip netns exec "${NETNS_NAME}" \
   env -i \
@@ -1553,38 +1655,55 @@ nohup ip netns exec "${NETNS_NAME}" \
 NS_BG_PID=$!
 echo "${NS_BG_PID}" > "${RUNTIME_PID_DIR}/namespace.pid"
 
-# Wait for Xvnc + VncAuth secret inside the isolated namespace before opening loopback VNC forwarder
+# Wait for inner namespace bootstrap (code-shell + mounts, plus Xvnc + VncAuth secret when Xvnc is installed)
+HAS_XVNC=0
 if command -v Xvnc >/dev/null 2>&1; then
-  vnc_wait_attempts=100
-  while (( vnc_wait_attempts > 0 )); do
-    if [[ -f "${PROFILE_AUTH_DIR}/vnc.ready" && -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
-      break
-    fi
-    sleep 0.1
-    vnc_wait_attempts=$((vnc_wait_attempts - 1))
-  done
-  if [[ ! -f "${PROFILE_AUTH_DIR}/vnc.ready" || ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
-    echo "Error: isolated Xvnc did not become ready within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
-    kill_verified_runtime_pid "${NS_BG_PID}"
-    cleanup_runtime_pid_files
-    for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do
-      if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then
-        kill -KILL "${ns_pid}" 2>/dev/null || true
-      fi
-    done
-    ip netns del "${NETNS_NAME}" 2>/dev/null || true
-    ip link del "${VETH_HOST}" 2>/dev/null || true
-    rmdir "${RUNTIME_PID_DIR}" 2>/dev/null || true
-    exit 1
-  fi
-  if command -v socat >/dev/null 2>&1; then
-    nohup socat \
-      "TCP-LISTEN:${VNC_PORT},bind=127.0.0.1,reuseaddr,fork" \
-      "TCP:${GUEST_IP}:${VNC_PORT}" \
-      > "${RUN_LOG_DIR}/socat-vnc.log" 2>&1 &
-    SOCAT_VNC_PID=$!
-    echo "${SOCAT_VNC_PID}" > "${RUNTIME_PID_DIR}/socat-vnc.pid"
-  fi
+  HAS_XVNC=1
 fi
 
+boot_wait_attempts=100
+while (( boot_wait_attempts > 0 )); do
+  if ! kill -0 "${NS_BG_PID}" 2>/dev/null; then
+    break
+  fi
+  if [[ "$(cat "/proc/${NS_BG_PID}/stat" 2>/dev/null || true)" == *") Z "* ]]; then
+    break
+  fi
+  if [[ -f "${PROFILE_AUTH_DIR}/boot.ready" ]]; then
+    if (( HAS_XVNC == 0 )) || [[ -f "${PROFILE_AUTH_DIR}/vnc.ready" && -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+      break
+    fi
+  fi
+  sleep 0.1
+  boot_wait_attempts=$((boot_wait_attempts - 1))
+done
+
+if ! kill -0 "${NS_BG_PID}" 2>/dev/null || [[ "$(cat "/proc/${NS_BG_PID}/stat" 2>/dev/null || true)" == *") Z "* ]]; then
+  echo "Error: isolated profile namespace exited prematurely during bootstrap (see ${RUN_LOG_DIR}/namespace.log)" >&2
+  cleanup_failed_bootstrap
+  exit 1
+fi
+
+if (( HAS_XVNC == 1 )) && [[ ! -f "${PROFILE_AUTH_DIR}/vnc.ready" || ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+  echo "Error: isolated Xvnc did not become ready within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
+  cleanup_failed_bootstrap
+  exit 1
+fi
+
+if [[ ! -f "${PROFILE_AUTH_DIR}/boot.ready" ]]; then
+  echo "Error: isolated profile namespace did not finish booting within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
+  cleanup_failed_bootstrap
+  exit 1
+fi
+
+if (( HAS_XVNC == 1 )) && command -v socat >/dev/null 2>&1; then
+  nohup socat \
+    "TCP-LISTEN:${VNC_PORT},bind=127.0.0.1,reuseaddr,fork" \
+    "TCP:${GUEST_IP}:${VNC_PORT}" \
+    > "${RUN_LOG_DIR}/socat-vnc.log" 2>&1 &
+  SOCAT_VNC_PID=$!
+  echo "${SOCAT_VNC_PID}" > "${RUNTIME_PID_DIR}/socat-vnc.pid"
+fi
+
+BOOTSTRAP_COMPLETE=1
 echo "Profile ${PROFILE_ID} namespace ${NETNS_NAME} started (PID $(cat "${RUNTIME_PID_DIR}/namespace.pid"))."

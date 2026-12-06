@@ -219,24 +219,38 @@ function buildDeterministicNodeId(
   return `node-${digest}`;
 }
 
-function normalizeTransport(raw: unknown, protocol: ProxyProtocol): ProxyTransport {
+type ResolvedTransportSpec =
+  | { kind: 'ok'; transport: ProxyTransport; httpUpgrade: boolean }
+  | { kind: 'unsupported'; rawNetwork: string };
+
+function resolveTransportSpec(raw: unknown, protocol: ProxyProtocol): ResolvedTransportSpec {
   const net = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (net === 'xhttp' || net === 'splithttp' || net === 'split-http') {
+    return { kind: 'unsupported', rawNetwork: net };
+  }
+  if (net === 'httpupgrade' || net === 'http-upgrade') {
+    return { kind: 'ok', transport: 'ws', httpUpgrade: true };
+  }
   switch (net) {
     case 'ws':
     case 'websocket':
-      return 'ws';
+      return { kind: 'ok', transport: 'ws', httpUpgrade: false };
     case 'grpc':
-      return 'grpc';
+      return { kind: 'ok', transport: 'grpc', httpUpgrade: false };
     case 'h2':
     case 'http':
-      return 'h2';
+      return { kind: 'ok', transport: 'h2', httpUpgrade: false };
     case 'udp':
     case 'quic':
-      return 'udp';
+      return { kind: 'ok', transport: 'udp', httpUpgrade: false };
     case 'tcp':
-      return 'tcp';
+      return { kind: 'ok', transport: 'tcp', httpUpgrade: false };
     default:
-      return protocol === 'hysteria2' || protocol === 'tuic' ? 'udp' : 'tcp';
+      return {
+        kind: 'ok',
+        transport: protocol === 'hysteria2' || protocol === 'tuic' ? 'udp' : 'tcp',
+        httpUpgrade: false,
+      };
   }
 }
 
@@ -258,6 +272,68 @@ interface SplitUriParts {
   extraPortSpec?: string;
   params: URLSearchParams;
   fragment: string;
+}
+
+function normalizePortHoppingSpec(
+  rawSpec: string,
+): { firstPort: number; normalizedSpec: string } | null {
+  const segments = rawSpec.split(',');
+  const normalizedSegments: string[] = [];
+  let firstPort: number | null = null;
+
+  for (const seg of segments) {
+    const trimmedSeg = seg.trim();
+    if (!trimmedSeg) return null;
+    const rangeMatch = /^(\d{1,5})[-:](\d{1,5})$/.exec(trimmedSeg);
+    if (rangeMatch?.[1] && rangeMatch[2]) {
+      const startPort = parseValidPortNumber(rangeMatch[1]);
+      const endPort = parseValidPortNumber(rangeMatch[2]);
+      if (startPort === null || endPort === null || startPort > endPort) {
+        return null;
+      }
+      if (firstPort === null) firstPort = startPort;
+      normalizedSegments.push(`${startPort}-${endPort}`);
+      continue;
+    }
+    const segPort = parseValidPortNumber(trimmedSeg);
+    if (segPort === null) return null;
+    if (firstPort === null) firstPort = segPort;
+    normalizedSegments.push(String(segPort));
+  }
+
+  if (firstPort === null || normalizedSegments.length === 0) return null;
+  return { firstPort, normalizedSpec: normalizedSegments.join(',') };
+}
+
+function normalizeRealitySpiderX(
+  rawSpx: string | null | undefined,
+  nodeName: string,
+  warnings: string[],
+): string | undefined {
+  if (rawSpx === null || rawSpx === undefined) return undefined;
+  const trimmed = rawSpx.trim();
+  if (!trimmed) return undefined;
+  if (!/^\/[\x21-\x7e]{0,511}$/.test(trimmed)) {
+    warnings.push(
+      `Ignored invalid Reality spider-x (spx) path on "${nodeName}"; expected printable "/" path.`,
+    );
+    return undefined;
+  }
+  return trimmed;
+}
+
+function normalizeHy2Bandwidth(rawBw: string | null | undefined): string | null {
+  if (!rawBw) return null;
+  const trimmed = rawBw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const val = Number.parseFloat(trimmed);
+    return val > 0 ? `${trimmed} Mbps` : null;
+  }
+  if (/^\d+(?:\.\d+)?\s*[kmgt]?bps$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
 }
 
 function parseValidPortNumber(raw: string): number | null {
@@ -403,6 +479,7 @@ function applyTransportOptsFromQuery(
   transport: ProxyTransport,
   params: URLSearchParams,
   outboundConfig: Record<string, unknown>,
+  options?: { httpUpgrade?: boolean },
 ): void {
   const pathParam = params.get('path');
   const hostParam = params.get('host') ?? params.get('obfsParam');
@@ -415,6 +492,9 @@ function applyTransportOptsFromQuery(
     };
     if (hostParam) {
       wsOpts.headers = { Host: hostParam };
+    }
+    if (options?.httpUpgrade) {
+      wsOpts['v2ray-http-upgrade'] = true;
     }
     outboundConfig['ws-opts'] = wsOpts;
   } else if (transport === 'grpc') {
@@ -481,7 +561,14 @@ function parseVmessUri(
         return null;
       }
 
-      const transport = normalizeTransport(parsed.net, 'vmess');
+      const transportSpec = resolveTransportSpec(parsed.net, 'vmess');
+      if (transportSpec.kind === 'unsupported') {
+        warnings.push(
+          `Skipped vmess proxy "${name}" because transport "${transportSpec.rawNetwork}" is unsupported by Mihomo.`,
+        );
+        return null;
+      }
+      const transport = transportSpec.transport;
       const tls = parseTruthyFlag(parsed.tls);
       const rawSni =
         String(parsed.sni || (tls ? parsed.host : '') || '').trim() || undefined;
@@ -505,7 +592,17 @@ function parseVmessUri(
       const synthParams = new URLSearchParams();
       if (typeof parsed.path === 'string' && parsed.path) synthParams.set('path', parsed.path);
       if (typeof parsed.host === 'string' && parsed.host) synthParams.set('host', parsed.host);
-      applyTransportOptsFromQuery(transport, synthParams, outboundConfig);
+      if (typeof parsed.serviceName === 'string' && parsed.serviceName.trim()) {
+        synthParams.set('serviceName', parsed.serviceName.trim());
+      } else if (
+        typeof parsed['grpc-service-name'] === 'string' &&
+        parsed['grpc-service-name'].trim()
+      ) {
+        synthParams.set('serviceName', parsed['grpc-service-name'].trim());
+      }
+      applyTransportOptsFromQuery(transport, synthParams, outboundConfig, {
+        httpUpgrade: transportSpec.httpUpgrade,
+      });
 
       return parseProxyNodeWithDedupKey({
         id: buildDeterministicNodeId(sourceId, index, 'vmess', server, port, name),
@@ -564,7 +661,14 @@ function parseVmessUri(
   }
 
   const rawObfs = params.get('obfs') ?? params.get('type') ?? params.get('network');
-  const transport = normalizeTransport(rawObfs, 'vmess');
+  const transportSpec = resolveTransportSpec(rawObfs, 'vmess');
+  if (transportSpec.kind === 'unsupported') {
+    warnings.push(
+      `Skipped vmess proxy "${name}" because transport "${transportSpec.rawNetwork}" is unsupported by Mihomo.`,
+    );
+    return null;
+  }
+  const transport = transportSpec.transport;
   const tls = parseTruthyFlag(params.get('tls'));
   const sni = params.get('sni') ?? params.get('peer') ?? undefined;
   const skipCertVerify = parseTruthyFlag(
@@ -578,7 +682,9 @@ function parseVmessUri(
     cipher,
     udp: true,
   };
-  applyTransportOptsFromQuery(transport, params, outboundConfig);
+  applyTransportOptsFromQuery(transport, params, outboundConfig, {
+    httpUpgrade: transportSpec.httpUpgrade,
+  });
 
   return parseProxyNodeWithDedupKey({
     id: buildDeterministicNodeId(sourceId, index, 'vmess', hp.host, hp.port, name),
@@ -859,7 +965,17 @@ function parseSingleShareUri(
     const sid = params.get('sid');
     const flow = params.get('flow');
     const tls = security === 'tls' || security === 'reality' || Boolean(pbk);
-    const transport = normalizeTransport(params.get('type') ?? params.get('net'), 'vless');
+    const transportSpec = resolveTransportSpec(
+      params.get('type') ?? params.get('net'),
+      'vless',
+    );
+    if (transportSpec.kind === 'unsupported') {
+      warnings.push(
+        `Skipped vless proxy "${name}" because transport "${transportSpec.rawNetwork}" is unsupported by Mihomo.`,
+      );
+      return null;
+    }
+    const transport = transportSpec.transport;
 
     const outboundConfig: Record<string, unknown> = {
       uuid,
@@ -873,12 +989,20 @@ function parseSingleShareUri(
         warnings.push(`VLESS Reality URI "${name}" is missing public key (pbk)`);
         return null;
       }
+      const spiderX = normalizeRealitySpiderX(
+        params.get('spx') ?? params.get('spider-x'),
+        name,
+        warnings,
+      );
       outboundConfig['reality-opts'] = {
         'public-key': pbk,
         ...(sid ? { 'short-id': sid } : {}),
+        ...(spiderX ? { 'spider-x': spiderX } : {}),
       };
     }
-    applyTransportOptsFromQuery(transport, params, outboundConfig);
+    applyTransportOptsFromQuery(transport, params, outboundConfig, {
+      httpUpgrade: transportSpec.httpUpgrade,
+    });
 
     const resolvedSni = sniParam ?? (tls ? params.get('host') ?? undefined : undefined);
     return parseProxyNodeWithDedupKey({
@@ -907,7 +1031,17 @@ function parseSingleShareUri(
     }
     const security = (params.get('security') ?? 'tls').toLowerCase();
     const tls = security !== 'none';
-    const transport = normalizeTransport(params.get('type') ?? params.get('net'), 'trojan');
+    const transportSpec = resolveTransportSpec(
+      params.get('type') ?? params.get('net'),
+      'trojan',
+    );
+    if (transportSpec.kind === 'unsupported') {
+      warnings.push(
+        `Skipped trojan proxy "${name}" because transport "${transportSpec.rawNetwork}" is unsupported by Mihomo.`,
+      );
+      return null;
+    }
+    const transport = transportSpec.transport;
     const pbk = params.get('pbk');
     const sid = params.get('sid');
 
@@ -918,12 +1052,20 @@ function parseSingleShareUri(
     if (fp) outboundConfig['client-fingerprint'] = fp;
     if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
     if (security === 'reality' && pbk) {
+      const spiderX = normalizeRealitySpiderX(
+        params.get('spx') ?? params.get('spider-x'),
+        name,
+        warnings,
+      );
       outboundConfig['reality-opts'] = {
         'public-key': pbk,
         ...(sid ? { 'short-id': sid } : {}),
+        ...(spiderX ? { 'spider-x': spiderX } : {}),
       };
     }
-    applyTransportOptsFromQuery(transport, params, outboundConfig);
+    applyTransportOptsFromQuery(transport, params, outboundConfig, {
+      httpUpgrade: transportSpec.httpUpgrade,
+    });
 
     return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'trojan', parts.host, parts.port, name),
@@ -952,20 +1094,61 @@ function parseSingleShareUri(
     const outboundConfig: Record<string, unknown> = {
       password: auth,
     };
-    const obfs = params.get('obfs');
-    const obfsPassword = params.get('obfs-password') ?? params.get('obfsParam');
-    if (obfs && obfs !== 'none') {
+    const obfs = params.get('obfs')?.trim();
+    const obfsPassword =
+      params.get('obfs-password') ??
+      params.get('obfs_password') ??
+      params.get('obfsParam');
+    if (obfs && obfs.toLowerCase() !== 'none') {
       outboundConfig.obfs = obfs;
       if (obfsPassword) {
         outboundConfig['obfs-password'] = obfsPassword;
       }
+    } else if (!obfs && obfsPassword) {
+      outboundConfig.obfs = 'salamander';
+      outboundConfig['obfs-password'] = obfsPassword;
     }
+
+    const rawMport = params.get('mport') ?? params.get('ports');
     if (parts.extraPortSpec) {
       outboundConfig.ports = parts.extraPortSpec;
+    } else if (rawMport && rawMport.trim()) {
+      const normalizedMport = normalizePortHoppingSpec(rawMport.trim());
+      if (normalizedMport) {
+        outboundConfig.ports = normalizedMport.normalizedSpec;
+      } else {
+        warnings.push(`Ignored invalid hysteria2 mport "${rawMport}" on "${name}".`);
+      }
     }
+
+    const hopIntervalRaw = (
+      params.get('hop-interval') ?? params.get('hop_interval')
+    )?.trim();
+    if (hopIntervalRaw) {
+      const hopMatch = /^(\d+)s?$/i.exec(hopIntervalRaw);
+      const parsedHop = hopMatch?.[1] ? Number.parseInt(hopMatch[1], 10) : Number.NaN;
+      if (Number.isInteger(parsedHop) && parsedHop > 0) {
+        outboundConfig['hop-interval'] = parsedHop;
+      } else {
+        warnings.push(
+          `Ignored invalid hysteria2 hop-interval "${hopIntervalRaw}" on "${name}".`,
+        );
+      }
+    }
+
+    const upBw = normalizeHy2Bandwidth(params.get('upmbps') ?? params.get('up'));
+    if (upBw) outboundConfig.up = upBw;
+    const downBw = normalizeHy2Bandwidth(params.get('downmbps') ?? params.get('down'));
+    if (downBw) outboundConfig.down = downBw;
+
     if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
-    const pinSha256 = params.get('pinSHA256');
-    if (pinSha256) outboundConfig.fingerprint = pinSha256;
+    const rawPinSha256 = (params.get('pinSHA256') ?? params.get('pin-sha256'))?.trim();
+    if (rawPinSha256) {
+      const normalizedPin = rawPinSha256.replace(/^sha256\//i, '').trim();
+      if (normalizedPin) {
+        outboundConfig.fingerprint = normalizedPin;
+      }
+    }
 
     return parseProxyNodeWithDedupKey({
       id: buildDeterministicNodeId(sourceId, index, 'hysteria2', parts.host, parts.port, name),
@@ -1010,6 +1193,14 @@ function parseSingleShareUri(
       'congestion-controller': congestionControl,
     };
     if (udpRelayMode) outboundConfig['udp-relay-mode'] = udpRelayMode;
+    const disableSniRaw = params.get('disable_sni') ?? params.get('disable-sni');
+    if (disableSniRaw !== null) {
+      outboundConfig['disable-sni'] = parseTruthyFlag(disableSniRaw);
+    }
+    const reduceRttRaw = params.get('reduce_rtt') ?? params.get('reduce-rtt');
+    if (reduceRttRaw !== null) {
+      outboundConfig['reduce-rtt'] = parseTruthyFlag(reduceRttRaw);
+    }
     if (alpn && alpn.length > 0) outboundConfig.alpn = alpn;
 
     return parseProxyNodeWithDedupKey({
@@ -1245,6 +1436,48 @@ function parseAutoOrShareLine(
   return null;
 }
 
+function hasNonEmptyStringField(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function validateYamlProtocolFields(
+  protocol: ProxyProtocol,
+  outboundConfig: Record<string, unknown>,
+): string | null {
+  switch (protocol) {
+    case 'vless':
+    case 'vmess':
+      return hasNonEmptyStringField(outboundConfig.uuid)
+        ? null
+        : 'missing required non-empty "uuid"';
+    case 'ss':
+      if (!hasNonEmptyStringField(outboundConfig.cipher)) {
+        return 'missing required non-empty "cipher"';
+      }
+      if (!hasNonEmptyStringField(outboundConfig.password)) {
+        return 'missing required non-empty "password"';
+      }
+      return null;
+    case 'trojan':
+    case 'hysteria2':
+    case 'anytls':
+      return hasNonEmptyStringField(outboundConfig.password)
+        ? null
+        : 'missing required non-empty "password"';
+    case 'tuic': {
+      const hasToken = hasNonEmptyStringField(outboundConfig.token);
+      const hasUuidAndPassword =
+        hasNonEmptyStringField(outboundConfig.uuid) &&
+        typeof outboundConfig.password === 'string';
+      return hasToken || hasUuidAndPassword
+        ? null
+        : 'missing required "token" or ("uuid" + "password")';
+    }
+    default:
+      return null;
+  }
+}
+
 function parseYamlProxyEntries(
   entries: readonly unknown[],
   sourceId: string,
@@ -1293,7 +1526,14 @@ function parseYamlProxyEntries(
       continue;
     }
 
-    const transport = normalizeTransport(entry.network, protocol);
+    const transportSpec = resolveTransportSpec(entry.network, protocol);
+    if (transportSpec.kind === 'unsupported') {
+      warnings.push(
+        `Skipped ${protocol} node "${rawName}" at index ${i} because transport "${transportSpec.rawNetwork}" is unsupported by Mihomo.`,
+      );
+      continue;
+    }
+    const transport = transportSpec.transport;
     const inherentTls =
       protocol === 'trojan' ||
       protocol === 'hysteria2' ||
@@ -1346,7 +1586,36 @@ function parseYamlProxyEntries(
         outboundConfig[key] = val.trim();
         continue;
       }
+      if (
+        (key === 'password' ||
+          key === 'token' ||
+          key === 'uuid' ||
+          key === 'username' ||
+          key === 'cipher') &&
+        typeof val === 'number' &&
+        Number.isFinite(val)
+      ) {
+        outboundConfig[key] = String(val);
+        continue;
+      }
       outboundConfig[key] = val;
+    }
+
+    if (transportSpec.httpUpgrade) {
+      outboundConfig.network = 'ws';
+      const existingWsOpts = isRecord(outboundConfig['ws-opts'])
+        ? { ...outboundConfig['ws-opts'] }
+        : {};
+      existingWsOpts['v2ray-http-upgrade'] = true;
+      outboundConfig['ws-opts'] = existingWsOpts;
+    }
+
+    const missingFieldReason = validateYamlProtocolFields(protocol, outboundConfig);
+    if (missingFieldReason !== null) {
+      warnings.push(
+        `Skipped invalid ${protocol} node "${rawName}" at index ${i}: ${missingFieldReason}.`,
+      );
+      continue;
     }
 
     nodes.push(
@@ -1449,13 +1718,21 @@ export function parseProxyContent(input: {
     };
   }
 
-  // 3. If not already containing URI schemes, attempt Base64 subscription decode
+  // 3. Strip '#' comment lines before checking URI schemes / attempting Base64 subscription decode
+  const nonCommentLines = raw
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmedLine = line.trim();
+      return trimmedLine.length > 0 && !trimmedLine.startsWith('#');
+    });
+  const strippedForB64 = nonCommentLines.join('\n').trim();
+
   const hasExplicitScheme =
-    /(?:^|\s)[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw);
+    /(?:^|\s)[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(strippedForB64);
 
   let textToParseAsUris = raw;
-  if (!hasExplicitScheme) {
-    const decoded = decodeBase64Flexible(raw);
+  if (!hasExplicitScheme && strippedForB64.length > 0) {
+    const decoded = decodeBase64Flexible(strippedForB64);
     if (decoded) {
       const decodedTrimmed = decoded.replace(/^\uFEFF/, '').trim();
       const decodedYamlNodes = tryParseAsClashYaml(

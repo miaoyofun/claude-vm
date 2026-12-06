@@ -11,6 +11,7 @@ import {
   GeoAlignmentError,
   GeoAlignmentStateSchema,
   HostnameSchema,
+  IPC_CHANNELS,
   LocallyAdministeredUnicastMacSchema,
   MAX_AUTO_PARSE_LINES,
   MAX_AUTO_PROXY_LINES,
@@ -18,9 +19,15 @@ import {
   MountSecurityError,
   ProfileSchema,
   ProxyNodeSchema,
+  PruneCachesInputSchema,
+  PruneCachesResultSchema,
   SCRYPT_N_LEGACY,
   SCRYPT_N_V3,
   SmbiosIdentitySchema,
+  StorageCategoryEntrySchema,
+  StorageCategoryIdSchema,
+  StorageDiagnosticsReportSchema,
+  UpdateProfileInputSchema,
   assertZeroHostEnvLeak,
   buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
@@ -45,12 +52,19 @@ import {
   redactMountErrorDetail,
   replaceLiteralAll,
   resolveAlignedGeoLocale,
+  resolveEffectiveDisplayScale,
   resolveJailedProjectPath,
   runFleetIsolationAudit,
   sha256HexPure,
   toGuestMountPath,
   validateAuthorizedMount,
+  type ClaudeDeckBridgeApi,
   type Profile,
+  type PruneCachesInput,
+  type PruneCachesResult,
+  type StorageCategoryEntry,
+  type StorageCategoryId,
+  type StorageDiagnosticsReport,
 } from './index.js';
 
 const tempDirs: string[] = [];
@@ -456,31 +470,38 @@ describe('@claudedeck/shared security invariants', () => {
 
   describe('EnvSanitizer zero host env inheritance', () => {
     it('creates isolated guest env without reading process.env and rejects leaks', () => {
+      const prevAnthropicApiKey = process.env.ANTHROPIC_API_KEY;
       process.env.ANTHROPIC_API_KEY = 'sk-ant-host-secret';
-      const env = buildIsolatedGuestEnv({
-        tz: 'America/Los_Angeles',
-        posixLocale: 'en_US.UTF-8',
-        workspaceUser: 'alex42',
-        workspaceHome: '/home/alex42',
-        proxyHost: '10.200.1.1',
-        proxyPort: 24101,
-      });
+      try {
+        const env = buildIsolatedGuestEnv({
+          tz: 'America/Los_Angeles',
+          posixLocale: 'en_US.UTF-8',
+          workspaceUser: 'alex42',
+          workspaceHome: '/home/alex42',
+          proxyHost: '10.200.1.1',
+          proxyPort: 24101,
+        });
 
-      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
-      expect(env.TZ).toBe('America/Los_Angeles');
-      expect(env.LANG).toBe('en_US.UTF-8');
-      expect(env.LC_ALL).toBe('en_US.UTF-8');
-      expect(env.HOME).toBe('/home/alex42');
-      expect(env.ALL_PROXY).toBe('socks5h://10.200.1.1:24101');
+        expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+        expect(env.TZ).toBe('America/Los_Angeles');
+        expect(env.LANG).toBe('en_US.UTF-8');
+        expect(env.LC_ALL).toBe('en_US.UTF-8');
+        expect(env.HOME).toBe('/home/alex42');
+        expect(env.ALL_PROXY).toBe('socks5h://10.200.1.1:24101');
 
-      expect(() =>
-        assertZeroHostEnvLeak(env, {
-          hostHomeDir: os.homedir(),
-          hostUsername: os.userInfo().username,
-        }),
-      ).not.toThrow();
-
-      delete process.env.ANTHROPIC_API_KEY;
+        expect(() =>
+          assertZeroHostEnvLeak(env, {
+            hostHomeDir: os.homedir(),
+            hostUsername: os.userInfo().username,
+          }),
+        ).not.toThrow();
+      } finally {
+        if (prevAnthropicApiKey === undefined) {
+          delete process.env.ANTHROPIC_API_KEY;
+        } else {
+          process.env.ANTHROPIC_API_KEY = prevAnthropicApiKey;
+        }
+      }
     });
 
     it('rejects non-English locales, host home leaks, and sensitive env overrides', () => {
@@ -1525,6 +1546,90 @@ describe('@claudedeck/shared security invariants', () => {
       });
       expect(badProfile.success).toBe(false);
     });
+
+    it('detects collision-exit-ip (warning vs critical), collision-proxy-target, collision-account-email, and collision-audio-serial', () => {
+      // 1. collision-exit-ip: warning when < 2 colliding profiles are running or autoDispatch
+      const exitStopA = makeAuditProfile(41, { name: 'Exit-Stop-A', status: 'stopped' });
+      const exitRunB = makeAuditProfile(42, { name: 'Exit-Run-B', status: 'running' });
+      exitStopA.geo.resolvedExitIp = '203.0.113.55';
+      exitRunB.geo.resolvedExitIp = '203.0.113.55';
+
+      const exitWarnReport = runFleetIsolationAudit([exitStopA, exitRunB]);
+      const exitWarnFinding = exitWarnReport.findings.find((f) =>
+        f.id.startsWith('collision-exit-ip'),
+      );
+      expect(exitWarnFinding).toBeDefined();
+      expect(exitWarnFinding?.severity).toBe('warning');
+      expect(exitWarnFinding?.profileIds).toEqual([exitStopA.id, exitRunB.id]);
+
+      // collision-exit-ip: critical when >= 2 colliding profiles are running or have claudeAccount.autoDispatch === true
+      exitStopA.claudeAccount.autoDispatch = true;
+      const exitCritReport = runFleetIsolationAudit([exitStopA, exitRunB]);
+      const exitCritFinding = exitCritReport.findings.find((f) =>
+        f.id.startsWith('collision-exit-ip'),
+      );
+      expect(exitCritFinding).toBeDefined();
+      expect(exitCritFinding?.severity).toBe('critical');
+
+      // Also critical when both stopped but both have autoDispatch === true
+      const exitAutoC = makeAuditProfile(43, { name: 'Exit-Auto-C', status: 'stopped' });
+      const exitAutoD = makeAuditProfile(44, { name: 'Exit-Auto-D', status: 'stopped' });
+      exitAutoC.geo.resolvedExitIp = '203.0.113.99';
+      exitAutoD.geo.resolvedExitIp = '203.0.113.99';
+      exitAutoC.claudeAccount.autoDispatch = true;
+      exitAutoD.claudeAccount.autoDispatch = true;
+      const exitBothAutoReport = runFleetIsolationAudit([exitAutoC, exitAutoD]);
+      expect(
+        exitBothAutoReport.findings.find((f) => f.id.startsWith('collision-exit-ip'))?.severity,
+      ).toBe('critical');
+
+      // 2. collision-proxy-target: warning on shared mode:targetId, ignores distinct modes or unbound
+      const proxyA = makeAuditProfile(45, { name: 'Proxy-A', proxyTargetId: 'shared-node-1' });
+      const proxyB = makeAuditProfile(46, { name: 'Proxy-B', proxyTargetId: 'shared-node-1' });
+      const proxyDiffMode = makeAuditProfile(47, {
+        name: 'Proxy-Chain-SameId',
+        proxyTargetId: 'shared-node-1',
+      });
+      proxyDiffMode.proxy.mode = 'chain';
+
+      const proxyReport = runFleetIsolationAudit([proxyA, proxyB, proxyDiffMode]);
+      const proxyFinding = proxyReport.findings.find((f) =>
+        f.id.startsWith('collision-proxy-target'),
+      );
+      expect(proxyFinding).toBeDefined();
+      expect(proxyFinding?.severity).toBe('warning');
+      expect(proxyFinding?.profileIds).toEqual([proxyA.id, proxyB.id]);
+
+      // 3. collision-account-email: critical on case-insensitively trimmed email match
+      const emailA = makeAuditProfile(48, { name: 'Email-A' });
+      const emailB = makeAuditProfile(49, { name: 'Email-B' });
+      emailA.claudeAccount.email = 'Ops.Team@Example.COM';
+      emailB.claudeAccount.email = '  ops.team@example.com  ';
+
+      const emailReport = runFleetIsolationAudit([emailA, emailB]);
+      const emailFinding = emailReport.findings.find((f) =>
+        f.id.startsWith('collision-account-email'),
+      );
+      expect(emailFinding).toBeDefined();
+      expect(emailFinding?.severity).toBe('critical');
+      expect(emailFinding?.profileIds).toEqual([emailA.id, emailB.id]);
+
+      // 4. collision-audio-serial: critical on shared 4-char _xxxx USB audio serial suffix even across distinct audio models
+      const audioA = makeAuditProfile(50, { name: 'Audio-Focusrite' });
+      const audioB = makeAuditProfile(51, { name: 'Audio-Yamaha' });
+      audioA.fingerprint.audioDevice.sinkName = 'usb_focusrite_scarlett_2i2_4g_k9m2';
+      audioB.fingerprint.audioDevice.sinkName = 'usb_yamaha_ag03mk2_k9m2';
+
+      const audioReport = runFleetIsolationAudit([audioA, audioB]);
+      expect(audioReport.findings.some((f) => f.id.startsWith('collision-audio-sink'))).toBe(false);
+      const audioSerialFinding = audioReport.findings.find((f) =>
+        f.id.startsWith('collision-audio-serial'),
+      );
+      expect(audioSerialFinding).toBeDefined();
+      expect(audioSerialFinding?.severity).toBe('critical');
+      expect(audioSerialFinding?.profileIds).toEqual([audioA.id, audioB.id]);
+      expect(audioSerialFinding?.summary).toContain('_k9m2');
+    });
   });
 
   describe('Canonical .cdeck backup crypto (backup-crypto.ts)', () => {
@@ -2235,6 +2340,230 @@ describe('@claudedeck/shared security invariants', () => {
         dedupKey: sess1.dedupKey,
       });
       expect(parsedNode.dedupKey).toBe(sess1.dedupKey);
+    });
+
+    it('decodes vmess://<base64>?remarks=US:01 with colons in query parameters instead of skipping Base64 JSON decoding', () => {
+      const vmessUuid = '22222222-3333-4444-8555-cccccccccccc';
+      const vmessPayloadWithPs = Buffer.from(
+        JSON.stringify({
+          v: '2',
+          ps: 'US-West-Primary',
+          add: '198.51.100.77',
+          port: '8443',
+          id: vmessUuid,
+          aid: '0',
+          net: 'ws',
+          type: 'none',
+          host: 'cdn.example.com',
+          path: '/ws-tunnel',
+          tls: 'tls',
+          sni: 'sni.example.com',
+        }),
+        'utf8',
+      ).toString('base64');
+
+      const parsedWithQueryColon = parseAutoProxyLine(
+        `vmess://${vmessPayloadWithPs}?remarks=US:01&obfs=websocket`,
+      );
+      expect(parsedWithQueryColon.status).toBe('valid');
+      expect(parsedWithQueryColon.protocol).toBe('vmess');
+      expect(parsedWithQueryColon.server).toBe('198.51.100.77');
+      expect(parsedWithQueryColon.port).toBe(8443);
+      expect(parsedWithQueryColon.tls).toBe(true);
+      expect(parsedWithQueryColon.remark).toBe('US-West-Primary');
+      expect(parsedWithQueryColon.dedupKey).toBeTruthy();
+      expect(parsedWithQueryColon.dedupKey).not.toContain('vmess|raw|');
+      expect(parsedWithQueryColon.dedupKey).not.toContain('vmess|encoded|');
+      expect(parsedWithQueryColon.dedupKey).not.toContain(vmessUuid);
+
+      // Falls back to ?remarks=US:01 when JSON ps is empty and #fragment is absent
+      const vmessPayloadNoPs = Buffer.from(
+        JSON.stringify({
+          v: '2',
+          ps: '',
+          add: '198.51.100.78',
+          port: 443,
+          id: vmessUuid,
+          tls: 'tls',
+        }),
+        'utf8',
+      ).toString('base64');
+      const parsedQueryRemark = parseAutoProxyLine(`vmess://${vmessPayloadNoPs}?remarks=US:01`);
+      expect(parsedQueryRemark.status).toBe('valid');
+      expect(parsedQueryRemark.server).toBe('198.51.100.78');
+      expect(parsedQueryRemark.port).toBe(443);
+      expect(parsedQueryRemark.remark).toBe('US:01');
+
+      // Loopback guard still rejects self-referential port inside vmess://<b64>?remarks=Local:7890
+      const loopbackVmess = Buffer.from(
+        JSON.stringify({
+          v: '2',
+          add: '127.0.0.1',
+          port: 7890,
+          id: vmessUuid,
+        }),
+        'utf8',
+      ).toString('base64');
+      expect(parseAutoProxyLine(`vmess://${loopbackVmess}?remarks=Local:7890`).status).toBe(
+        'invalid',
+      );
+    });
+  });
+
+  describe('Storage diagnostics & prune IPC schemas and display scale helpers', () => {
+    it('validates StorageDiagnosticsReportSchema, PruneCachesInputSchema defaults, and PruneCachesResultSchema', () => {
+      expect(IPC_CHANNELS.STORAGE_DIAGNOSTICS).toBe('claudedeck:storage:diagnostics');
+      expect(IPC_CHANNELS.STORAGE_PRUNE_CACHES).toBe('claudedeck:storage:prune-caches');
+
+      const allCategoryIds: StorageCategoryId[] = [
+        'app-bundle',
+        'user-data',
+        'electron-cache',
+        'mihomo-cache',
+        'lima-cache',
+        'vm-disk',
+      ];
+      for (const id of allCategoryIds) {
+        expect(StorageCategoryIdSchema.parse(id)).toBe(id);
+      }
+      expect(StorageCategoryIdSchema.safeParse('unknown-cache').success).toBe(false);
+
+      const categoryEntry: StorageCategoryEntry = StorageCategoryEntrySchema.parse({
+        id: 'vm-disk',
+        label: 'Lima VM Sparse Disk',
+        available: true,
+        allocatedBytes: 2_147_483_648,
+        logicalBytes: 21_474_836_480,
+        reclaimableBytes: 536_870_912,
+        prunable: true,
+        statusNote: 'Sparse qcow2/raw difference detected',
+      });
+      expect(categoryEntry.prunable).toBe(true);
+
+      const report: StorageDiagnosticsReport = StorageDiagnosticsReportSchema.parse({
+        collectedAt: new Date().toISOString(),
+        platform: 'darwin',
+        arch: 'arm64',
+        vmStatus: 'running',
+        guestRootUsedBytes: 1_500_000_000,
+        guestRootTotalBytes: 20_000_000_000,
+        totalAllocatedBytes: 3_000_000_000,
+        totalLogicalBytes: 22_000_000_000,
+        totalReclaimableBytes: 800_000_000,
+        categories: [categoryEntry],
+      });
+      expect(report.categories).toHaveLength(1);
+
+      // Negative byte values must fail closed
+      expect(
+        StorageCategoryEntrySchema.safeParse({
+          ...categoryEntry,
+          allocatedBytes: -1,
+        }).success,
+      ).toBe(false);
+
+      const defaultPruneInput: PruneCachesInput = PruneCachesInputSchema.parse({});
+      expect(defaultPruneInput).toEqual({
+        limaDownloadCache: true,
+        guestVmCaches: true,
+        electronHttpCache: true,
+        mihomoAndScratchCache: true,
+      });
+
+      const selectivePruneInput = PruneCachesInputSchema.parse({
+        guestVmCaches: false,
+        electronHttpCache: false,
+      });
+      expect(selectivePruneInput.limaDownloadCache).toBe(true);
+      expect(selectivePruneInput.guestVmCaches).toBe(false);
+      expect(selectivePruneInput.electronHttpCache).toBe(false);
+      expect(selectivePruneInput.mihomoAndScratchCache).toBe(true);
+
+      const pruneResult: PruneCachesResult = PruneCachesResultSchema.parse({
+        prunedAt: new Date().toISOString(),
+        reclaimedAllocatedBytes: 512_000_000,
+        reclaimedLogicalBytes: 512_000_000,
+        steps: [
+          {
+            id: 'lima-cache',
+            status: 'pruned',
+            reclaimedBytes: 512_000_000,
+            detail: 'Removed cached cloud image tarballs',
+          },
+          {
+            id: 'guest-vm',
+            status: 'skipped',
+            reclaimedBytes: 0,
+            detail: 'VM stopped',
+          },
+        ],
+        diagnostics: report,
+      });
+      expect(pruneResult.steps).toHaveLength(2);
+
+      // Bridge API contract type check
+      type BridgeStorageCheck = Pick<
+        ClaudeDeckBridgeApi,
+        'getStorageDiagnostics' | 'pruneCaches'
+      >;
+      const typeCheckFn = (api: BridgeStorageCheck) => api;
+      expect(typeof typeCheckFn).toBe('function');
+    });
+
+    it('resolves effective display scale accurately and allows nullable display reset on UpdateProfileInputSchema', () => {
+      // Custom-configured display honors explicit pixelRatio even when screenWidth >= 2000
+      expect(
+        resolveEffectiveDisplayScale({
+          screenWidth: 2560,
+          pixelRatio: 1,
+          customConfigured: true,
+        }),
+      ).toBe(1);
+      expect(
+        resolveEffectiveDisplayScale({
+          screenWidth: 3840,
+          pixelRatio: 1,
+          customConfigured: true,
+        }),
+      ).toBe(1);
+      expect(
+        resolveEffectiveDisplayScale({
+          screenWidth: 1920,
+          pixelRatio: 2,
+          customConfigured: true,
+        }),
+      ).toBe(2);
+
+      // Automatic / legacy preset display upgrades >= 2000px width or pixelRatio >= 2 to 2x
+      expect(resolveEffectiveDisplayScale({ screenWidth: 1920, pixelRatio: 1 })).toBe(1);
+      expect(resolveEffectiveDisplayScale({ screenWidth: 1920, pixelRatio: 2 })).toBe(2);
+      expect(resolveEffectiveDisplayScale({ screenWidth: 2560, pixelRatio: 1 })).toBe(2);
+      expect(
+        resolveEffectiveDisplayScale({
+          screenWidth: 2000,
+          pixelRatio: 1,
+          customConfigured: false,
+        }),
+      ).toBe(2);
+
+      const profileId = crypto.randomUUID();
+      expect(
+        UpdateProfileInputSchema.parse({
+          id: profileId,
+          display: null,
+        }).display,
+      ).toBeNull();
+      expect(
+        UpdateProfileInputSchema.parse({
+          id: profileId,
+        }).display,
+      ).toBeUndefined();
+      expect(
+        UpdateProfileInputSchema.parse({
+          id: profileId,
+          display: { screenWidth: 2560, screenHeight: 1440, pixelRatio: 1 },
+        }).display,
+      ).toEqual({ screenWidth: 2560, screenHeight: 1440, pixelRatio: 1 });
     });
   });
 });

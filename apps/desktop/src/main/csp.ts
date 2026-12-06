@@ -7,6 +7,8 @@ import {
 
 export const GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS = 120_000;
 
+export const CSP_META_TAG_REGEX = /<meta\b(?=[^>]*\bhttp-equiv=(["'])Content-Security-Policy\1)[^>]*>/i;
+
 export interface GuestClipboardWriteRecord {
   sha256: string;
   senderId?: number;
@@ -21,9 +23,9 @@ export function hashClipboardTextSha256(text: string): string {
 /**
  * Enforces focus gating and cross-profile auto-relay protection for `CLIPBOARD_READ_TEXT`.
  * - Denies reads (`''`) when no trusted Claude-VM window is focused (unless `isSmokeTest`).
- * - Blocks automatic background/focus clipboard reads (`!userInitiated`) when the current host
- *   clipboard still matches text written by a DIFFERENT `originKey` (or fallback `webContents.id`)
- *   within the last 120s, preventing Guest A's clipboard write from auto-syncing into Guest B.
+ * - Blocks automatic background/focus clipboard reads (`!userInitiated`) for as long as the
+ *   current host clipboard SHA-256 matches text written by a DIFFERENT `originKey`
+ *   (or fallback `webContents.id`), preventing Guest A's clipboard write from auto-syncing into Guest B.
  */
 export function evaluateHostClipboardReadGuard(params: {
   boundedText: string;
@@ -55,12 +57,9 @@ export function evaluateHostClipboardReadGuard(params: {
     const effectiveReaderOrigin =
       params.originKey ?? `wc:${String(params.senderId ?? '')}`;
     if (effectiveWriterOrigin !== effectiveReaderOrigin) {
-      const now = params.nowMs ?? Date.now();
-      if (now - lastWrite.at <= GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS) {
-        const currentSha256 = hashClipboardTextSha256(params.boundedText);
-        if (currentSha256 === lastWrite.sha256) {
-          return '';
-        }
+      const currentSha256 = hashClipboardTextSha256(params.boundedText);
+      if (currentSha256 === lastWrite.sha256) {
+        return '';
       }
     }
   }

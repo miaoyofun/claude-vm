@@ -10,6 +10,7 @@ import {
   FleetAuditReportSchema,
   ProfileSchema,
   computeProfileSubnetSlot as computeProfileSubnetSlotShared,
+  resolveEffectiveDisplayScale,
   type AlignedGeoLocale,
   type Profile,
 } from '@claudedeck/shared';
@@ -25,6 +26,7 @@ import {
   deriveProfileWebglIdentity,
   isAllowedIsolatedNavigationUrl,
   isAllowedIsolatedRequestUrl,
+  resolveIsolatedNavigatorPlatform,
   resolveIsolatedTargetUrl,
   sanitizeIsolatedUserAgent,
   type Bounds,
@@ -583,7 +585,14 @@ describe('Isolated Window Helpers & Manager', () => {
       profileA.fingerprint.machineId,
       profileA.fingerprint.browserPolicy.graphicsBackend,
     );
-    const expectedUaMetadata = buildChromeUserAgentMetadata(expectedCleanUa);
+    const expectedNavPlatform = resolveIsolatedNavigatorPlatform(process.platform);
+    const expectedUaMetadata = buildChromeUserAgentMetadata(
+      expectedCleanUa,
+      process.platform,
+      process.arch,
+      expectedWebgl.renderer,
+    );
+    const expectedPixelRatio = resolveEffectiveDisplayScale(profileA.fingerprint.display);
     const decodedFpJson = Buffer.from(
       fpArg!.slice('--claudedeck-fp-b64='.length),
       'base64',
@@ -593,7 +602,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(decodedFp).toEqual({
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
-      pixelRatio: profileA.fingerprint.display.pixelRatio,
+      pixelRatio: expectedPixelRatio,
       webgl: 'disabled',
       canvas: 'block-readback',
       browserLang: 'en-US',
@@ -619,12 +628,15 @@ describe('Isolated Window Helpers & Manager', () => {
       'Page.enable',
       'Page.addScriptToEvaluateOnNewDocument',
       'Target.setAutoAttach',
+      'Target.getTargetInfo',
+      'Target.setDiscoverTargets',
     ]);
     expect(winA.cdpCommands[0]!.params).toEqual({ timezoneId: 'America/New_York' });
     expect(winA.cdpCommands[1]!.params).toEqual({ locale: 'en-US' });
     expect(winA.cdpCommands[2]!.params).toEqual({
       userAgent: expectedCleanUa,
       acceptLanguage: 'en-US,en;q=0.9',
+      platform: expectedNavPlatform,
       userAgentMetadata: expectedUaMetadata,
     });
     expect(winA.cdpCommands[3]!.params).toEqual({
@@ -636,7 +648,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(winA.cdpCommands[6]!.params).toEqual({
       width: 0,
       height: 0,
-      deviceScaleFactor: profileA.fingerprint.display.pixelRatio,
+      deviceScaleFactor: expectedPixelRatio,
       mobile: false,
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
@@ -654,7 +666,7 @@ describe('Isolated Window Helpers & Manager', () => {
       flatten: true,
     });
 
-    // Verify Target.attachedToTarget propagates TZ, Locale, UA+ClientHints, and hardwareConcurrency overrides to worker & runs Runtime.runIfWaitingForDebugger
+    // Verify Target.attachedToTarget propagates TZ, Locale, UA+ClientHints, and hardwareConcurrency overrides to worker via Debugger.setInstrumentationBreakpoint (without leaving Runtime.enable active) & runs Runtime.runIfWaitingForDebugger
     const cdpCountBeforeWorker = winA.cdpCommands.length;
     for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
       msgListener({}, 'Target.attachedToTarget', {
@@ -663,7 +675,12 @@ describe('Isolated Window Helpers & Manager', () => {
         waitingForDebugger: true,
       });
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      const cmds = winA.cdpCommands
+        .slice(cdpCountBeforeWorker)
+        .filter((c) => c.sessionId === 'worker-sess-1');
+      expect(cmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+    });
     const workerCmds = winA.cdpCommands
       .slice(cdpCountBeforeWorker)
       .filter((c) => c.sessionId === 'worker-sess-1');
@@ -673,8 +690,8 @@ describe('Isolated Window Helpers & Manager', () => {
       'Emulation.setUserAgentOverride',
       'Emulation.setHardwareConcurrencyOverride',
       'Target.setAutoAttach',
-      'Runtime.enable',
-      'Runtime.evaluate',
+      'Debugger.enable',
+      'Debugger.setInstrumentationBreakpoint',
       'Runtime.runIfWaitingForDebugger',
     ]);
     expect(workerCmds[0]!.params).toEqual({ timezoneId: 'America/New_York' });
@@ -682,6 +699,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(workerCmds[2]!.params).toEqual({
       userAgent: expectedCleanUa,
       acceptLanguage: 'en-US,en;q=0.9',
+      platform: expectedNavPlatform,
       userAgentMetadata: expectedUaMetadata,
     });
     expect(workerCmds[3]!.params).toEqual({
@@ -692,8 +710,32 @@ describe('Isolated Window Helpers & Manager', () => {
       waitForDebuggerOnStart: true,
       flatten: true,
     });
-    expect(workerCmds[6]!.params?.silent).toBe(true);
-    expect(String(workerCmds[6]!.params?.expression ?? '')).toContain('WorkerNavigator');
+    expect(workerCmds[6]!.params).toEqual({
+      instrumentation: 'beforeScriptExecution',
+    });
+
+    // Debugger.paused on beforeScriptExecution evaluates workerWorldScript once, resumes, and disables Debugger cleanly
+    const cdpCountBeforePaused = winA.cdpCommands.length;
+    for (const msgListener of winA.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Debugger.paused', { reason: 'instrumentation' }, 'worker-sess-1');
+      // Duplicate Debugger.paused for same session MUST be ignored by one-shot guard
+      msgListener({}, 'Debugger.paused', { reason: 'instrumentation' }, 'worker-sess-1');
+    }
+    await vi.waitFor(() => {
+      const pausedCmds = winA.cdpCommands
+        .slice(cdpCountBeforePaused)
+        .filter((c) => c.sessionId === 'worker-sess-1');
+      expect(pausedCmds.map((c) => c.method)).toEqual([
+        'Runtime.evaluate',
+        'Debugger.resume',
+        'Debugger.disable',
+      ]);
+    });
+    const pausedEvalCmd = winA.cdpCommands
+      .slice(cdpCountBeforePaused)
+      .find((c) => c.sessionId === 'worker-sess-1' && c.method === 'Runtime.evaluate')!;
+    expect(pausedEvalCmd.params?.silent).toBe(true);
+    expect(String(pausedEvalCmd.params?.expression ?? '')).toContain('WorkerNavigator');
 
     // Async Runtime.executionContextCreated on tracked worker session evaluates workerWorldScript in contextId
     const cdpCountBeforeWorkerCtx = winA.cdpCommands.length;
@@ -702,11 +744,15 @@ describe('Isolated Window Helpers & Manager', () => {
         context: { id: 7 },
       }, 'worker-sess-1');
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      const workerCtxCmds = winA.cdpCommands
+        .slice(cdpCountBeforeWorkerCtx)
+        .filter((c) => c.sessionId === 'worker-sess-1');
+      expect(workerCtxCmds).toHaveLength(1);
+    });
     const workerCtxCmds = winA.cdpCommands
       .slice(cdpCountBeforeWorkerCtx)
       .filter((c) => c.sessionId === 'worker-sess-1');
-    expect(workerCtxCmds).toHaveLength(1);
     expect(workerCtxCmds[0]!.method).toBe('Runtime.evaluate');
     expect(workerCtxCmds[0]!.params?.contextId).toBe(7);
     expect(String(workerCtxCmds[0]!.params?.expression ?? '')).toContain('WorkerNavigator');
@@ -716,7 +762,7 @@ describe('Isolated Window Helpers & Manager', () => {
       msgListener({}, 'Target.detachedFromTarget', { sessionId: 'worker-sess-1' });
       msgListener({}, 'Runtime.executionContextCreated', { context: { id: 8 } }, 'worker-sess-1');
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.resolve();
     expect(
       winA.cdpCommands.some(
         (c) => c.sessionId === 'worker-sess-1' && c.params?.contextId === 8,
@@ -736,7 +782,12 @@ describe('Isolated Window Helpers & Manager', () => {
         waitingForDebugger: true,
       });
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      const cmds = winA.cdpCommands
+        .slice(cdpCountBeforeIframe)
+        .filter((c) => c.sessionId === 'iframe-sess-1');
+      expect(cmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+    });
     const iframeCmds = winA.cdpCommands
       .slice(cdpCountBeforeIframe)
       .filter((c) => c.sessionId === 'iframe-sess-1');
@@ -759,7 +810,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(iframeCmds[6]!.params).toEqual({
       width: 0,
       height: 0,
-      deviceScaleFactor: profileA.fingerprint.display.pixelRatio,
+      deviceScaleFactor: expectedPixelRatio,
       mobile: false,
       screenWidth: profileA.fingerprint.display.screenWidth,
       screenHeight: profileA.fingerprint.display.screenHeight,
@@ -1095,7 +1146,8 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(openHandlerHolder.current?.({ url: 'https://claude.ai/chats' })).toEqual({
       action: 'deny',
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.resolve();
+    await Promise.resolve();
 
     // Arm mid-tiling destruction of win 1 -> show() MUST NOT be called on destroyed win 1
     showCalledByWinId.set(-1, 1);
@@ -1106,12 +1158,12 @@ describe('Isolated Window Helpers & Manager', () => {
   });
 
   it('sanitizes Electron and app UA tokens, guards tileSideBySide show() when show: false, and aborts in-flight openWindow on closeAll()', async () => {
-    // 1. UA sanitization strips Electron/*, claudedeck-desktop/*, and custom app names cleanly
+    // 1. UA sanitization strips Electron/*, claudedeck-desktop/*, and custom app names cleanly while applying Chrome 110+ UA Reduction (Chrome/<major>.0.0.0)
     const stripped = sanitizeIsolatedUserAgent(
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) claudedeck-desktop/0.1.0 Chrome/134.0.6998.44 Electron/35.0.2 Safari/537.36',
     );
     expect(stripped).toBe(
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.44 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
     );
     expect(stripped).not.toContain('Electron/');
     expect(stripped).not.toContain('claudedeck-desktop/');
@@ -1121,7 +1173,7 @@ describe('Isolated Window Helpers & Manager', () => {
       'Claude-VM',
     );
     expect(claudeVmStripped).toBe(
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.129 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
     );
     expect(claudeVmStripped).not.toContain('Claude-VM/');
     expect(claudeVmStripped).not.toContain('Electron/');
@@ -1157,14 +1209,19 @@ describe('Isolated Window Helpers & Manager', () => {
     await hiddenMgr.closeAll();
 
     // 3. closeAll() aborts an in-flight openWindow() via closeAllGeneration and drains profileLocks
-    const slowMock = createMockElectronRuntime(undefined, { loadDelayMs: 40 });
+    const slowMock = createMockElectronRuntime(undefined, { loadDelayMs: 80 });
     const slowMgr = new IsolatedWindowManager({ electronModule: slowMock.runtime });
     const pSlow = makeProfile({ name: 'Slow-Open', mixedPort: 24132, dnsPort: 34132 });
     const openPromise = slowMgr.openWindow(pSlow, geoUs, {
       profileId: pSlow.id,
       target: 'claude-web',
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(
+      () => {
+        expect(slowMock.createdWindows).toHaveLength(1);
+      },
+      { interval: 2 },
+    );
     const closeAllPromise = slowMgr.closeAll();
     await expect(openPromise).rejects.toThrow(/closeAll/i);
     await closeAllPromise;
@@ -1180,12 +1237,12 @@ describe('Isolated Window Helpers & Manager', () => {
     );
     expect(macMeta).toEqual({
       brands: [
-        { brand: 'Not/A)Brand', version: '99' },
+        { brand: 'Not:A-Brand', version: '8' },
         { brand: 'Chromium', version: '156' },
         { brand: 'Google Chrome', version: '156' },
       ],
       fullVersionList: [
-        { brand: 'Not/A)Brand', version: '99.0.0.0' },
+        { brand: 'Not:A-Brand', version: '8.0.0.0' },
         { brand: 'Chromium', version: '156.0.8078.129' },
         { brand: 'Google Chrome', version: '156.0.8078.129' },
       ],
@@ -1197,7 +1254,18 @@ describe('Isolated Window Helpers & Manager', () => {
       mobile: false,
       bitness: '64',
       wow64: false,
+      formFactors: ['Desktop'],
     });
+
+    // Coherent darwin architecture='arm' when Apple Silicon M-series WebGL renderer is selected even on Rosetta/x64 arch
+    const macRosettaMSeriesMeta = buildChromeUserAgentMetadata(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/134.0.6998.44 Safari/537.36',
+      'darwin',
+      'x64',
+      'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)',
+    );
+    expect(macRosettaMSeriesMeta.architecture).toBe('arm');
+    expect(macRosettaMSeriesMeta.fullVersion).toBe('134.0.6998.44');
 
     const winMeta = buildChromeUserAgentMetadata(
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.1.2.3 Safari/537.36',
@@ -1208,13 +1276,18 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(winMeta.platformVersion).toBe('15.0.0');
     expect(winMeta.architecture).toBe('x86');
     expect(winMeta.fullVersion).toBe('142.1.2.3');
-    expect(winMeta.brands[1]).toEqual({ brand: 'Chromium', version: '142' });
+    expect(winMeta.formFactors).toEqual(['Desktop']);
+    expect(winMeta.brands).toContainEqual({ brand: 'Chromium', version: '142' });
 
     const linuxMeta = buildChromeUserAgentMetadata('Mozilla/5.0 Safari/537.36', 'linux', 'x64');
     expect(linuxMeta.platform).toBe('Linux');
     expect(linuxMeta.platformVersion).toBe('6.8.0');
     expect(linuxMeta.architecture).toBe('x86');
     expect(linuxMeta.fullVersion).toBe('134.0.0.0');
+    expect(linuxMeta.formFactors).toEqual(['Desktop']);
+    expect(resolveIsolatedNavigatorPlatform('darwin')).toBe('MacIntel');
+    expect(resolveIsolatedNavigatorPlatform('win32')).toBe('Win32');
+    expect(resolveIsolatedNavigatorPlatform('linux')).toBe('Linux x86_64');
 
     // Deterministic hardware profile derivation + valid buckets across 100 distinct machineIds
     const sampleId = 'a'.repeat(32);
@@ -1344,7 +1417,10 @@ describe('Isolated Window Helpers & Manager', () => {
           waitingForDebugger: true,
         });
       }
-      await new Promise((r) => setTimeout(r, 10));
+      await vi.waitFor(() => {
+        const cmds = win.cdpCommands.filter((c) => c.sessionId === sessId);
+        expect(cmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+      });
       const cmds = win.cdpCommands.filter((c) => c.sessionId === sessId);
       expect(cmds.map((c) => c.method)).toEqual([
         'Emulation.setTimezoneOverride',
@@ -1352,8 +1428,8 @@ describe('Isolated Window Helpers & Manager', () => {
         'Emulation.setUserAgentOverride',
         'Emulation.setHardwareConcurrencyOverride',
         'Target.setAutoAttach',
-        'Runtime.enable',
-        'Runtime.evaluate',
+        'Debugger.enable',
+        'Debugger.setInstrumentationBreakpoint',
         'Runtime.runIfWaitingForDebugger',
       ]);
     }
@@ -1487,9 +1563,9 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(sOff.getContext('webgl')).toBeNull();
     expect(sOff.getContext('webgl2')).toBeNull();
     expect(sOff.getContext('webgpu')).toBeNull();
-    await expect(sOff.convertToBlob()).rejects.toThrow(/Canvas readback is blocked/i);
+    await expect(sOff.convertToBlob()).rejects.toThrow(/Tainted OffscreenCanvases may not be exported/i);
     const sCtx2d = sOff.getContext('2d') as InstanceType<typeof strictWorker.MockOffscreenCtx2D>;
-    expect(() => sCtx2d.getImageData(0, 0, 4, 4)).toThrow(/Canvas readback is blocked/i);
+    expect(() => sCtx2d.getImageData(0, 0, 4, 4)).toThrow(/tainted by cross-origin data/i);
 
     // Mode 2: Native WebGL + Canvas with noiseSeed inside WorkerGlobalScope
     const nativeWorkerScript = buildIsolatedWorkerWorldScript({
@@ -1592,6 +1668,326 @@ describe('Isolated Window Helpers & Manager', () => {
     const silentAudio = new parentFrame.FrameAudioBuffer();
     expect(Array.from(silentAudio.getChannelData())).toEqual(new Array(32).fill(0));
   });
+
+  it('scopes Target.targetCreated shared_worker attachment to ownBrowserContextId, falls back cleanly when Debugger.enable rejects, and prevents orphaned partitions in clearProfilePartition', async () => {
+    const userDataDir = createTempDir('isolated-userdata-');
+    const mockEnv = createMockElectronRuntime();
+
+    // Override sendCommand on created windows to return browserContextId='ctx-own' on Target.getTargetInfo
+    // and optionally reject Debugger.enable for session 'fallback-worker-sess'
+    const origBW = mockEnv.runtime.BrowserWindow;
+    mockEnv.runtime.BrowserWindow = class CustomMockBW extends origBW {
+      constructor(opts?: Record<string, unknown>) {
+        super(opts);
+        const origSend = this.webContents.debugger.sendCommand.bind(this.webContents.debugger);
+        this.webContents.debugger.sendCommand = async (
+          method: string,
+          params?: Record<string, unknown>,
+          sessionId?: string,
+        ) => {
+          if (method === 'Target.getTargetInfo' && !sessionId) {
+            await origSend(method, params, sessionId);
+            return { targetInfo: { targetId: 'page-1', browserContextId: 'ctx-own' } };
+          }
+          if (method === 'Debugger.enable' && sessionId === 'fallback-worker-sess') {
+            throw new Error('Debugger domain unsupported in mock');
+          }
+          if (
+            method === 'Debugger.setInstrumentationBreakpoint' &&
+            sessionId === 'real-bp-worker-sess'
+          ) {
+            await origSend(method, params, sessionId);
+            return { breakpointId: 'bp-before-script-1' };
+          }
+          return origSend(method, params, sessionId);
+        };
+      }
+    };
+
+    const manager = new IsolatedWindowManager({
+      electronModule: mockEnv.runtime,
+      userDataDir,
+    });
+    const geo: AlignedGeoLocale = {
+      tz: 'America/Chicago',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    // 1. clearProfilePartition on never-instantiated profile without disk dir:
+    //    must NOT call session.fromPartition and must NOT materialize an empty dir!
+    const neverOpened = makeProfile({ name: 'Never-Opened', mixedPort: 24150, dnsPort: 34150 });
+    await manager.clearProfilePartition(neverOpened.id);
+    expect(mockEnv.sessionCalls).toHaveLength(0);
+    expect(
+      fs.existsSync(path.join(userDataDir, 'Partitions', `claudedeck-p-${neverOpened.id}`)),
+    ).toBe(false);
+
+    // 2. clearProfilePartition on uninstantiated profile WITH pre-existing disk dir:
+    //    removes disk dir without instantiating Chromium session!
+    const diskOnly = makeProfile({ name: 'Disk-Only', mixedPort: 24151, dnsPort: 34151 });
+    const diskOnlyDir = path.join(userDataDir, 'Partitions', `claudedeck-p-${diskOnly.id}`);
+    fs.mkdirSync(path.join(diskOnlyDir, 'Cache'), { recursive: true });
+    fs.writeFileSync(path.join(diskOnlyDir, 'Cache', 'data_0'), 'cached');
+    await manager.clearProfilePartition(diskOnly.id);
+    expect(mockEnv.sessionCalls).toHaveLength(0);
+    expect(fs.existsSync(diskOnlyDir)).toBe(false);
+
+    // 3. Open window -> verify Target.targetCreated attaches ONLY to matching browserContextId='ctx-own'
+    const liveProfile = makeProfile({ name: 'Live-Worker', mixedPort: 24152, dnsPort: 34152 });
+    const livePartDir = path.join(userDataDir, 'Partitions', `claudedeck-p-${liveProfile.id}`);
+    fs.mkdirSync(livePartDir, { recursive: true });
+    await manager.openWindow(liveProfile, geo, {
+      profileId: liveProfile.id,
+      target: 'claude-web',
+    });
+    const win = mockEnv.createdWindows[0]!;
+
+    for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+      // Foreign profile's shared_worker -> MUST be ignored!
+      msgListener({}, 'Target.targetCreated', {
+        targetInfo: {
+          targetId: 'sw-foreign',
+          type: 'shared_worker',
+          browserContextId: 'ctx-other-profile',
+        },
+      });
+      // Same profile's shared_worker -> MUST trigger Target.attachToTarget!
+      msgListener({}, 'Target.targetCreated', {
+        targetInfo: {
+          targetId: 'sw-own',
+          type: 'shared_worker',
+          browserContextId: 'ctx-own',
+        },
+      });
+    }
+    await vi.waitFor(() => {
+      const attachCmds = win.cdpCommands.filter((c) => c.method === 'Target.attachToTarget');
+      expect(attachCmds).toHaveLength(1);
+      expect(attachCmds[0]!.params).toEqual({ targetId: 'sw-own', flatten: true });
+    });
+
+    // 4. Fallback when Debugger.enable rejects -> Runtime.enable -> Runtime.evaluate -> Runtime.disable (never left enabled!)
+    for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'fallback-worker-sess',
+        targetInfo: { targetId: 'sw-own', type: 'shared_worker', url: 'https://claude.ai/shared.js' },
+        waitingForDebugger: true,
+      });
+    }
+    await vi.waitFor(() => {
+      const fbCmds = win.cdpCommands.filter((c) => c.sessionId === 'fallback-worker-sess');
+      expect(fbCmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+    });
+    const fbMethods = win.cdpCommands
+      .filter((c) => c.sessionId === 'fallback-worker-sess')
+      .map((c) => c.method);
+    expect(fbMethods).toEqual([
+      'Emulation.setTimezoneOverride',
+      'Emulation.setLocaleOverride',
+      'Emulation.setUserAgentOverride',
+      'Emulation.setHardwareConcurrencyOverride',
+      'Target.setAutoAttach',
+      'Runtime.enable',
+      'Runtime.evaluate',
+      'Runtime.disable',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+
+    // 4b. Real Chromium breakpointId + callFrameId path: removeBreakpoint -> evaluateOnCallFrame -> resume -> disable
+    for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'real-bp-worker-sess',
+        targetInfo: { targetId: 'w-real', type: 'worker', url: 'blob:https://claude.ai/real' },
+        waitingForDebugger: true,
+      });
+    }
+    await vi.waitFor(() => {
+      const cmds = win.cdpCommands.filter((c) => c.sessionId === 'real-bp-worker-sess');
+      expect(cmds.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(true);
+    });
+    const prePauseIdx = win.cdpCommands.length;
+    for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+      msgListener(
+        {},
+        'Debugger.paused',
+        { reason: 'instrumentation', callFrames: [{ callFrameId: 'frame-top-0' }] },
+        'real-bp-worker-sess',
+      );
+    }
+    await vi.waitFor(() => {
+      const postPause = win.cdpCommands
+        .slice(prePauseIdx)
+        .filter((c) => c.sessionId === 'real-bp-worker-sess');
+      expect(postPause.map((c) => c.method)).toEqual([
+        'Debugger.removeBreakpoint',
+        'Debugger.evaluateOnCallFrame',
+        'Debugger.resume',
+        'Debugger.disable',
+      ]);
+      expect(postPause[0]!.params).toEqual({ breakpointId: 'bp-before-script-1' });
+      expect(postPause[1]!.params?.callFrameId).toBe('frame-top-0');
+    });
+
+    // 4c. Already-running worker (waitingForDebugger: false) evaluates directly without Debugger.enable
+    for (const msgListener of win.debuggerListeners.get('message') ?? []) {
+      msgListener({}, 'Target.attachedToTarget', {
+        sessionId: 'running-sw-sess',
+        targetInfo: { targetId: 'sw-running', type: 'shared_worker', url: 'https://claude.ai/sw.js' },
+        waitingForDebugger: false,
+      });
+    }
+    await vi.waitFor(() => {
+      const runningSwCmds = win.cdpCommands.filter((c) => c.sessionId === 'running-sw-sess');
+      expect(runningSwCmds.map((c) => c.method)).toEqual([
+        'Emulation.setTimezoneOverride',
+        'Emulation.setLocaleOverride',
+        'Emulation.setUserAgentOverride',
+        'Emulation.setHardwareConcurrencyOverride',
+        'Target.setAutoAttach',
+        'Runtime.evaluate',
+        'Runtime.runIfWaitingForDebugger',
+      ]);
+    });
+
+    // 5. clearProfilePartition on instantiated partition invokes Chromium session clear methods
+    await manager.clearProfilePartition(liveProfile.id);
+    expect(mockEnv.sessionCalls).toHaveLength(1);
+    expect(mockEnv.sessionCalls[0]!.clearStorageDataCalls).toBe(1);
+    expect(mockEnv.sessionCalls[0]!.clearCacheCalls).toBe(1);
+  });
+
+  it('aligns screenHeight upper bound to 2400 and applies resolveEffectiveDisplayScale for 3840x2160 default vs custom 1x profiles', async () => {
+    // 1. buildIsolatedPageWorldScript supports 2400 height and clamps above 2400
+    const script2400 = buildIsolatedPageWorldScript({
+      screenWidth: 3840,
+      screenHeight: 2400,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    expect(script2400).toContain('"screenHeight":2400');
+
+    const scriptClamped = buildIsolatedPageWorldScript({
+      screenWidth: 3840,
+      screenHeight: 2800,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    expect(scriptClamped).toContain('"screenHeight":2400');
+
+    // 2. 3840x2160 preset with pixelRatio=1 & customConfigured=undefined resolves to 2x;
+    //    3840x2160 with customConfigured=true & pixelRatio=1 preserves 1x!
+    const { runtime, createdWindows } = createMockElectronRuntime();
+    const manager = new IsolatedWindowManager({
+      preloadPath: '/app/dist-electron/preload/isolated-window.cjs',
+      electronModule: runtime,
+    });
+    const geoUs: AlignedGeoLocale = {
+      tz: 'America/Los_Angeles',
+      posixLocale: 'en_US.UTF-8',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    };
+
+    const baseFp = generateFingerprint({
+      screenWidth: 3840,
+      screenHeight: 2160,
+      pixelRatio: 1,
+      customDisplay: false,
+    });
+    expect(baseFp.display.pixelRatio).toBe(1);
+    expect(baseFp.display.customConfigured).toBeUndefined();
+
+    const preset4kProfile = makeProfile({
+      name: 'Preset-4K-Auto-2x',
+      mixedPort: 24110,
+      dnsPort: 34110,
+      fingerprint: baseFp,
+    });
+
+    const custom4k1xFp = generateFingerprint({
+      screenWidth: 3840,
+      screenHeight: 2160,
+      pixelRatio: 1,
+      customDisplay: true,
+    });
+    expect(custom4k1xFp.display.pixelRatio).toBe(1);
+    expect(custom4k1xFp.display.customConfigured).toBe(true);
+
+    const custom4k1xProfile = makeProfile({
+      name: 'Custom-4K-Explicit-1x',
+      mixedPort: 24111,
+      dnsPort: 34111,
+      fingerprint: custom4k1xFp,
+    });
+
+    await manager.openWindow(preset4kProfile, geoUs, {
+      profileId: preset4kProfile.id,
+      target: 'self-test',
+    });
+    await manager.openWindow(custom4k1xProfile, geoUs, {
+      profileId: custom4k1xProfile.id,
+      target: 'self-test',
+    });
+
+    const winPreset = createdWindows[0]!;
+    const presetArgs = (winPreset.options.webPreferences as Record<string, unknown>)
+      .additionalArguments as string[];
+    const presetPayload = JSON.parse(
+      Buffer.from(
+        presetArgs.find((a) => a.startsWith('--claudedeck-fp-b64='))!.slice('--claudedeck-fp-b64='.length),
+        'base64',
+      ).toString('utf8'),
+    ) as Record<string, unknown>;
+    expect(presetPayload.pixelRatio).toBe(2);
+    const presetMetricsCmd = winPreset.cdpCommands.find(
+      (c) => c.method === 'Emulation.setDeviceMetricsOverride',
+    )!;
+    expect(presetMetricsCmd.params?.deviceScaleFactor).toBe(2);
+    const presetPageScriptCmd = winPreset.cdpCommands.find(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument',
+    )!;
+    expect(String(presetPageScriptCmd.params?.source ?? '')).toContain('"pixelRatio":2');
+
+    const winCustom = createdWindows[1]!;
+    const customArgs = (winCustom.options.webPreferences as Record<string, unknown>)
+      .additionalArguments as string[];
+    const customPayload = JSON.parse(
+      Buffer.from(
+        customArgs.find((a) => a.startsWith('--claudedeck-fp-b64='))!.slice('--claudedeck-fp-b64='.length),
+        'base64',
+      ).toString('utf8'),
+    ) as Record<string, unknown>;
+    expect(customPayload.pixelRatio).toBe(1);
+    const customMetricsCmd = winCustom.cdpCommands.find(
+      (c) => c.method === 'Emulation.setDeviceMetricsOverride',
+    )!;
+    expect(customMetricsCmd.params?.deviceScaleFactor).toBe(1);
+    const customPageScriptCmd = winCustom.cdpCommands.find(
+      (c) => c.method === 'Page.addScriptToEvaluateOnNewDocument',
+    )!;
+    expect(String(customPageScriptCmd.params?.source ?? '')).toContain('"pixelRatio":1');
+
+    // tileSideBySide preserves tracked effectivePixelRatio (2 for preset4kProfile, 1 for custom4k1xProfile)
+    await manager.tileSideBySide([preset4kProfile.id, custom4k1xProfile.id]);
+    const lastPresetMetrics = [...winPreset.cdpCommands]
+      .reverse()
+      .find((c) => c.method === 'Emulation.setDeviceMetricsOverride')!;
+    const lastCustomMetrics = [...winCustom.cdpCommands]
+      .reverse()
+      .find((c) => c.method === 'Emulation.setDeviceMetricsOverride')!;
+    expect(lastPresetMetrics.params?.deviceScaleFactor).toBe(2);
+    expect(lastCustomMetrics.params?.deviceScaleFactor).toBe(1);
+
+    await manager.closeAll();
+  });
 });
 
 describe('Fleet Isolation Audit', () => {
@@ -1606,12 +2002,20 @@ describe('Fleet Isolation Audit', () => {
       name: 'Clean-1',
       mixedPort: 24100,
       dnsPort: 34100,
+      proxyTargetId: 'node-us-1',
+      expectedCountryCode: 'US',
+      resolvedCountryCode: 'US',
+      resolvedExitIp: '73.162.10.22',
       authorizedMounts: [{ id: 'm1', hostPath: projA, guestAlias: 'alpha', readOnly: false }],
     });
     const p2 = makeProfile({
       name: 'Clean-2',
       mixedPort: 24101,
       dnsPort: 34101,
+      proxyTargetId: 'node-uk-2',
+      expectedCountryCode: 'GB',
+      resolvedCountryCode: 'GB',
+      resolvedExitIp: '81.2.69.142',
       resolvedTimezone: 'Europe/London',
       resolvedLocale: 'en_GB.UTF-8',
       resolvedBrowserLang: 'en-GB',

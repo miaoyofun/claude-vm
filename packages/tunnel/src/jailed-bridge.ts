@@ -36,6 +36,40 @@ const WINDOWS_UNC_PREFIX_REGEX = /^\\\\/;
 const EMBEDDED_WINDOWS_DRIVE_PATH_REGEX = /(^|[=,:;])[A-Za-z]:(?:[\\/]|$)/;
 const SHORT_FLAG_WINDOWS_DRIVE_REGEX = /^-+[A-Za-z][A-Za-z]:[\\/]/;
 const PATH_LIKE_TOKEN_REGEX = /^[A-Za-z0-9._@+~ -]+([\\/]+[A-Za-z0-9._@+~ -]+)*[\\/]*$/;
+const FORBIDDEN_EXEC_LONG_FLAGS = new Set([
+  '--eval',
+  '--print',
+  '--import',
+  '--require',
+  '--upload-pack',
+  '--exec',
+]);
+const FORBIDDEN_EXEC_SHORT_FLAGS = new Set(['-e', '-p', '-c']);
+
+function isForbiddenExecFlag(arg: string): boolean {
+  if (!arg.startsWith('-') || arg === '-' || arg === '--') {
+    return false;
+  }
+  if (arg.startsWith('--')) {
+    const eqIdx = arg.indexOf('=');
+    const flagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+    return FORBIDDEN_EXEC_LONG_FLAGS.has(flagName);
+  }
+  const shortPrefix = arg.slice(0, 2);
+  if (FORBIDDEN_EXEC_SHORT_FLAGS.has(shortPrefix)) {
+    return true;
+  }
+  const eqIdx = arg.indexOf('=');
+  const cluster = eqIdx > 0 ? arg.slice(1, eqIdx) : arg.slice(1);
+  if (/^[A-Za-z]+$/.test(cluster)) {
+    for (const ch of cluster) {
+      if (ch === 'e' || ch === 'p' || ch === 'c') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export interface JailedMountInfo {
   guestAlias: string;
@@ -890,13 +924,21 @@ export class JailedProjectBridge {
       await fs.promises.mkdir(resolvedParent, { recursive: true });
 
       // Re-verify canonical parent after mkdir and keep leaf un-dereferenced so lstat + O_NOFOLLOW catch symlinks
-      const verifiedParent = this.resolveCheckedPath(entry, parentRel);
+      const verifiedParent = normalizeNoTrailingSep(
+        fs.realpathSync.native(this.resolveCheckedPath(entry, parentRel)),
+      );
+      if (!isSameOrSubPath(entry.pinnedCanonicalRoot, verifiedParent)) {
+        throw new MountSecurityError(
+          `Symlink escape outside "${toGuestMountPath(guestAlias)}" is forbidden.`,
+        );
+      }
       const leafName = path.basename(relativePath);
       if (!leafName || leafName === '.' || leafName === '..') {
         throw new MountSecurityError('Target relativePath for writeFile must name a file.');
       }
       const finalTarget = path.join(verifiedParent, leafName);
 
+      let targetMode = 0o600;
       try {
         const existingLstat = await fs.promises.lstat(finalTarget);
         if (existingLstat.isDirectory()) {
@@ -909,38 +951,47 @@ export class JailedProjectBridge {
             `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
           );
         }
+        if (!existingLstat.isFile()) {
+          throw new MountSecurityError(
+            `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+          );
+        }
+        const rawPerm = existingLstat.mode & 0o777;
+        targetMode = rawPerm > 0 ? rawPerm : 0o600;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
           throw err;
         }
       }
 
-      // Open atomically with O_NOFOLLOW to eliminate TOCTOU symlink race between lstat and write
+      // Stage payload into a sibling temp file opened with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+      // datasync/sync, re-verify destination lstat, and atomically rename into place.
+      const tempPath = path.join(
+        verifiedParent,
+        `.claudedeck-tmp-${crypto.randomBytes(12).toString('hex')}`,
+      );
       const openFlags =
         fs.constants.O_WRONLY |
         fs.constants.O_CREAT |
-        fs.constants.O_TRUNC |
+        fs.constants.O_EXCL |
         (fs.constants.O_NOFOLLOW ?? 0);
 
-      let fh: fs.promises.FileHandle;
+      let fh: fs.promises.FileHandle | null = null;
+      let tempCreated = false;
       try {
-        fh = await fs.promises.open(finalTarget, openFlags, 0o600);
-      } catch (openErr) {
-        const code = (openErr as NodeJS.ErrnoException).code;
-        if (code === 'ELOOP' || code === 'EMLINK' || code === 'EFTYPE') {
-          throw new MountSecurityError(
-            `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
-          );
+        try {
+          fh = await fs.promises.open(tempPath, openFlags, targetMode);
+          tempCreated = true;
+        } catch (openErr) {
+          const code = (openErr as NodeJS.ErrnoException).code;
+          if (code === 'ELOOP' || code === 'EMLINK' || code === 'EFTYPE') {
+            throw new MountSecurityError(
+              `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+            );
+          }
+          throw openErr;
         }
-        if (code === 'EISDIR') {
-          throw new MountSecurityError(
-            `Cannot overwrite directory "${formatGuestDisplayPath(guestAlias, relativePath)}" with a file.`,
-          );
-        }
-        throw openErr;
-      }
 
-      try {
         const openedStat = await fh.stat();
         if (!openedStat.isFile()) {
           throw new MountSecurityError(
@@ -948,8 +999,58 @@ export class JailedProjectBridge {
           );
         }
         await fh.writeFile(buf);
-      } finally {
+        if (process.platform !== 'win32') {
+          await fh.chmod(targetMode);
+        }
+        try {
+          await fh.datasync();
+        } catch {
+          await fh.sync();
+        }
         await fh.close();
+        fh = null;
+
+        const recheckedParent = normalizeNoTrailingSep(
+          fs.realpathSync.native(this.resolveCheckedPath(entry, parentRel)),
+        );
+        if (recheckedParent !== verifiedParent) {
+          throw new MountSecurityError(
+            `Parent directory changed concurrently while writing "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+          );
+        }
+
+        try {
+          const destLstat = await fs.promises.lstat(finalTarget);
+          if (destLstat.isDirectory()) {
+            throw new MountSecurityError(
+              `Cannot overwrite directory "${formatGuestDisplayPath(guestAlias, relativePath)}" with a file.`,
+            );
+          }
+          if (destLstat.isSymbolicLink()) {
+            throw new MountSecurityError(
+              `Refusing to write through symbolic link "${formatGuestDisplayPath(guestAlias, relativePath)}".`,
+            );
+          }
+          if (!destLstat.isFile()) {
+            throw new MountSecurityError(
+              `Target "${formatGuestDisplayPath(guestAlias, relativePath)}" is not a regular file.`,
+            );
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw err;
+          }
+        }
+
+        await fs.promises.rename(tempPath, finalTarget);
+        tempCreated = false;
+      } finally {
+        if (fh !== null) {
+          await fh.close().catch(() => undefined);
+        }
+        if (tempCreated) {
+          await fs.promises.unlink(tempPath).catch(() => undefined);
+        }
       }
     } catch (err) {
       throw this.sanitizeBridgeError(err, mount, relativePath);
@@ -1022,6 +1123,12 @@ export class JailedProjectBridge {
       for (const arg of args) {
         if (typeof arg !== 'string' || arg.includes('\0')) {
           throw new MountSecurityError('Invalid command argument (null byte or non-string).');
+        }
+        if (isForbiddenExecFlag(arg)) {
+          const flagLabel = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+          throw new MountSecurityError(
+            `Command flag "${flagLabel}" is forbidden by jailed execution policy.`,
+          );
         }
         if (hasForbiddenExecPathToken(arg)) {
           throw new MountSecurityError(

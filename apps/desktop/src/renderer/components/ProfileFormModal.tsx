@@ -22,7 +22,7 @@ import type {
   RuntimeMode,
   WebGLPolicy,
 } from '@claudedeck/shared';
-import { validateMountPathClientPreview } from '../bridge/mock-bridge.js';
+import { validateMountPathClientPreview } from '../bridge/mount-preview-validator.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
@@ -173,6 +173,7 @@ export function ProfileFormModal({
   const [name, setName] = useState('');
   const [group, setGroup] = useState('Production');
   const [tagsInput, setTagsInput] = useState('');
+  const [notes, setNotes] = useState('');
   const [accentColor, setAccentColor] = useState<string>('#0ea5e9');
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('local-container');
   const [localeMode, setLocaleMode] = useState<LocaleMode>('en_US');
@@ -276,6 +277,7 @@ export function ProfileFormModal({
       setName(editingProfile.name);
       setGroup(editingProfile.group);
       setTagsInput(editingProfile.tags.join(', '));
+      setNotes(editingProfile.notes ?? '');
       setAccentColor(editingProfile.accentColor);
       setRuntimeMode(editingProfile.runtimeMode);
       setLocaleMode(editingProfile.geo.localeMode);
@@ -319,6 +321,7 @@ export function ProfileFormModal({
       setName('');
       setGroup('Production');
       setTagsInput('');
+      setNotes('');
       setAccentColor('#0ea5e9');
       setRuntimeMode('local-container');
       setLocaleMode('en_US');
@@ -605,6 +608,7 @@ export function ProfileFormModal({
           name: trimmedName,
           group: trimmedGroup || 'Default',
           tags,
+          notes: notes.trim().slice(0, 1000),
           accentColor,
           runtimeMode,
           localeMode,
@@ -714,7 +718,7 @@ export function ProfileFormModal({
           name: trimmedName,
           group: trimmedGroup || 'Default',
           tags,
-          notes: '',
+          notes: notes.trim().slice(0, 1000),
           accentColor,
           runtimeMode,
           localeMode,
@@ -911,6 +915,30 @@ export function ProfileFormModal({
             ))}
           </div>
         </div>
+      </div>
+
+      <div className="field">
+        <label htmlFor="pf-notes" className="field__label">
+          {isEn ? (
+            'Notes'
+          ) : (
+            <>
+              备注<span className="sr-only"> (Notes)</span>
+            </>
+          )}
+        </label>
+        <textarea
+          id="pf-notes"
+          className="textarea"
+          rows={2}
+          maxLength={1000}
+          placeholder={t(
+            '可选备注（如账号归属、业务用途、住宅 ISP 续费日期，最多 1000 字）...',
+            'Optional operator notes (account owner, project purpose, ISP renewal date, max 1000 chars)...',
+          )}
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+        />
       </div>
 
       {/* Conditional Remote VPS WSS + Cert Pinning Section */}

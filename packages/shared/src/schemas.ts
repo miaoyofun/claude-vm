@@ -153,6 +153,17 @@ export const DisplayIdentitySchema = z
   );
 export type DisplayIdentity = z.infer<typeof DisplayIdentitySchema>;
 
+export function resolveEffectiveDisplayScale(display: {
+  screenWidth: number;
+  pixelRatio: number;
+  customConfigured?: boolean;
+}): 1 | 2 {
+  if (display.customConfigured === true) {
+    return display.pixelRatio >= 2 ? 2 : 1;
+  }
+  return display.pixelRatio >= 2 || display.screenWidth >= 2000 ? 2 : 1;
+}
+
 export const BrowserFingerprintPolicySchema = z.object({
   webgl: WebGLPolicySchema,
   canvas: CanvasPolicySchema,

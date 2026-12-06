@@ -9,9 +9,11 @@ import {
   Copy,
   Download,
   Edit3,
+  FolderInput,
   FolderLock,
   Globe,
   MonitorPlay,
+  Network,
   Play,
   Plus,
   RotateCcw,
@@ -21,6 +23,7 @@ import {
   Square,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
@@ -30,6 +33,7 @@ import type {
   ProxyNode,
   ResetIdentityMode,
   RuntimeMode,
+  UpdateProfileInput,
 } from '@claudedeck/shared';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
@@ -55,6 +59,8 @@ export interface ProfilesViewProps {
   onBatchVerifyEgress: (profileIds: string[]) => void;
   onVerifyAllEgress?: () => Promise<void> | void;
   onRefresh?: () => Promise<void> | void;
+  onUpdateProfile?: (input: UpdateProfileInput) => Promise<Profile> | Promise<void> | void;
+  onNotify?: (notice: { tone: 'ok' | 'warn' | 'error' | 'info'; message: string }) => void;
   onBatchLaunchProfiles: (profileIds: string[]) => void;
   onBatchStopProfiles: (profileIds: string[]) => void;
   onTileTwoProfiles: (profileIds: [string, string]) => void;
@@ -139,6 +145,8 @@ export function ProfilesView({
   onBatchVerifyEgress,
   onVerifyAllEgress,
   onRefresh,
+  onUpdateProfile,
+  onNotify,
   onBatchLaunchProfiles,
   onBatchStopProfiles,
   onTileTwoProfiles,
@@ -178,6 +186,28 @@ export function ProfilesView({
   const localBatchVerifyingRef = useRef(false);
   const exportBusyRef = useRef(false);
   const importBusyRef = useRef(false);
+  const batchMutatingRef = useRef(false);
+
+  // Destructive delete confirmation modal state (single or batch)
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<
+    | { mode: 'single'; profile: Profile }
+    | { mode: 'batch'; profiles: Profile[] }
+    | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Batch Proxy Rebind modal state
+  const [batchProxyModalOpen, setBatchProxyModalOpen] = useState(false);
+  const [batchProxyMode, setBatchProxyMode] = useState<'node' | 'chain'>('node');
+  const [batchProxyTargetId, setBatchProxyTargetId] = useState<string>('');
+  const [batchProxyBusy, setBatchProxyBusy] = useState(false);
+  const [batchProxyError, setBatchProxyError] = useState<string | null>(null);
+
+  // Batch Move Group modal state
+  const [batchGroupModalOpen, setBatchGroupModalOpen] = useState(false);
+  const [batchGroupValue, setBatchGroupValue] = useState<string>('');
+  const [batchGroupBusy, setBatchGroupBusy] = useState(false);
+  const [batchGroupError, setBatchGroupError] = useState<string | null>(null);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -185,6 +215,9 @@ export function ProfilesView({
   const exportPayloadId = useId();
   const importPassId = useId();
   const importPayloadId = useId();
+  const batchProxyModeId = useId();
+  const batchProxyTargetIdAttr = useId();
+  const batchGroupInputId = useId();
 
   useEffect(() => {
     const handleGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -267,6 +300,7 @@ export function ProfilesView({
       const haystack = [
         p.name,
         p.group,
+        p.notes,
         ...p.tags,
         p.fingerprint.hostname,
         p.fingerprint.macAddress,
@@ -505,6 +539,212 @@ export function ProfilesView({
   const anySelectedBusy =
     isBatchVerifying || activeSelectedIds.some((id) => busyProfileIds.has(id));
 
+  const selectedProfileObjects = useMemo(() => {
+    const map = new Map(profiles.map((p) => [p.id, p]));
+    return activeSelectedIds
+      .map((id) => map.get(id))
+      .filter((p): p is Profile => Boolean(p));
+  }, [activeSelectedIds, profiles]);
+
+  const isProfileStoppedForMutation = (p: Profile): boolean =>
+    p.status !== 'running' && p.status !== 'provisioning' && p.status !== 'stopping';
+
+  const applyProfileUpdate = async (input: UpdateProfileInput): Promise<void> => {
+    if (onUpdateProfile) {
+      await onUpdateProfile(input);
+    } else {
+      await api.updateProfile(input);
+    }
+  };
+
+  const emitBatchFeedback = (tone: 'ok' | 'warn' | 'error' | 'info', message: string) => {
+    if (onNotify) {
+      onNotify({ tone, message });
+    } else if (tone !== 'info') {
+      setLocalBatchNotice({ tone, message });
+    } else {
+      setLocalBatchNotice({ tone: 'ok', message });
+    }
+  };
+
+  const openBatchProxyModal = () => {
+    setBatchProxyMode('node');
+    setBatchProxyTargetId(proxyNodes[0]?.id ?? '');
+    setBatchProxyError(null);
+    setBatchProxyModalOpen(true);
+  };
+
+  const handleConfirmBatchProxy = async () => {
+    if (batchMutatingRef.current) return;
+    const stoppedTargets = selectedProfileObjects.filter(isProfileStoppedForMutation);
+    const skippedRunning = selectedProfileObjects.length - stoppedTargets.length;
+    if (stoppedTargets.length === 0) {
+      setBatchProxyError(
+        t(
+          '所选环境均在运行中，请先停止环境后再批量改绑代理。',
+          'All selected profiles are currently running. Stop them before rebinding proxies.',
+        ),
+      );
+      return;
+    }
+
+    batchMutatingRef.current = true;
+    setBatchProxyBusy(true);
+    setBatchProxyError(null);
+    try {
+      let updatedCount = 0;
+      for (const prof of stoppedTargets) {
+        await applyProfileUpdate({
+          id: prof.id,
+          proxyMode: batchProxyMode,
+          proxyTargetId: batchProxyTargetId || null,
+        });
+        updatedCount += 1;
+      }
+      await onRefresh?.();
+      setBatchProxyModalOpen(false);
+      const skippedZh = skippedRunning > 0 ? `（已跳过 ${skippedRunning} 个运行中环境）` : '';
+      const skippedEn = skippedRunning > 0 ? ` (skipped ${skippedRunning} running)` : '';
+      emitBatchFeedback(
+        skippedRunning > 0 ? 'warn' : 'ok',
+        t(
+          `批量改绑代理完成：已更新 ${updatedCount} 个已停止环境${skippedZh}。`,
+          `Batch proxy rebind complete: updated ${updatedCount} stopped profile(s)${skippedEn}.`,
+        ),
+      );
+    } catch (err) {
+      setBatchProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      batchMutatingRef.current = false;
+      setBatchProxyBusy(false);
+    }
+  };
+
+  const openBatchGroupModal = () => {
+    setBatchGroupValue(selectedProfileObjects[0]?.group ?? 'Production');
+    setBatchGroupError(null);
+    setBatchGroupModalOpen(true);
+  };
+
+  const handleConfirmBatchGroup = async () => {
+    if (batchMutatingRef.current) return;
+    const trimmedGroup = batchGroupValue.trim();
+    if (!trimmedGroup || trimmedGroup.length > 48) {
+      setBatchGroupError(
+        t(
+          '请输入 1–48 字符的目标分组名称。',
+          'Enter a target group name between 1 and 48 characters.',
+        ),
+      );
+      return;
+    }
+    const stoppedTargets = selectedProfileObjects.filter(isProfileStoppedForMutation);
+    const skippedRunning = selectedProfileObjects.length - stoppedTargets.length;
+    if (stoppedTargets.length === 0) {
+      setBatchGroupError(
+        t(
+          '所选环境均在运行中，请先停止环境后再批量移动分组。',
+          'All selected profiles are currently running. Stop them before moving groups.',
+        ),
+      );
+      return;
+    }
+
+    batchMutatingRef.current = true;
+    setBatchGroupBusy(true);
+    setBatchGroupError(null);
+    try {
+      let movedCount = 0;
+      for (const prof of stoppedTargets) {
+        await applyProfileUpdate({
+          id: prof.id,
+          group: trimmedGroup,
+        });
+        movedCount += 1;
+      }
+      await onRefresh?.();
+      setBatchGroupModalOpen(false);
+      const skippedZh = skippedRunning > 0 ? `（已跳过 ${skippedRunning} 个运行中环境）` : '';
+      const skippedEn = skippedRunning > 0 ? ` (skipped ${skippedRunning} running)` : '';
+      emitBatchFeedback(
+        skippedRunning > 0 ? 'warn' : 'ok',
+        t(
+          `批量移动分组完成：已将 ${movedCount} 个环境移至「${trimmedGroup}」${skippedZh}。`,
+          `Batch group move complete: moved ${movedCount} profile(s) to "${trimmedGroup}"${skippedEn}.`,
+        ),
+      );
+    } catch (err) {
+      setBatchGroupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      batchMutatingRef.current = false;
+      setBatchGroupBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteConfirmTarget || batchMutatingRef.current) return;
+    if (deleteConfirmTarget.mode === 'single') {
+      const targetId = deleteConfirmTarget.profile.id;
+      setDeleteConfirmTarget(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(targetId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetId);
+        return next;
+      });
+      onDeleteProfile(targetId);
+      return;
+    }
+
+    const targets = deleteConfirmTarget.profiles;
+    const deletable = targets.filter(isProfileStoppedForMutation);
+    const skippedRunning = targets.length - deletable.length;
+    if (deletable.length === 0) {
+      setDeleteConfirmTarget(null);
+      emitBatchFeedback(
+        'warn',
+        t(
+          '所选环境均在运行中，请先停止后再批量删除。',
+          'All selected profiles are running; stop them before batch deleting.',
+        ),
+      );
+      return;
+    }
+
+    batchMutatingRef.current = true;
+    setDeleteBusy(true);
+    try {
+      const removedIds = new Set<string>();
+      for (const prof of deletable) {
+        await api.deleteProfile(prof.id);
+        removedIds.add(prof.id);
+      }
+      await onRefresh?.();
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of removedIds) {
+          next.delete(id);
+        }
+        return next;
+      });
+      setDeleteConfirmTarget(null);
+      const skippedZh = skippedRunning > 0 ? `（已跳过 ${skippedRunning} 个运行中环境）` : '';
+      const skippedEn = skippedRunning > 0 ? ` (skipped ${skippedRunning} running)` : '';
+      emitBatchFeedback(
+        skippedRunning > 0 ? 'warn' : 'info',
+        t(
+          `已批量移除 ${removedIds.size} 个隔离环境及关联加密凭据${skippedZh}。`,
+          `Removed ${removedIds.size} profile(s) and associated encrypted credentials${skippedEn}.`,
+        ),
+      );
+    } catch (err) {
+      emitBatchFeedback('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      batchMutatingRef.current = false;
+      setDeleteBusy(false);
+    }
+  };
+
   const handleVerifyAllEgressClick = async () => {
     if (isBatchVerifying || localBatchVerifyingRef.current) return;
     if (onVerifyAllEgress) {
@@ -654,22 +894,36 @@ export function ProfilesView({
 
       <div className="toolbar">
         <div className="toolbar-group">
-          <div className="search-field">
+          <div className="search-field search-field--clearable">
             <input
               ref={searchInputRef}
               type="search"
               className="input input--search"
               aria-label="Search isolated profiles"
               placeholder={t(
-                '搜索环境、主机名或出口 IP...',
-                'Search profiles, hostname, or exit IP...',
+                '搜索环境、备注、主机名或出口 IP...',
+                'Search profiles, notes, hostname, or exit IP...',
               )}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            <kbd className="kbd-shortcut" aria-hidden="true">
-              ⌘K
-            </kbd>
+            {searchQuery.length > 0 ? (
+              <button
+                type="button"
+                className="proxy-search-clear"
+                aria-label={t('清除搜索 (Clear profile search)', 'Clear profile search')}
+                onClick={() => {
+                  setSearchQuery('');
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : (
+              <kbd className="kbd-shortcut" aria-hidden="true">
+                ⌘K
+              </kbd>
+            )}
           </div>
           <div className="segmented-control" role="group" aria-label="Filter by profile status">
             <button
@@ -758,7 +1012,7 @@ export function ProfilesView({
         <div
           role="region"
           aria-label="Batch Profile Actions"
-          className="batch-toolbar"
+          className="batch-toolbar batch-action-bar"
         >
           <div className="badge-row">
             <span className="badge badge--cyan">
@@ -889,6 +1143,36 @@ export function ProfilesView({
             <button
               type="button"
               className="btn btn--sm"
+              disabled={anySelectedBusy}
+              onClick={openBatchProxyModal}
+            >
+              <Network size={13} aria-hidden="true" />
+              {isEn ? (
+                'Batch Bind Proxy'
+              ) : (
+                <>
+                  批量改绑代理<span className="sr-only"> (Batch Bind Proxy)</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={anySelectedBusy}
+              onClick={openBatchGroupModal}
+            >
+              <FolderInput size={13} aria-hidden="true" />
+              {isEn ? (
+                'Batch Move Group'
+              ) : (
+                <>
+                  批量移动分组<span className="sr-only"> (Batch Move Group)</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
               onClick={openExportBackupModal}
             >
               <Download size={13} aria-hidden="true" />
@@ -897,6 +1181,26 @@ export function ProfilesView({
               ) : (
                 <>
                   导出加密备份<span className="sr-only"> .cdeck (Export Encrypted Backup)</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm btn--danger"
+              disabled={anySelectedBusy}
+              onClick={() =>
+                setDeleteConfirmTarget({
+                  mode: 'batch',
+                  profiles: selectedProfileObjects,
+                })
+              }
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              {isEn ? (
+                'Batch Delete'
+              ) : (
+                <>
+                  批量删除<span className="sr-only"> (Batch Delete)</span>
                 </>
               )}
             </button>
@@ -1111,6 +1415,17 @@ export function ProfilesView({
                               </span>
                             ))}
                           </div>
+                        ) : null}
+                        {profile.notes.trim().length > 0 ? (
+                          <span
+                            className="profile-note-chip"
+                            data-testid={`profile-note-${profile.id}`}
+                            title={profile.notes.trim().slice(0, 512)}
+                          >
+                            {profile.notes.trim().length > 72
+                              ? `${profile.notes.trim().slice(0, 71)}…`
+                              : profile.notes.trim()}
+                          </span>
                         ) : null}
                       </div>
                     </th>
@@ -1433,7 +1748,9 @@ export function ProfilesView({
                             type="button"
                             className="btn btn--sm btn--danger"
                             disabled={isBusy}
-                            onClick={() => onDeleteProfile(profile.id)}
+                            onClick={() =>
+                              setDeleteConfirmTarget({ mode: 'single', profile })
+                            }
                           >
                             <Trash2 size={12} aria-hidden="true" />
                             {isEn ? (
@@ -1709,6 +2026,262 @@ export function ProfilesView({
             )}
           </span>
         </label>
+      </ModalDialog>
+
+      {/* Batch Bind Proxy Modal */}
+      <ModalDialog
+        open={batchProxyModalOpen}
+        disableClose={batchProxyBusy}
+        title={t('批量改绑代理', 'Batch Bind Proxy')}
+        subtitle={t(
+          '为所选已停止环境统一绑定目标代理节点或代理链，并清空旧出口核验缓存（运行中环境将安全跳过）',
+          'Rebind selected stopped profiles to a target proxy node or chain and reset stale egress verification',
+        )}
+        onClose={() => {
+          if (!batchProxyBusy) setBatchProxyModalOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={batchProxyBusy}
+              onClick={() => setBatchProxyModalOpen(false)}
+            >
+              {t('取消', 'Cancel')}
+              {!isEn ? <span className="sr-only"> (Cancel)</span> : null}
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={batchProxyBusy}
+              onClick={() => void handleConfirmBatchProxy()}
+            >
+              {batchProxyBusy
+                ? t('改绑中...', 'Applying...')
+                : t('确认批量改绑', 'Apply Proxy Binding')}
+            </button>
+          </>
+        }
+      >
+        {batchProxyError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>{batchProxyError}</span>
+          </div>
+        ) : null}
+
+        <div className="badge-row">
+          <span className="badge badge--cyan">
+            {t(
+              `已选 ${selectedProfileObjects.length} 个环境（已停止 ${selectedProfileObjects.filter(isProfileStoppedForMutation).length} 个）`,
+              `${selectedProfileObjects.length} selected (${selectedProfileObjects.filter(isProfileStoppedForMutation).length} stopped)`,
+            )}
+          </span>
+        </div>
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor={batchProxyModeId} className="field__label">
+              {t('代理绑定模式', 'Proxy Binding Mode')}
+            </label>
+            <select
+              id={batchProxyModeId}
+              className="select"
+              value={batchProxyMode}
+              disabled={batchProxyBusy}
+              onChange={(e) => {
+                const next = e.target.value as 'node' | 'chain';
+                setBatchProxyMode(next);
+                setBatchProxyTargetId(
+                  next === 'node' ? (proxyNodes[0]?.id ?? '') : (proxyChains[0]?.id ?? ''),
+                );
+              }}
+            >
+              <option value="node">{t('单节点直绑', 'Single Proxy Node')}</option>
+              <option value="chain">{t('多跳链式代理', 'Multi-Hop Chain')}</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor={batchProxyTargetIdAttr} className="field__label">
+              {t('目标代理节点 / 代理链', 'Target Proxy Node / Chain')}
+            </label>
+            <select
+              id={batchProxyTargetIdAttr}
+              className="select"
+              value={batchProxyTargetId}
+              disabled={batchProxyBusy}
+              onChange={(e) => setBatchProxyTargetId(e.target.value)}
+            >
+              <option value="">
+                {t('-- 解除绑定（启动门禁阻断） --', '-- Unbind (Blocked at Preflight) --')}
+              </option>
+              {batchProxyMode === 'node'
+                ? proxyNodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      [{n.protocol.toUpperCase()}] {n.name} ({n.server}:{n.port})
+                    </option>
+                  ))
+                : proxyChains.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      [CHAIN {c.hopNodeIds.length}-HOP] {c.name}
+                    </option>
+                  ))}
+            </select>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Batch Move Group Modal */}
+      <ModalDialog
+        open={batchGroupModalOpen}
+        disableClose={batchGroupBusy}
+        title={t('批量移动分组', 'Batch Move Group')}
+        subtitle={t(
+          '将所选已停止隔离环境批量归类至指定分组',
+          'Move selected stopped profiles into a target group',
+        )}
+        onClose={() => {
+          if (!batchGroupBusy) setBatchGroupModalOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={batchGroupBusy}
+              onClick={() => setBatchGroupModalOpen(false)}
+            >
+              {t('取消', 'Cancel')}
+              {!isEn ? <span className="sr-only"> (Cancel)</span> : null}
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={batchGroupBusy}
+              onClick={() => void handleConfirmBatchGroup()}
+            >
+              {batchGroupBusy ? t('移动中...', 'Moving...') : t('确认移动分组', 'Move to Group')}
+            </button>
+          </>
+        }
+      >
+        {batchGroupError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>{batchGroupError}</span>
+          </div>
+        ) : null}
+
+        <div className="field">
+          <label htmlFor={batchGroupInputId} className="field__label">
+            {t('目标分组名称', 'Target Group Name')}
+          </label>
+          <input
+            id={batchGroupInputId}
+            className="input"
+            maxLength={48}
+            placeholder="Production / Research / Team-B"
+            value={batchGroupValue}
+            disabled={batchGroupBusy}
+            onChange={(e) => setBatchGroupValue(e.target.value)}
+            data-autofocus="true"
+          />
+        </div>
+
+        {groups.length > 0 ? (
+          <div className="badge-row">
+            <span className="field__hint">{t('已有分组:', 'Existing Groups:')}</span>
+            {groups.map((grp) => (
+              <button
+                key={grp}
+                type="button"
+                className="pill-btn"
+                aria-pressed={batchGroupValue === grp}
+                onClick={() => setBatchGroupValue(grp)}
+              >
+                {grp}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </ModalDialog>
+
+      {/* Destructive Delete Confirmation Modal */}
+      <ModalDialog
+        open={deleteConfirmTarget !== null}
+        disableClose={deleteBusy}
+        title={
+          deleteConfirmTarget?.mode === 'batch'
+            ? t(
+                `确认批量删除 ${deleteConfirmTarget.profiles.length} 个隔离环境`,
+                `Confirm Batch Delete (${deleteConfirmTarget.profiles.length} Profiles)`,
+              )
+            : t(
+                `确认删除隔离环境 · ${deleteConfirmTarget?.profile.name ?? ''}`,
+                `Confirm Delete Profile · ${deleteConfirmTarget?.profile.name ?? ''}`,
+              )
+        }
+        subtitle={t(
+          '此操作不可撤销，关联加密凭据引用与本地环境元数据将被永久移除',
+          'This action cannot be undone. Associated encrypted secret references and profile metadata will be permanently removed',
+        )}
+        onClose={() => {
+          if (!deleteBusy) setDeleteConfirmTarget(null);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={deleteBusy}
+              onClick={() => setDeleteConfirmTarget(null)}
+            >
+              {t('取消', 'Cancel')}
+              {!isEn ? <span className="sr-only"> (Cancel)</span> : null}
+            </button>
+            <button
+              type="button"
+              className="btn btn--danger"
+              disabled={deleteBusy}
+              data-testid="confirm-delete-profile-btn"
+              onClick={() => void handleConfirmDelete()}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              {deleteBusy ? (
+                t('删除中...', 'Deleting...')
+              ) : isEn ? (
+                'Confirm Delete'
+              ) : (
+                <>
+                  确认删除<span className="sr-only"> (Confirm Delete)</span>
+                </>
+              )}
+            </button>
+          </>
+        }
+      >
+        <div role="alert" className="alert alert--warn">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            {deleteConfirmTarget?.mode === 'batch'
+              ? t(
+                  `即将永久删除所选中的已停止隔离环境（共选择 ${deleteConfirmTarget.profiles.length} 个：${deleteConfirmTarget.profiles
+                    .slice(0, 4)
+                    .map((p) => p.name)
+                    .join('、')}${deleteConfirmTarget.profiles.length > 4 ? ' 等' : ''}）。`,
+                  `Permanently deleting stopped profiles from ${deleteConfirmTarget.profiles.length} selected (${deleteConfirmTarget.profiles
+                    .slice(0, 4)
+                    .map((p) => p.name)
+                    .join(', ')}${deleteConfirmTarget.profiles.length > 4 ? '...' : ''}).`,
+                )
+              : t(
+                  `确定要永久删除隔离环境「${deleteConfirmTarget?.profile.name ?? ''}」(${deleteConfirmTarget?.profile.fingerprint.hostname ?? ''}) 吗？`,
+                  `Permanently delete isolated profile "${deleteConfirmTarget?.profile.name ?? ''}" (${deleteConfirmTarget?.profile.fingerprint.hostname ?? ''})?`,
+                )}
+          </span>
+        </div>
       </ModalDialog>
     </section>
   );

@@ -76,6 +76,12 @@ interface FailedAuthRecord {
 const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
 const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
 const MAX_TRACKED_AUTH_IPS = 4096;
+const DEFAULT_MAX_RAW_CONNECTIONS = 128;
+const DEFAULT_MAX_SESSIONS = 32;
+const DEFAULT_PRE_HELLO_TIMEOUT_MS = 10_000;
+const DEFAULT_CLIENT_MAX_CONCURRENT_RPC = 8;
+const DEFAULT_CLIENT_MAX_CONCURRENT_EXEC = 2;
+const DEFAULT_CLIENT_MAX_QUEUED_RPC = 64;
 const GRACEFUL_DRAIN_TIMEOUT_MS = 300;
 const DEFAULT_ALLOWED_TUNNEL_PATHS = ['/', '/tunnel'] as const;
 const UPGRADE_REJECTION_DESTROY_FALLBACK_MS = 250;
@@ -111,6 +117,10 @@ export interface TunnelServerOptions {
   allowedPaths?: readonly string[];
   maxFailedAuthAttempts?: number;
   authLockoutWindowMs?: number;
+  maxTrackedAuthIps?: number;
+  maxRawConnections?: number;
+  maxSessions?: number;
+  preHelloTimeoutMs?: number;
   onUpgradeAttempt?: (info: {
     authorized: boolean;
     url: string;
@@ -161,6 +171,69 @@ export function decodeWsFrameUtf8(rawData: RawData | string): string {
   return Buffer.from(rawData).toString('utf8');
 }
 
+function isLoopbackBindHost(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
+export function normalizeClientAuthIp(rawIp: string | undefined): string {
+  const trimmed = (rawIp ?? '').trim().replace(/^\[|\]$/g, '');
+  if (!trimmed) {
+    return 'unknown';
+  }
+  const withoutZone = trimmed.split('%')[0]?.trim() ?? '';
+  if (!withoutZone) {
+    return 'unknown';
+  }
+  const v4MappedMatch = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(withoutZone);
+  if (v4MappedMatch?.[1] && net.isIPv4(v4MappedMatch[1])) {
+    return v4MappedMatch[1];
+  }
+  if (net.isIPv4(withoutZone)) {
+    return withoutZone;
+  }
+  if (net.isIPv6(withoutZone)) {
+    let working = withoutZone.toLowerCase();
+    const lastColon = working.lastIndexOf(':');
+    if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+      const ipv4Tail = working.slice(lastColon + 1);
+      if (net.isIPv4(ipv4Tail)) {
+        const octets = ipv4Tail.split('.').map((part) => Number.parseInt(part, 10));
+        const hi = (((octets[0]! << 8) | octets[1]!) >>> 0).toString(16);
+        const lo = (((octets[2]! << 8) | octets[3]!) >>> 0).toString(16);
+        working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+      }
+    }
+    let groups: string[];
+    if (working.includes('::')) {
+      const [leftRaw = '', rightRaw = ''] = working.split('::');
+      const left = leftRaw ? leftRaw.split(':') : [];
+      const right = rightRaw ? rightRaw.split(':') : [];
+      const missing = Math.max(0, 8 - left.length - right.length);
+      groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+    } else {
+      groups = working.split(':');
+    }
+    if (groups.length === 8) {
+      const padded = groups.map((g) => g.padStart(4, '0'));
+      if (
+        padded[0] === '0000' &&
+        padded[1] === '0000' &&
+        padded[2] === '0000' &&
+        padded[3] === '0000' &&
+        padded[4] === '0000' &&
+        padded[5] === 'ffff'
+      ) {
+        const hi = Number.parseInt(padded[6]!, 16);
+        const lo = Number.parseInt(padded[7]!, 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+      return `${padded[0]}:${padded[1]}:${padded[2]}:${padded[3]}::/64`;
+    }
+  }
+  return withoutZone;
+}
+
 function formatEndpointHost(host: string): string {
   const trimmed = host.trim();
   if (trimmed.includes(':') && !trimmed.startsWith('[')) {
@@ -207,6 +280,10 @@ export class TunnelServer {
   private readonly allowedPaths: ReadonlySet<string>;
   private readonly maxFailedAuthAttempts: number;
   private readonly authLockoutWindowMs: number;
+  private readonly maxTrackedAuthIps: number;
+  private readonly maxRawConnections: number;
+  private readonly maxSessions: number;
+  private readonly preHelloTimeoutMs: number;
   private certPem?: string;
   private keyPem?: string;
   private fingerprintSha256: string | null = null;
@@ -232,10 +309,17 @@ export class TunnelServer {
   }) => void;
 
   constructor(options: TunnelServerOptions) {
-    if (!options.token || options.token.trim().length < 8) {
+    const resolvedHost = options.host ?? '127.0.0.1';
+    const trimmedToken = options.token?.trim() ?? '';
+    if (!options.token || trimmedToken.length < 8) {
       throw new TunnelAuthError('TunnelServer token must be at least 8 characters.');
     }
-    this.host = options.host ?? '127.0.0.1';
+    if (!isLoopbackBindHost(resolvedHost) && trimmedToken.length < 16) {
+      throw new TunnelAuthError(
+        'TunnelServer token must be at least 16 characters when binding to a non-loopback host.',
+      );
+    }
+    this.host = resolvedHost;
     this.requestedPort = options.port ?? 0;
     this.token = options.token;
     const configuredPaths = options.allowedPaths ?? DEFAULT_ALLOWED_TUNNEL_PATHS;
@@ -255,10 +339,20 @@ export class TunnelServer {
       250,
       options.authLockoutWindowMs ?? DEFAULT_AUTH_LOCKOUT_WINDOW_MS,
     );
+    this.maxTrackedAuthIps = Math.max(1, options.maxTrackedAuthIps ?? MAX_TRACKED_AUTH_IPS);
+    this.maxRawConnections = Math.max(
+      1,
+      options.maxRawConnections ?? DEFAULT_MAX_RAW_CONNECTIONS,
+    );
+    this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_SESSIONS);
+    this.preHelloTimeoutMs = Math.max(
+      50,
+      options.preHelloTimeoutMs ?? DEFAULT_PRE_HELLO_TIMEOUT_MS,
+    );
     this.onUpgradeAttempt = options.onUpgradeAttempt;
   }
 
-  private pruneFailedAuthMap(now: number): void {
+  private pruneFailedAuthMap(now: number, incomingKey?: string): void {
     for (const [ip, entry] of this.failedAuthByIp.entries()) {
       const windowExpired = now - entry.windowStartedAt > this.authLockoutWindowMs;
       const lockoutExpired = entry.blockedUntil <= now;
@@ -266,15 +360,29 @@ export class TunnelServer {
         this.failedAuthByIp.delete(ip);
       }
     }
-    while (this.failedAuthByIp.size >= MAX_TRACKED_AUTH_IPS) {
+    if (incomingKey !== undefined && this.failedAuthByIp.has(incomingKey)) {
+      return;
+    }
+    if (this.failedAuthByIp.size >= this.maxTrackedAuthIps) {
+      for (const [ip, entry] of this.failedAuthByIp.entries()) {
+        if (this.failedAuthByIp.size < this.maxTrackedAuthIps) {
+          break;
+        }
+        if (entry.blockedUntil <= now) {
+          this.failedAuthByIp.delete(ip);
+        }
+      }
+    }
+    while (this.failedAuthByIp.size >= this.maxTrackedAuthIps) {
       const oldestKey = this.failedAuthByIp.keys().next().value;
       if (oldestKey === undefined) break;
       this.failedAuthByIp.delete(oldestKey);
     }
   }
 
-  private recordFailedAuthAttempt(remoteIp: string, now: number): void {
-    this.pruneFailedAuthMap(now);
+  private recordFailedAuthAttempt(rawRemoteIp: string, now: number): void {
+    const remoteIp = normalizeClientAuthIp(rawRemoteIp);
+    this.pruneFailedAuthMap(now, remoteIp);
     const existing = this.failedAuthByIp.get(remoteIp);
     const count =
       !existing || now - existing.windowStartedAt > this.authLockoutWindowMs
@@ -358,25 +466,48 @@ export class TunnelServer {
           pathname = '/';
         }
 
-        if (req.method === 'GET' && pathname === '/healthz') {
+        if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/healthz') {
+          const payloadJson = JSON.stringify(this.getHealthSnapshot());
           res.writeHead(200, {
             'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payloadJson, 'utf8'),
             'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
             Connection: 'close',
           });
-          res.end(JSON.stringify(this.getHealthSnapshot()));
+          if (req.method === 'HEAD') {
+            res.end();
+          } else {
+            res.end(payloadJson);
+          }
           return;
         }
 
         res.writeHead(426, {
           'Content-Type': 'application/json',
+          'X-Content-Type-Options': 'nosniff',
           Connection: 'close',
         });
         res.end(JSON.stringify({ error: 'Upgrade Required: WSS tunnel only' }));
       },
     );
 
+    httpsServer.headersTimeout = 10_000;
+    httpsServer.requestTimeout = 15_000;
+    httpsServer.keepAliveTimeout = 5_000;
+
     httpsServer.on('connection', (sock: Duplex) => {
+      if (this.activeRawSockets.size >= this.maxRawConnections) {
+        sock.on('error', () => {
+          // ignore rejected raw socket errors
+        });
+        try {
+          sock.destroy();
+        } catch {
+          // ignore destroy errors
+        }
+        return;
+      }
       this.activeRawSockets.add(sock);
       sock.once('close', () => {
         this.activeRawSockets.delete(sock);
@@ -446,7 +577,7 @@ export class TunnelServer {
         return;
       }
 
-      const remoteIp = (req.socket?.remoteAddress ?? 'unknown').trim() || 'unknown';
+      const remoteIp = normalizeClientAuthIp(req.socket?.remoteAddress);
       const now = Date.now();
       const authState = this.failedAuthByIp.get(remoteIp);
 
@@ -486,6 +617,28 @@ export class TunnelServer {
       }
 
       this.failedAuthByIp.delete(remoteIp);
+
+      const rawHeaderSession = req.headers['x-claudedeck-session-id'];
+      const headerSessionId =
+        typeof rawHeaderSession === 'string' && rawHeaderSession.trim().length > 0
+          ? rawHeaderSession.trim()
+          : null;
+      this.pruneClosedSessions();
+      if (
+        headerSessionId &&
+        !this.sessions.has(headerSessionId) &&
+        this.sessions.size >= this.maxSessions
+      ) {
+        try {
+          socket.write(
+            'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nToo Many Active Tunnel Sessions\r\n',
+          );
+        } catch {
+          // ignore write error
+        }
+        socket.destroy();
+        return;
+      }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
@@ -540,7 +693,7 @@ export class TunnelServer {
       }
     });
 
-    const remoteIp = (req.socket?.remoteAddress ?? 'unknown').trim() || 'unknown';
+    const remoteIp = normalizeClientAuthIp(req.socket?.remoteAddress);
     const headerSession = req.headers['x-claudedeck-session-id'];
     let registeredSessionId: string | null =
       typeof headerSession === 'string' && headerSession.trim().length > 0
@@ -554,6 +707,35 @@ export class TunnelServer {
         ? headerProfile.trim()
         : undefined;
 
+    let helloCompleted = false;
+    let preHelloTimer: NodeJS.Timeout | null = setTimeout(() => {
+      preHelloTimer = null;
+      if (helloCompleted) {
+        return;
+      }
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(4002, 'Tunnel hello handshake timed out');
+        } else {
+          ws.terminate();
+        }
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }, this.preHelloTimeoutMs);
+    preHelloTimer.unref?.();
+
+    const clearPreHelloTimer = (): void => {
+      if (preHelloTimer !== null) {
+        clearTimeout(preHelloTimer);
+        preHelloTimer = null;
+      }
+    };
+
     const touchSessionActivity = (): void => {
       if (!registeredSessionId) return;
       const current = this.sessions.get(registeredSessionId);
@@ -563,7 +745,10 @@ export class TunnelServer {
     };
 
     if (registeredSessionId) {
-      this.registerSession(registeredSessionId, ws, resolvedProfileId);
+      if (!this.registerSession(registeredSessionId, ws, resolvedProfileId)) {
+        clearPreHelloTimer();
+        return;
+      }
     }
 
     // ws auto-replies pong to client ping frames; record live heartbeat activity cleanly
@@ -610,6 +795,7 @@ export class TunnelServer {
       const frame = frameResult.data;
       if (frame.type === 'hello') {
         if (frame.token !== undefined && !verifyBearerTokenConstantTime(frame.token, this.token)) {
+          clearPreHelloTimer();
           this.recordFailedAuthAttempt(remoteIp, Date.now());
           try {
             ws.close(4001, 'Invalid hello token');
@@ -628,8 +814,13 @@ export class TunnelServer {
             this.sessions.delete(registeredSessionId);
           }
         }
+        if (!this.registerSession(frame.sessionId, ws, resolvedProfileId)) {
+          clearPreHelloTimer();
+          return;
+        }
         registeredSessionId = frame.sessionId;
-        this.registerSession(frame.sessionId, ws, resolvedProfileId);
+        helloCompleted = true;
+        clearPreHelloTimer();
         try {
           sendJsonFrame(ws, {
             type: 'hello_ack',
@@ -663,6 +854,7 @@ export class TunnelServer {
     });
 
     ws.on('close', () => {
+      clearPreHelloTimer();
       if (registeredSessionId) {
         const current = this.sessions.get(registeredSessionId);
         if (current?.ws === ws) {
@@ -684,7 +876,16 @@ export class TunnelServer {
     });
   }
 
-  private registerSession(sessionId: string, ws: WebSocket, profileId?: string): void {
+  private pruneClosedSessions(): void {
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.ws.readyState === WebSocket.CLOSED) {
+        this.sessions.delete(id);
+      }
+    }
+  }
+
+  private registerSession(sessionId: string, ws: WebSocket, profileId?: string): boolean {
+    this.pruneClosedSessions();
     const existing = this.sessions.get(sessionId);
     const nowIso = new Date().toISOString();
     if (existing && existing.ws === ws) {
@@ -693,14 +894,43 @@ export class TunnelServer {
         existing.profileId = profileId;
       }
     } else {
-      if (existing && existing.ws.readyState === WebSocket.OPEN) {
+      if (!existing && this.sessions.size >= this.maxSessions) {
         try {
-          existing.ws.close(4000, 'Replaced by newer tunnel session');
+          ws.close(1013, 'Maximum tunnel sessions reached');
         } catch {
           try {
-            existing.ws.terminate();
+            ws.terminate();
           } catch {
             // ignore
+          }
+        }
+        return false;
+      }
+      if (existing) {
+        for (const [id, pending] of this.pendingRpcs.entries()) {
+          if (pending.ws === existing.ws) {
+            clearTimeout(pending.timer);
+            this.pendingRpcs.delete(id);
+            pending.reject(
+              new TunnelRpcError(
+                'SESSION_SUPERSEDED',
+                'Tunnel session was replaced by a newer client connection.',
+              ),
+            );
+          }
+        }
+        if (
+          existing.ws.readyState === WebSocket.OPEN ||
+          existing.ws.readyState === WebSocket.CONNECTING
+        ) {
+          try {
+            existing.ws.close(4000, 'Replaced by newer tunnel session');
+          } catch {
+            try {
+              existing.ws.terminate();
+            } catch {
+              // ignore
+            }
           }
         }
       }
@@ -720,6 +950,7 @@ export class TunnelServer {
         waiter.resolve(sessionId);
       }
     }
+    return true;
   }
 
   private async handleServerInboundRpc(
@@ -1084,6 +1315,9 @@ export interface TunnelClientOptions {
   handshakeTimeoutMs?: number;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
+  maxConcurrentRpc?: number;
+  maxConcurrentExec?: number;
+  maxQueuedRpc?: number;
   autoReconnect?: boolean;
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
@@ -1092,6 +1326,12 @@ export interface TunnelClientOptions {
   onReconnected?: (attempt: number) => void;
   onReconnectFailed?: (reason: string) => void;
   onReconnectExhausted?: (err: Error) => void;
+}
+
+interface QueuedInboundServerRpc {
+  ws: WebSocket;
+  req: TunnelRpcRequestFrame;
+  isExec: boolean;
 }
 
 /**
@@ -1109,6 +1349,9 @@ export class TunnelClient {
   private readonly handshakeTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
+  private readonly maxConcurrentRpc: number;
+  private readonly maxConcurrentExec: number;
+  private readonly maxQueuedRpc: number;
   private readonly autoReconnect: boolean;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
@@ -1124,6 +1367,9 @@ export class TunnelClient {
   private inFlightTlsSocket: tls.TLSSocket | null = null;
   private inFlightWs: WebSocket | null = null;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private activeInboundRpcs = 0;
+  private activeInboundExecs = 0;
+  private readonly inboundRpcQueue: QueuedInboundServerRpc[] = [];
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private pongTimeoutTimer: NodeJS.Timeout | null = null;
@@ -1173,6 +1419,25 @@ export class TunnelClient {
           ? Math.floor(options.heartbeatTimeoutMs)
           : Math.max(this.heartbeatIntervalMs * 2, 1_000)
         : 0;
+
+    this.maxConcurrentRpc =
+      options.maxConcurrentRpc !== undefined &&
+      Number.isInteger(options.maxConcurrentRpc) &&
+      options.maxConcurrentRpc >= 1
+        ? options.maxConcurrentRpc
+        : DEFAULT_CLIENT_MAX_CONCURRENT_RPC;
+    this.maxConcurrentExec =
+      options.maxConcurrentExec !== undefined &&
+      Number.isInteger(options.maxConcurrentExec) &&
+      options.maxConcurrentExec >= 1
+        ? Math.min(options.maxConcurrentExec, this.maxConcurrentRpc)
+        : Math.min(DEFAULT_CLIENT_MAX_CONCURRENT_EXEC, this.maxConcurrentRpc);
+    this.maxQueuedRpc =
+      options.maxQueuedRpc !== undefined &&
+      Number.isInteger(options.maxQueuedRpc) &&
+      options.maxQueuedRpc >= 0
+        ? options.maxQueuedRpc
+        : DEFAULT_CLIENT_MAX_QUEUED_RPC;
 
     this.autoReconnect = options.autoReconnect ?? false;
     this.reconnectBaseDelayMs =
@@ -1738,7 +2003,7 @@ export class TunnelClient {
           }
 
           if (frame.type === 'rpc_request') {
-            void this.handleServerRequest(ws, frame);
+            this.enqueueServerRequest(ws, frame);
           }
         });
 
@@ -1758,6 +2023,12 @@ export class TunnelClient {
           if (wasActiveSocket) {
             this.ws = null;
             this.clearHeartbeatTimers();
+          }
+
+          for (let i = this.inboundRpcQueue.length - 1; i >= 0; i -= 1) {
+            if (this.inboundRpcQueue[i]?.ws === ws) {
+              this.inboundRpcQueue.splice(i, 1);
+            }
           }
 
           for (const [id, pending] of this.pendingRpcs.entries()) {
@@ -1797,6 +2068,94 @@ export class TunnelClient {
       ? this.bridge.redactHostText(rawMessage, undefined, { redactScratchToolDir: true })
       : rawMessage;
     return redactFallbackHostPaths(redactedByBridge);
+  }
+
+  private sendInboundRpcError(ws: WebSocket, id: string, err: TunnelRpcError): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        sendJsonFrame(ws, {
+          type: 'rpc_response',
+          id,
+          ok: false,
+          error: {
+            code: err.code,
+            message: this.redactErrorMessage(err.message),
+          },
+        });
+      } catch {
+        // ignore if socket closed concurrently
+      }
+    }
+  }
+
+  private canStartInboundRpc(isExec: boolean): boolean {
+    if (this.activeInboundRpcs >= this.maxConcurrentRpc) {
+      return false;
+    }
+    if (isExec && this.activeInboundExecs >= this.maxConcurrentExec) {
+      return false;
+    }
+    return true;
+  }
+
+  private enqueueServerRequest(ws: WebSocket, req: TunnelRpcRequestFrame): void {
+    const isExec = req.method === 'project.exec';
+    if (this.canStartInboundRpc(isExec)) {
+      this.startInboundServerRequest(ws, req, isExec);
+      return;
+    }
+    if (this.inboundRpcQueue.length >= this.maxQueuedRpc) {
+      this.sendInboundRpcError(
+        ws,
+        req.id,
+        new TunnelRpcError('BUSY', 'Too many concurrent tunnel RPC requests'),
+      );
+      return;
+    }
+    this.inboundRpcQueue.push({ ws, req, isExec });
+  }
+
+  private startInboundServerRequest(
+    ws: WebSocket,
+    req: TunnelRpcRequestFrame,
+    isExec: boolean,
+  ): void {
+    this.activeInboundRpcs += 1;
+    if (isExec) {
+      this.activeInboundExecs += 1;
+    }
+    void this.handleServerRequest(ws, req).finally(() => {
+      this.activeInboundRpcs = Math.max(0, this.activeInboundRpcs - 1);
+      if (isExec) {
+        this.activeInboundExecs = Math.max(0, this.activeInboundExecs - 1);
+      }
+      this.drainInboundRpcQueue();
+    });
+  }
+
+  private drainInboundRpcQueue(): void {
+    while (this.activeInboundRpcs < this.maxConcurrentRpc && this.inboundRpcQueue.length > 0) {
+      let nextIdx = -1;
+      for (let i = 0; i < this.inboundRpcQueue.length; i += 1) {
+        const candidate = this.inboundRpcQueue[i]!;
+        if (candidate.ws.readyState !== WebSocket.OPEN) {
+          this.inboundRpcQueue.splice(i, 1);
+          i -= 1;
+          continue;
+        }
+        if (this.canStartInboundRpc(candidate.isExec)) {
+          nextIdx = i;
+          break;
+        }
+      }
+      if (nextIdx === -1) {
+        break;
+      }
+      const [item] = this.inboundRpcQueue.splice(nextIdx, 1);
+      if (item) {
+        this.startInboundServerRequest(item.ws, item.req, item.isExec);
+      }
+    }
   }
 
   private async handleServerRequest(
@@ -1900,6 +2259,10 @@ export class TunnelClient {
         }
       }
     } catch (err) {
+      if (err instanceof TunnelRpcError) {
+        replyErr(err.code, err.message);
+        return;
+      }
       if (err instanceof MountSecurityError) {
         replyErr('MOUNT_SECURITY_ERROR', err.message);
         return;
@@ -1961,6 +2324,7 @@ export class TunnelClient {
     this.reconnecting = false;
     this.reconnectAttempt = 0;
     this.pendingDisconnectReason = null;
+    this.inboundRpcQueue.length = 0;
 
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);

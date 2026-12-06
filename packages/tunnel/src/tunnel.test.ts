@@ -20,6 +20,7 @@ import {
   ensureScratchNodeShim,
   generateSelfSignedTlsCert,
   normalizeCertFingerprintSha256,
+  normalizeClientAuthIp,
   verifyPinnedCertSha256,
 } from './index.js';
 
@@ -446,6 +447,11 @@ describe('@claudedeck/tunnel', () => {
     ).rejects.toBeInstanceOf(MountSecurityError);
 
     // 7. Proves execInProject never leaks host process.env or hostPath, locks alignedTz/alignedLocale, and enforces shell: false
+    await fs.promises.writeFile(
+      path.join(rwProjectDir, 'src', 'env-probe.cjs'),
+      'console.log(JSON.stringify({ env: process.env, cwd: process.cwd(), argv1: process.argv[2] })); console.error("ERR_AT:" + process.cwd());\n',
+      'utf8',
+    );
     const previousSecret = process.env.ANTHROPIC_API_KEY;
     const previousClaude = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     const previousSsh = process.env.SSH_AUTH_SOCK;
@@ -457,11 +463,7 @@ describe('@claudedeck/tunnel', () => {
       const execRes = await server.execInProject(
         'alpha-repo',
         'node',
-        [
-          '-e',
-          'console.log(JSON.stringify({ env: process.env, cwd: process.cwd(), argv1: process.argv[1] })); console.error("ERR_AT:" + process.cwd());',
-          'literal; echo PWNED_IF_SHELL',
-        ],
+        ['env-probe.cjs', 'literal; echo PWNED_IF_SHELL'],
         {
           relativeCwd: 'src',
           // Untrusted remote attempt to override TZ/locale must be ignored!
@@ -813,10 +815,25 @@ describe('@claudedeck/tunnel', () => {
 
     // 4. Verify execInProject places scratch HOME/TMPDIR under os.tmpdir(), NEVER under os.homedir(),
     //    and safely replaces a stale scratchBin/node symlink
-    const envCheck = await bridge.execInProject('MyRepo', 'node', [
-      '-e',
-      'console.log(JSON.stringify({ home: process.env.HOME, tmp: process.env.TMPDIR }))',
+    await Promise.all([
+      fs.promises.writeFile(
+        path.join(rwProjectDir, '_probe_home.cjs'),
+        'console.log(JSON.stringify({ home: process.env.HOME, tmp: process.env.TMPDIR }));\n',
+        'utf8',
+      ),
+      fs.promises.writeFile(
+        path.join(rwProjectDir, '_probe_shim.cjs'),
+        'process.stdout.write("SHIM_REFRESHED");\n',
+        'utf8',
+      ),
+      fs.promises.writeFile(
+        path.join(rwProjectDir, '_probe_maxbuf.cjs'),
+        'process.stdout.write("A".repeat(5 * 1024 * 1024));\n',
+        'utf8',
+      ),
     ]);
+
+    const envCheck = await bridge.execInProject('MyRepo', 'node', ['_probe_home.cjs']);
     expect(envCheck.exitCode).toBe(0);
     const envParsed = JSON.parse(envCheck.stdout.trim()) as { home: string; tmp: string };
     expect(envParsed.home.startsWith(os.homedir())).toBe(false);
@@ -826,20 +843,14 @@ describe('@claudedeck/tunnel', () => {
     const staleShimPath = path.join(envParsed.home, 'bin', 'node');
     await fs.promises.rm(staleShimPath, { force: true });
     await fs.promises.symlink('/nonexistent/stale-node-binary', staleShimPath);
-    const afterStaleShim = await bridge.execInProject('MyRepo', 'node', [
-      '-e',
-      'process.stdout.write("SHIM_REFRESHED")',
-    ]);
+    const afterStaleShim = await bridge.execInProject('MyRepo', 'node', ['_probe_shim.cjs']);
     expect(afterStaleShim.exitCode).toBe(0);
     expect(afterStaleShim.stdout).toBe('SHIM_REFRESHED');
     expect(await fs.promises.readlink(staleShimPath)).toBe(process.execPath);
 
     // 5. Distinguish ERR_CHILD_PROCESS_STDIO_MAXBUFFER from command timeout
     await expect(
-      bridge.execInProject('MyRepo', 'node', [
-        '-e',
-        'process.stdout.write("A".repeat(5 * 1024 * 1024));',
-      ]),
+      bridge.execInProject('MyRepo', 'node', ['_probe_maxbuf.cjs']),
     ).rejects.toThrow(/maximum buffer limit/i);
 
     // 6. Post-start mount root symlink swap is detected and rejected fail-closed!
@@ -1589,10 +1600,12 @@ describe('@claudedeck/tunnel', () => {
       hostHomeDir: '/tmp/claudedeck-nonexistent-home-zh',
     });
 
-    const execRes = await zhBridge.execInProject('zh-repo', 'node', [
-      '-e',
-      'console.log(JSON.stringify({ TZ: process.env.TZ, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL }))',
-    ]);
+    await fs.promises.writeFile(
+      path.join(rwProjectDir, '_probe_locale.cjs'),
+      'console.log(JSON.stringify({ TZ: process.env.TZ, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL }));\n',
+      'utf8',
+    );
+    const execRes = await zhBridge.execInProject('zh-repo', 'node', ['_probe_locale.cjs']);
     expect(execRes.exitCode).toBe(0);
     const parsed = JSON.parse(execRes.stdout.trim()) as {
       TZ: string;
@@ -1803,7 +1816,7 @@ describe('@claudedeck/tunnel', () => {
     ];
     for (const badCwd of forbiddenCwds) {
       await expect(
-        bridge.execInProject('win-jail-repo', 'node', ['-e', 'process.exit(0)'], {
+        bridge.execInProject('win-jail-repo', 'node', ['--version'], {
           relativeCwd: badCwd,
         }),
       ).rejects.toBeInstanceOf(MountSecurityError);
@@ -2071,5 +2084,358 @@ describe('@claudedeck/tunnel', () => {
     activeClients.push(acceptedCustomClient);
     await acceptedCustomClient.connect();
     expect((await acceptedCustomClient.ping()).pong).toBe(true);
+  });
+
+  it('bounds TunnelClient inbound RPC concurrency (maxConcurrentRpc, maxConcurrentExec, maxQueuedRpc) and replies BUSY on queue overflow', async () => {
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'sem-repo',
+      readOnly: false,
+    });
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+      allowExec: true,
+      allowedCommands: ['node'],
+    });
+
+    let activeReads = 0;
+    let peakReads = 0;
+    let releaseReads!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+
+    let activeExecs = 0;
+    let peakExecs = 0;
+    let releaseExecs!: () => void;
+    const execGate = new Promise<void>((resolve) => {
+      releaseExecs = resolve;
+    });
+
+    vi.spyOn(bridge, 'readFile').mockImplementation(async () => {
+      activeReads += 1;
+      peakReads = Math.max(peakReads, activeReads);
+      await readGate;
+      activeReads -= 1;
+      return { contentBase64: Buffer.from('ok').toString('base64'), size: 2 };
+    });
+
+    vi.spyOn(bridge, 'execInProject').mockImplementation(async () => {
+      activeExecs += 1;
+      peakExecs = Math.max(peakExecs, activeExecs);
+      await execGate;
+      activeExecs -= 1;
+      return { exitCode: 0, stdout: 'done', stderr: '' };
+    });
+
+    const token = 'inbound-semaphore-token-123456';
+    const server = new TunnelServer({ token });
+    activeServers.push(server);
+    const info = await server.start();
+
+    const client = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'sem-session',
+      bridge,
+      maxConcurrentRpc: 4,
+      maxConcurrentExec: 2,
+      maxQueuedRpc: 3,
+    });
+    activeClients.push(client);
+    await client.connect();
+
+    // Launch 3 exec calls: only 2 may run concurrently, 1 enters queue (exec slot cap = 2),
+    // while 2 general RPC slots remain free for fast pingClient/readFile calls!
+    const execPromises = [
+      server.execInProject('sem-repo', 'node', ['--version'], undefined, 'sem-session'),
+      server.execInProject('sem-repo', 'node', ['--version'], undefined, 'sem-session'),
+      server.execInProject('sem-repo', 'node', ['--version'], undefined, 'sem-session'),
+    ];
+
+    const execWaitDeadline = Date.now() + 2_000;
+    while (Date.now() < execWaitDeadline && activeExecs < 2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(activeExecs).toBe(2);
+    expect(peakExecs).toBe(2);
+
+    // Non-exec pingClient still completes immediately even while 3rd exec is queued!
+    expect((await server.pingClient('sem-session')).pong).toBe(true);
+
+    // Fill remaining 2 concurrent RPC slots + 2 remaining queue slots (queue already has 1 queued exec -> 1 + 2 = 3 = maxQueuedRpc)
+    const readPromises = [
+      server.readProjectFile('sem-repo', 'src/hello.ts', 'sem-session'),
+      server.readProjectFile('sem-repo', 'src/hello.ts', 'sem-session'),
+      server.readProjectFile('sem-repo', 'src/hello.ts', 'sem-session'),
+      server.readProjectFile('sem-repo', 'src/hello.ts', 'sem-session'),
+    ];
+
+    const readWaitDeadline = Date.now() + 2_000;
+    while (Date.now() < readWaitDeadline && activeReads < 2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(activeReads).toBe(2);
+    expect(activeReads + activeExecs).toBe(4); // maxConcurrentRpc = 4
+
+    // Next request exceeds maxQueuedRpc (3) and immediately rejects with TunnelRpcError('BUSY', ...)
+    await expect(
+      server.readProjectFile('sem-repo', 'src/hello.ts', 'sem-session'),
+    ).rejects.toMatchObject({
+      name: 'TunnelRpcError',
+      code: 'BUSY',
+      message: 'Too many concurrent tunnel RPC requests',
+    });
+
+    releaseReads();
+    releaseExecs();
+
+    const [execResults, readResults] = await Promise.all([
+      Promise.all(execPromises),
+      Promise.all(readPromises),
+    ]);
+    expect(execResults).toHaveLength(3);
+    expect(readResults).toHaveLength(4);
+    expect(peakExecs).toBeLessThanOrEqual(2);
+    expect(peakReads).toBeLessThanOrEqual(4);
+  });
+
+  it('enforces TunnelServer HEAD /healthz, non-loopback 16-char token, maxSessions, pre-hello timeout, superseded pendingRpc rejection, and IPv6 /64 lockout eviction', async () => {
+    // 1. Non-loopback host rejects <16-char token while loopback permits >=8-char fixture tokens
+    expect(() => new TunnelServer({ host: '0.0.0.0', token: 'short12345' })).toThrow(
+      TunnelAuthError,
+    );
+    expect(() => new TunnelServer({ host: '::', token: '123456789012345' })).toThrow(/16 characters/);
+    expect(() => new TunnelServer({ host: '127.0.0.1', token: 'short123' })).not.toThrow();
+    expect(() => new TunnelServer({ host: '::1', token: 'short123' })).not.toThrow();
+    expect(() => new TunnelServer({ host: 'localhost', token: 'short123' })).not.toThrow();
+
+    // 2. IPv6 /64 normalization and IPv4-mapped IPv6 preservation
+    expect(normalizeClientAuthIp('2001:db8:abcd:1234::1')).toBe('2001:0db8:abcd:1234::/64');
+    expect(normalizeClientAuthIp('2001:0DB8:ABCD:1234:ffff:eeee:dddd:cccc')).toBe(
+      '2001:0db8:abcd:1234::/64',
+    );
+    expect(normalizeClientAuthIp('[fe80::abcd%en0]')).toBe('fe80:0000:0000:0000::/64');
+    expect(normalizeClientAuthIp('::ffff:203.0.113.9')).toBe('203.0.113.9');
+    expect(normalizeClientAuthIp('203.0.113.9')).toBe('203.0.113.9');
+
+    // Verify failedAuthByIp evicts unlocked entries before active lockouts (blockedUntil > now)
+    const rateServer = new TunnelServer({
+      token: 'strong-server-token-1234567890',
+      maxFailedAuthAttempts: 2,
+      authLockoutWindowMs: 60_000,
+      maxTrackedAuthIps: 3,
+    });
+    const now = Date.now();
+    const recordAuth = (
+      rateServer as unknown as {
+        recordFailedAuthAttempt: (ip: string, ts: number) => void;
+        failedAuthByIp: Map<string, { count: number; blockedUntil: number }>;
+      }
+    );
+    // Lock out attacker /64 with 2 failures from different host suffixes in the same /64
+    recordAuth.recordFailedAuthAttempt('2001:db8:1111:2222::1', now);
+    recordAuth.recordFailedAuthAttempt('2001:db8:1111:2222::9999', now + 1);
+    const lockedKey = '2001:0db8:1111:2222::/64';
+    expect(recordAuth.failedAuthByIp.get(lockedKey)?.blockedUntil).toBeGreaterThan(now);
+
+    // Spray 5 single-attempt failures from distinct IPs (unlocked: count=1, blockedUntil=0)
+    for (let i = 1; i <= 5; i += 1) {
+      recordAuth.recordFailedAuthAttempt(`198.51.100.${i}`, now + 2 + i);
+    }
+    expect(recordAuth.failedAuthByIp.size).toBeLessThanOrEqual(3);
+    // Locked-out /64 MUST survive while unlocked 1-attempt entries were evicted!
+    expect(recordAuth.failedAuthByIp.has(lockedKey)).toBe(true);
+    expect(recordAuth.failedAuthByIp.get(lockedKey)!.blockedUntil).toBeGreaterThan(now);
+
+    // 3. HEAD /healthz, pre-hello timeout, maxSessions, and immediate superseded pendingRpc rejection
+    const token = 'hardened-server-token-0123456789';
+    const server = new TunnelServer({
+      token,
+      maxSessions: 1,
+      preHelloTimeoutMs: 120,
+    });
+    activeServers.push(server);
+    const info = await server.start();
+
+    const headRes = await new Promise<{
+      status: number;
+      headers: Record<string, string | string[] | undefined>;
+      body: string;
+    }>((resolve, reject) => {
+      const req = https.request(
+        {
+          method: 'HEAD',
+          host: '127.0.0.1',
+          port: info.port,
+          path: '/healthz',
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.body).toBe('');
+    expect(headRes.headers['x-content-type-options']).toBe('nosniff');
+
+    // Pre-hello timeout closes idle upgraded WebSocket that never sends hello
+    const silentWs = new WebSocket(info.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const silentCloseCode = await new Promise<number>((resolve, reject) => {
+      const t = setTimeout(() => {
+        silentWs.terminate();
+        reject(new Error('Pre-hello timeout did not close idle WebSocket'));
+      }, 2_000);
+      silentWs.once('close', (code) => {
+        clearTimeout(t);
+        resolve(code);
+      });
+      silentWs.once('error', reject);
+    });
+    expect(silentCloseCode).toBe(4002);
+
+    // Connect session-1 (raw WS that stalls RPC responses) and verify superseding immediately rejects pendingRpc
+    const ws1 = new WebSocket(info.endpointUrl, {
+      rejectUnauthorized: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-claudedeck-session-id': 'superseded-session',
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws1.once('open', () => {
+        ws1.send(
+          JSON.stringify({
+            type: 'hello',
+            sessionId: 'superseded-session',
+            token,
+            timestamp: new Date().toISOString(),
+          }),
+        );
+      });
+      ws1.once('message', () => resolve());
+      ws1.once('error', reject);
+    });
+
+    // maxSessions=1 rejects a DIFFERENT second session with 503 Service Unavailable
+    const overMaxClient = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'second-distinct-session',
+    });
+    activeClients.push(overMaxClient);
+    await expect(overMaxClient.connect()).rejects.toThrow(/503/);
+
+    // In-flight RPC on ws1 immediately rejects when SAME sessionId reconnects and supersedes ws1
+    const inFlightRpc = server.callRpc(
+      'project.listMounts',
+      {},
+      { sessionId: 'superseded-session', timeoutMs: 30_000 },
+    );
+    const inFlightRejection = expect(inFlightRpc).rejects.toMatchObject({
+      name: 'TunnelRpcError',
+      code: 'SESSION_SUPERSEDED',
+    });
+    const replacementClient = new TunnelClient({
+      endpointUrl: info.endpointUrl,
+      pinnedCertSha256: info.fingerprintSha256,
+      token,
+      sessionId: 'superseded-session',
+    });
+    activeClients.push(replacementClient);
+    await replacementClient.connect();
+
+    await inFlightRejection;
+    ws1.terminate();
+  });
+
+  it('writes files atomically while preserving existing file mode and blocks inline eval/exec flags in execInProject', async () => {
+    const rwMount = validateAuthorizedMount({
+      hostPath: rwProjectDir,
+      guestAlias: 'atomic-repo',
+      readOnly: false,
+    });
+    const bridge = new JailedProjectBridge({
+      authorizedMounts: [rwMount],
+      scratchToolDir,
+      allowExec: true,
+      allowedCommands: ['git', 'node', 'python3'],
+    });
+
+    // 1. New file defaults to 0o600 and leaves zero .claudedeck-tmp-* files
+    await bridge.writeFile(
+      'atomic-repo',
+      'new-secret.txt',
+      Buffer.from('new-file-body\n', 'utf8').toString('base64'),
+    );
+    const newFilePath = path.join(rwProjectDir, 'new-secret.txt');
+    if (process.platform !== 'win32') {
+      const newStat = await fs.promises.stat(newFilePath);
+      expect(newStat.mode & 0o777).toBe(0o600);
+    }
+
+    // 2. Existing executable script (0o755) preserves 0o755 across atomic writeFile replacement
+    const scriptPath = path.join(rwProjectDir, 'run.sh');
+    await fs.promises.writeFile(scriptPath, '#!/bin/sh\necho v1\n', { mode: 0o755 });
+    if (process.platform !== 'win32') {
+      await fs.promises.chmod(scriptPath, 0o755);
+    }
+    await bridge.writeFile(
+      'atomic-repo',
+      'run.sh',
+      Buffer.from('#!/bin/sh\necho v2\n', 'utf8').toString('base64'),
+    );
+    expect(await fs.promises.readFile(scriptPath, 'utf8')).toBe('#!/bin/sh\necho v2\n');
+    if (process.platform !== 'win32') {
+      const updatedStat = await fs.promises.stat(scriptPath);
+      expect(updatedStat.mode & 0o777).toBe(0o755);
+    }
+    const leftoverTemps = (await fs.promises.readdir(rwProjectDir)).filter((name) =>
+      name.startsWith('.claudedeck-tmp-'),
+    );
+    expect(leftoverTemps).toEqual([]);
+
+    // 3. Dangerous inline code-evaluation / command-execution flags are rejected in execInProject
+    const forbiddenFlagInvocations: Array<[string, string[]]> = [
+      ['node', ['-e', 'process.exit(0)']],
+      ['node', ['-eprocess.exit(0)']],
+      ['node', ['--eval', 'process.exit(0)']],
+      ['node', ['--eval=process.exit(0)']],
+      ['node', ['-p', '1+1']],
+      ['node', ['--print', '1+1']],
+      ['node', ['--print=1+1']],
+      ['node', ['--import', './src/hello.ts']],
+      ['node', ['--import=./src/hello.ts']],
+      ['node', ['--require', './src/hello.ts']],
+      ['node', ['--require=./src/hello.ts']],
+      ['python3', ['-c', 'print(1)']],
+      ['git', ['-c', 'core.sshCommand=id', 'status']],
+      ['git', ['fetch', '--upload-pack=id']],
+      ['git', ['rebase', '--exec', 'id']],
+      ['git', ['rebase', '--exec=id']],
+    ];
+
+    for (const [cmd, badArgs] of forbiddenFlagInvocations) {
+      await expect(bridge.execInProject('atomic-repo', cmd, badArgs)).rejects.toBeInstanceOf(
+        MountSecurityError,
+      );
+    }
   });
 });

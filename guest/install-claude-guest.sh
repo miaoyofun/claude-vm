@@ -15,6 +15,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 PREPARE_TEMPLATE=0
 PREPARE_TEMPLATE_ONLY=0
+COMPACT_CACHES_ONLY=0
 SKIP_CLAUDE_DESKTOP_APT=0
 
 ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/claude-desktop/key.asc}"
@@ -31,6 +32,8 @@ Options:
                              golden template (truncates /etc/machine-id to 0 bytes
                              and removes /var/lib/dbus/machine-id).
   --prepare-template-only    Only perform golden-image template cleanup (no apt/npm).
+  --compact-caches           Purge guest APT/npm/journal caches, fstrim disk, write
+                             /etc/claude-vm/guest-cache-compacted, and exit 0.
   --skip-claude-desktop-apt  Skip configuring Anthropic Linux APT repository and
                              installing claude-desktop (CLI + base packages only).
   -h, --help                 Show this help message.
@@ -50,6 +53,10 @@ while [[ $# -gt 0 ]]; do
     --prepare-template-only)
       PREPARE_TEMPLATE=1
       PREPARE_TEMPLATE_ONLY=1
+      shift
+      ;;
+    --compact-caches)
+      COMPACT_CACHES_ONLY=1
       shift
       ;;
     --skip-claude-desktop-apt)
@@ -77,7 +84,7 @@ validate_https_url() {
   fi
 }
 
-if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 && "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
+if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 && "${COMPACT_CACHES_ONLY}" -eq 0 && "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
   validate_https_url "ANTHROPIC_APT_KEY_URL" "${ANTHROPIC_APT_KEY_URL}"
   validate_https_url "ANTHROPIC_APT_REPO_URL" "${ANTHROPIC_APT_REPO_URL}"
 fi
@@ -87,14 +94,43 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+configure_apt_clean_policy() {
+  install -d -m 0755 /etc/apt/apt.conf.d
+  printf 'APT::Keep-Downloaded-Packages "false";\n' > /etc/apt/apt.conf.d/99-claudedeck-clean
+  chmod 0644 /etc/apt/apt.conf.d/99-claudedeck-clean
+}
+
+cleanup_guest_caches() {
+  echo "[claudedeck-guest] Purging APT, npm, and journal caches and trimming filesystem..."
+  apt-get autoremove -y >/dev/null 2>&1 || true
+  apt-get clean >/dev/null 2>&1 || true
+  rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /var/lib/apt/lists/*
+  npm cache clean --force >/dev/null 2>&1 || true
+  rm -rf /root/.npm /root/.cache
+  journalctl --vacuum-size=16M >/dev/null 2>&1 || true
+  sync && (fstrim -av >/dev/null 2>&1 || true)
+}
+
+if [[ "${COMPACT_CACHES_ONLY}" -eq 1 ]]; then
+  configure_apt_clean_policy
+  cleanup_guest_caches
+  install -d -m 0755 /etc/claude-vm
+  printf 'v2\n' > /etc/claude-vm/guest-cache-compacted
+  chmod 0644 /etc/claude-vm/guest-cache-compacted
+  echo "[claudedeck-guest] Guest cache compaction complete."
+  exit 0
+fi
+
 install_base_packages() {
   echo "[claudedeck-guest] Updating APT index and installing Debian 13 isolation packages..."
+  configure_apt_clean_policy
   apt-get update
 
   apt-get install -y --no-install-recommends \
     nftables \
     iproute2 \
     socat \
+    tini \
     bindfs \
     fuse3 \
     tigervnc-standalone-server \
@@ -139,10 +175,11 @@ install_base_packages() {
       "en_NZ.UTF-8"
       "zh_CN.UTF-8"
     )
-    local loc
+    local loc loc_escaped
     for loc in "${supported_locales[@]}"; do
-      if grep -Eq "^#?[[:space:]]*${loc}[[:space:]]+UTF-8" /etc/locale.gen; then
-        sed -i -E "s|^#?[[:space:]]*(${loc}[[:space:]]+UTF-8)|\1|" /etc/locale.gen
+      loc_escaped="${loc//./\\.}"
+      if grep -Eq "^#?[[:space:]]*${loc_escaped}[[:space:]]+UTF-8" /etc/locale.gen; then
+        sed -i -E "s|^#?[[:space:]]*(${loc_escaped}[[:space:]]+UTF-8)|\1|" /etc/locale.gen
       else
         printf '%s UTF-8\n' "${loc}" >> /etc/locale.gen
       fi
@@ -177,8 +214,9 @@ configure_anthropic_desktop_apt_repo() {
   tmp_key="$(mktemp)"
   trap "rm -f -- $(printf '%q' "${tmp_key}"); trap - RETURN" RETURN
 
-  if curl --proto '=https' --tlsv1.2 -fsSL "${ANTHROPIC_APT_KEY_URL}" -o "${tmp_key}"; then
-    gpg --batch --yes --dearmor -o "${ANTHROPIC_KEYRING_PATH}" "${tmp_key}"
+  if curl --proto '=https' --tlsv1.2 -fsSL "${ANTHROPIC_APT_KEY_URL}" -o "${tmp_key}" && \
+     gpg --batch --yes --dearmor -o "${ANTHROPIC_KEYRING_PATH}" "${tmp_key}"; then
+    rm -f -- "${tmp_key}"
     chmod 0644 "${ANTHROPIC_KEYRING_PATH}"
 
     cat > "${ANTHROPIC_SOURCES_PATH}" <<EOF
@@ -199,7 +237,8 @@ EOF
       echo "[claudedeck-guest] Disabled broken repo config at ${ANTHROPIC_SOURCES_PATH}.disabled; verify ANTHROPIC_APT_REPO_URL or install manually." >&2
     fi
   else
-    echo "[claudedeck-guest] Warning: unable to fetch Anthropic APT signing key from ${ANTHROPIC_APT_KEY_URL}." >&2
+    rm -f -- "${tmp_key}" "${ANTHROPIC_KEYRING_PATH}"
+    echo "[claudedeck-guest] Warning: unable to fetch or dearmor Anthropic APT signing key from ${ANTHROPIC_APT_KEY_URL}." >&2
     echo "[claudedeck-guest] Writing documented template at ${ANTHROPIC_SOURCES_PATH}.disabled for manual enablement." >&2
     cat > "${ANTHROPIC_SOURCES_PATH}.disabled" <<EOF
 # Official Anthropic Linux APT repository for claude-desktop
@@ -228,6 +267,27 @@ setup_claudedeck_guest_layout() {
   fi
 }
 
+clean_temp_dir_preserving_self() {
+  local root_dir="$1"
+  local self_path="$2"
+  local self_dir="$3"
+  [[ -d "${root_dir}" ]] || return 0
+  local canon_root entry
+  canon_root="$(cd -- "${root_dir}" 2>/dev/null && pwd -P || printf '%s' "${root_dir}")"
+  while IFS= read -r -d '' entry; do
+    if [[ ! -L "${entry}" ]]; then
+      if [[ "${entry}" == "${self_path}" || "${entry}" == "${self_dir}" ]]; then
+        continue
+      fi
+      if [[ "${self_dir}" == "${entry}/"* ]]; then
+        clean_temp_dir_preserving_self "${entry}" "${self_path}" "${self_dir}"
+        continue
+      fi
+    fi
+    rm -rf --one-file-system -- "${entry}"
+  done < <(find "${canon_root}" -mindepth 1 -maxdepth 1 -print0)
+}
+
 prepare_golden_template() {
   echo "[claudedeck-guest] Sealing base image template (stripping machine-id & host caches)..."
 
@@ -246,10 +306,14 @@ prepare_golden_template() {
   # Remove volatile host keys, caches, and histories so base image stays clean
   rm -f /etc/ssh/ssh_host_*
   rm -f /root/.bash_history
-  find /tmp /var/tmp -mindepth 1 -delete
-  apt-get autoremove -y >/dev/null 2>&1 || true
-  apt-get clean >/dev/null 2>&1 || true
-  rm -rf /var/lib/apt/lists/*
+
+  local script_dir script_path
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+  script_path="${script_dir}/$(basename -- "${BASH_SOURCE[0]}")"
+  clean_temp_dir_preserving_self /tmp "${script_path}" "${script_dir}"
+  clean_temp_dir_preserving_self /var/tmp "${script_path}" "${script_dir}"
+
+  cleanup_guest_caches
 
   echo "[claudedeck-guest] Template sealed: /etc/machine-id is 0 bytes and /var/lib/dbus/machine-id removed."
 }
@@ -261,12 +325,15 @@ if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 ]]; then
     configure_anthropic_desktop_apt_repo
   fi
   setup_claudedeck_guest_layout
+  cleanup_guest_caches
 fi
 
 if [[ "${PREPARE_TEMPLATE}" -eq 1 ]]; then
   prepare_golden_template
 fi
 
-install -d -m 0755 /etc/claude-vm && printf 'v1\n' > /etc/claude-vm/guest-provisioned && chmod 0644 /etc/claude-vm/guest-provisioned
+install -d -m 0755 /etc/claude-vm \
+  && printf 'v1\n' > /etc/claude-vm/guest-provisioned && chmod 0644 /etc/claude-vm/guest-provisioned \
+  && printf 'v2\n' > /etc/claude-vm/guest-cache-compacted && chmod 0644 /etc/claude-vm/guest-cache-compacted
 
 echo "[claudedeck-guest] Provisioning complete."

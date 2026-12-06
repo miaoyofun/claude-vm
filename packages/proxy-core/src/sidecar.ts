@@ -16,7 +16,11 @@ import {
   type ProxyChain,
   type ProxyNode,
 } from '@claudedeck/shared';
-import { compileMihomoConfig, type CompileMihomoParams } from './compiler.js';
+import {
+  compileMihomoConfig,
+  validateProxyChainCompatibility,
+  type CompileMihomoParams,
+} from './compiler.js';
 
 const DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_PORT_READY_TIMEOUT_MS = 2_500;
@@ -24,13 +28,24 @@ const DEFAULT_FOREIGN_PORT_PROBE_TIMEOUT_MS = 200;
 const MAX_STDERR_RING_BYTES = 16 * 1024;
 const DEFAULT_FALLBACK_DNS_TARGET = { host: '1.1.1.1', port: 53 } as const;
 
+export interface MihomoUnexpectedExitContext {
+  profileId: string;
+  mixedPort: number;
+  dnsPort: number;
+  recentStderr: string;
+}
+
 export interface MihomoSidecarOptions {
   workDir: string;
   binaryPath?: string;
   bridgeHandshakeTimeoutMs?: number;
   portReadyTimeoutMs?: number;
   fallbackDnsTarget?: { host: string; port: number };
-  onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+  onUnexpectedExit?: (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    context?: MihomoUnexpectedExitContext,
+  ) => void;
 }
 
 export interface ApplyMihomoResult {
@@ -1771,6 +1786,9 @@ function resolveFallbackUpstreamHops(
       }
       hops.push(node);
     }
+    if (!validateProxyChainCompatibility(hops).valid) {
+      return null;
+    }
     return hops;
   }
 
@@ -1874,7 +1892,11 @@ export class MihomoSidecarManager {
   private readonly portReadyTimeoutMs: number;
   private readonly fallbackDnsTarget: { host: string; port: number };
   private readonly onUnexpectedExit:
-    | ((code: number | null, signal: NodeJS.Signals | null) => void)
+    | ((
+        code: number | null,
+        signal: NodeJS.Signals | null,
+        context?: MihomoUnexpectedExitContext,
+      ) => void)
     | undefined;
   private mihomoInstances: ActiveMihomoInstance[] = [];
   private fallbackBridges: ActiveLocalBridge[] = [];
@@ -2130,10 +2152,17 @@ export class MihomoSidecarManager {
         this.activeBinaryPath = null;
       }
       void secureZeroAndUnlink(configPath);
+      void fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
       if (!notifiedUnexpectedExit) {
         notifiedUnexpectedExit = true;
+        const context: MihomoUnexpectedExitContext = {
+          profileId: spec.profileId,
+          mixedPort: spec.mixedPort,
+          dnsPort: spec.dnsPort,
+          recentStderr: instanceStderr,
+        };
         try {
-          this.onUnexpectedExit?.(code, signal);
+          this.onUnexpectedExit?.(code, signal, context);
         } catch {
           // Protect sidecar manager against throwing user callbacks
         }

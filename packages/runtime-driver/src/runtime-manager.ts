@@ -27,6 +27,8 @@ import {
   type TunnelConnectionMetrics,
 } from '@claudedeck/tunnel';
 import {
+  DEBIAN_13_PINNED_AMD64_IMAGE,
+  DEBIAN_13_PINNED_ARM64_IMAGE,
   materializeProfileBundle,
   type BuildChromiumArgsFn,
   type MaterializedProfileBundle,
@@ -80,6 +82,37 @@ export interface StartRuntimeOptions {
    * `lima.yaml` provisioning pre-populates VirtioFS mounts without requiring VM restarts later.
    */
   allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[];
+}
+
+export interface StopAllRuntimeOptions {
+  stopBaseVm?: boolean;
+}
+
+export interface VmStorageFootprint {
+  vmStatus: 'running' | 'stopped' | 'not-created' | 'unavailable';
+  vmAllocatedBytes: number;
+  vmLogicalBytes: number;
+  vmReclaimableBytes: number;
+  guestRootUsedBytes: number | null;
+  guestRootTotalBytes: number | null;
+  limaCacheAllocatedBytes: number;
+  limaCacheReclaimableBytes: number;
+  statusNote: string | null;
+}
+
+export interface VmStoragePruneOptions {
+  limaDownloadCache?: boolean;
+  guestVmCaches?: boolean;
+  knownProfileIds?: readonly string[];
+}
+
+export interface VmStoragePruneSummary {
+  limaReclaimedBytes: number;
+  guestReclaimedBytes: number;
+  limaStatus: 'pruned' | 'skipped' | 'failed';
+  limaDetail: string;
+  guestStatus: 'pruned' | 'skipped' | 'failed';
+  guestDetail: string;
 }
 
 export interface ProfileRuntimeManagerOptions {
@@ -140,24 +173,164 @@ const DEFAULT_LIMA_VM_NAME = 'claudedeck-base';
 const LIMA_HOST_PROXY_UPSTREAM = '192.168.5.2';
 const DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES = 500 * 1024 * 1024;
 const SAFE_UUID_LIKE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
+const SAFE_PURGE_PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_GUEST_ACCOUNT_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
 
-const DEBIAN_13_PINNED_ARM64_IMAGE = {
-  location:
-    'https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-arm64-20261103-2651.qcow2',
-  arch: 'aarch64',
-  digest:
-    'sha512:5d3ecec46fd29605db4084388a1e2eb82fd19a80202898f962840ea73793261de721e505e3877c829ae86c37fdd2f6c205b0b3b1337a89d0d4b98d9081adc0c2',
-  variant: 'genericcloud',
-} as const;
+function computeStatAllocatedBytes(st: fs.Stats): number {
+  if (process.platform === 'win32') {
+    return st.size;
+  }
+  return typeof st.blocks === 'number' ? st.blocks * 512 : st.size;
+}
 
-const DEBIAN_13_PINNED_AMD64_IMAGE = {
-  location:
-    'https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-amd64-20261103-2651.qcow2',
-  arch: 'x86_64',
-  digest:
-    'sha512:d25999de0770d4cde1be72c299ba3ad94eac7ea8fd4d18f8cc86c69df69337e2e8a91d64465a9bfd8f2a78c566fcbcb0842eacc91c09efdef72d719d9f13b535',
-  variant: 'genericcloud',
-} as const;
+function formatHumanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[idx]}`;
+}
+
+async function isSafeNonSymlinkDirectoryChain(
+  rootDir: string,
+  targetDir: string,
+): Promise<boolean> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetDir);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return false;
+  }
+
+  let rootStat: fs.Stats;
+  try {
+    rootStat = await fs.promises.lstat(resolvedRoot);
+  } catch {
+    return false;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return false;
+  }
+
+  if (rel === '') {
+    return true;
+  }
+
+  const segments = rel.split(path.sep).filter((part) => part.length > 0);
+  let current = resolvedRoot;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    let segStat: fs.Stats;
+    try {
+      segStat = await fs.promises.lstat(current);
+    } catch {
+      return false;
+    }
+    if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function measureDirectoryFootprint(
+  rootDir: string,
+  targetDir: string,
+  seenInodes: Set<string> = new Set<string>(),
+): Promise<{ allocatedBytes: number; logicalBytes: number }> {
+  if (!(await isSafeNonSymlinkDirectoryChain(rootDir, targetDir))) {
+    return { allocatedBytes: 0, logicalBytes: 0 };
+  }
+
+  let allocatedBytes = 0;
+  let logicalBytes = 0;
+  const stack: string[] = [path.resolve(targetDir)];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(current);
+    } catch {
+      continue;
+    }
+    for (const entryName of entries) {
+      const fullPath = path.join(current, entryName);
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.lstat(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        continue;
+      }
+      if (st.isDirectory()) {
+        stack.push(fullPath);
+      } else if (st.isFile()) {
+        if (st.dev !== 0 || st.ino !== 0) {
+          const inodeKey = `${st.dev}:${st.ino}`;
+          if (seenInodes.has(inodeKey)) {
+            continue;
+          }
+          seenInodes.add(inodeKey);
+        }
+        allocatedBytes += computeStatAllocatedBytes(st);
+        logicalBytes += st.size;
+      }
+    }
+  }
+
+  return { allocatedBytes, logicalBytes };
+}
+
+async function removeNonSymlinkCachedBlobs(
+  rootDir: string,
+  downloadDir: string,
+): Promise<void> {
+  if (!(await isSafeNonSymlinkDirectoryChain(rootDir, downloadDir))) {
+    return;
+  }
+
+  const walkAndRemove = async (dirPath: string, isTopDownloadDir: boolean): Promise<void> => {
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(dirPath);
+    } catch {
+      return;
+    }
+    for (const entryName of entries) {
+      const fullPath = path.join(dirPath, entryName);
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.lstat(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        // Strictly ignore symlinks; never follow or traverse outside downloadDir
+        continue;
+      }
+      if (st.isDirectory()) {
+        await walkAndRemove(fullPath, false);
+        await fs.promises.rmdir(fullPath).catch(() => undefined);
+      } else if (st.isFile()) {
+        await fs.promises.unlink(fullPath);
+      }
+    }
+    if (!isTopDownloadDir) {
+      await fs.promises.rmdir(dirPath).catch(() => undefined);
+    }
+  };
+
+  await walkAndRemove(path.resolve(downloadDir), true);
+}
 
 function isLocalTcpPortAccepting(host: string, port: number, timeoutMs = 300): Promise<boolean> {
   return new Promise((resolve) => {
@@ -473,6 +646,8 @@ export class ProfileRuntimeManager {
   >();
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
   private readonly profileMutexes = new Map<string, Promise<void>>();
+  private readonly pendingPurgeProfileIds = new Set<string>();
+  private pendingPurgesLoaded = false;
   private limaLifecycleMutex: Promise<void> = Promise.resolve();
 
   constructor(options: ProfileRuntimeManagerOptions) {
@@ -742,6 +917,7 @@ export class ProfileRuntimeManager {
     profileId: string,
     profileValidatedMounts: readonly AuthorizedMount[],
     allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[],
+    profileGuestUsers: readonly string[] = [],
   ): Promise<{
     mountsToHotStage: AuthorizedMount[];
     sharedBindSources: Map<string, string>;
@@ -982,7 +1158,8 @@ export class ProfileRuntimeManager {
         }
       }
 
-      // Verify guest runtime binaries are provisioned; auto-provision once if missing
+      // Verify guest runtime binaries are provisioned; auto-provision once if missing,
+      // and auto-remediate ~2.05 GB v0.1.2 guest cache bloat when /etc/claude-vm/guest-cache-compacted is absent.
       const probeRes = await this.execLimaRaw(
         limactlBin,
         [
@@ -993,13 +1170,32 @@ export class ProfileRuntimeManager {
           '--',
           'bash',
           '-c',
-          'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then echo READY; else echo MISSING; fi',
+          'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; else echo READY; fi; else echo MISSING; fi',
         ],
         limaEnv,
         20_000,
       );
 
-      if (String(probeRes.stdout).trim() !== 'READY') {
+      const probeState = String(probeRes.stdout).trim();
+      if (probeState === 'READY_NEEDS_COMPACT') {
+        await this.execLimaRaw(
+          limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            vmName,
+            '--',
+            'sudo',
+            '-n',
+            '/opt/claudedeck/guest/install-claude-guest.sh',
+            '--compact-caches',
+          ],
+          limaEnv,
+          120_000,
+        ).catch(() => undefined);
+        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
+      } else if (probeState !== 'READY') {
         await this.execLimaRaw(
           limactlBin,
           [
@@ -1015,7 +1211,19 @@ export class ProfileRuntimeManager {
           limaEnv,
           600_000,
         );
+        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
       }
+
+      // If this profile was previously queued for deferred guest purge, clear it before staging
+      await this.loadPendingPurgesFromDisk();
+      if (this.pendingPurgeProfileIds.delete(profileId)) {
+        await this.persistPendingPurgesToDisk();
+      }
+      await this.flushPendingGuestPurgesAndUsersLocked(
+        limactlBin,
+        limaEnv,
+        profileGuestUsers,
+      );
 
       this.inFlightLimaStarts.set(profileId, {
         vmName,
@@ -1411,6 +1619,10 @@ export class ProfileRuntimeManager {
             profile.id,
             preflight.validatedMounts,
             startOptions?.allConfiguredMounts,
+            [
+              canonicalProfile.fingerprint.guestUsers.workspaceUser,
+              canonicalProfile.fingerprint.guestUsers.browserUser,
+            ],
           );
 
           // Clean up any leftover namespace/socat from a prior crashed session before re-staging
@@ -1696,18 +1908,22 @@ export class ProfileRuntimeManager {
     return cloneRuntimeInfo(stoppedInfo);
   }
 
-  public async stopAll(): Promise<void> {
+  public async stopAll(options?: StopAllRuntimeOptions): Promise<void> {
     const profileIds = Array.from(
       new Set([...this.runtimes.keys(), ...this.profileMutexes.keys()]),
     );
+    const settled = await Promise.allSettled(
+      profileIds.map((profileId) => this.stop(profileId)),
+    );
     const errors: unknown[] = [];
-
-    for (const profileId of profileIds) {
-      try {
-        await this.stop(profileId);
-      } catch (err) {
-        errors.push(err);
+    for (const outcome of settled) {
+      if (outcome.status === 'rejected') {
+        errors.push(outcome.reason);
       }
+    }
+
+    if (options?.stopBaseVm === true) {
+      await this.stopLimaBaseVmBestEffort();
     }
 
     if (errors.length === 1) {
@@ -1719,6 +1935,333 @@ export class ProfileRuntimeManager {
         `Failed to stop ${errors.length} managed profile runtimes cleanly.`,
       );
     }
+  }
+
+  private async stopLimaBaseVmBestEffort(): Promise<void> {
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return;
+    }
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    const vmInstanceDir = path.join(limaHome, this.limaVmName);
+    if (!fs.existsSync(vmInstanceDir) && !this.limaCommandRunner) {
+      return;
+    }
+
+    await this.runExclusiveLimaLifecycle(async () => {
+      try {
+        const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+        const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 10_000);
+        const statuses = parseLimaListStatuses(String(listRes.stdout));
+        const currentStatus = statuses.get(this.limaVmName);
+        if (currentStatus && currentStatus.toLowerCase() === 'running') {
+          await this.execLimaRaw(limactlBin, ['stop', this.limaVmName], limaEnv, 30_000);
+        }
+      } catch {
+        // Best-effort bounded shutdown on application quit
+      }
+    });
+  }
+
+  private async pruneHostLimaDownloadsBestEffort(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    rootDir: string,
+  ): Promise<void> {
+    await this.execLimaRaw(limactlBin, ['prune'], limaEnv, 30_000).catch(() => undefined);
+    const downloadDirs = [
+      path.join(rootDir, 'Library', 'Caches', 'lima', 'download'),
+      path.join(rootDir, '.cache', 'lima', 'download'),
+    ];
+    for (const dlDir of downloadDirs) {
+      await removeNonSymlinkCachedBlobs(rootDir, dlDir).catch(() => undefined);
+    }
+  }
+
+  private getPendingPurgesFilePath(): string {
+    return path.join(this.workRootDir, 'runtimes', '.pending-guest-purges.json');
+  }
+
+  private async loadPendingPurgesFromDisk(): Promise<void> {
+    if (this.pendingPurgesLoaded) {
+      return;
+    }
+    this.pendingPurgesLoaded = true;
+    const filePath = this.getPendingPurgesFilePath();
+    try {
+      const st = await fs.promises.lstat(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return;
+      }
+      const raw = await fs.promises.readFile(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : typeof parsed === 'object' &&
+            parsed !== null &&
+            Array.isArray((parsed as { profileIds?: unknown }).profileIds)
+          ? (parsed as { profileIds: unknown[] }).profileIds
+          : [];
+      for (const item of list) {
+        if (typeof item === 'string' && SAFE_PURGE_PROFILE_ID_REGEX.test(item)) {
+          this.pendingPurgeProfileIds.add(item);
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable pending-purge file
+    }
+  }
+
+  private async persistPendingPurgesToDisk(): Promise<void> {
+    const filePath = this.getPendingPurgesFilePath();
+    if (this.pendingPurgeProfileIds.size === 0) {
+      await fs.promises.rm(filePath, { force: true }).catch(() => undefined);
+      return;
+    }
+    const runtimesDir = path.dirname(filePath);
+    await fs.promises.mkdir(runtimesDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    const payload = `${JSON.stringify(Array.from(this.pendingPurgeProfileIds).sort(), null, 2)}\n`;
+    await fs.promises.writeFile(tmpPath, payload, { mode: 0o600 });
+    await fs.promises.chmod(tmpPath, 0o600);
+    await fs.promises.rename(tmpPath, filePath);
+  }
+
+  private async collectHostReferencedGuestUsers(
+    extraUsers: readonly string[] = [],
+  ): Promise<string[]> {
+    const users = new Set<string>();
+    const addIfValid = (candidate: string | undefined): void => {
+      if (!candidate) return;
+      const trimmed = candidate.trim();
+      if (SAFE_GUEST_ACCOUNT_REGEX.test(trimmed)) {
+        users.add(trimmed);
+      }
+    };
+
+    for (const u of extraUsers) {
+      addIfValid(u);
+    }
+
+    for (const [id, active] of this.runtimes.entries()) {
+      if (this.pendingPurgeProfileIds.has(id)) {
+        continue;
+      }
+      addIfValid(active.info.appliedEnv.USER);
+    }
+
+    const runtimesRoot = path.join(this.workRootDir, 'runtimes');
+    try {
+      const rootStat = await fs.promises.lstat(runtimesRoot);
+      if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+        const entries = await fs.promises.readdir(runtimesRoot);
+        for (const entry of entries) {
+          if (
+            entry.startsWith('.') ||
+            !SAFE_PURGE_PROFILE_ID_REGEX.test(entry) ||
+            this.pendingPurgeProfileIds.has(entry)
+          ) {
+            continue;
+          }
+          const bootPath = path.join(runtimesRoot, entry, 'bootstrap.env');
+          try {
+            const bootStat = await fs.promises.lstat(bootPath);
+            if (bootStat.isSymbolicLink() || !bootStat.isFile()) {
+              continue;
+            }
+            const rawBoot = await fs.promises.readFile(bootPath, 'utf8');
+            for (const line of rawBoot.split(/\r?\n/)) {
+              if (line.startsWith('WORKSPACE_USER=')) {
+                addIfValid(line.slice('WORKSPACE_USER='.length));
+              } else if (line.startsWith('BROWSER_USER=')) {
+                addIfValid(line.slice('BROWSER_USER='.length));
+              }
+            }
+          } catch {
+            // ignore missing bootstrap.env
+          }
+        }
+      }
+    } catch {
+      // ignore missing runtimesRoot
+    }
+
+    return Array.from(users).sort();
+  }
+
+  private async purgeSingleProfileGuestStateLocked(
+    profileId: string,
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+  ): Promise<void> {
+    if (SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(profileId)) {
+      const stopSpec = buildStopProfileNamespaceCommand(
+        this.limaVmName,
+        profileId,
+        limactlBin,
+      );
+      await this.execLimaSpec(stopSpec, limaEnv, 20_000).catch(() => undefined);
+    }
+
+    const shortId = profileId.replace(/-/g, '').slice(0, 8);
+    const netnsName = `cd_prof_${shortId}`;
+    const vethHost = `vh_${shortId}`;
+
+    await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        this.limaVmName,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        '/bin/bash',
+        '-c',
+        [
+          'set -euo pipefail',
+          'PROFILE_ID="$1"',
+          'NETNS_NAME="$2"',
+          'VETH_HOST="$3"',
+          'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
+          '  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do',
+          '    if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then kill -KILL "${ns_pid}" 2>/dev/null || true; fi',
+          '  done',
+          '  ip netns del "${NETNS_NAME}" 2>/dev/null || true',
+          'fi',
+          'if ip link show "${VETH_HOST}" >/dev/null 2>&1; then',
+          '  ip link del "${VETH_HOST}" 2>/dev/null || true',
+          'fi',
+          'MOUNTS_DIR="/var/lib/claudedeck/mounts/${PROFILE_ID}"',
+          'if [[ -d "${MOUNTS_DIR}" && ! -L "${MOUNTS_DIR}" ]]; then',
+          '  shopt -s nullglob dotglob',
+          '  for entry in "${MOUNTS_DIR}"/*; do',
+          '    if mountpoint -q "${entry}" 2>/dev/null; then',
+          '      umount -l "${entry}" 2>/dev/null || true',
+          '    fi',
+          '    if ! mountpoint -q "${entry}" 2>/dev/null; then',
+          '      rm -rf --one-file-system -- "${entry}"',
+          '    fi',
+          '  done',
+          '  if ! mountpoint -q "${MOUNTS_DIR}" 2>/dev/null; then',
+          '    rmdir "${MOUNTS_DIR}" 2>/dev/null || rm -rf --one-file-system -- "${MOUNTS_DIR}" 2>/dev/null || true',
+          '  fi',
+          'fi',
+          'rm -rf --one-file-system -- "/var/lib/claudedeck/${PROFILE_ID}" "/run/claudedeck/${PROFILE_ID}"',
+        ].join('\n'),
+        '--',
+        profileId,
+        netnsName,
+        vethHost,
+      ],
+      limaEnv,
+      30_000,
+    );
+  }
+
+  private async reconcileGuestOrphanUsersLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    extraReferencedUsers: readonly string[] = [],
+  ): Promise<void> {
+    const hostReferencedUsers = await this.collectHostReferencedGuestUsers(extraReferencedUsers);
+
+    await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        this.limaVmName,
+        '--',
+        'sudo',
+        '-n',
+        '/bin/bash',
+        '-c',
+        [
+          'set -euo pipefail',
+          'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          'NL=$\'\\n\'',
+          'REF_USERS="${NL}root${NL}nobody${NL}lima${NL}"',
+          'if [[ -n "${SUDO_USER:-}" ]]; then REF_USERS="${REF_USERS}${SUDO_USER}${NL}"; fi',
+          'for ref_u in "$@"; do',
+          '  if [[ -n "${ref_u}" ]]; then REF_USERS="${REF_USERS}${ref_u}${NL}"; fi',
+          'done',
+          'shopt -s nullglob',
+          'for boot_env in /var/lib/claudedeck/*/bootstrap.env; do',
+          '  [[ -f "${boot_env}" && ! -L "${boot_env}" ]] || continue',
+          '  while IFS=\'=\' read -r k v || [[ -n "${k}" ]]; do',
+          '    case "${k}" in',
+          '      WORKSPACE_USER|BROWSER_USER)',
+          '        if [[ "${v}" =~ ^[a-z][a-z0-9_]{2,23}$ ]]; then REF_USERS="${REF_USERS}${v}${NL}"; fi',
+          '        ;;',
+          '    esac',
+          '  done < "${boot_env}"',
+          'done',
+          'while IFS=: read -r pw_user _ pw_uid _ _ pw_home _; do',
+          '  [[ "${pw_uid}" =~ ^[0-9]+$ ]] || continue',
+          '  (( pw_uid >= 1000 && pw_uid < 60000 )) || continue',
+          '  [[ "${pw_user}" =~ ^[a-z][a-z0-9_]{2,23}$ ]] || continue',
+          '  [[ "${pw_home}" == "/home/${pw_user}" ]] || continue',
+          '  [[ "${REF_USERS}" != *"${NL}${pw_user}${NL}"* ]] || continue',
+          '  user_groups="$(id -Gn "${pw_user}" 2>/dev/null || true)"',
+          '  if [[ " ${user_groups} " =~ [[:space:]](sudo|adm|wheel|docker|lima|systemd-journal)[[:space:]] ]]; then',
+          '    continue',
+          '  fi',
+          '  if grep -Fq "${pw_user}" /etc/sudoers.d/* 2>/dev/null; then',
+          '    continue',
+          '  fi',
+          '  if pgrep -u "${pw_user}" >/dev/null 2>&1; then',
+          '    continue',
+          '  fi',
+          '  userdel -f "${pw_user}" 2>/dev/null || true',
+          '  if [[ -d "/home/${pw_user}" && ! -L "/home/${pw_user}" ]] && ! mountpoint -q "/home/${pw_user}" 2>/dev/null; then',
+          '    rmdir "/home/${pw_user}" 2>/dev/null || true',
+          '  fi',
+          'done < /etc/passwd',
+        ].join('\n'),
+        '--',
+        ...hostReferencedUsers,
+      ],
+      limaEnv,
+      25_000,
+    );
+  }
+
+  private async flushPendingGuestPurgesAndUsersLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    extraReferencedUsers: readonly string[] = [],
+  ): Promise<void> {
+    await this.loadPendingPurgesFromDisk();
+
+    for (const [id, active] of this.runtimes.entries()) {
+      if (active.info.status === 'running') {
+        this.pendingPurgeProfileIds.delete(id);
+      }
+    }
+    for (const id of this.inFlightLimaStarts.keys()) {
+      this.pendingPurgeProfileIds.delete(id);
+    }
+
+    const toPurge = Array.from(this.pendingPurgeProfileIds);
+    for (const pendingId of toPurge) {
+      try {
+        await this.purgeSingleProfileGuestStateLocked(pendingId, limactlBin, limaEnv);
+        this.pendingPurgeProfileIds.delete(pendingId);
+      } catch {
+        // Retain in pendingPurgeProfileIds for retry on next Running reconciliation
+      }
+    }
+
+    await this.persistPendingPurgesToDisk().catch(() => undefined);
+    await this.reconcileGuestOrphanUsersLocked(limactlBin, limaEnv, extraReferencedUsers).catch(
+      () => undefined,
+    );
   }
 
   private snapshotRuntimeInfo(active: ActiveManagedRuntime): RuntimeInstanceInfo {
@@ -1796,103 +2339,71 @@ export class ProfileRuntimeManager {
    * guest mount directories so host files are never touched.
    */
   public async purgeProfileGuestState(profileId: string): Promise<void> {
-    if (!profileId || !/^[a-zA-Z0-9_-]{1,128}$/.test(profileId)) {
+    if (!profileId || !SAFE_PURGE_PROFILE_ID_REGEX.test(profileId)) {
       throw new Error(`Invalid profileId "${profileId}" for Lima guest state purge.`);
     }
-    const { rootDir, limaHome } = this.peekLimaDirectories();
-    const vmInstanceDir = path.join(limaHome, this.limaVmName);
-    if (!fs.existsSync(vmInstanceDir)) {
-      return;
-    }
-    const limactlBin = this.resolveLimactlBinary();
-    if (!limactlBin) {
-      return;
-    }
 
-    let limaEnv: Record<string, string>;
-    try {
-      limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
-    } catch {
-      return;
-    }
+    await this.runExclusiveLimaLifecycle(async () => {
+      await this.loadPendingPurgesFromDisk();
 
-    try {
-      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
-      const statuses = parseLimaListStatuses(String(listRes.stdout));
-      if (statuses.get(this.limaVmName) !== 'Running') {
+      const { rootDir, limaHome } = this.peekLimaDirectories();
+      const vmInstanceDir = path.join(limaHome, this.limaVmName);
+      const hasInstanceDir = fs.existsSync(vmInstanceDir);
+      if (!hasInstanceDir && !this.limaCommandRunner) {
+        if (this.pendingPurgeProfileIds.delete(profileId)) {
+          await this.persistPendingPurgesToDisk().catch(() => undefined);
+        }
         return;
       }
 
-      if (SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(profileId)) {
-        const stopSpec = buildStopProfileNamespaceCommand(
-          this.limaVmName,
-          profileId,
-          limactlBin,
-        );
-        await this.execLimaSpec(stopSpec, limaEnv, 20_000).catch(() => undefined);
+      const limactlBin = this.resolveLimactlBinary();
+      if (!limactlBin) {
+        if (hasInstanceDir) {
+          this.pendingPurgeProfileIds.add(profileId);
+          await this.persistPendingPurgesToDisk().catch(() => undefined);
+        }
+        return;
       }
 
-      const shortId = profileId.replace(/-/g, '').slice(0, 8);
-      const netnsName = `cd_prof_${shortId}`;
-      const vethHost = `vh_${shortId}`;
+      let limaEnv: Record<string, string>;
+      try {
+        limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      } catch {
+        if (hasInstanceDir) {
+          this.pendingPurgeProfileIds.add(profileId);
+          await this.persistPendingPurgesToDisk().catch(() => undefined);
+        }
+        return;
+      }
 
-      await this.execLimaRaw(
-        limactlBin,
-        [
-          'shell',
-          '--workdir',
-          '/',
-          this.limaVmName,
-          '--',
-          'sudo',
-          '-n',
-          '/usr/bin/env',
-          '-i',
-          'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-          '/bin/bash',
-          '-c',
-          [
-            'set -euo pipefail',
-            'PROFILE_ID="$1"',
-            'NETNS_NAME="$2"',
-            'VETH_HOST="$3"',
-            'if ip netns list | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"; then',
-            '  for ns_pid in $(ip netns pids "${NETNS_NAME}" 2>/dev/null || true); do',
-            '    if [[ "${ns_pid}" =~ ^[0-9]+$ ]]; then kill -KILL "${ns_pid}" 2>/dev/null || true; fi',
-            '  done',
-            '  ip netns del "${NETNS_NAME}" 2>/dev/null || true',
-            'fi',
-            'if ip link show "${VETH_HOST}" >/dev/null 2>&1; then',
-            '  ip link del "${VETH_HOST}" 2>/dev/null || true',
-            'fi',
-            'MOUNTS_DIR="/var/lib/claudedeck/mounts/${PROFILE_ID}"',
-            'if [[ -d "${MOUNTS_DIR}" && ! -L "${MOUNTS_DIR}" ]]; then',
-            '  shopt -s nullglob dotglob',
-            '  for entry in "${MOUNTS_DIR}"/*; do',
-            '    if mountpoint -q "${entry}" 2>/dev/null; then',
-            '      umount -l "${entry}" 2>/dev/null || true',
-            '    fi',
-            '    if ! mountpoint -q "${entry}" 2>/dev/null; then',
-            '      rm -rf --one-file-system -- "${entry}"',
-            '    fi',
-            '  done',
-            '  if ! mountpoint -q "${MOUNTS_DIR}" 2>/dev/null; then',
-            '    rmdir "${MOUNTS_DIR}" 2>/dev/null || rm -rf --one-file-system -- "${MOUNTS_DIR}" 2>/dev/null || true',
-            '  fi',
-            'fi',
-            'rm -rf --one-file-system -- "/var/lib/claudedeck/${PROFILE_ID}" "/run/claudedeck/${PROFILE_ID}"',
-          ].join('\n'),
-          '--',
-          profileId,
-          netnsName,
-          vethHost,
-        ],
-        limaEnv,
-        30_000,
-      );
-    } catch {
-      // Best-effort guest purge so host artifact removal still completes cleanly if Lima is busy/unreachable
-    }
+      try {
+        const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+        const statuses = parseLimaListStatuses(String(listRes.stdout));
+        const vmStatus = statuses.get(this.limaVmName);
+
+        if (!vmStatus && !hasInstanceDir) {
+          if (this.pendingPurgeProfileIds.delete(profileId)) {
+            await this.persistPendingPurgesToDisk().catch(() => undefined);
+          }
+          return;
+        }
+
+        if (vmStatus !== 'Running') {
+          this.pendingPurgeProfileIds.add(profileId);
+          await this.persistPendingPurgesToDisk().catch(() => undefined);
+          return;
+        }
+
+        this.pendingPurgeProfileIds.add(profileId);
+        await this.flushPendingGuestPurgesAndUsersLocked(limactlBin, limaEnv);
+      } catch {
+        // Best-effort guest purge: queue for deferred reconciliation if VM exists
+        if (hasInstanceDir) {
+          this.pendingPurgeProfileIds.add(profileId);
+          await this.persistPendingPurgesToDisk().catch(() => undefined);
+        }
+      }
+    });
   }
 
   /**
@@ -1903,34 +2414,126 @@ export class ProfileRuntimeManager {
   public async cleanupColdStartOrphans(
     preserveProfileIds: readonly string[] = [],
   ): Promise<string[]> {
-    const { rootDir, limaHome } = this.peekLimaDirectories();
-    const vmInstanceDir = path.join(limaHome, this.limaVmName);
-    if (!fs.existsSync(vmInstanceDir)) {
-      return [];
-    }
-    const limactlBin = this.resolveLimactlBinary();
-    if (!limactlBin) {
-      return [];
-    }
+    return await this.runExclusiveLimaLifecycle(async () => {
+      const { rootDir, limaHome } = this.peekLimaDirectories();
+      const vmInstanceDir = path.join(limaHome, this.limaVmName);
+      if (!fs.existsSync(vmInstanceDir) && !this.limaCommandRunner) {
+        return [];
+      }
+      const limactlBin = this.resolveLimactlBinary();
+      if (!limactlBin) {
+        return [];
+      }
 
-    const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
-    const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
-    const statuses = parseLimaListStatuses(String(listRes.stdout));
-    if (statuses.get(this.limaVmName) !== 'Running') {
-      return [];
-    }
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      if (statuses.get(this.limaVmName) !== 'Running') {
+        return [];
+      }
 
-    const preserved = new Set<string>(preserveProfileIds);
+      const preserved = new Set<string>(preserveProfileIds);
+      for (const [id, active] of this.runtimes.entries()) {
+        if (active.info.status === 'running') {
+          preserved.add(id);
+        }
+      }
+      for (const id of this.inFlightLimaStarts.keys()) {
+        preserved.add(id);
+      }
+
+      const scanRes = await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          this.limaVmName,
+          '--',
+          'sudo',
+          '-n',
+          '/bin/bash',
+          '-c',
+          'if [[ -d /run/claudedeck ]]; then ls -1 /run/claudedeck 2>/dev/null || true; fi',
+        ],
+        limaEnv,
+        15_000,
+      );
+
+      const cleaned: string[] = [];
+      for (const rawLine of scanRes.stdout.split(/\r?\n/)) {
+        const candidateId = rawLine.trim();
+        if (
+          !candidateId ||
+          preserved.has(candidateId) ||
+          !SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(candidateId)
+        ) {
+          continue;
+        }
+        const stopSpec = buildStopProfileNamespaceCommand(
+          this.limaVmName,
+          candidateId,
+          limactlBin,
+        );
+        await this.execLimaSpec(stopSpec, limaEnv, 20_000).catch(() => undefined);
+        cleaned.push(candidateId);
+      }
+
+      await this.flushPendingGuestPurgesAndUsersLocked(limactlBin, limaEnv);
+      return cleaned;
+    });
+  }
+
+  private collectProtectedGuestProfileIds(
+    knownProfileIds?: readonly string[],
+  ): { enforceKnownFilter: boolean; protectedIds: string[]; pendingIds: string[] } {
+    const protectedSet = new Set<string>();
+    const enforceKnownFilter = knownProfileIds !== undefined;
+
+    if (knownProfileIds) {
+      for (const id of knownProfileIds) {
+        if (SAFE_PURGE_PROFILE_ID_REGEX.test(id)) {
+          protectedSet.add(id);
+        }
+      }
+    }
     for (const [id, active] of this.runtimes.entries()) {
       if (active.info.status === 'running') {
-        preserved.add(id);
+        protectedSet.add(id);
       }
     }
     for (const id of this.inFlightLimaStarts.keys()) {
-      preserved.add(id);
+      protectedSet.add(id);
     }
 
-    const scanRes = await this.execLimaRaw(
+    const pendingIds: string[] = [];
+    for (const id of this.pendingPurgeProfileIds) {
+      if (!protectedSet.has(id) && SAFE_PURGE_PROFILE_ID_REGEX.test(id)) {
+        pendingIds.push(id);
+      }
+    }
+
+    return {
+      enforceKnownFilter,
+      protectedIds: Array.from(protectedSet).sort(),
+      pendingIds: pendingIds.sort(),
+    };
+  }
+
+  private async probeRunningGuestStorage(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    knownProfileIds?: readonly string[],
+  ): Promise<{
+    usedBytes: number | null;
+    totalBytes: number | null;
+    reclaimableBytes: number;
+  }> {
+    await this.loadPendingPurgesFromDisk();
+    const { enforceKnownFilter, protectedIds, pendingIds } =
+      this.collectProtectedGuestProfileIds(knownProfileIds);
+
+    const res = await this.execLimaRaw(
       limactlBin,
       [
         'shell',
@@ -1940,33 +2543,517 @@ export class ProfileRuntimeManager {
         '--',
         'sudo',
         '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         '/bin/bash',
         '-c',
-        'if [[ -d /run/claudedeck ]]; then ls -1 /run/claudedeck 2>/dev/null || true; fi',
+        [
+          'set -euo pipefail',
+          'ENFORCE_KNOWN="$1"',
+          'PENDING_CSV="$2"',
+          'shift 2',
+          'NL=$\'\\n\'',
+          'PROTECTED_IDS="${NL}"',
+          'for pid in "$@"; do',
+          '  if [[ -n "${pid}" ]]; then PROTECTED_IDS="${PROTECTED_IDS}${pid}${NL}"; fi',
+          'done',
+          'PENDING_IDS="${NL}"',
+          'if [[ -n "${PENDING_CSV}" ]]; then',
+          '  IFS=\',\' read -r -a pend_arr <<< "${PENDING_CSV}"',
+          '  for pid in "${pend_arr[@]}"; do',
+          '    if [[ -n "${pid}" ]]; then PENDING_IDS="${PENDING_IDS}${pid}${NL}"; fi',
+          '  done',
+          'fi',
+          'ROOT_USED=0',
+          'ROOT_TOTAL=0',
+          'if df_out="$(df -B1 --output=used,size / 2>/dev/null | tail -n 1)" && [[ -n "${df_out}" ]]; then',
+          '  read -r ROOT_USED ROOT_TOTAL <<< "${df_out}"',
+          'elif df_out="$(df -Pk / 2>/dev/null | awk \'NR==2 {print $3 * 1024, $2 * 1024}\')" && [[ -n "${df_out}" ]]; then',
+          '  read -r ROOT_USED ROOT_TOTAL <<< "${df_out}"',
+          'fi',
+          'dir_bytes() {',
+          '  local target="$1"',
+          '  [[ -e "${target}" && ! -L "${target}" ]] || { echo 0; return 0; }',
+          '  local b=""',
+          '  b="$(du -B1 -s -- "${target}" 2>/dev/null | awk \'{print $1}\' || true)"',
+          '  if [[ ! "${b}" =~ ^[0-9]+$ ]]; then',
+          '    b="$(du -sk -- "${target}" 2>/dev/null | awk \'{print $1 * 1024}\' || true)"',
+          '  fi',
+          '  [[ "${b}" =~ ^[0-9]+$ ]] && echo "${b}" || echo 0',
+          '}',
+          'RECLAIM=0',
+          'shopt -s nullglob dotglob',
+          'for deb_f in /var/cache/apt/archives/*.deb /var/cache/apt/*.bin; do',
+          '  [[ -f "${deb_f}" && ! -L "${deb_f}" ]] || continue',
+          '  RECLAIM=$(( RECLAIM + $(dir_bytes "${deb_f}") ))',
+          'done',
+          'for apt_l in /var/lib/apt/lists/*; do',
+          '  [[ -f "${apt_l}" && ! -L "${apt_l}" && "$(basename "${apt_l}")" != "lock" ]] || continue',
+          '  RECLAIM=$(( RECLAIM + $(dir_bytes "${apt_l}") ))',
+          'done',
+          'for cache_d in /root/.npm /root/.cache; do',
+          '  RECLAIM=$(( RECLAIM + $(dir_bytes "${cache_d}") ))',
+          'done',
+          'if [[ -d /var/log/journal && ! -L /var/log/journal ]]; then',
+          '  j_bytes="$(dir_bytes /var/log/journal)"',
+          '  if (( j_bytes > 16777216 )); then',
+          '    RECLAIM=$(( RECLAIM + j_bytes - 16777216 ))',
+          '  fi',
+          'fi',
+          'for stage_d in /tmp/claudedeck-stage-*; do',
+          '  [[ -e "${stage_d}" && ! -L "${stage_d}" ]] || continue',
+          '  sid="${stage_d#/tmp/claudedeck-stage-}"',
+          '  if [[ "${PROTECTED_IDS}" != *"${NL}${sid}${NL}"* ]]; then',
+          '    RECLAIM=$(( RECLAIM + $(dir_bytes "${stage_d}") ))',
+          '  fi',
+          'done',
+          'if [[ -d /var/lib/claudedeck && ! -L /var/lib/claudedeck ]]; then',
+          '  for prof_dir in /var/lib/claudedeck/*; do',
+          '    [[ -d "${prof_dir}" && ! -L "${prof_dir}" ]] || continue',
+          '    pbase="$(basename "${prof_dir}")"',
+          '    [[ "${pbase}" != "mounts" && "${pbase}" != "host-mounts" ]] || continue',
+          '    [[ "${pbase}" =~ ^[0-9a-fA-F-]{8,64}$ ]] || continue',
+          '    if [[ "${PROTECTED_IDS}" == *"${NL}${pbase}${NL}"* ]]; then continue; fi',
+          '    if [[ "${PENDING_IDS}" == *"${NL}${pbase}${NL}"* || "${ENFORCE_KNOWN}" == "1" ]]; then',
+          '      RECLAIM=$(( RECLAIM + $(dir_bytes "${prof_dir}") ))',
+          '    fi',
+          '  done',
+          'fi',
+          'printf \'CLAUDEVM_STORAGE\\t%s\\t%s\\t%s\\n\' "${ROOT_USED}" "${ROOT_TOTAL}" "${RECLAIM}"',
+        ].join('\n'),
+        '--',
+        enforceKnownFilter ? '1' : '0',
+        pendingIds.join(','),
+        ...protectedIds,
       ],
       limaEnv,
       15_000,
     );
 
-    const cleaned: string[] = [];
-    for (const rawLine of scanRes.stdout.split(/\r?\n/)) {
-      const candidateId = rawLine.trim();
-      if (
-        !candidateId ||
-        preserved.has(candidateId) ||
-        !SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(candidateId)
-      ) {
-        continue;
-      }
-      const stopSpec = buildStopProfileNamespaceCommand(
-        this.limaVmName,
-        candidateId,
-        limactlBin,
-      );
-      await this.execLimaSpec(stopSpec, limaEnv, 20_000).catch(() => undefined);
-      cleaned.push(candidateId);
+    const match = /^CLAUDEVM_STORAGE\t(\d+)\t(\d+)\t(\d+)$/m.exec(String(res.stdout));
+    if (!match) {
+      return {
+        usedBytes: null,
+        totalBytes: null,
+        reclaimableBytes: 0,
+      };
     }
-    return cleaned;
+
+    const usedBytes = Number.parseInt(match[1]!, 10);
+    const totalBytes = Number.parseInt(match[2]!, 10);
+    const reclaimableBytes = Number.parseInt(match[3]!, 10);
+    return {
+      usedBytes: Number.isFinite(usedBytes) && totalBytes > 0 ? usedBytes : null,
+      totalBytes: Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : null,
+      reclaimableBytes: Number.isFinite(reclaimableBytes) ? Math.max(0, reclaimableBytes) : 0,
+    };
+  }
+
+  public async inspectStorageFootprint(
+    knownProfileIds?: readonly string[],
+  ): Promise<VmStorageFootprint> {
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    const vmInstanceDir = path.join(limaHome, this.limaVmName);
+
+    const vmDisk = await measureDirectoryFootprint(limaHome, vmInstanceDir, new Set<string>());
+    const macCacheDir = path.join(rootDir, 'Library', 'Caches', 'lima');
+    const xdgCacheDir = path.join(rootDir, '.cache', 'lima');
+    const macDownloadDir = path.join(macCacheDir, 'download');
+    const xdgDownloadDir = path.join(xdgCacheDir, 'download');
+
+    const seenDownloadInodes = new Set<string>();
+    const [dlMac, dlXdg] = await Promise.all([
+      measureDirectoryFootprint(rootDir, macDownloadDir, seenDownloadInodes),
+      measureDirectoryFootprint(rootDir, xdgDownloadDir, seenDownloadInodes),
+    ]);
+    const limaCacheReclaimableBytes = dlMac.allocatedBytes + dlXdg.allocatedBytes;
+
+    const seenCacheInodes = new Set<string>();
+    const [cacheMac, cacheXdg] = await Promise.all([
+      measureDirectoryFootprint(rootDir, macCacheDir, seenCacheInodes),
+      measureDirectoryFootprint(rootDir, xdgCacheDir, seenCacheInodes),
+    ]);
+    const limaCacheAllocatedBytes = cacheMac.allocatedBytes + cacheXdg.allocatedBytes;
+
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return {
+        vmStatus: 'unavailable',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote: 'Lima (limactl) is not installed on this host.',
+      };
+    }
+
+    const hasInstanceDir = fs.existsSync(vmInstanceDir);
+    if (!hasInstanceDir && !this.limaCommandRunner) {
+      return {
+        vmStatus: 'not-created',
+        vmAllocatedBytes: 0,
+        vmLogicalBytes: 0,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote: 'Shared Lima VM has not been created yet.',
+      };
+    }
+
+    let limaEnv: Record<string, string>;
+    try {
+      limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+    } catch (err) {
+      return {
+        vmStatus: 'unavailable',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    let rawStatus: string | undefined;
+    try {
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 10_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      rawStatus = statuses.get(this.limaVmName);
+    } catch (err) {
+      return {
+        vmStatus: 'unavailable',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote:
+          err instanceof Error ? `Unable to query Lima status: ${err.message}` : String(err),
+      };
+    }
+
+    if (!rawStatus) {
+      return {
+        vmStatus: hasInstanceDir ? 'stopped' : 'not-created',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote: hasInstanceDir
+          ? 'Shared Lima VM is stopped. Start a local VM profile to inspect guest filesystem usage.'
+          : 'Shared Lima VM has not been created yet.',
+      };
+    }
+
+    if (rawStatus.toLowerCase() !== 'running') {
+      return {
+        vmStatus: 'stopped',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote:
+          'Shared Lima VM is stopped. Start a local VM profile to inspect live guest filesystem usage and reclaimable caches.',
+      };
+    }
+
+    try {
+      const guestProbe = await this.probeRunningGuestStorage(
+        limactlBin,
+        limaEnv,
+        knownProfileIds,
+      );
+      return {
+        vmStatus: 'running',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: guestProbe.reclaimableBytes,
+        guestRootUsedBytes: guestProbe.usedBytes,
+        guestRootTotalBytes: guestProbe.totalBytes,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote:
+          guestProbe.usedBytes === null
+            ? 'Shared Lima VM is running; live guest df telemetry was unavailable.'
+            : null,
+      };
+    } catch (err) {
+      return {
+        vmStatus: 'running',
+        vmAllocatedBytes: vmDisk.allocatedBytes,
+        vmLogicalBytes: vmDisk.logicalBytes,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes,
+        limaCacheReclaimableBytes,
+        statusNote:
+          err instanceof Error
+            ? `Unable to inspect guest filesystem: ${err.message}`
+            : String(err),
+      };
+    }
+  }
+
+  public async pruneStorageCaches(
+    options?: VmStoragePruneOptions,
+  ): Promise<VmStoragePruneSummary> {
+    const pruneLima = options?.limaDownloadCache ?? true;
+    const pruneGuest = options?.guestVmCaches ?? true;
+    const knownProfileIds = options?.knownProfileIds;
+
+    return await this.runExclusiveLimaLifecycle(async () => {
+      const { rootDir, limaHome } = this.peekLimaDirectories();
+      const vmInstanceDir = path.join(limaHome, this.limaVmName);
+      const macDownloadDir = path.join(rootDir, 'Library', 'Caches', 'lima', 'download');
+      const xdgDownloadDir = path.join(rootDir, '.cache', 'lima', 'download');
+      const limactlBin = this.resolveLimactlBinary();
+
+      let limaReclaimedBytes = 0;
+      let limaStatus: 'pruned' | 'skipped' | 'failed' = 'skipped';
+      let limaDetail = 'Lima download cache prune was not requested.';
+
+      if (pruneLima) {
+        const hasRoot = fs.existsSync(rootDir);
+        if (!hasRoot && !limactlBin) {
+          limaStatus = 'skipped';
+          limaDetail = 'No Lima cache directory found on host.';
+        } else {
+          try {
+            const beforeSeen = new Set<string>();
+            const [beforeMac, beforeXdg] = await Promise.all([
+              measureDirectoryFootprint(rootDir, macDownloadDir, beforeSeen),
+              measureDirectoryFootprint(rootDir, xdgDownloadDir, beforeSeen),
+            ]);
+            const beforeBytes = beforeMac.allocatedBytes + beforeXdg.allocatedBytes;
+
+            if (limactlBin) {
+              try {
+                const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+                await this.execLimaRaw(limactlBin, ['prune'], limaEnv, 30_000).catch(
+                  () => undefined,
+                );
+              } catch {
+                // ignore env build errors for host-only fs cache cleanup
+              }
+            }
+
+            await removeNonSymlinkCachedBlobs(rootDir, macDownloadDir);
+            await removeNonSymlinkCachedBlobs(rootDir, xdgDownloadDir);
+
+            const afterSeen = new Set<string>();
+            const [afterMac, afterXdg] = await Promise.all([
+              measureDirectoryFootprint(rootDir, macDownloadDir, afterSeen),
+              measureDirectoryFootprint(rootDir, xdgDownloadDir, afterSeen),
+            ]);
+            const afterBytes = afterMac.allocatedBytes + afterXdg.allocatedBytes;
+
+            limaReclaimedBytes = Math.max(0, beforeBytes - afterBytes);
+            limaStatus = 'pruned';
+            limaDetail =
+              limaReclaimedBytes > 0
+                ? `Reclaimed ${formatHumanBytes(limaReclaimedBytes)} from Lima download cache.`
+                : 'Lima download cache is already clean (0 B reclaimed).';
+          } catch (err) {
+            limaStatus = 'failed';
+            limaDetail = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      let guestReclaimedBytes = 0;
+      let guestStatus: 'pruned' | 'skipped' | 'failed' = 'skipped';
+      let guestDetail = 'Guest VM cache compaction was not requested.';
+
+      if (pruneGuest) {
+        const hasInstanceDir = fs.existsSync(vmInstanceDir);
+        if (!limactlBin) {
+          guestStatus = 'skipped';
+          guestDetail = 'Lima (limactl) is not installed on this host.';
+        } else if (!hasInstanceDir && !this.limaCommandRunner) {
+          guestStatus = 'skipped';
+          guestDetail = 'Shared Lima VM has not been created yet.';
+        } else {
+          try {
+            const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+            const listRes = await this.execLimaRaw(
+              limactlBin,
+              ['list', '--json'],
+              limaEnv,
+              15_000,
+            );
+            const statuses = parseLimaListStatuses(String(listRes.stdout));
+            const rawStatus = statuses.get(this.limaVmName);
+
+            if (!rawStatus || rawStatus.toLowerCase() !== 'running') {
+              guestStatus = 'skipped';
+              guestDetail =
+                'Shared Lima VM is stopped; skipped guest compaction without cold-booting VM.';
+            } else {
+              const beforeProbe = await this.probeRunningGuestStorage(
+                limactlBin,
+                limaEnv,
+                knownProfileIds,
+              ).catch(() => ({ usedBytes: null, totalBytes: null, reclaimableBytes: 0 }));
+
+              if (knownProfileIds !== undefined) {
+                const { protectedIds } = this.collectProtectedGuestProfileIds(knownProfileIds);
+                const orphanScanRes = await this.execLimaRaw(
+                  limactlBin,
+                  [
+                    'shell',
+                    '--workdir',
+                    '/',
+                    this.limaVmName,
+                    '--',
+                    'sudo',
+                    '-n',
+                    '/usr/bin/env',
+                    '-i',
+                    'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                    '/bin/bash',
+                    '-c',
+                    [
+                      'set -euo pipefail',
+                      'NL=$\'\\n\'',
+                      'KEEP="${NL}"',
+                      'for pid in "$@"; do',
+                      '  if [[ -n "${pid}" ]]; then KEEP="${KEEP}${pid}${NL}"; fi',
+                      'done',
+                      'if [[ -d /var/lib/claudedeck && ! -L /var/lib/claudedeck ]]; then',
+                      '  shopt -s nullglob',
+                      '  for d in /var/lib/claudedeck/*; do',
+                      '    [[ -d "${d}" && ! -L "${d}" ]] || continue',
+                      '    base="$(basename "${d}")"',
+                      '    [[ "${base}" != "mounts" && "${base}" != "host-mounts" ]] || continue',
+                      '    [[ "${base}" =~ ^[0-9a-fA-F-]{8,64}$ ]] || continue',
+                      '    if [[ "${KEEP}" != *"${NL}${base}${NL}"* ]]; then',
+                      '      printf \'%s\\n\' "${base}"',
+                      '    fi',
+                      '  done',
+                      'fi',
+                    ].join('\n'),
+                    '--',
+                    ...protectedIds,
+                  ],
+                  limaEnv,
+                  15_000,
+                );
+                for (const line of String(orphanScanRes.stdout).split(/\r?\n/)) {
+                  const orphanId = line.trim();
+                  if (SAFE_UUID_LIKE_PROFILE_ID_REGEX.test(orphanId)) {
+                    this.pendingPurgeProfileIds.add(orphanId);
+                  }
+                }
+              }
+
+              await this.flushPendingGuestPurgesAndUsersLocked(limactlBin, limaEnv);
+
+              const { protectedIds: stageKeepIds } =
+                this.collectProtectedGuestProfileIds(knownProfileIds);
+              await this.execLimaRaw(
+                limactlBin,
+                [
+                  'shell',
+                  '--workdir',
+                  '/',
+                  this.limaVmName,
+                  '--',
+                  'sudo',
+                  '-n',
+                  '/usr/bin/env',
+                  '-i',
+                  'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                  '/bin/bash',
+                  '-c',
+                  [
+                    'set -euo pipefail',
+                    'NL=$\'\\n\'',
+                    'KEEP_STAGE="${NL}"',
+                    'for pid in "$@"; do',
+                    '  if [[ -n "${pid}" ]]; then KEEP_STAGE="${KEEP_STAGE}${pid}${NL}"; fi',
+                    'done',
+                    'if [[ -x /opt/claudedeck/guest/install-claude-guest.sh ]] && grep -q -- "--compact-caches" /opt/claudedeck/guest/install-claude-guest.sh 2>/dev/null; then',
+                    '  /opt/claudedeck/guest/install-claude-guest.sh --compact-caches',
+                    'else',
+                    '  apt-get clean 2>/dev/null || true',
+                    '  rm -f /var/cache/apt/archives/*.deb /var/cache/apt/*.bin 2>/dev/null || true',
+                    '  find /var/lib/apt/lists -maxdepth 1 -type f ! -name "lock" -delete 2>/dev/null || true',
+                    '  rm -rf --one-file-system -- /root/.npm /root/.cache 2>/dev/null || true',
+                    '  journalctl --vacuum-size=16M 2>/dev/null || true',
+                    '  install -d -m 0755 /etc/claude-vm && printf "v2\\n" > /etc/claude-vm/guest-cache-compacted && chmod 0644 /etc/claude-vm/guest-cache-compacted',
+                    'fi',
+                    'shopt -s nullglob',
+                    'for stage_d in /tmp/claudedeck-stage-*; do',
+                    '  [[ -e "${stage_d}" && ! -L "${stage_d}" ]] || continue',
+                    '  sid="${stage_d#/tmp/claudedeck-stage-}"',
+                    '  if [[ "${KEEP_STAGE}" != *"${NL}${sid}${NL}"* ]]; then',
+                    '    rm -rf --one-file-system -- "${stage_d}"',
+                    '  fi',
+                    'done',
+                    'fstrim / 2>/dev/null || true',
+                  ].join('\n'),
+                  '--',
+                  ...stageKeepIds,
+                ],
+                limaEnv,
+                120_000,
+              );
+
+              const afterProbe = await this.probeRunningGuestStorage(
+                limactlBin,
+                limaEnv,
+                knownProfileIds,
+              ).catch(() => ({ usedBytes: null, totalBytes: null, reclaimableBytes: 0 }));
+
+              const usedDelta =
+                beforeProbe.usedBytes !== null && afterProbe.usedBytes !== null
+                  ? Math.max(0, beforeProbe.usedBytes - afterProbe.usedBytes)
+                  : 0;
+              const reclaimDelta = Math.max(
+                0,
+                beforeProbe.reclaimableBytes - afterProbe.reclaimableBytes,
+              );
+              guestReclaimedBytes = Math.max(usedDelta, reclaimDelta);
+              guestStatus = 'pruned';
+              guestDetail =
+                guestReclaimedBytes > 0
+                  ? `Reclaimed ${formatHumanBytes(guestReclaimedBytes)} inside shared Lima VM.`
+                  : 'Compacted guest caches inside shared Lima VM (0 B additional space reclaimed).';
+            }
+          } catch (err) {
+            guestStatus = 'failed';
+            guestDetail = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      return {
+        limaReclaimedBytes,
+        guestReclaimedBytes,
+        limaStatus,
+        limaDetail,
+        guestStatus,
+        guestDetail,
+      };
+    });
   }
 
   public async removeProfileArtifacts(profileId: string): Promise<void> {

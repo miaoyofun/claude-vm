@@ -21,6 +21,17 @@ export interface CompileMihomoParams {
 
 export type CompileMihomoConfigParams = CompileMihomoParams;
 
+export interface CompileMihomoResult {
+  yaml: string;
+  configObject: Record<string, unknown>;
+  warnings: string[];
+}
+
+export interface ProxyChainCompatibilityResult {
+  valid: boolean;
+  reason?: string;
+}
+
 const MIXED_PORT_START = 24100;
 const MIXED_PORT_END = 28999;
 const DNS_PORT_START = 34100;
@@ -33,6 +44,7 @@ const RESERVED_MIHOMO_OUTBOUNDS = new Set([
   'pass',
   'compatible',
   'global',
+  '__dns-hijack__',
 ]);
 
 export function allocateDedicatedPorts(
@@ -229,10 +241,58 @@ function buildMihomoProxyObject(
   return entry;
 }
 
-export function compileMihomoConfig(params: CompileMihomoParams): {
-  yaml: string;
-  configObject: Record<string, unknown>;
-} {
+function isTcpOnlyProxyNode(node: ProxyNode): boolean {
+  return (
+    node.protocol === 'http' ||
+    node.protocol === 'ssh' ||
+    node.outboundConfig.udp === false
+  );
+}
+
+export function validateProxyChainCompatibility(
+  hops: readonly ProxyNode[],
+): { valid: boolean; reason?: string } {
+  if (hops.length < 2) {
+    return {
+      valid: false,
+      reason: 'Proxy chain requires at least 2 hops.',
+    };
+  }
+
+  const seenNodeIds = new Set<string>();
+  let firstPrecedingTcpOnlyHop: ProxyNode | null = null;
+
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i]!;
+    if (seenNodeIds.has(hop.id)) {
+      return {
+        valid: false,
+        reason: `Proxy chain contains duplicate hop node "${hop.name}" (${hop.id}), which would create a routing loop.`,
+      };
+    }
+    seenNodeIds.add(hop.id);
+
+    if (
+      i > 0 &&
+      (hop.protocol === 'hysteria2' || hop.protocol === 'tuic') &&
+      firstPrecedingTcpOnlyHop !== null
+    ) {
+      return {
+        valid: false,
+        reason: `QUIC UDP-only protocol "${hop.protocol}" on hop "${hop.name}" cannot be dialed over preceding TCP-only "${firstPrecedingTcpOnlyHop.protocol}" hop "${firstPrecedingTcpOnlyHop.name}".`,
+      };
+    }
+
+    if (isTcpOnlyProxyNode(hop) && firstPrecedingTcpOnlyHop === null) {
+      firstPrecedingTcpOnlyHop = hop;
+    }
+  }
+
+  return { valid: true };
+}
+
+export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoResult {
+  const warnings: string[] = [];
   const usedProxyNames = new Set<string>();
   const nodeById = new Map<string, ProxyNode>();
   const nodeProxyNameById = new Map<string, string>();
@@ -250,22 +310,37 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
   }
 
   const chainExitProxyNameById = new Map<string, string>();
+  const chainHasTcpOnlyHopById = new Map<string, boolean>();
   for (const chain of params.chains) {
     if (chain.hopNodeIds.length < 2) {
+      warnings.push(
+        `Skipped proxy chain "${chain.name}" (${chain.id}): Proxy chain requires at least 2 hops.`,
+      );
       continue;
     }
     const resolvedHops: ProxyNode[] = [];
-    let missingHop = false;
+    let missingHopId: string | null = null;
     for (const hopId of chain.hopNodeIds) {
       const hopNode = nodeById.get(hopId);
       if (!hopNode) {
-        missingHop = true;
+        missingHopId = hopId;
         break;
       }
       resolvedHops.push(hopNode);
     }
-    if (missingHop) {
+    if (missingHopId !== null) {
       // Fail closed: never build a partial chain if any hop is missing
+      warnings.push(
+        `Skipped proxy chain "${chain.name}" (${chain.id}): missing hop node "${missingHopId}".`,
+      );
+      continue;
+    }
+
+    const compat = validateProxyChainCompatibility(resolvedHops);
+    if (!compat.valid) {
+      warnings.push(
+        `Skipped incompatible proxy chain "${chain.name}" (${chain.id}): ${compat.reason ?? 'incompatible hop protocols'}`,
+      );
       continue;
     }
 
@@ -290,6 +365,10 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
     }
 
     chainExitProxyNameById.set(chain.id, previousHopProxyName);
+    chainHasTcpOnlyHopById.set(
+      chain.id,
+      resolvedHops.some((hop) => isTcpOnlyProxyNode(hop)),
+    );
   }
 
   const defaultListenAddress = params.listenAddress?.trim() || '127.0.0.1';
@@ -297,6 +376,9 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
   const usedMixedPorts = new Set<number>();
   const usedDnsPorts = new Set<number>();
   const listeners: Array<Record<string, unknown>> = [];
+  const isSingleProfileBinding = params.profileBindings.length === 1;
+  let singleResolvedTarget: string | null = null;
+  let needsDnsHijackOutbound = false;
 
   for (let i = 0; i < params.profileBindings.length; i++) {
     const { profileId, binding, listenAddress } = params.profileBindings[i]!;
@@ -358,17 +440,37 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
     usedListenerNames.add(dnsListenerName);
 
     let resolvedTarget = 'REJECT';
+    let targetLacksEndToEndUdp = false;
     if (binding.targetId) {
       if (binding.mode === 'chain') {
-        resolvedTarget = chainExitProxyNameById.get(binding.targetId) ?? 'REJECT';
+        const exitName = chainExitProxyNameById.get(binding.targetId);
+        if (exitName) {
+          resolvedTarget = exitName;
+          targetLacksEndToEndUdp = chainHasTcpOnlyHopById.get(binding.targetId) ?? false;
+        }
       } else {
-        resolvedTarget = nodeProxyNameById.get(binding.targetId) ?? 'REJECT';
+        const proxyName = nodeProxyNameById.get(binding.targetId);
+        const targetNode = nodeById.get(binding.targetId);
+        if (proxyName && targetNode) {
+          resolvedTarget = proxyName;
+          targetLacksEndToEndUdp = isTcpOnlyProxyNode(targetNode);
+        }
       }
     }
 
     // Enforce fail-closed: listener proxy must NEVER be DIRECT
     if (resolvedTarget.toUpperCase() === 'DIRECT') {
       resolvedTarget = 'REJECT';
+      targetLacksEndToEndUdp = false;
+    }
+
+    let dnsListenerProxy = resolvedTarget;
+    if (isSingleProfileBinding && resolvedTarget !== 'REJECT') {
+      singleResolvedTarget = resolvedTarget;
+      if (targetLacksEndToEndUdp) {
+        needsDnsHijackOutbound = true;
+        dnsListenerProxy = '__dns-hijack__';
+      }
     }
 
     listeners.push({
@@ -387,11 +489,25 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
       listen: effectiveListenAddress,
       network: ['tcp', 'udp'],
       target: '1.1.1.1:53',
-      proxy: resolvedTarget,
+      proxy: dnsListenerProxy,
+    });
+  }
+
+  if (needsDnsHijackOutbound) {
+    proxies.push({
+      name: '__dns-hijack__',
+      type: 'dns',
     });
   }
 
   const hasActiveBindings = params.profileBindings.length > 0;
+  const dnsNameservers =
+    singleResolvedTarget !== null
+      ? [
+          `https://1.1.1.1/dns-query#${singleResolvedTarget}`,
+          `https://8.8.8.8/dns-query#${singleResolvedTarget}`,
+        ]
+      : ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];
 
   const configObject: Record<string, unknown> = {
     'allow-lan': false,
@@ -413,12 +529,14 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
       'use-hosts': false,
       'use-system-hosts': false,
       'respect-rules': true,
+      'default-nameserver': ['1.1.1.1', '8.8.8.8', '9.9.9.9'],
       'proxy-server-nameserver': [
         'https://1.1.1.1/dns-query',
         'https://8.8.8.8/dns-query',
-        'system',
+        'https://9.9.9.9/dns-query',
+        'tls://1.1.1.1:853',
       ],
-      nameserver: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'],
+      nameserver: dnsNameservers,
     },
     proxies,
     listeners,
@@ -426,5 +544,5 @@ export function compileMihomoConfig(params: CompileMihomoParams): {
   };
 
   const yaml = YAML.stringify(configObject);
-  return { yaml, configObject };
+  return { yaml, configObject, warnings };
 }

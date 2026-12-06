@@ -25,11 +25,14 @@ import {
   type Profile,
   type ProfileDiagnosticsReport,
   type ProxiesStateSnapshot,
+  type PruneCachesInput,
+  type PruneCachesResult,
   type ReadJailedMountFileInput,
   type RefreshProxySourceResult,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
+  type StorageDiagnosticsReport,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
   type VerifyAllProfilesEgressInput,
@@ -187,6 +190,13 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   },
   importProfilesBackup(input: ImportProfilesBackupInput): Promise<Profile[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROFILES_IMPORT_BACKUP, input);
+  },
+
+  getStorageDiagnostics(): Promise<StorageDiagnosticsReport> {
+    return ipcRenderer.invoke(IPC_CHANNELS.STORAGE_DIAGNOSTICS);
+  },
+  pruneCaches(input?: Partial<PruneCachesInput>): Promise<PruneCachesResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.STORAGE_PRUNE_CACHES, input);
   },
 
   readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string> {

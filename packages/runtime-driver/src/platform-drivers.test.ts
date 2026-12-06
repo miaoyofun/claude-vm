@@ -296,8 +296,11 @@ describe('platform-drivers & guest provisioning', () => {
     expect(stopSpec.args).toContain('-i');
     expect(stopSpec.args.slice(-3)).toEqual([profileId, 'cd_prof_12345678', 'vh_12345678']);
     const stopScriptArg = stopSpec.args[stopSpec.args.indexOf('-c') + 1] ?? '';
-    expect(stopScriptArg).toContain('pkill -KILL -P "${PROC_PID}"');
-    expect(stopScriptArg).toContain('kill -KILL "${PROC_PID}"');
+    const killParentIdx = stopScriptArg.indexOf('kill -KILL "${PROC_PID}"');
+    const pkillChildrenIdx = stopScriptArg.indexOf('pkill -KILL -P "${PROC_PID}"');
+    expect(killParentIdx).toBeGreaterThan(-1);
+    expect(pkillChildrenIdx).toBeGreaterThan(killParentIdx);
+    expect(stopScriptArg).not.toContain('127.0.0.1');
 
     // Guardrails reject flag injection, shell metacharacters, and path traversal
     expect(() => buildEnsureBaseVmCommand('--bad-vm', '/tmp/a.yaml')).toThrow();
@@ -342,6 +345,7 @@ describe('platform-drivers & guest provisioning', () => {
       expect(call.env.ANTHROPIC_API_KEY).toBeUndefined();
       expect(call.env.SSH_AUTH_SOCK).toBeUndefined();
       expect(call.env.HOME).toBe(scratchRoot);
+      expect(call.env.LIMA_HOME).toBe(path.join(scratchRoot, 'lima'));
       expect(call.env.USER).toBe('claudedeck');
       expect(call.env.TZ).toBe('America/New_York');
       expect(call.env.LANG).toBe('en_US.UTF-8');
@@ -430,20 +434,13 @@ describe('platform-drivers & guest provisioning', () => {
     expect(linuxPlan.setupCommands.every((c) => c.requiresShell === false)).toBe(true);
     expect(linuxPlan.teardownCommands.every((c) => c.requiresShell === false)).toBe(true);
 
-    // Verify fail-closed ordering: nft -f loads BEFORE unshare enters userland,
-    // and unshare uses --mount-proc, --kill-child=SIGKILL, and drops privileges via runuser
+    // Verify fail-closed ordering: nft -f loads as the final setup step with NO interactive /bin/bash trailing step,
+    // and bootstrapCommand invokes profile-netns-init.sh directly
     const nftIdx = linuxPlan.setupCommands.findIndex(
       (c) => c.args.includes('nft') && c.args.includes(bundle.nftablesPath),
     );
-    const unshareIdx = linuxPlan.setupCommands.findIndex((c) => c.args.includes('unshare'));
-    expect(nftIdx).toBeGreaterThan(-1);
-    expect(unshareIdx).toBeGreaterThan(nftIdx);
-    const unshareCmd = linuxPlan.setupCommands[unshareIdx]!;
-    expect(unshareCmd.args).toContain('--mount-proc');
-    expect(unshareCmd.args).toContain('--kill-child=SIGKILL');
-    expect(unshareCmd.args).toContain('runuser');
-    expect(unshareCmd.args).toContain(profile.fingerprint.guestUsers.workspaceUser);
-    expect(unshareCmd.description).toContain('bootstrapCommand');
+    expect(nftIdx).toBe(linuxPlan.setupCommands.length - 1);
+    expect(linuxPlan.setupCommands.some((c) => c.args.includes('/bin/bash'))).toBe(false);
     expect(linuxPlan.bootstrapCommand.binary).toBe('/opt/claudedeck/guest/profile-netns-init.sh');
     expect(linuxPlan.bootstrapCommand.args).toEqual(['--env-file', bundle.bootstrapEnvPath]);
 
@@ -533,7 +530,7 @@ describe('platform-drivers & guest provisioning', () => {
       /resolvedLocale/i,
     );
 
-    // Explicit opt-in zh_CN profile succeeds in generateLinuxNativeNetnsPlan and emits LANG=zh_CN.UTF-8
+    // Explicit opt-in zh_CN profile succeeds in generateLinuxNativeNetnsPlan without trailing interactive /bin/bash
     const optInZhProfile = createTestProfile({
       geo: {
         ...profile.geo,
@@ -543,9 +540,8 @@ describe('platform-drivers & guest provisioning', () => {
       },
     });
     const zhPlan = generateLinuxNativeNetnsPlan(optInZhProfile, bundle);
-    const zhUnshareCmd = zhPlan.setupCommands.find((cmd) => cmd.args.includes('unshare'));
-    expect(zhUnshareCmd?.args).toContain('LANG=zh_CN.UTF-8');
-    expect(zhUnshareCmd?.args).toContain('LC_ALL=zh_CN.UTF-8');
+    expect(zhPlan.setupCommands.some((cmd) => cmd.args.includes('/bin/bash'))).toBe(false);
+    expect(zhPlan.bootstrapCommand.binary).toBe('/opt/claudedeck/guest/profile-netns-init.sh');
   });
 
   it('validates guest/install-claude-guest.sh syntax and golden-image template cleanup', async () => {
@@ -569,7 +565,10 @@ describe('platform-drivers & guest provisioning', () => {
     expect(content).toContain("--proto '=https' --tlsv1.2 -fsSL");
     expect(content).toContain('trap - RETURN');
     expect(content).toContain('mv -f "${ANTHROPIC_SOURCES_PATH}" "${ANTHROPIC_SOURCES_PATH}.disabled"');
-    expect(content).toContain('find /tmp /var/tmp -mindepth 1 -delete');
+    expect(content).toContain('clean_temp_dir_preserving_self');
+    expect(content).toContain('cleanup_guest_caches');
+    expect(content).toContain('--compact-caches');
+    expect(content).toContain('/etc/claude-vm/guest-cache-compacted');
 
     const { stderr } = await execFileAsync('bash', ['-n', guestScriptPath]);
     expect(stderr).toBe('');
@@ -979,27 +978,60 @@ exit 1
       fs.promises.mkdir(path.join(simVarDir, 'mounts', profileId, 'bind-proj'), { recursive: true }),
       fs.promises.mkdir(path.join(simProcDir, '4242'), { recursive: true }),
       fs.promises.mkdir(path.join(simProcDir, '5151'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '5252'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '5353'), { recursive: true }),
       fs.promises.mkdir(path.join(simProcDir, '6161'), { recursive: true }),
+      fs.promises.mkdir(path.join(simProcDir, '7171'), { recursive: true }),
       fs.promises.mkdir(fakeBin, { recursive: true }),
     ]);
+
+    await fs.promises.writeFile(
+      path.join(simVarDir, profileId, 'bootstrap.env'),
+      ['PROXY_GATEWAY_IP=10.200.5.1', 'GUEST_IP=10.200.5.2', 'VNC_PORT=5910', 'BROWSER_VNC_PORT=5911'].join('\n') + '\n',
+      'utf8',
+    );
 
     // Stale PID 4242 in persistent /var/lib/claudedeck/<id>/socat-proxy.pid (even with matching cmdline!) must NEVER be killed
     await fs.promises.writeFile(path.join(simVarDir, profileId, 'socat-proxy.pid'), '4242\n', 'utf8');
     await fs.promises.writeFile(
       path.join(simProcDir, '4242', 'cmdline'),
-      'socat\0TCP-LISTEN:24100\0',
+      'socat\0TCP-LISTEN:24100,bind=10.200.5.1\0',
       'utf8',
     );
 
-    // Recycled unrelated PID 5151 in tmpfs /run/claudedeck/<id>/socat-vnc.pid must NEVER be killed
-    await fs.promises.writeFile(path.join(simRunDir, profileId, 'socat-vnc.pid'), '5151\n', 'utf8');
+    // Recycled unrelated PID 5151 with 127.0.0.1 in cmdline must NEVER be killed
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'socat-dns-udp.pid'), '5151\n', 'utf8');
     await fs.promises.writeFile(
       path.join(simProcDir, '5151', 'cmdline'),
-      'postgres\0-D\0/var/lib/postgresql/data\0',
+      ['postgres', '-h', '127.0.0.1', '-D', '/var/lib/postgresql/data', ''].join('\x00'),
       'utf8',
     );
 
-    // Verified namespace PID 6161 in tmpfs /run/claudedeck/<id>/namespace.pid MUST be killed
+    // Sibling profile's socat PID 5252 (bound to 10.200.99.1) must NEVER be killed
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'socat-proxy.pid'), '5252\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '5252', 'cmdline'),
+      'socat\0TCP-LISTEN:24198,bind=10.200.99.1,reuseaddr,fork\0TCP:192.168.5.2:24198\0',
+      'utf8',
+    );
+
+    // Unscoped unshare PID 5353 (missing PROFILE_ID and NETNS_NAME) must NEVER be killed
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'ns-inner.pid'), '5353\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '5353', 'cmdline'),
+      'unshare\0--uts\0/bin/bash\0',
+      'utf8',
+    );
+
+    // Profile-scoped VNC socat PID 7171 targeting 10.200.5.2:5910 MUST be killed (parent before pkill -P)
+    await fs.promises.writeFile(path.join(simRunDir, profileId, 'socat-vnc.pid'), '7171\n', 'utf8');
+    await fs.promises.writeFile(
+      path.join(simProcDir, '7171', 'cmdline'),
+      'socat\0TCP-LISTEN:5910,bind=127.0.0.1,reuseaddr,fork\0TCP:10.200.5.2:5910\0',
+      'utf8',
+    );
+
+    // Verified namespace PID 6161 in tmpfs /run/claudedeck/<id>/namespace.pid MUST be killed (parent before pkill -P)
     await fs.promises.writeFile(path.join(simRunDir, profileId, 'namespace.pid'), '6161\n', 'utf8');
     await fs.promises.writeFile(
       path.join(simProcDir, '6161', 'cmdline'),
@@ -1057,14 +1089,22 @@ exit 1
       env: { PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
     });
 
-    // Leftover persistent .pid file removed without killing 4242; recycled 5151 spared; verified 6161 killed
+    // Leftover persistent .pid file removed without killing 4242; recycled 5151/5252/5353 spared; verified 6161 & 7171 killed (parent before children)
     expect(fs.existsSync(path.join(simVarDir, profileId, 'socat-proxy.pid'))).toBe(false);
     expect(fs.existsSync(path.join(simRunDir, profileId))).toBe(false);
     const killOut = fs.readFileSync(killLog, 'utf8');
     expect(killOut).not.toContain('4242');
     expect(killOut).not.toContain('5151');
-    expect(killOut).toContain('pkill_ext -KILL -P 6161');
-    expect(killOut).toContain('kill_ext -KILL 6161');
+    expect(killOut).not.toContain('5252');
+    expect(killOut).not.toContain('5353');
+    const kill6161Idx = killOut.indexOf('kill_ext -KILL 6161');
+    const pkill6161Idx = killOut.indexOf('pkill_ext -KILL -P 6161');
+    expect(kill6161Idx).toBeGreaterThan(-1);
+    expect(pkill6161Idx).toBeGreaterThan(kill6161Idx);
+    const kill7171Idx = killOut.indexOf('kill_ext -KILL 7171');
+    const pkill7171Idx = killOut.indexOf('pkill_ext -KILL -P 7171');
+    expect(kill7171Idx).toBeGreaterThan(-1);
+    expect(pkill7171Idx).toBeGreaterThan(kill7171Idx);
 
     // Only non-virtiofs bind-proj was unmounted; virtio-proj was preserved
     const umountOut = fs.readFileSync(umountLog, 'utf8');

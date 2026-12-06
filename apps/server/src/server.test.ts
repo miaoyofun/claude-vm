@@ -7,7 +7,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import { promisify } from 'node:util';
 import { TunnelClient, generateSelfSignedTlsCert } from '@claudedeck/tunnel';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatConnectionBanner,
   parseServerCliArgs,
@@ -17,7 +17,10 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-function httpsGetJson(port: number, urlPath: string): Promise<{ status: number; body: string }> {
+function httpsGetJson(
+  port: number,
+  urlPath: string,
+): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
   return new Promise((resolve, reject) => {
     const req = https.get(
       {
@@ -33,11 +36,42 @@ function httpsGetJson(port: number, urlPath: string): Promise<{ status: number; 
           resolve({
             status: res.statusCode ?? 0,
             body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers,
           });
         });
       },
     );
     req.on('error', reject);
+  });
+}
+
+function httpsHead(
+  port: number,
+  urlPath: string,
+): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        method: 'HEAD',
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers,
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -165,7 +199,13 @@ describe('@claudedeck/server', () => {
 
     const beforeRes = await httpsGetJson(instance.port, '/healthz');
     expect(beforeRes.status).toBe(200);
+    expect(beforeRes.headers['x-content-type-options']).toBe('nosniff');
     assertCleanHealthzBody(beforeRes.body, 0);
+
+    const headBeforeRes = await httpsHead(instance.port, '/healthz');
+    expect(headBeforeRes.status).toBe(200);
+    expect(headBeforeRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(headBeforeRes.body).toBe('');
 
     // Connect an authenticated pinned TunnelClient and verify activeSessions increments to 1 without leaking secrets/paths/sessionId
     const client = new TunnelClient({
@@ -181,11 +221,14 @@ describe('@claudedeck/server', () => {
     assertCleanHealthzBody(duringRes.body, 1);
 
     await client.close();
-    await new Promise((r) => setTimeout(r, 40));
-
-    const afterRes = await httpsGetJson(instance.port, '/healthz');
-    expect(afterRes.status).toBe(200);
-    assertCleanHealthzBody(afterRes.body, 0);
+    await vi.waitFor(
+      async () => {
+        const afterRes = await httpsGetJson(instance.port, '/healthz');
+        expect(afterRes.status).toBe(200);
+        assertCleanHealthzBody(afterRes.body, 0);
+      },
+      { timeout: 2_000, interval: 15 },
+    );
 
     // Non-healthz HTTP paths continue returning 426 Upgrade Required
     const rootRes = await httpsGetJson(instance.port, '/');
@@ -313,6 +356,25 @@ describe('@claudedeck/server', () => {
     );
     expect(bannerStdout).not.toContain(secretToken);
     expect(bannerStdout).toContain(`<loaded from ${tokenFile} (redacted)>`);
+
+    // 3. CLAUDE_VM_TUNNEL_TOKEN_FILE + --json mode + --version / --help checks
+    const vmEnvStdout = await runCliAndCapture(
+      ['--host', '127.0.0.1', '--port', '0', '--json'],
+      { CLAUDE_VM_TUNNEL_TOKEN_FILE: tokenFile },
+      /\n/,
+    );
+    expect(vmEnvStdout).not.toContain(secretToken);
+    expect((JSON.parse(vmEnvStdout.trim()) as { token: string }).token).toBe(
+      `<loaded from ${tokenFile} (redacted)>`,
+    );
+
+    const { stdout: versionOut } = await execFileAsync(process.execPath, [cliDistPath, '--version']);
+    expect(versionOut.trim()).toMatch(/^\d+\.\d+\.\d+/);
+
+    const { stdout: helpOut } = await execFileAsync(process.execPath, [cliDistPath, '--help']);
+    expect(helpOut).toContain('--data-dir');
+    expect(helpOut).toContain('CLAUDE_VM_DATA_DIR');
+    expect(helpOut).toContain('CLAUDE_VM_TUNNEL_TOKEN_FILE');
   });
 
   it('validates deploy/install-vps.sh provisioning (--no-start) and boots server with generated token & SAN TLS cert', async () => {
@@ -729,5 +791,162 @@ describe('@claudedeck/server', () => {
       sock.on('error', reject);
     });
     expect(rawWireResponse).toMatch(/^HTTP\/1\.1 404 Not Found\r\n/);
+  });
+
+  it('auto-bootstraps --data-dir on first boot, preserves exact TLS pin & token across restarts, rejects symlink dataDir, and fails closed on missing explicit files or invalid hosts', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claude-vm-bootstrap-'));
+    tempDirs.push(tmpRoot);
+    const bootstrapDataDir = path.join(tmpRoot, 'daemon-state');
+
+    // 1. First boot with non-existent --data-dir creates 0o700 dir + 0o600 tunnel.token + 0o600 server.key.pem + 0o644 server.cert.pem
+    const firstCfg = parseServerCliArgs(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--public-host',
+        'edge.claude-vm.example',
+        '--data-dir',
+        bootstrapDataDir,
+      ],
+      {},
+    );
+    const firstInstance = await startRemoteServer(firstCfg);
+    running.push(firstInstance);
+
+    const tokenPath = path.join(bootstrapDataDir, 'tunnel.token');
+    const certPath = path.join(bootstrapDataDir, 'server.cert.pem');
+    const keyPath = path.join(bootstrapDataDir, 'server.key.pem');
+
+    const [dirStat, tokenStat, certStat, keyStat, persistedToken] = await Promise.all([
+      fs.promises.lstat(bootstrapDataDir),
+      fs.promises.lstat(tokenPath),
+      fs.promises.lstat(certPath),
+      fs.promises.lstat(keyPath),
+      fs.promises.readFile(tokenPath, 'utf8'),
+    ]);
+
+    if (process.platform !== 'win32') {
+      expect(dirStat.mode & 0o777).toBe(0o700);
+      expect(tokenStat.mode & 0o777).toBe(0o600);
+      expect(keyStat.mode & 0o777).toBe(0o600);
+      expect(certStat.mode & 0o777).toBe(0o644);
+    }
+    expect(persistedToken.trim()).toBe(firstInstance.token);
+    expect(firstInstance.token.length).toBeGreaterThanOrEqual(40); // 32-byte base64url
+
+    const firstPin = firstInstance.fingerprintSha256;
+    const firstToken = firstInstance.token;
+    await firstInstance.stop();
+    running.pop();
+
+    // 2. Restart with the same --data-dir preserves exact SHA-256 certificate pin and token!
+    const secondCfg = parseServerCliArgs(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--public-host',
+        'edge.claude-vm.example',
+        '--data-dir',
+        bootstrapDataDir,
+      ],
+      {},
+    );
+    const secondInstance = await startRemoteServer(secondCfg);
+    running.push(secondInstance);
+
+    expect(secondInstance.fingerprintSha256).toBe(firstPin);
+    expect(secondInstance.token).toBe(firstToken);
+
+    const client = new TunnelClient({
+      endpointUrl: `wss://127.0.0.1:${secondInstance.port}/tunnel`,
+      pinnedCertSha256: firstPin,
+      token: firstToken,
+      sessionId: 'persisted-pin-check',
+    });
+    await client.connect();
+    expect((await client.ping()).pong).toBe(true);
+    await client.close();
+
+    // 3. Symlinked dataDir is rejected fail-closed
+    const symlinkDir = path.join(tmpRoot, 'symlink-state');
+    await fs.promises.symlink(bootstrapDataDir, symlinkDir);
+    await expect(
+      startRemoteServer({ host: '127.0.0.1', port: 0, dataDir: symlinkDir }),
+    ).rejects.toThrow(/symlink/i);
+
+    // 4. Explicit --token-file or --cert/--key pointing to missing files MUST still fail closed!
+    const missingExplicitTokenCfg = parseServerCliArgs(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--data-dir',
+        bootstrapDataDir,
+        '--token-file',
+        path.join(tmpRoot, 'does-not-exist.token'),
+      ],
+      {},
+    );
+    await expect(startRemoteServer(missingExplicitTokenCfg)).rejects.toThrow(
+      /Failed to read tunnel token file/i,
+    );
+
+    const missingExplicitTlsCfg = parseServerCliArgs(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--data-dir',
+        bootstrapDataDir,
+        '--cert',
+        path.join(tmpRoot, 'missing.cert.pem'),
+        '--key',
+        path.join(tmpRoot, 'missing.key.pem'),
+      ],
+      {},
+    );
+    await expect(startRemoteServer(missingExplicitTlsCfg)).rejects.toThrow(/Fail-closed/i);
+
+    // 5. Rejects invalid --public-host and --host values (URLs, schemes, paths, ?, #, @, ports, whitespace, bad IPs)
+    const invalidPublicHosts = [
+      'https://vps.example.com',
+      'wss://vps.example.com/tunnel',
+      'vps.example.com/path',
+      'vps.example.com?token=1',
+      'vps.example.com#frag',
+      'user@vps.example.com',
+      'vps.example.com:8443',
+      '127.0.0.1:8443',
+      '[2001:db8::1]:8443',
+      'vps example.com',
+      ' vps.example.com',
+      '999.999.999.999',
+      '-bad-label.example.com',
+    ];
+    for (const badPublicHost of invalidPublicHosts) {
+      expect(() => parseServerCliArgs(['--public-host', badPublicHost], {})).toThrow(
+        /Invalid publicHost/i,
+      );
+      await expect(
+        startRemoteServer({ host: '127.0.0.1', port: 0, publicHost: badPublicHost }),
+      ).rejects.toThrow(/Invalid publicHost/i);
+    }
+
+    const invalidBindHosts = [
+      'not-an-ip-or-localhost.example.com',
+      '127.0.0.1:8443',
+      'http://127.0.0.1',
+      '127.0.0.1 ',
+    ];
+    for (const badHost of invalidBindHosts) {
+      expect(() => parseServerCliArgs(['--host', badHost], {})).toThrow(/Invalid host/i);
+      await expect(startRemoteServer({ host: badHost, port: 0 })).rejects.toThrow(/Invalid host/i);
+    }
   });
 });

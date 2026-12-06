@@ -38,12 +38,14 @@ import {
   RfbClient,
   encodeKeyEvent,
   encodePointerEvent,
+  fillOpaqueRgbaAlpha,
   mapDomKeyToX11Keysym,
   normalizeClipboardLineEndings,
 } from '../rfb/rfb-client.js';
 
 export type VncConnectionStatus = 'Disconnected' | 'Connecting' | 'Connected' | 'Preview Ready';
 export type VncScaleMode = 'fit' | '1:1';
+export type VncCursorStyle = 'dot' | 'pointer' | 'crosshair';
 
 export interface VncCanvasViewerProps {
   profileId?: string;
@@ -59,6 +61,8 @@ export interface VncCanvasViewerProps {
   isRunning: boolean;
   /** Automatically connect on mount when wsEndpoint is ready (used by dedicated pop-out window). */
   autoConnect?: boolean;
+  /** Monotonic counter triggering clean reconnect when profile status transitions back to running. */
+  reconnectSignal?: number;
   /** Full-bleed pop-out window chrome with compact top bar and 100% height canvas. */
   popoutMode?: boolean;
   /** Hides raw WebSocket/token/password inputs behind a toggle when auto-wired by Workbench. */
@@ -202,6 +206,10 @@ const PASTE_PROVIDE_FALLBACK_TIMEOUT_MS = 180;
 const CLIPBOARD_RESTORE_DELAY_MS = 160;
 const TRANSIENT_IME_ECHO_TTL_MS = 2500;
 const TRANSIENT_IME_MAX_ENTRIES = 32;
+const AUTO_RECONNECT_DELAYS_MS = [600, 1200, 2500, 5000] as const;
+const MAX_CLIPBOARD_PREVIEW_CHARS = 240;
+const MAX_CLIPBOARD_TITLE_CHARS = 512;
+const WHEEL_PIXEL_STEP = 24;
 const X11_KEYSYM_CONTROL_L = 0xffe3;
 const X11_KEYSYM_SHIFT_L = 0xffe1;
 const X11_KEYSYM_SPACE = 0x0020;
@@ -234,25 +242,11 @@ interface BilingualStatusDetail {
   en: string;
 }
 
-const IS_LITTLE_ENDIAN = (() => {
-  const probe = new Uint16Array([0x00ff]);
-  return new Uint8Array(probe.buffer)[0] === 0xff;
-})();
-
-function fillOpaqueImageDataAlpha(rgba: Uint8ClampedArray): void {
-  const byteLen = rgba.byteLength;
-  if (byteLen === 0) return;
-  if ((rgba.byteOffset & 3) === 0 && (byteLen & 3) === 0) {
-    const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, byteLen >>> 2);
-    const alphaMask = IS_LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
-    for (let i = 0; i < u32.length; i += 1) {
-      u32[i] = u32[i]! | alphaMask;
-    }
-    return;
+function truncateWithEllipsis(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
   }
-  for (let i = 3; i < byteLen; i += 4) {
-    rgba[i] = 255;
-  }
+  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
 const MAC_CMD_TO_CTRL_KEYS = new Set([
@@ -261,13 +255,18 @@ const MAC_CMD_TO_CTRL_KEYS = new Set([
   'f',
   'k',
   'l',
+  'n',
   'r',
+  's',
   't',
   'v',
   'w',
   'x',
   'y',
   'z',
+  '/',
+  '[',
+  ']',
 ]);
 
 async function readHostClipboardText(options?: {
@@ -334,9 +333,10 @@ function createImageDataSafe(
   rgba: Uint8ClampedArray<ArrayBuffer>,
   width: number,
   height: number,
+  alreadyOpaque = true,
 ): ImageData | null {
-  if (rgba.length >= 4 && (rgba[3] !== 255 || rgba[rgba.length - 1] !== 255)) {
-    fillOpaqueImageDataAlpha(rgba);
+  if (!alreadyOpaque && rgba.length >= 4 && (rgba[3] !== 255 || rgba[rgba.length - 1] !== 255)) {
+    fillOpaqueRgbaAlpha(rgba);
   }
   if (typeof ImageData !== 'undefined') {
     return new ImageData(rgba, width, height);
@@ -375,6 +375,7 @@ export function VncCanvasViewer({
   screenHeight,
   isRunning,
   autoConnect = false,
+  reconnectSignal,
   popoutMode = false,
   compactManagedControls = false,
   onOpenPopout,
@@ -413,7 +414,11 @@ export function VncCanvasViewer({
   const [rfbReady, setRfbReady] = useState(false);
   const [fbSize, setFbSize] = useState<{ width: number; height: number } | null>(null);
   const [desktopName, setDesktopName] = useState<string | null>(null);
-  const [guestClipboard, setGuestClipboard] = useState('');
+  const [guestClipboardMeta, setGuestClipboardMeta] = useState<{
+    preview: string;
+    title: string;
+    length: number;
+  }>({ preview: '', title: '', length: 0 });
   const [outgoingClipboard, setOutgoingClipboard] = useState('');
   const [clipboardFeedback, setClipboardFeedback] = useState('');
   const [copiedGuestClipboard, setCopiedGuestClipboard] = useState(false);
@@ -423,6 +428,12 @@ export function VncCanvasViewer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showPopoutTools, setShowPopoutTools] = useState(false);
   const [showManualConnectionControls, setShowManualConnectionControls] = useState(false);
+  const [cursorStyle, setCursorStyle] = useState<VncCursorStyle>('dot');
+  const [reconnectingState, setReconnectingState] = useState<{
+    attempt: number;
+    maxAttempts: number;
+    delayMs: number;
+  } | null>(null);
 
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -442,11 +453,22 @@ export function VncCanvasViewer({
   autoVncPasswordRef.current = autoVncPassword;
   const profileIdRef = useRef<string | undefined>(profileId);
   profileIdRef.current = profileId;
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
+  const hasRuntimeEndpointRef = useRef(hasRuntimeEndpoint);
+  hasRuntimeEndpointRef.current = hasRuntimeEndpoint;
+  const autoConnectRef = useRef(autoConnect);
+  autoConnectRef.current = autoConnect;
+  const manualDisconnectRef = useRef(false);
+  const everCompletedHandshakeRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastConnectedUrlRef = useRef<string | null>(null);
+  const prevReconnectSignalRef = useRef(reconnectSignal);
   const autoClipboardSyncRef = useRef(autoClipboardSync);
   autoClipboardSyncRef.current = autoClipboardSync;
   const lastHostClipboardRef = useRef<string | null>(null);
-  const guestClipboardRef = useRef(guestClipboard);
-  guestClipboardRef.current = guestClipboard;
+  const guestClipboardRef = useRef('');
   const isComposingRef = useRef(false);
   const recentCompositionCommitRef = useRef<{ text: string; at: number } | null>(null);
   const inputQueueRef = useRef<QueuedInputItem[]>([]);
@@ -458,6 +480,8 @@ export function VncCanvasViewer({
   const restoreClipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeButtonsMaskRef = useRef(0);
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastSentMoveRef = useRef<{ x: number; y: number; mask: number } | null>(null);
+  const wheelAccumRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const pressedKeysRef = useRef<Map<string, number>>(new Map());
   const blobQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBlobCountRef = useRef(0);
@@ -666,7 +690,31 @@ export function VncCanvasViewer({
     savedBeforeImeClipboardRef.current = null;
   }, []);
 
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      globalThis.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setReconnectingState(null);
+  }, []);
+
+  const updateGuestClipboard = useCallback((text: string) => {
+    guestClipboardRef.current = text;
+    if (text.length === 0) {
+      setGuestClipboardMeta((prev) =>
+        prev.length === 0 ? prev : { preview: '', title: '', length: 0 },
+      );
+      return;
+    }
+    setGuestClipboardMeta({
+      preview: truncateWithEllipsis(text, MAX_CLIPBOARD_PREVIEW_CHARS),
+      title: truncateWithEllipsis(text, MAX_CLIPBOARD_TITLE_CHARS),
+      length: text.length,
+    });
+  }, []);
+
   const closeActiveSocket = useCallback(() => {
+    clearReconnectTimer();
     releaseAllHeldKeys(true);
     clearTelemetryTimers();
     clearClipboardFeedbackTimer();
@@ -692,6 +740,8 @@ export function VncCanvasViewer({
     }
     activeButtonsMaskRef.current = 0;
     lastPointerPosRef.current = { x: 0, y: 0 };
+    lastSentMoveRef.current = null;
+    wheelAccumRef.current = { x: 0, y: 0 };
 
     const ws = wsRef.current;
     wsRef.current = null;
@@ -708,15 +758,25 @@ export function VncCanvasViewer({
         // Ignore teardown errors
       }
     }
-  }, [clearClipboardFeedbackTimer, clearClipboardTimers, clearTelemetryTimers, releaseAllHeldKeys]);
+  }, [
+    clearClipboardFeedbackTimer,
+    clearClipboardTimers,
+    clearReconnectTimer,
+    clearTelemetryTimers,
+    releaseAllHeldKeys,
+  ]);
 
   // Sync default endpoint, clear optional credentials & clean up previous socket on prop changes
   useEffect(() => {
+    manualDisconnectRef.current = false;
+    everCompletedHandshakeRef.current = false;
+    reconnectAttemptRef.current = 0;
+    lastConnectedUrlRef.current = null;
     closeActiveSocket();
     resetTelemetryCounters();
     setOverrideToken('');
     setVncPassword('');
-    setGuestClipboard('');
+    updateGuestClipboard('');
     setOutgoingClipboard('');
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
@@ -754,6 +814,7 @@ export function VncCanvasViewer({
     isRunning,
     closeActiveSocket,
     resetTelemetryCounters,
+    updateGuestClipboard,
   ]);
 
   // Guaranteed WebSocket + RFB + timer cleanup on unmount
@@ -834,7 +895,11 @@ export function VncCanvasViewer({
     }
   }, [screenWidth, screenHeight, status, rfbReady, getCachedCanvasContext]);
 
-  const handleConnect = (overrideUrl?: string) => {
+  const handleConnect = (overrideUrl?: string, options?: { isAutoRetry?: boolean }) => {
+    if (!options?.isAutoRetry) {
+      manualDisconnectRef.current = false;
+      reconnectAttemptRef.current = 0;
+    }
     closeActiveSocket();
     const rawCandidateUrl = typeof overrideUrl === 'string' ? overrideUrl : targetUrl;
     if (typeof overrideUrl === 'string' && overrideUrl !== targetUrl) {
@@ -923,6 +988,7 @@ export function VncCanvasViewer({
       connectUrl.searchParams.set('token', tokenToAttach);
     }
     const remoteOverrideIgnored = !loopback && Boolean(trimmedOverride);
+    lastConnectedUrlRef.current = trimmed;
 
     resetTelemetryCounters();
     setStatus('Connecting');
@@ -940,8 +1006,7 @@ export function VncCanvasViewer({
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
-    guestClipboardRef.current = '';
-    setGuestClipboard('');
+    updateGuestClipboard('');
     setOutgoingClipboard('');
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
@@ -985,6 +1050,9 @@ export function VncCanvasViewer({
             }
           }
           rfbReadyRef.current = true;
+          everCompletedHandshakeRef.current = true;
+          reconnectAttemptRef.current = 0;
+          setReconnectingState(null);
           setFbSize({ width, height });
           setDesktopName(name || null);
           setRfbReady(true);
@@ -1023,8 +1091,7 @@ export function VncCanvasViewer({
             return;
           }
           cancelPendingClipboardRestore();
-          guestClipboardRef.current = text;
-          setGuestClipboard(text);
+          updateGuestClipboard(text);
           if (autoClipboardSyncRef.current && text.length > 0) {
             if (normalized !== lastHostClipboardRef.current) {
               lastHostClipboardRef.current = normalized;
@@ -1072,7 +1139,7 @@ export function VncCanvasViewer({
           if (wsRef.current !== ws) return;
           const ctx = getCachedCanvasContext();
           if (ctx && width > 0 && height > 0) {
-            const imgData = createImageDataSafe(ctx, rgba, width, height);
+            const imgData = createImageDataSafe(ctx, rgba, width, height, true);
             if (imgData) {
               ctx.putImageData(imgData, x, y);
             }
@@ -1205,6 +1272,8 @@ export function VncCanvasViewer({
         }
         activeButtonsMaskRef.current = 0;
         lastPointerPosRef.current = { x: 0, y: 0 };
+        lastSentMoveRef.current = null;
+        wheelAccumRef.current = { x: 0, y: 0 };
         isComposingRef.current = false;
         recentCompositionCommitRef.current = null;
         if (imeInputRef.current) {
@@ -1214,12 +1283,53 @@ export function VncCanvasViewer({
         setRfbReady(false);
         setExtClipboardReady(false);
         setStatus((prev) => (prev === 'Connected' || prev === 'Connecting' ? 'Disconnected' : prev));
-        if (!hadError) {
+
+        const isAbnormalClose = !ev || ev.code !== 1000;
+        const shouldAutoReconnect =
+          isAbnormalClose &&
+          isRunningRef.current &&
+          hasRuntimeEndpointRef.current &&
+          !manualDisconnectRef.current &&
+          !hadError &&
+          (everCompletedHandshakeRef.current || autoConnectRef.current);
+
+        if (shouldAutoReconnect && reconnectAttemptRef.current < AUTO_RECONNECT_DELAYS_MS.length) {
+          const attemptIdx = reconnectAttemptRef.current;
+          const delayMs = AUTO_RECONNECT_DELAYS_MS[attemptIdx]!;
+          reconnectAttemptRef.current = attemptIdx + 1;
+          const attemptNum = attemptIdx + 1;
+          const maxAttempts = AUTO_RECONNECT_DELAYS_MS.length;
+          setReconnectingState({ attempt: attemptNum, maxAttempts, delayMs });
+          setStatusDetail({
+            zh: `RFB 连接已中断，正在准备第 ${attemptNum}/${maxAttempts} 次自动重连 (${delayMs}ms)...`,
+            en: `RFB connection dropped; scheduling auto-reconnect attempt ${attemptNum}/${maxAttempts} in ${delayMs}ms...`,
+          });
+          if (reconnectTimerRef.current !== null) {
+            globalThis.clearTimeout(reconnectTimerRef.current);
+          }
+          const retryUrl = lastConnectedUrlRef.current ?? undefined;
+          reconnectTimerRef.current = globalThis.setTimeout(() => {
+            reconnectTimerRef.current = null;
+            setReconnectingState(null);
+            if (!isRunningRef.current || manualDisconnectRef.current) {
+              return;
+            }
+            handleConnectRef.current(retryUrl, { isAutoRetry: true });
+          }, delayMs);
+        } else if (!hadError) {
+          const exhaustedSuffixZh =
+            shouldAutoReconnect && reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
+              ? `（已达自动重连上限 ${AUTO_RECONNECT_DELAYS_MS.length} 次）`
+              : '';
+          const exhaustedSuffixEn =
+            shouldAutoReconnect && reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
+              ? ` (auto-reconnect limit of ${AUTO_RECONNECT_DELAYS_MS.length} attempts reached)`
+              : '';
           const codeSuffix =
             ev && typeof ev.code === 'number' && ev.code !== 1000 ? ` (code ${ev.code})` : '';
           setStatusDetail({
-            zh: `RFB WebSocket 会话已关闭${codeSuffix}。`,
-            en: `RFB WebSocket session closed${codeSuffix}.`,
+            zh: `RFB WebSocket 会话已关闭${codeSuffix}${exhaustedSuffixZh}。`,
+            en: `RFB WebSocket session closed${codeSuffix}${exhaustedSuffixEn}.`,
           });
         }
       };
@@ -1235,6 +1345,9 @@ export function VncCanvasViewer({
   };
 
   const handleDisconnect = () => {
+    manualDisconnectRef.current = true;
+    everCompletedHandshakeRef.current = false;
+    reconnectAttemptRef.current = 0;
     closeActiveSocket();
     resetTelemetryCounters();
     setStatus('Disconnected');
@@ -1245,12 +1358,28 @@ export function VncCanvasViewer({
     setRfbReady(false);
     setFbSize(null);
     setDesktopName(null);
-    guestClipboardRef.current = '';
-    setGuestClipboard('');
+    updateGuestClipboard('');
     setOutgoingClipboard('');
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
+  };
+
+  const handleReconnectNow = () => {
+    clearReconnectTimer();
+    manualDisconnectRef.current = false;
+    reconnectAttemptRef.current = 0;
+    handleConnect(lastConnectedUrlRef.current ?? undefined);
+  };
+
+  const handleCancelAutoReconnect = () => {
+    clearReconnectTimer();
+    manualDisconnectRef.current = true;
+    reconnectAttemptRef.current = 0;
+    setStatusDetail({
+      zh: '已取消自动重连。可点击「立即重连」恢复连接。',
+      en: 'Auto-reconnect cancelled. Click Reconnect Now to reconnect.',
+    });
   };
 
   const handleOpenPopout = () => {
@@ -1311,17 +1440,18 @@ export function VncCanvasViewer({
   };
 
   const handleCopyGuestClipboard = async () => {
-    if (!guestClipboard) return;
+    const fullGuestText = guestClipboardRef.current;
+    if (!fullGuestText) return;
     const ok = await writeHostClipboardText(
-      guestClipboard,
+      fullGuestText,
       profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
     );
     if (ok) {
-      lastHostClipboardRef.current = normalizeClipboardLineEndings(guestClipboard);
+      lastHostClipboardRef.current = normalizeClipboardLineEndings(fullGuestText);
       announceClipboardFeedback(
         t(
-          `已复制 Guest 剪贴板 (${guestClipboard.length} 字符)`,
-          `Copied guest clipboard (${guestClipboard.length} chars)`,
+          `已复制 Guest 剪贴板 (${fullGuestText.length} 字符)`,
+          `Copied guest clipboard (${fullGuestText.length} chars)`,
         ),
         true,
       );
@@ -1800,8 +1930,27 @@ export function VncCanvasViewer({
 
     const handleNativeWheel = (e: globalThis.WheelEvent) => {
       if (!rfbReadyRef.current || (e.deltaX === 0 && e.deltaY === 0)) return;
+      e.preventDefault();
       const useHorizontal =
         Math.abs(e.deltaX) > Math.abs(e.deltaY) || (e.deltaY === 0 && e.deltaX !== 0);
+
+      if (e.deltaMode === 0) {
+        const delta = useHorizontal ? e.deltaX : e.deltaY;
+        const axis = useHorizontal ? 'x' : 'y';
+        let prevAccum = wheelAccumRef.current[axis];
+        if (prevAccum * delta < 0) {
+          prevAccum = 0;
+        }
+        const nextAccum = prevAccum + delta;
+        if (Math.abs(nextAccum) < WHEEL_PIXEL_STEP) {
+          wheelAccumRef.current[axis] = nextAccum;
+          return;
+        }
+        wheelAccumRef.current[axis] = nextAccum % WHEEL_PIXEL_STEP;
+      } else {
+        wheelAccumRef.current = { x: 0, y: 0 };
+      }
+
       const wheelBit = useHorizontal
         ? e.deltaX < 0
           ? 32 // X11 button 6 (wheel left)
@@ -1809,11 +1958,11 @@ export function VncCanvasViewer({
         : e.deltaY < 0
           ? 8 // X11 button 4 (wheel up)
           : 16; // X11 button 5 (wheel down)
-      e.preventDefault();
       const { x, y } = getCanvasCoords(e);
       const baseMask = domButtonsToRfbMask(e.buttons);
       activeButtonsMaskRef.current = baseMask;
       lastPointerPosRef.current = { x, y };
+      lastSentMoveRef.current = { x, y, mask: baseMask };
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       try {
@@ -1846,6 +1995,11 @@ export function VncCanvasViewer({
       const mask = domButtonsToRfbMask(e.buttons);
       activeButtonsMaskRef.current = mask;
       lastPointerPosRef.current = { x, y };
+      const prevSent = lastSentMoveRef.current;
+      if (prevSent && prevSent.x === x && prevSent.y === y && prevSent.mask === mask) {
+        return;
+      }
+      lastSentMoveRef.current = { x, y, mask };
       rfbRef.current?.sendPointerEvent(mask, x, y);
     };
 
@@ -1860,6 +2014,7 @@ export function VncCanvasViewer({
       const { x, y } = getCanvasCoords(e);
       activeButtonsMaskRef.current = 0;
       lastPointerPosRef.current = { x, y };
+      lastSentMoveRef.current = { x, y, mask: 0 };
       rfbRef.current?.sendPointerEvent(0, x, y);
     };
 
@@ -1894,6 +2049,11 @@ export function VncCanvasViewer({
     const mask = domButtonsToRfbMask(e.buttons);
     activeButtonsMaskRef.current = mask;
     lastPointerPosRef.current = { x, y };
+    const prevSent = lastSentMoveRef.current;
+    if (prevSent && prevSent.x === x && prevSent.y === y && prevSent.mask === mask) {
+      return;
+    }
+    lastSentMoveRef.current = { x, y, mask };
     rfbRef.current?.sendPointerEvent(mask, x, y);
   };
 
@@ -1931,6 +2091,7 @@ export function VncCanvasViewer({
     const nextMask = domButtonsToRfbMask(e.buttons) | bit;
     activeButtonsMaskRef.current = nextMask;
     lastPointerPosRef.current = { x, y };
+    lastSentMoveRef.current = { x, y, mask: nextMask };
     rfbRef.current?.sendPointerEvent(nextMask, x, y);
   };
 
@@ -1941,6 +2102,7 @@ export function VncCanvasViewer({
     const nextMask = domButtonsToRfbMask(e.buttons) & ~bit;
     activeButtonsMaskRef.current = nextMask;
     lastPointerPosRef.current = { x, y };
+    lastSentMoveRef.current = { x, y, mask: nextMask };
     rfbRef.current?.sendPointerEvent(nextMask, x, y);
   };
 
@@ -2182,6 +2344,22 @@ export function VncCanvasViewer({
     handleConnectRef.current(cleanUrl);
     autoConnectTriggeredRef.current = connectKey;
   }, [autoConnect, isRunning, wsEndpoint, wsToken, autoVncPassword]);
+
+  // Reconnect cleanly when parent signals profile.status transitioned back to 'running'
+  useEffect(() => {
+    if (reconnectSignal === undefined || reconnectSignal === prevReconnectSignalRef.current) {
+      return;
+    }
+    prevReconnectSignalRef.current = reconnectSignal;
+    if (!isRunning || !wsEndpoint || wsRef.current !== null) {
+      return;
+    }
+    const cleanUrl = sanitizeVncDisplayUrl(wsEndpoint);
+    if (!cleanUrl) return;
+    manualDisconnectRef.current = false;
+    reconnectAttemptRef.current = 0;
+    handleConnectRef.current(cleanUrl);
+  }, [reconnectSignal, isRunning, wsEndpoint]);
 
   const isActiveSocket = status === 'Connected' || status === 'Connecting';
   const displayTargetUrl = sanitizeVncDisplayUrl(targetUrl);
@@ -2491,9 +2669,9 @@ export function VncCanvasViewer({
               <code
                 className="vnc-clipboard__preview mono"
                 data-testid="vnc-guest-clipboard-preview"
-                title={guestClipboard || undefined}
+                title={guestClipboardMeta.title || undefined}
               >
-                {guestClipboard ||
+                {guestClipboardMeta.preview ||
                   t(
                     '等待 Guest 剪贴板 (ServerCutText)...',
                     'Waiting for guest clipboard (ServerCutText)...',
@@ -2502,7 +2680,7 @@ export function VncCanvasViewer({
               <button
                 type="button"
                 className="btn btn--sm"
-                disabled={!guestClipboard}
+                disabled={guestClipboardMeta.length === 0}
                 onClick={() => void handleCopyGuestClipboard()}
               >
                 {copiedGuestClipboard ? (
@@ -2575,6 +2753,39 @@ export function VncCanvasViewer({
                 <Keyboard size={12} aria-hidden="true" />
                 {t('发送 Ctrl+Alt+Del', 'Send Ctrl+Alt+Del')}
               </button>
+              <div
+                className="segmented-control"
+                role="group"
+                aria-label={t('光标样式 (Cursor style)', 'Cursor style')}
+              >
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="vnc-cursor-dot"
+                  aria-pressed={cursorStyle === 'dot'}
+                  onClick={() => setCursorStyle('dot')}
+                >
+                  {t('圆点', 'Dot')}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="vnc-cursor-pointer"
+                  aria-pressed={cursorStyle === 'pointer'}
+                  onClick={() => setCursorStyle('pointer')}
+                >
+                  {t('箭头', 'Pointer')}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="vnc-cursor-crosshair"
+                  aria-pressed={cursorStyle === 'crosshair'}
+                  onClick={() => setCursorStyle('crosshair')}
+                >
+                  {t('十字', 'Crosshair')}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2652,6 +2863,7 @@ export function VncCanvasViewer({
             'vnc-viewer__canvas',
             scaleMode === '1:1' ? 'vnc-viewer__canvas--native' : 'vnc-viewer__canvas--fit',
             rfbReady ? 'vnc-viewer__canvas--interactive' : '',
+            rfbReady ? `vnc-viewer__canvas--cursor-${cursorStyle}` : '',
           ]
             .filter(Boolean)
             .join(' ')}
@@ -2675,6 +2887,41 @@ export function VncCanvasViewer({
             <p className="vnc-viewer__overlay-desc">
               {isEn ? statusDetail.en : statusDetail.zh}
             </p>
+            {status === 'Disconnected' || reconnectingState !== null ? (
+              <div className="toolbar-group" style={{ justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  data-testid="vnc-overlay-reconnect-btn"
+                  onClick={handleReconnectNow}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  {isEn ? (
+                    'Reconnect Now'
+                  ) : (
+                    <>
+                      立即重连<span className="sr-only"> (Reconnect Now)</span>
+                    </>
+                  )}
+                </button>
+                {reconnectingState !== null ? (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    data-testid="vnc-overlay-cancel-retry-btn"
+                    onClick={handleCancelAutoReconnect}
+                  >
+                    {isEn ? (
+                      'Cancel Retry'
+                    ) : (
+                      <>
+                        取消自动重连<span className="sr-only"> (Cancel Retry)</span>
+                      </>
+                    )}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div className="badge-row" style={{ justifyContent: 'center' }}>
               <span className="badge">
                 {t(

@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
 import { verifyExitThroughProxy } from '@claudedeck/proxy-core';
@@ -25,6 +26,7 @@ import {
   inspectProfileBackupEnvelope,
   isValidIanaTimezone,
   resolveAlignedGeoLocale,
+  resolveEffectiveDisplayScale,
   runFleetIsolationAudit,
   toGuestMountPath,
   validateAuthorizedMount,
@@ -48,7 +50,31 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export const CLI_VERSION = '0.1.2';
+const FALLBACK_CLI_VERSION = '0.1.3';
+
+function resolveCliPackageVersion(): string {
+  try {
+    const packageJsonPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const raw = fs.readFileSync(packageJsonPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'version' in parsed &&
+      typeof (parsed as { version?: unknown }).version === 'string'
+    ) {
+      const candidate = (parsed as { version: string }).version.trim();
+      if (candidate.length > 0) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Fall back if package.json is unavailable in a standalone bundle
+  }
+  return FALLBACK_CLI_VERSION;
+}
+
+export const CLI_VERSION: string = resolveCliPackageVersion();
 export const DEFAULT_VERIFY_CONCURRENCY = 3;
 export const MIN_VERIFY_CONCURRENCY = 1;
 export const MAX_VERIFY_CONCURRENCY = 6;
@@ -220,6 +246,9 @@ export interface ParsedCliArgs {
   allowUnverifiedEgress: boolean;
   writeBundle: boolean;
   force: boolean;
+  dryRun: boolean;
+  yes: boolean;
+  includeBrowserCache: boolean;
   help: boolean;
   version: boolean;
   errors: string[];
@@ -236,8 +265,17 @@ export interface CliRunOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  tmpDir?: string;
   version?: string;
   verifyExitFn?: typeof verifyExitThroughProxy;
+}
+
+export interface InspectedDisplaySummary {
+  screenWidth: number;
+  screenHeight: number;
+  pixelRatio: Profile['fingerprint']['display']['pixelRatio'];
+  effectiveScaleFactor: ReturnType<typeof resolveEffectiveDisplayScale>;
+  customConfigured: boolean;
 }
 
 export interface ProfileListItem {
@@ -247,6 +285,7 @@ export interface ProfileListItem {
   group: string;
   runtimeMode: Profile['runtimeMode'];
   hostname: string;
+  display: InspectedDisplaySummary;
   boundProxy: string;
   dedicatedMixedPort: number;
   dedicatedDnsPort: number;
@@ -289,7 +328,7 @@ export interface ProfileInspectionReport {
     workspaceHome: string;
     browserUser: string;
     browserHome: string;
-    display: Profile['fingerprint']['display'];
+    display: InspectedDisplaySummary;
     geo: Profile['geo'];
     proxy: {
       summary: BoundProxySummary;
@@ -423,6 +462,33 @@ export interface BackupVerifyReport {
   profiles: BackupVerifiedProfileSummary[];
 }
 
+export type PruneItemCategory =
+  | 'orphaned-runtime'
+  | 'stale-mihomo'
+  | 'stale-temp'
+  | 'browser-cache'
+  | 'orphaned-partition';
+
+export interface PruneReportItem {
+  category: PruneItemCategory;
+  path: string;
+  kind: 'file' | 'directory';
+  bytes: number;
+  pruned: boolean;
+}
+
+export interface PruneReport {
+  ok: boolean;
+  dryRun: boolean;
+  dataDir: string;
+  includeBrowserCache: boolean;
+  prunedCount: number;
+  reclaimedBytes: number;
+  items: PruneReportItem[];
+  skippedSymlinks?: string[];
+  error?: string;
+}
+
 export function formatCliHelp(version = CLI_VERSION): string {
   return [
     `Claude-VM CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
@@ -438,6 +504,8 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '                                             Verify live egress through the profile dedicated mixed port (fail-closed)',
     '  verify --all [--concurrency 1..6] [--endpoint <url>] [--json]',
     '                                             Verify live egress across all bound profiles in parallel (default concurrency: 3)',
+    '  prune [--dry-run] [--yes] [--include-browser-cache] [--data-dir <path>] [--json]',
+    '                                             Preview or reclaim orphaned runtimes, stale Mihomo/temp dirs & optional browser caches',
     '  backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
     '                                             Export sanitized profiles into a v3 (.cdeck) encrypted backup (mode 0600, atomic write)',
     '  backup verify --in <file> (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
@@ -454,6 +522,11 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --json                                     Emit machine-readable JSON to stdout',
     '  -h, --help                                 Show help',
     '  -v, --version                              Show version',
+    '',
+    'Prune Options:',
+    '  --dry-run                                  Preview reclaimable bytes without deleting anything (default unless --yes is passed)',
+    '  --yes                                      Execute deletion of orphaned runtimes, stale temp files, and selected caches',
+    '  --include-browser-cache                    Include regenerable Chromium caches in stopped Partitions/claudedeck-p-* and orphaned partitions',
     '',
     'Inspect Options:',
     '  --write-bundle                             Explicitly materialize bundle files to disk (requires valid proxy, matching country, and fresh <=30m geo verification)',
@@ -505,6 +578,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     allowUnverifiedEgress: false,
     writeBundle: false,
     force: false,
+    dryRun: false,
+    yes: false,
+    includeBrowserCache: false,
     help: false,
     version: false,
     errors: [],
@@ -589,6 +665,15 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         break;
       case '--force':
         result.force = true;
+        break;
+      case '--dry-run':
+        result.dryRun = true;
+        break;
+      case '--yes':
+        result.yes = true;
+        break;
+      case '--include-browser-cache':
+        result.includeBrowserCache = true;
         break;
       case '--concurrency': {
         const val = readFlagValue('--concurrency', inlineValue, indexRef);
@@ -1564,6 +1649,19 @@ export function renderLimaPreviewYaml(params: {
 // Command Implementations
 // ---------------------------------------------------------------------------
 
+function buildDisplaySummary(
+  display: Profile['fingerprint']['display'],
+): InspectedDisplaySummary {
+  const effectiveScaleFactor = resolveEffectiveDisplayScale(display);
+  return {
+    screenWidth: display.screenWidth,
+    screenHeight: display.screenHeight,
+    pixelRatio: display.pixelRatio,
+    effectiveScaleFactor,
+    customConfigured: Boolean(display.customConfigured),
+  };
+}
+
 function handleListCommand(
   state: CliDeckState,
   json: boolean,
@@ -1578,6 +1676,7 @@ function handleListCommand(
       group: profile.group,
       runtimeMode: profile.runtimeMode,
       hostname: profile.fingerprint.hostname,
+      display: buildDisplaySummary(profile.fingerprint.display),
       boundProxy: proxySummary.label,
       dedicatedMixedPort: profile.proxy.dedicatedMixedPort,
       dedicatedDnsPort: profile.proxy.dedicatedDnsPort,
@@ -2734,6 +2833,8 @@ async function handleInspectCommand(
     allMountsForRedaction,
   );
 
+  const displaySummary = buildDisplaySummary(profile.fingerprint.display);
+
   if (chromiumFlagsObj === null) {
     const previewBrowserLang = alignedGeo?.browserLang ?? profile.geo.resolvedBrowserLang;
     const previewAcceptLanguage =
@@ -2742,7 +2843,14 @@ async function handleInspectCommand(
         ? 'en-US,en;q=0.9'
         : `${previewBrowserLang},en-US;q=0.9,en;q=0.8`);
     const previewTz = alignedGeo?.tz ?? 'UTC';
-    const baseArgs = buildChromiumFingerprintArgs(profile.fingerprint, {
+    const normalizedFingerprint: Profile['fingerprint'] = {
+      ...profile.fingerprint,
+      display: {
+        ...profile.fingerprint.display,
+        pixelRatio: displaySummary.effectiveScaleFactor,
+      },
+    };
+    const baseArgs = buildChromiumFingerprintArgs(normalizedFingerprint, {
       tz: previewTz,
       browserLang: previewBrowserLang,
     });
@@ -2775,7 +2883,7 @@ async function handleInspectCommand(
       workspaceHome: profile.fingerprint.guestUsers.workspaceHome,
       browserUser: profile.fingerprint.guestUsers.browserUser,
       browserHome: profile.fingerprint.guestUsers.browserHome,
-      display: profile.fingerprint.display,
+      display: displaySummary,
       geo: profile.geo,
       proxy: {
         summary: boundProxy,
@@ -2824,6 +2932,7 @@ async function handleInspectCommand(
     `Profile Inspection: ${profile.name} (${profile.id})`,
     `Mode:         ${profile.runtimeMode} | Status: ${profile.status} | Group: ${profile.group}`,
     `Identity:     hostname=${profile.fingerprint.hostname} mac=${profile.fingerprint.macAddress} user=${profile.fingerprint.guestUsers.workspaceUser}`,
+    `Display:      ${displaySummary.screenWidth}x${displaySummary.screenHeight} (pixelRatio=${displaySummary.pixelRatio}, effectiveScaleFactor=${displaySummary.effectiveScaleFactor}, customConfigured=${displaySummary.customConfigured})`,
     `Proxy:        ${boundProxy.label} (mixed=127.0.0.1:${profile.proxy.dedicatedMixedPort}, dns=127.0.0.1:${profile.proxy.dedicatedDnsPort})`,
     `Subnet /30:   slot=${netAlloc.slot} gateway=${netAlloc.gatewayCidr} guest=${netAlloc.guestCidr}`,
     `Geo / Locale: ip=${profile.geo.resolvedExitIp ?? 'unverified'} tz=${profile.geo.resolvedTimezone ?? 'UNVERIFIED'} locale=${profile.geo.resolvedLocale}`,
@@ -3463,6 +3572,642 @@ function handleBackupCommand(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Storage & Cache Hygiene (`claude-vm prune`)
+// ---------------------------------------------------------------------------
+
+const ACTIVE_PRUNE_BLOCKING_STATUSES: ReadonlySet<Profile['status']> = new Set([
+  'running',
+  'provisioning',
+  'verifying_egress',
+  'stopping',
+]);
+
+const TMP_PRUNE_PREFIXES = [
+  'claudedeck-mihomo-runtime',
+  'claudedeck-mihomo-home',
+  'claudedeck-scratch',
+  'claude-vm-electron-cache',
+] as const;
+
+const ELECTRON_PARTITION_PREFIX = 'claudedeck-p-';
+
+const REGENERABLE_BROWSER_CACHE_SUBDIRS = [
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+] as const;
+
+interface RawPruneCandidate {
+  category: PruneItemCategory;
+  rawPath: string;
+  displayPath: string;
+  kind: 'file' | 'directory';
+  bytes: number;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB (${bytes} B)`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB (${bytes} B)`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB (${bytes} B)`;
+}
+
+function isSameUserProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function computePathBytesNoFollow(targetPath: string): Promise<number> {
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.lstat(targetPath);
+  } catch {
+    return 0;
+  }
+  if (st.isSymbolicLink()) {
+    return 0;
+  }
+  if (st.isFile()) {
+    return st.size;
+  }
+  if (!st.isDirectory()) {
+    return 0;
+  }
+
+  let children: string[];
+  try {
+    children = await fs.promises.readdir(targetPath);
+  } catch {
+    return 0;
+  }
+
+  let total = 0;
+  for (const child of children) {
+    total += await computePathBytesNoFollow(path.join(targetPath, child));
+  }
+  return total;
+}
+
+async function isTempEntryActive(
+  entryPath: string,
+  entryName: string,
+  entryStat: fs.Stats,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const pidToken = String(process.pid);
+  if (entryName.endsWith(`-${pidToken}`) || entryName.includes(`-${pidToken}-`)) {
+    return true;
+  }
+
+  const activeEnvDirs = [
+    env.CLAUDE_VM_ELECTRON_CACHE_DIR,
+    env.CLAUDEDECK_MIHOMO_RUNTIME_DIR,
+    env.CLAUDEDECK_MIHOMO_HOME_DIR,
+  ];
+  for (const rawDir of activeEnvDirs) {
+    if (rawDir && path.resolve(rawDir) === path.resolve(entryPath)) {
+      return true;
+    }
+  }
+
+  if (!entryStat.isDirectory()) {
+    return false;
+  }
+
+  // Check Chromium SingletonLock symlink (`<hostname>-<pid>`) without following it
+  const singletonLockPath = path.join(entryPath, 'SingletonLock');
+  try {
+    const lockStat = await fs.promises.lstat(singletonLockPath);
+    if (lockStat.isSymbolicLink()) {
+      const linkTarget = await fs.promises.readlink(singletonLockPath);
+      const dashIdx = linkTarget.lastIndexOf('-');
+      if (dashIdx > 0) {
+        const lockHost = linkTarget.slice(0, dashIdx);
+        const lockPid = Number.parseInt(linkTarget.slice(dashIdx + 1), 10);
+        if (lockHost === os.hostname() && isSameUserProcessAlive(lockPid)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // No SingletonLock present
+  }
+
+  // Check explicit *.pid files inside the temp dir without following symlinks
+  for (const pidFileName of ['mihomo.pid', 'runtime.pid', 'lock.pid']) {
+    const pidFilePath = path.join(entryPath, pidFileName);
+    try {
+      const pidStat = await fs.promises.lstat(pidFilePath);
+      if (!pidStat.isSymbolicLink() && pidStat.isFile() && pidStat.size > 0 && pidStat.size <= 64) {
+        const rawPid = (await fs.promises.readFile(pidFilePath, 'utf8')).trim();
+        const parsedPid = Number.parseInt(rawPid, 10);
+        if (/^\d+$/.test(rawPid) && isSameUserProcessAlive(parsedPid)) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore missing/unreadable pid file
+    }
+  }
+
+  return false;
+}
+
+export interface RunPruneOptions extends CliRunOptions {
+  dryRun?: boolean;
+  includeBrowserCache?: boolean;
+}
+
+export async function runPrune(options: RunPruneOptions = {}): Promise<PruneReport> {
+  const dryRun = options.dryRun ?? true;
+  const includeBrowserCache = options.includeBrowserCache ?? false;
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const env = options.env ?? process.env;
+  const dataDir = resolveDataDir({
+    dataDir: options.dataDir,
+    env: options.env,
+    platform: options.platform,
+    homeDir: options.homeDir,
+  });
+  const displayDataDir = redactHostHome(dataDir, effectiveHomeDir);
+  const skippedSymlinks: string[] = [];
+
+  const failReport = (rawMessage: string): PruneReport => ({
+    ok: false,
+    dryRun,
+    dataDir: displayDataDir,
+    includeBrowserCache,
+    prunedCount: 0,
+    reclaimedBytes: 0,
+    items: [],
+    skippedSymlinks,
+    error: redactHostHome(rawMessage, effectiveHomeDir),
+  });
+
+  // 1. Validate dataDir via lstat (never follow symlink dataDir)
+  let dataDirExists = false;
+  try {
+    const dataDirStat = await fs.promises.lstat(dataDir);
+    if (dataDirStat.isSymbolicLink()) {
+      return failReport(`Refusing to prune symbolic link data directory "${displayDataDir}".`);
+    }
+    if (!dataDirStat.isDirectory()) {
+      return failReport(`Refusing to prune: data path "${displayDataDir}" is not a directory.`);
+    }
+    dataDirExists = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      return failReport(
+        `Unable to inspect data directory "${displayDataDir}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 2. Load <dataDir>/state.json (if present) via lstat and check active profiles
+  const knownProfileIds = new Set<string>();
+  if (dataDirExists) {
+    const stateFilePath = path.join(dataDir, 'state.json');
+    const displayStatePath = redactHostHome(stateFilePath, effectiveHomeDir);
+    let stateStat: fs.Stats | null = null;
+    try {
+      stateStat = await fs.promises.lstat(stateFilePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
+        return failReport(
+          `Unable to inspect state file "${displayStatePath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (stateStat !== null) {
+      if (stateStat.isSymbolicLink()) {
+        return failReport(`Refusing to prune: state file "${displayStatePath}" is a symbolic link.`);
+      }
+      if (!stateStat.isFile()) {
+        return failReport(`Refusing to prune: state path "${displayStatePath}" is not a regular file.`);
+      }
+
+      let profiles: Profile[];
+      try {
+        const rawText = await fs.promises.readFile(stateFilePath, 'utf8');
+        const parsedJson: unknown = JSON.parse(rawText);
+        const validated = DeckStateSchema.parse(parsedJson);
+        profiles = validated.profiles;
+      } catch (err) {
+        return failReport(
+          `Refusing to prune because "${displayStatePath}" could not be validated: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const activeProfiles = profiles.filter((p) => ACTIVE_PRUNE_BLOCKING_STATUSES.has(p.status));
+      if (activeProfiles.length > 0) {
+        const activeSummary = activeProfiles.map((p) => `${p.name} (${p.status})`).join(', ');
+        return failReport(
+          `Refusing to prune while ${activeProfiles.length} profile(s) are active: ${activeSummary}. Stop all active profiles before running "claude-vm prune".`,
+        );
+      }
+
+      for (const profile of profiles) {
+        knownProfileIds.add(profile.id);
+      }
+    }
+  }
+
+  const candidates: RawPruneCandidate[] = [];
+
+  const recordCandidate = async (
+    category: PruneItemCategory,
+    entryPath: string,
+    st: fs.Stats,
+  ): Promise<void> => {
+    const kind: 'file' | 'directory' = st.isDirectory() ? 'directory' : 'file';
+    const bytes = st.isFile() ? st.size : await computePathBytesNoFollow(entryPath);
+    candidates.push({
+      category,
+      rawPath: entryPath,
+      displayPath: redactHostHome(entryPath, effectiveHomeDir),
+      kind,
+      bytes,
+    });
+  };
+
+  // Scan 1: <dataDir>/runtimes/<entry> where <entry> is not in state.profiles IDs
+  if (dataDirExists) {
+    const runtimesDir = path.join(dataDir, 'runtimes');
+    let runtimesStat: fs.Stats | null = null;
+    try {
+      runtimesStat = await fs.promises.lstat(runtimesDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return failReport(
+          `Unable to inspect runtimes directory "${redactHostHome(runtimesDir, effectiveHomeDir)}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (runtimesStat !== null) {
+      if (runtimesStat.isSymbolicLink()) {
+        skippedSymlinks.push(redactHostHome(runtimesDir, effectiveHomeDir));
+      } else if (runtimesStat.isDirectory()) {
+        const entries = (await fs.promises.readdir(runtimesDir)).sort();
+        for (const entry of entries) {
+          if (knownProfileIds.has(entry)) continue;
+          const entryPath = path.join(runtimesDir, entry);
+          let entryStat: fs.Stats;
+          try {
+            entryStat = await fs.promises.lstat(entryPath);
+          } catch {
+            continue;
+          }
+          if (entryStat.isSymbolicLink()) {
+            skippedSymlinks.push(redactHostHome(entryPath, effectiveHomeDir));
+            continue;
+          }
+          if (entryStat.isDirectory() || entryStat.isFile()) {
+            await recordCandidate('orphaned-runtime', entryPath, entryStat);
+          }
+        }
+      }
+    }
+
+    // Scan 2: <dataDir>/mihomo/*.tmp and leftover stale *.yaml files / instance-* dirs
+    const mihomoDir = path.join(dataDir, 'mihomo');
+    let mihomoStat: fs.Stats | null = null;
+    try {
+      mihomoStat = await fs.promises.lstat(mihomoDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return failReport(
+          `Unable to inspect mihomo directory "${redactHostHome(mihomoDir, effectiveHomeDir)}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (mihomoStat !== null) {
+      if (mihomoStat.isSymbolicLink()) {
+        skippedSymlinks.push(redactHostHome(mihomoDir, effectiveHomeDir));
+      } else if (mihomoStat.isDirectory()) {
+        const entries = (await fs.promises.readdir(mihomoDir)).sort();
+        for (const entry of entries) {
+          const isTmp = entry.endsWith('.tmp');
+          const isYaml = entry.endsWith('.yaml');
+          const isInstance = entry.startsWith('instance-');
+          if (!isTmp && !isYaml && !isInstance) continue;
+
+          const entryPath = path.join(mihomoDir, entry);
+          let entryStat: fs.Stats;
+          try {
+            entryStat = await fs.promises.lstat(entryPath);
+          } catch {
+            continue;
+          }
+          if (entryStat.isSymbolicLink()) {
+            skippedSymlinks.push(redactHostHome(entryPath, effectiveHomeDir));
+            continue;
+          }
+          if (isInstance && entryStat.isDirectory()) {
+            await recordCandidate('stale-mihomo', entryPath, entryStat);
+          } else if (isYaml && entryStat.isFile()) {
+            await recordCandidate('stale-mihomo', entryPath, entryStat);
+          } else if (isTmp && (entryStat.isFile() || entryStat.isDirectory())) {
+            await recordCandidate('stale-mihomo', entryPath, entryStat);
+          }
+        }
+      }
+    }
+  }
+
+  // Scan 3: os.tmpdir() entries owned by process.getuid?.() matching known Claude-VM temp prefixes
+  const scanTmpDir = options.tmpDir ?? os.tmpdir();
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let tmpEntries: string[] | null = null;
+  if (options.tmpDir !== undefined) {
+    try {
+      const tmpRootStat = await fs.promises.lstat(scanTmpDir);
+      if (tmpRootStat.isSymbolicLink()) {
+        skippedSymlinks.push(redactHostHome(scanTmpDir, effectiveHomeDir));
+      } else if (tmpRootStat.isDirectory()) {
+        tmpEntries = (await fs.promises.readdir(scanTmpDir)).sort();
+      }
+    } catch {
+      tmpEntries = null;
+    }
+  } else {
+    try {
+      tmpEntries = (await fs.promises.readdir(scanTmpDir)).sort();
+    } catch {
+      tmpEntries = null;
+    }
+  }
+
+  if (tmpEntries !== null) {
+    for (const entry of tmpEntries) {
+      if (!TMP_PRUNE_PREFIXES.some((prefix) => entry.startsWith(prefix))) {
+        continue;
+      }
+      const entryPath = path.join(scanTmpDir, entry);
+      let entryStat: fs.Stats;
+      try {
+        entryStat = await fs.promises.lstat(entryPath);
+      } catch {
+        continue;
+      }
+      if (currentUid !== undefined && entryStat.uid !== currentUid) {
+        continue;
+      }
+      if (entryStat.isSymbolicLink()) {
+        skippedSymlinks.push(redactHostHome(entryPath, effectiveHomeDir));
+        continue;
+      }
+      if (!entryStat.isDirectory() && !entryStat.isFile()) {
+        continue;
+      }
+      if (await isTempEntryActive(entryPath, entry, entryStat, env)) {
+        continue;
+      }
+      await recordCandidate('stale-temp', entryPath, entryStat);
+    }
+  }
+
+  // Scan 4: Optional Electron Partitions dir adjacent to <dataDir>
+  // Never touches Cookies, Local Storage, IndexedDB, state.json, or secrets.enc.json!
+  if (includeBrowserCache) {
+    const resolvedDataDir = path.resolve(dataDir);
+    const parentDir = path.dirname(resolvedDataDir);
+    const rootDir = path.parse(resolvedDataDir).root;
+    if (parentDir !== resolvedDataDir && parentDir !== rootDir) {
+      const partitionsDir = path.join(parentDir, 'Partitions');
+      let partitionsStat: fs.Stats | null = null;
+      try {
+        partitionsStat = await fs.promises.lstat(partitionsDir);
+      } catch {
+        partitionsStat = null;
+      }
+
+      if (partitionsStat !== null) {
+        if (partitionsStat.isSymbolicLink()) {
+          skippedSymlinks.push(redactHostHome(partitionsDir, effectiveHomeDir));
+        } else if (partitionsStat.isDirectory()) {
+          const partEntries = (await fs.promises.readdir(partitionsDir)).sort();
+          for (const partEntry of partEntries) {
+            if (!partEntry.startsWith(ELECTRON_PARTITION_PREFIX)) continue;
+            const partitionProfileId = partEntry.slice(ELECTRON_PARTITION_PREFIX.length);
+            if (!partitionProfileId) continue;
+
+            const partPath = path.join(partitionsDir, partEntry);
+            let partStat: fs.Stats;
+            try {
+              partStat = await fs.promises.lstat(partPath);
+            } catch {
+              continue;
+            }
+            if (partStat.isSymbolicLink()) {
+              skippedSymlinks.push(redactHostHome(partPath, effectiveHomeDir));
+              continue;
+            }
+            if (!partStat.isDirectory()) continue;
+
+            if (!knownProfileIds.has(partitionProfileId)) {
+              // Orphaned partition of a deleted profile
+              await recordCandidate('orphaned-partition', partPath, partStat);
+            } else {
+              // Stopped profile: ONLY regenerable Chromium cache subdirectories
+              for (const cacheSubdir of REGENERABLE_BROWSER_CACHE_SUBDIRS) {
+                const cachePath = path.join(partPath, cacheSubdir);
+                let cacheStat: fs.Stats;
+                try {
+                  cacheStat = await fs.promises.lstat(cachePath);
+                } catch {
+                  continue;
+                }
+                if (cacheStat.isSymbolicLink()) {
+                  skippedSymlinks.push(redactHostHome(cachePath, effectiveHomeDir));
+                  continue;
+                }
+                if (cacheStat.isDirectory() || cacheStat.isFile()) {
+                  await recordCandidate('browser-cache', cachePath, cacheStat);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const reportItems: PruneReportItem[] = [];
+  let prunedCount = 0;
+  let reclaimedBytes = 0;
+
+  for (const candidate of candidates) {
+    if (dryRun) {
+      reclaimedBytes += candidate.bytes;
+      reportItems.push({
+        category: candidate.category,
+        path: candidate.displayPath,
+        kind: candidate.kind,
+        bytes: candidate.bytes,
+        pruned: false,
+      });
+      continue;
+    }
+
+    // Re-check lstat immediately prior to deletion to prevent TOCTOU symlink swaps
+    let preDeleteStat: fs.Stats;
+    try {
+      preDeleteStat = await fs.promises.lstat(candidate.rawPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        continue;
+      }
+      return failReport(
+        `Unable to stat "${candidate.displayPath}" before deletion: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (preDeleteStat.isSymbolicLink()) {
+      skippedSymlinks.push(candidate.displayPath);
+      continue;
+    }
+
+    try {
+      if (preDeleteStat.isDirectory()) {
+        await fs.promises.rm(candidate.rawPath, { recursive: true, force: false });
+      } else {
+        await fs.promises.unlink(candidate.rawPath);
+      }
+      prunedCount += 1;
+      reclaimedBytes += candidate.bytes;
+      reportItems.push({
+        category: candidate.category,
+        path: candidate.displayPath,
+        kind: candidate.kind,
+        bytes: candidate.bytes,
+        pruned: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        continue;
+      }
+      return failReport(
+        `Failed to remove "${candidate.displayPath}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    dataDir: displayDataDir,
+    includeBrowserCache,
+    prunedCount,
+    reclaimedBytes,
+    items: reportItems,
+    ...(skippedSymlinks.length > 0 ? { skippedSymlinks } : {}),
+  };
+}
+
+async function handlePruneCommand(
+  args: ParsedCliArgs,
+  options: CliRunOptions,
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm prune [--dry-run] [--yes] [--include-browser-cache] [--data-dir <path>] [--json]\n';
+  if (args.positionals.length > 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `Unexpected argument "${args.positionals[0]}".\n${usageLine}`,
+    };
+  }
+  if (args.dryRun && args.yes) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `Cannot combine --dry-run and --yes.\n${usageLine}`,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const dryRun = !args.yes;
+  const report = await runPrune({
+    ...options,
+    dataDir: args.dataDir ?? options.dataDir,
+    dryRun,
+    includeBrowserCache: args.includeBrowserCache,
+  });
+
+  if (!report.ok) {
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: redactHostHome(`${JSON.stringify(report, null, 2)}\n`, effectiveHomeDir),
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: redactHostHome(`${report.error ?? 'Prune failed.'}\n`, effectiveHomeDir),
+    };
+  }
+
+  if (args.json) {
+    return {
+      exitCode: 0,
+      stdout: redactHostHome(`${JSON.stringify(report, null, 2)}\n`, effectiveHomeDir),
+      stderr: '',
+    };
+  }
+
+  const modeBanner = report.dryRun ? 'DRY RUN (no files deleted)' : 'EXECUTED';
+  const bytesLabel = report.dryRun ? 'Reclaimable' : 'Reclaimed';
+  const lines: string[] = [
+    `Claude-VM Storage & Cache Prune — ${modeBanner}`,
+    `Data Dir:      ${report.dataDir}`,
+    `Browser Cache: ${report.includeBrowserCache ? 'included' : 'excluded (pass --include-browser-cache to include)'}`,
+    `Items Found:   ${report.items.length}`,
+    `Pruned Count:  ${report.prunedCount}`,
+    `${bytesLabel}:   ${formatByteSize(report.reclaimedBytes)}`,
+  ];
+
+  if (report.items.length === 0) {
+    lines.push('', 'Storage is clean — no orphaned runtimes or stale cache artifacts found.');
+  } else {
+    lines.push('');
+    for (const item of report.items) {
+      const actionTag = item.pruned ? 'PRUNED' : 'DRY-RUN';
+      lines.push(`[${actionTag}] (${item.category}) ${item.path} — ${formatByteSize(item.bytes)}`);
+    }
+    if (report.dryRun) {
+      lines.push('', 'Pass "--yes" to permanently delete the items listed above.');
+    }
+  }
+
+  if (report.skippedSymlinks && report.skippedSymlinks.length > 0) {
+    lines.push('', 'Skipped Symbolic Links (never followed):');
+    for (const sym of report.skippedSymlinks) {
+      lines.push(`  ! ${sym}`);
+    }
+  }
+
+  return {
+    exitCode: 0,
+    stdout: redactHostHome(`${lines.join('\n')}\n`, effectiveHomeDir),
+    stderr: '',
+  };
+}
+
 /**
  * Pure, testable CLI command runner that parses arguments, reads state.json without
  * exposing secrets, executes the requested subcommand, and returns `{ exitCode, stdout, stderr }`.
@@ -3510,6 +4255,7 @@ export async function runCliCommand(
     'audit',
     'doctor',
     'verify',
+    'prune',
     'backup',
     'inspect',
     'dispatch',
@@ -3524,6 +4270,10 @@ export async function runCliCommand(
 
   if (parsed.command === 'doctor') {
     return handleDoctorCommand(parsed, options);
+  }
+
+  if (parsed.command === 'prune') {
+    return handlePruneCommand(parsed, options);
   }
 
   if (parsed.command === 'backup') {

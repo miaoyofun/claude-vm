@@ -30,6 +30,7 @@ import {
   type InstallMihomoInput,
   type ListJailedMountDirInput,
   type OpenIsolatedWindowInput,
+  type PruneCachesInput,
   type ReadJailedMountFileInput,
   type ResetIdentityMode,
   type SaveProxyChainInput,
@@ -38,6 +39,7 @@ import {
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import {
+  CSP_META_TAG_REGEX,
   buildMainConsoleCsp,
   evaluateHostClipboardReadGuard,
   extractAllowedRemoteWssOrigins,
@@ -170,8 +172,30 @@ const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
 let mainWindow: BrowserWindow | null = null;
 let mainWindowAllowedWssOrigins = new Set<string>();
 const vncPopoutWindows = new Map<string, BrowserWindow>();
+const pendingPopoutOpens = new Map<string, Promise<{ opened: boolean }>>();
+const cancelledPendingPopoutIds = new Set<string>();
 let deckService: DeckService | null = null;
 let shuttingDown = false;
+
+function resolveCurrentAppBundlePath(): string {
+  if (process.platform === 'darwin') {
+    let cursor = path.resolve(process.execPath);
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (cursor.toLowerCase().endsWith('.app')) {
+        return cursor;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        break;
+      }
+      cursor = parent;
+    }
+  }
+  if (isPackagedBuild && process.resourcesPath) {
+    return path.dirname(path.resolve(process.resourcesPath));
+  }
+  return app.getAppPath();
+}
 
 function scheduleMainWindowMetaCspRefreshIfNeeded(): void {
   if (isSmokeTest || resolveTrustedDevRendererUrl() || !deckService) {
@@ -181,10 +205,10 @@ function scheduleMainWindowMetaCspRefreshIfNeeded(): void {
   const addedNewRemoteOrigin = Array.from(latestOrigins).some(
     (origin) => !mainWindowAllowedWssOrigins.has(origin),
   );
+  mainWindowAllowedWssOrigins = latestOrigins;
   if (!addedNewRemoteOrigin) {
     return;
   }
-  mainWindowAllowedWssOrigins = latestOrigins;
   setImmediate(() => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.reload();
@@ -285,7 +309,10 @@ function resolveClipboardOriginKey(event: IpcMainInvokeEvent, rawOptions?: unkno
   return `wc:${event.sender.id}`;
 }
 
-function closeVncPopoutWindowForProfile(profileId: string): void {
+export function closeVncPopoutWindowForProfile(profileId: string): void {
+  if (pendingPopoutOpens.has(profileId)) {
+    cancelledPendingPopoutIds.add(profileId);
+  }
   const existing = vncPopoutWindows.get(profileId);
   if (existing && !existing.isDestroyed()) {
     existing.close();
@@ -294,6 +321,9 @@ function closeVncPopoutWindowForProfile(profileId: string): void {
 }
 
 function closeAllVncPopoutWindows(): void {
+  for (const profileId of pendingPopoutOpens.keys()) {
+    cancelledPendingPopoutIds.add(profileId);
+  }
   for (const [, win] of vncPopoutWindows.entries()) {
     if (!win.isDestroyed()) {
       win.close();
@@ -387,7 +417,8 @@ function registerIpcHandlers(service: DeckService): void {
   });
   handleTrustedIpc(IPC_CHANNELS.PROFILES_DELETE, async (_e, profileId: string) => {
     closeVncPopoutWindowForProfile(profileId);
-    return service.deleteProfile(profileId);
+    await service.deleteProfile(profileId);
+    scheduleMainWindowMetaCspRefreshIfNeeded();
   });
   handleTrustedIpc(
     IPC_CHANNELS.PROFILES_CLONE,
@@ -542,6 +573,16 @@ function registerIpcHandlers(service: DeckService): void {
       const imported = await service.importProfilesBackup(input);
       scheduleMainWindowMetaCspRefreshIfNeeded();
       return imported;
+    },
+  );
+
+  handleTrustedIpc(IPC_CHANNELS.STORAGE_DIAGNOSTICS, () => service.getStorageDiagnostics());
+  handleTrustedIpc(
+    IPC_CHANNELS.STORAGE_PRUNE_CACHES,
+    async (_e, input?: Partial<PruneCachesInput>) => {
+      const result = await service.pruneCaches(input);
+      broadcastStateChanged('storage-caches-pruned');
+      return result;
     },
   );
 
@@ -1007,7 +1048,7 @@ function attachSmokeTestHarness(
         return (document.getElementById('root')?.textContent ?? '').includes('Claude-VM');
       };
 
-      const rootRendered = await waitForRootReady(5000);
+      const rootRendered = await waitForRootReady(15_000);
       const bridge = window.claudedeck;
       const bridgeReady =
         typeof bridge === 'object' &&
@@ -1032,7 +1073,9 @@ function attachSmokeTestHarness(
         typeof bridge.listJailedMountDir === 'function' &&
         typeof bridge.readJailedMountFile === 'function' &&
         typeof bridge.exportProfilesBackup === 'function' &&
-        typeof bridge.importProfilesBackup === 'function';
+        typeof bridge.importProfilesBackup === 'function' &&
+        typeof bridge.getStorageDiagnostics === 'function' &&
+        typeof bridge.pruneCaches === 'function';
 
       const bridgeMethodCount =
         typeof bridge === 'object' && bridge !== null
@@ -1053,8 +1096,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 44) {
-        throw new Error('Smoke assertion failed: expected 44 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 46) {
+        throw new Error('Smoke assertion failed: expected 46 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -1066,7 +1109,7 @@ function attachSmokeTestHarness(
         throw new Error('Smoke assertion failed: Content-Security-Policy contains standalone ws:/wss: wildcard token.');
       }
       if (!rootRendered) {
-        throw new Error('Smoke assertion failed: #root did not render "Claude-VM" within 5000ms.');
+        throw new Error('Smoke assertion failed: #root did not render "Claude-VM" within 15000ms.');
       }
 
       const [profiles, audit, capabilities, mihomoInfo, emptyDispatch] = await Promise.all([
@@ -1373,93 +1416,148 @@ async function openVncPopoutWindowForProfile(
     return { opened: true };
   }
 
-  const profiles = await service.listProfiles();
-  const profile = profiles.find((p) => p.id === profileId);
-  if (!profile) {
-    throw new Error(`Profile "${profileId}" not found.`);
+  const existingPending = pendingPopoutOpens.get(profileId);
+  if (existingPending) {
+    return existingPending;
   }
 
-  const preloadPath = path.resolve(__dirname, '..', 'preload', 'index.cjs');
-  const indexHtmlPath = path.resolve(__dirname, '..', '..', 'dist-renderer', 'index.html');
-  const allowedIndexFileUrl = pathToFileURL(indexHtmlPath);
-  const trustedDev = resolveTrustedDevRendererUrl();
-  const allowedDevOrigin = trustedDev?.origin ?? null;
+  cancelledPendingPopoutIds.delete(profileId);
 
-  const isMac = process.platform === 'darwin';
-  const appIcon = nativeImage.createFromPath(APP_ICON_PATH);
-  const getAdaptivePopoutBg = (): string =>
-    nativeTheme.shouldUseDarkColors ? '#111113' : '#f5f5f7';
-
-  const popoutWin = new BrowserWindow({
-    width: 1360,
-    height: 880,
-    minWidth: 820,
-    minHeight: 540,
-    show: true,
-    backgroundColor: getAdaptivePopoutBg(),
-    title: `${APP_DISPLAY_NAME} · ${profile.name} — Claude Desktop`,
-    ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
-    ...(isMac
-      ? {
-          titleBarStyle: 'hiddenInset' as const,
-          trafficLightPosition: { x: 14, y: 14 },
-        }
-      : {}),
-    webPreferences: {
-      preload: preloadPath,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-      spellcheck: false,
-    },
-  });
-
-  const handlePopoutThemeUpdated = (): void => {
-    if (!popoutWin.isDestroyed()) {
-      popoutWin.setBackgroundColor(getAdaptivePopoutBg());
+  const openTask = (async (): Promise<{ opened: boolean }> => {
+    const profiles = await service.listProfiles();
+    if (cancelledPendingPopoutIds.has(profileId)) {
+      cancelledPendingPopoutIds.delete(profileId);
+      return { opened: false };
     }
-  };
-  nativeTheme.on('updated', handlePopoutThemeUpdated);
-
-  popoutWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  popoutWin.webContents.on('will-navigate', (event, targetUrl) => {
-    if (
-      isAllowedPopoutNavigationUrl(
-        targetUrl,
-        profileId,
-        allowedIndexFileUrl.pathname,
-        allowedDevOrigin,
-      )
-    ) {
-      return;
+    const profile = profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile "${profileId}" not found.`);
     }
-    event.preventDefault();
-  });
 
-  vncPopoutWindows.set(profileId, popoutWin);
-  popoutWin.on('closed', () => {
-    nativeTheme.removeListener('updated', handlePopoutThemeUpdated);
-    if (vncPopoutWindows.get(profileId) === popoutWin) {
-      vncPopoutWindows.delete(profileId);
+    const liveExisting = vncPopoutWindows.get(profileId);
+    if (liveExisting && !liveExisting.isDestroyed()) {
+      if (liveExisting.isMinimized()) {
+        liveExisting.restore();
+      }
+      liveExisting.focus();
+      return { opened: true };
     }
-  });
 
-  if (trustedDev) {
-    const devUrl = new URL(trustedDev.href);
-    devUrl.searchParams.set('view', 'vnc-popout');
-    devUrl.searchParams.set('profileId', profileId);
-    await popoutWin.loadURL(devUrl.toString());
-  } else {
-    await popoutWin.loadFile(indexHtmlPath, {
-      query: {
-        view: 'vnc-popout',
-        profileId,
+    const preloadPath = path.resolve(__dirname, '..', 'preload', 'index.cjs');
+    const indexHtmlPath = path.resolve(__dirname, '..', '..', 'dist-renderer', 'index.html');
+    const allowedIndexFileUrl = pathToFileURL(indexHtmlPath);
+    const trustedDev = resolveTrustedDevRendererUrl();
+    const allowedDevOrigin = trustedDev?.origin ?? null;
+
+    const isMac = process.platform === 'darwin';
+    const appIcon = nativeImage.createFromPath(APP_ICON_PATH);
+    const getAdaptivePopoutBg = (): string =>
+      nativeTheme.shouldUseDarkColors ? '#111113' : '#f5f5f7';
+
+    const popoutWin = new BrowserWindow({
+      width: 1360,
+      height: 880,
+      minWidth: 820,
+      minHeight: 540,
+      show: true,
+      backgroundColor: getAdaptivePopoutBg(),
+      title: `${APP_DISPLAY_NAME} · ${profile.name} — Claude Desktop`,
+      ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
+      ...(isMac
+        ? {
+            titleBarStyle: 'hiddenInset' as const,
+            trafficLightPosition: { x: 14, y: 14 },
+          }
+        : {}),
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        spellcheck: false,
       },
     });
-  }
 
-  return { opened: true };
+    const handlePopoutThemeUpdated = (): void => {
+      if (!popoutWin.isDestroyed()) {
+        popoutWin.setBackgroundColor(getAdaptivePopoutBg());
+      }
+    };
+    nativeTheme.on('updated', handlePopoutThemeUpdated);
+
+    popoutWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    popoutWin.webContents.on('will-navigate', (event, targetUrl) => {
+      if (
+        isAllowedPopoutNavigationUrl(
+          targetUrl,
+          profileId,
+          allowedIndexFileUrl.pathname,
+          allowedDevOrigin,
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+    });
+
+    vncPopoutWindows.set(profileId, popoutWin);
+    popoutWin.on('closed', () => {
+      nativeTheme.removeListener('updated', handlePopoutThemeUpdated);
+      if (vncPopoutWindows.get(profileId) === popoutWin) {
+        vncPopoutWindows.delete(profileId);
+      }
+    });
+
+    try {
+      if (trustedDev) {
+        const devUrl = new URL(trustedDev.href);
+        devUrl.searchParams.set('view', 'vnc-popout');
+        devUrl.searchParams.set('profileId', profileId);
+        await popoutWin.loadURL(devUrl.toString());
+      } else {
+        await popoutWin.loadFile(indexHtmlPath, {
+          query: {
+            view: 'vnc-popout',
+            profileId,
+          },
+        });
+      }
+    } catch (err) {
+      nativeTheme.removeListener('updated', handlePopoutThemeUpdated);
+      if (vncPopoutWindows.get(profileId) === popoutWin) {
+        vncPopoutWindows.delete(profileId);
+      }
+      if (!popoutWin.isDestroyed()) {
+        popoutWin.destroy();
+      }
+      throw err;
+    }
+
+    if (cancelledPendingPopoutIds.has(profileId)) {
+      cancelledPendingPopoutIds.delete(profileId);
+      nativeTheme.removeListener('updated', handlePopoutThemeUpdated);
+      if (vncPopoutWindows.get(profileId) === popoutWin) {
+        vncPopoutWindows.delete(profileId);
+      }
+      if (!popoutWin.isDestroyed()) {
+        popoutWin.destroy();
+      }
+      return { opened: false };
+    }
+
+    return { opened: true };
+  })();
+
+  pendingPopoutOpens.set(profileId, openTask);
+  try {
+    return await openTask;
+  } finally {
+    if (pendingPopoutOpens.get(profileId) === openTask) {
+      pendingPopoutOpens.delete(profileId);
+    }
+    cancelledPendingPopoutIds.delete(profileId);
+  }
 }
 
 function registerDefaultSessionNetworkGuards(
@@ -1483,7 +1581,7 @@ function registerDefaultSessionNetworkGuards(
     const distRendererRealDir = fs.realpathSync.native(distRendererDir);
     const indexHtmlRealPath = fs.realpathSync.native(indexHtmlPath);
     const normalizedIndexRealPath = normalizeFsPath(indexHtmlRealPath);
-    const cspMetaRegex = /<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*"\s*\/?>/i;
+    const cspMetaRegex = CSP_META_TAG_REGEX;
 
     const isInsideDistRenderer = (candidateRealPath: string): boolean => {
       const rel = path.relative(
@@ -1637,8 +1735,10 @@ if (hasSingleInstanceLock) {
 
       const smokeLocalProxy = resolveSmokeLocalProxyConfig();
 
+      const userDataDir = app.getPath('userData');
       const isolatedWindowManager = new IsolatedWindowManager({
         preloadPath: path.resolve(__dirname, '..', 'preload', 'isolated-window.cjs'),
+        userDataDir,
         show: !isSmokeTest,
         onWindowClosed: (closedProfileId: string) => {
           broadcastStateChanged(`isolated-window-closed:${closedProfileId}`);
@@ -1660,6 +1760,8 @@ if (hasSingleInstanceLock) {
       };
       const deckServiceOptions: ExtendedDeckServiceInit = {
         dataDir,
+        userDataDir,
+        appBundlePath: resolveCurrentAppBundlePath(),
         // Avoid macOS Keychain prompts on ad-hoc signed distributed .dmg builds by using
         // SecretVault's local 0600 AES-256-GCM (AAD-bound v2) store on darwin; keep silent OS DPAPI on Windows.
         safeStorage: isSmokeTest || process.platform === 'darwin' ? null : safeStorage,

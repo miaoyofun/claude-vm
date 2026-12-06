@@ -44,6 +44,13 @@ function collectCollisionFindings(params: {
   remediation: string;
   occurrencesByKey: Map<string, CollisionOccurrence[]>;
   formatKey?: (key: string) => string;
+  requireDistinctProfiles?: boolean;
+  severity?:
+    | FleetAuditFinding['severity']
+    | ((
+        occurrences: readonly CollisionOccurrence[],
+        uniqueProfileIds: readonly string[],
+      ) => FleetAuditFinding['severity']);
 }): FleetAuditFinding[] {
   const findings: FleetAuditFinding[] = [];
   let collisionCounter = 0;
@@ -53,7 +60,6 @@ function collectCollisionFindings(params: {
       continue;
     }
 
-    collisionCounter += 1;
     const uniqueProfileIds: string[] = [];
     for (const occ of occurrences) {
       if (!uniqueProfileIds.includes(occ.profileId)) {
@@ -61,14 +67,23 @@ function collectCollisionFindings(params: {
       }
     }
 
+    if (params.requireDistinctProfiles && uniqueProfileIds.length < 2) {
+      continue;
+    }
+
+    collisionCounter += 1;
     const displayKey = params.formatKey ? params.formatKey(key) : key;
     const participants = occurrences
       .map((occ) => `${occ.profileName} (${occ.fieldLabel})`)
       .join(', ');
+    const resolvedSeverity =
+      typeof params.severity === 'function'
+        ? params.severity(occurrences, uniqueProfileIds)
+        : (params.severity ?? 'critical');
 
     findings.push({
       id: `${params.idPrefix}-${collisionCounter}`,
-      severity: 'critical',
+      severity: resolvedSeverity,
       category: params.category,
       profileIds: uniqueProfileIds,
       summary: `Duplicate ${params.label} "${displayKey}" detected across: ${participants}.`,
@@ -231,13 +246,19 @@ export function runFleetIsolationAudit(
   const smbiosSerialMap = new Map<string, CollisionOccurrence[]>();
   const guestUserMap = new Map<string, CollisionOccurrence[]>();
   const audioSinkMap = new Map<string, CollisionOccurrence[]>();
+  const audioSerialMap = new Map<string, CollisionOccurrence[]>();
   const extensionIdMap = new Map<string, CollisionOccurrence[]>();
   const mixedPortMap = new Map<string, CollisionOccurrence[]>();
   const dnsPortMap = new Map<string, CollisionOccurrence[]>();
   const listenerPortMap = new Map<string, CollisionOccurrence[]>();
   const subnetSlotMap = new Map<string, CollisionOccurrence[]>();
+  const exitIpMap = new Map<string, CollisionOccurrence[]>();
+  const proxyTargetMap = new Map<string, CollisionOccurrence[]>();
+  const accountEmailMap = new Map<string, CollisionOccurrence[]>();
+  const profileById = new Map<string, Profile>();
 
   for (const profile of profiles) {
+    profileById.set(profile.id, profile);
     const fp = profile.fingerprint;
 
     addOccurrence(hostnameMap, fp.hostname.trim().toLowerCase(), {
@@ -302,6 +323,15 @@ export function runFleetIsolationAudit(
       fieldLabel: 'audioDevice.sinkName',
     });
 
+    const audioSerialMatch = /_([a-z0-9]{4})$/i.exec(fp.audioDevice.sinkName.trim());
+    if (audioSerialMatch?.[1]) {
+      addOccurrence(audioSerialMap, audioSerialMatch[1].toLowerCase(), {
+        profileId: profile.id,
+        profileName: profile.name,
+        fieldLabel: 'audioDevice.sinkName',
+      });
+    }
+
     addOccurrence(extensionIdMap, fp.browserPolicy.extensionId.trim().toLowerCase(), {
       profileId: profile.id,
       profileName: profile.name,
@@ -330,6 +360,39 @@ export function runFleetIsolationAudit(
       profileName: profile.name,
       fieldLabel: `subnet slot /30 (mixed port ${profile.proxy.dedicatedMixedPort})`,
     });
+
+    const resolvedExitIp =
+      typeof profile.geo.resolvedExitIp === 'string' ? profile.geo.resolvedExitIp.trim() : '';
+    if (resolvedExitIp.length > 0) {
+      addOccurrence(exitIpMap, resolvedExitIp.toLowerCase(), {
+        profileId: profile.id,
+        profileName: profile.name,
+        fieldLabel: 'geo.resolvedExitIp',
+      });
+    }
+
+    const proxyMode = String(profile.proxy.mode ?? '').trim();
+    const proxyTargetId =
+      typeof profile.proxy.targetId === 'string' ? profile.proxy.targetId.trim() : '';
+    if (proxyMode.length > 0 && proxyMode !== 'none' && proxyTargetId.length > 0) {
+      addOccurrence(proxyTargetMap, `${proxyMode}:${proxyTargetId}`, {
+        profileId: profile.id,
+        profileName: profile.name,
+        fieldLabel: `proxy.${proxyMode}`,
+      });
+    }
+
+    const accountEmail =
+      typeof profile.claudeAccount?.email === 'string'
+        ? profile.claudeAccount.email.trim().toLowerCase()
+        : '';
+    if (accountEmail.length > 0) {
+      addOccurrence(accountEmailMap, accountEmail, {
+        profileId: profile.id,
+        profileName: profile.name,
+        fieldLabel: 'claudeAccount.email',
+      });
+    }
   }
 
   const crossListenerPortMap = new Map<string, CollisionOccurrence[]>();
@@ -348,6 +411,13 @@ export function runFleetIsolationAudit(
     remediation: string;
     occurrencesByKey: Map<string, CollisionOccurrence[]>;
     formatKey?: (key: string) => string;
+    requireDistinctProfiles?: boolean;
+    severity?:
+      | FleetAuditFinding['severity']
+      | ((
+          occurrences: readonly CollisionOccurrence[],
+          uniqueProfileIds: readonly string[],
+        ) => FleetAuditFinding['severity']);
   }> = [
     {
       idPrefix: 'collision-hostname',
@@ -403,6 +473,17 @@ export function runFleetIsolationAudit(
       occurrencesByKey: audioSinkMap,
     },
     {
+      idPrefix: 'collision-audio-serial',
+      category: 'fingerprint-collision',
+      label: 'USB audio serial suffix',
+      remediation:
+        'Rotate fingerprint identity on affected profiles so each virtual USB audio sink uses a unique 4-character serial suffix.',
+      occurrencesByKey: audioSerialMap,
+      requireDistinctProfiles: true,
+      severity: 'critical',
+      formatKey: (serial) => `_${serial}`,
+    },
+    {
       idPrefix: 'collision-extension-id',
       category: 'fingerprint-collision',
       label: 'browser policy extensionId',
@@ -442,6 +523,48 @@ export function runFleetIsolationAudit(
         'Re-assign dedicatedMixedPort values so ((dedicatedMixedPort - 24100) % 250) + 1 is unique per profile.',
       occurrencesByKey: subnetSlotMap,
       formatKey: (slot) => `10.200.${slot}.0/30 (slot ${slot})`,
+    },
+    {
+      idPrefix: 'collision-exit-ip',
+      category: 'network-collision',
+      label: 'resolved exit IP',
+      remediation:
+        'Assign distinct dedicated proxy exits so multiple profiles do not egress from the same public IP address.',
+      occurrencesByKey: exitIpMap,
+      requireDistinctProfiles: true,
+      severity: (_occurrences, uniqueProfileIds) => {
+        let activeOrAutoDispatchCount = 0;
+        for (const id of uniqueProfileIds) {
+          const matched = profileById.get(id);
+          if (
+            matched &&
+            (matched.status === 'running' || matched.claudeAccount?.autoDispatch === true)
+          ) {
+            activeOrAutoDispatchCount += 1;
+          }
+        }
+        return activeOrAutoDispatchCount >= 2 ? 'critical' : 'warning';
+      },
+    },
+    {
+      idPrefix: 'collision-proxy-target',
+      category: 'proxy-binding',
+      label: 'proxy target binding',
+      remediation:
+        'Bind each profile to its own dedicated proxy node or proxy chain to prevent shared exit correlation.',
+      occurrencesByKey: proxyTargetMap,
+      requireDistinctProfiles: true,
+      severity: 'warning',
+    },
+    {
+      idPrefix: 'collision-account-email',
+      category: 'fingerprint-collision',
+      label: 'Claude account email',
+      remediation:
+        'Ensure each isolated profile is associated with a distinct Claude account email address.',
+      occurrencesByKey: accountEmailMap,
+      requireDistinctProfiles: true,
+      severity: 'critical',
     },
   ];
 

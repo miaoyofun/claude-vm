@@ -35,139 +35,27 @@ import {
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
+  type PruneCachesInput,
+  type PruneCachesResult,
   type ReadJailedMountFileInput,
   type RefreshProxySourceResult,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
+  type StorageCategoryEntry,
+  type StorageDiagnosticsReport,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
+import {
+  validateMountPathClientPreview,
+  type MountClientValidationPreview,
+} from './mount-preview-validator.js';
 
-const FORBIDDEN_MOUNT_EXACT_LOWER = new Set([
-  '/',
-  '~',
-  '$home',
-  '%userprofile%',
-  '/users',
-  '/home',
-  '/root',
-  '/etc',
-  '/private/etc',
-  '/var',
-  '/private/var',
-  '/tmp',
-  '/private/tmp',
-  '/system',
-  '/library',
-  '/applications',
-  '/usr',
-  '/bin',
-  '/sbin',
-  '/opt',
-  'c:',
-  'c:\\',
-  'c:\\users',
-  'c:\\windows',
-  'c:\\program files',
-  'c:\\program files (x86)',
-  'c:\\programdata',
-]);
-
-/**
- * Synchronous client-side pre-validation helper so the Create/Edit Profile Modal
- * shows an instant error banner when a user enters `/`, `$HOME`, `~/.ssh`, `~/.claude`,
- * system folders, or dot-directories (backed up by canonical `validateAuthorizedMount` in Main).
- * Normalizes paths case-insensitively so macOS/Windows variants like `/Users/alice/.SSH`,
- * `/Users/alice/.Claude`, or `/Users/alice/LIBRARY` are strictly rejected client-side.
- */
-export function validateMountPathClientPreview(
-  rawHostPath: string,
-  rawAlias: string,
-  existingMounts: readonly Pick<AuthorizedMount, 'hostPath' | 'guestAlias'>[] = [],
-): string | null {
-  const trimmedPath = rawHostPath.trim();
-  const trimmedAlias = rawAlias.trim();
-
-  if (!trimmedPath) {
-    return 'Project host path is required.';
-  }
-
-  const normalized = trimmedPath === '/' ? '/' : trimmedPath.replace(/[\\/]+$/, '');
-  const normalizedLower = normalized.toLowerCase();
-  if (FORBIDDEN_MOUNT_EXACT_LOWER.has(normalizedLower)) {
-    return `Mounting "${normalized}" (root, $HOME, or OS system root) is strictly forbidden.`;
-  }
-
-  if (
-    /^~\/?$/.test(normalizedLower) ||
-    /^\$home\/?$/.test(normalizedLower) ||
-    /^%userprofile%[\\/]?$/.test(normalizedLower)
-  ) {
-    return 'Mounting $HOME directly is strictly forbidden; select a specific project directory.';
-  }
-
-  // Detect /Users/<username>, /home/<username>, or C:\Users\<username> directly (case-insensitive)
-  if (
-    /^\/users\/[^/]+$/.test(normalizedLower) ||
-    /^\/home\/[^/]+$/.test(normalizedLower) ||
-    /^[a-z]:\\users\\[^\\]+$/.test(normalizedLower)
-  ) {
-    return `Mounting host home directory "${normalized}" directly is strictly forbidden.`;
-  }
-
-  // Detect $HOME/Library, $HOME/AppData, $HOME/Applications (case-insensitive)
-  if (
-    /^(\/users\/[^/]+|\/home\/[^/]+|~|\$home|%userprofile%|[a-z]:\\users\\[^\\]+)[\\/](library|appdata|applications)(\/|$|\\)/.test(
-      normalizedLower,
-    )
-  ) {
-    return 'Mounting $HOME/Library, AppData, or Applications is strictly forbidden.';
-  }
-
-  // Detect ANY dot-directory segment case-insensitively such as ~/.ssh, ~/.SSH, ~/.claude, ~/.Claude, ~/.config
-  const segments = normalizedLower.split(/[\\/]+/).filter(Boolean);
-  if (segments.some((seg) => seg.startsWith('.') && seg !== '.')) {
-    return 'Mounting hidden dot-directories (such as ~/.ssh, ~/.claude, ~/.config, ~/.aws) is strictly forbidden.';
-  }
-
-  if (
-    /^\/(system|library|etc|private\/etc|var|private\/var|tmp|private\/tmp|usr|bin|sbin|opt|applications|proc|sys|dev|root)(\/|$)/.test(
-      normalizedLower,
-    ) ||
-    /^[a-z]:\\(windows|program files|program files \(x86\)|programdata)(\\|$)/.test(normalizedLower)
-  ) {
-    return `Mounting OS system path "${normalized}" is strictly forbidden.`;
-  }
-
-  if (!trimmedAlias || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(trimmedAlias)) {
-    return 'Guest alias must start with alphanumeric and contain only letters, digits, ".", "_", or "-".';
-  }
-
-  const candidateSlashLower = normalizedLower.replace(/\\/g, '/');
-  for (const m of existingMounts) {
-    if (m.guestAlias.toLowerCase() === trimmedAlias.toLowerCase()) {
-      return `Duplicate guest alias "${trimmedAlias}" in this profile.`;
-    }
-    const existingSlashLower = m.hostPath
-      .trim()
-      .replace(/[\\/]+$/, '')
-      .replace(/\\/g, '/')
-      .toLowerCase();
-    if (
-      existingSlashLower === candidateSlashLower ||
-      candidateSlashLower.startsWith(`${existingSlashLower}/`) ||
-      existingSlashLower.startsWith(`${candidateSlashLower}/`)
-    ) {
-      return `Overlapping mount path with existing project "${m.guestAlias}".`;
-    }
-  }
-
-  return null;
-}
+export { validateMountPathClientPreview, type MountClientValidationPreview };
 
 const DEMO_MODELS = [
   { vendor: 'Lenovo', model: 'ThinkPad T14 Gen 4', code: 'T14G4' },
@@ -636,6 +524,114 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   const ephemeralSyncedNodeIds = new Map<string, string>();
   let nextWindowId = 1001;
   let mockMihomoBinaryPath: string | null = null;
+  let mockElectronCacheBytes = 134_217_728; // 128 MiB
+  let mockMihomoScratchBytes = 44_040_192; // 42 MiB
+  let mockLimaDownloadCacheBytes = 641_728_512; // 612 MiB
+  let mockGuestVmCacheBytes = 293_601_280; // 280 MiB
+
+  const buildMockStorageDiagnostics = (): StorageDiagnosticsReport => {
+    const anyRunning = profiles.some(
+      (p) => p.status === 'running' || runtimes.get(p.id)?.status === 'running',
+    );
+    const vmStatus: StorageDiagnosticsReport['vmStatus'] = anyRunning ? 'running' : 'stopped';
+    const appBundleBytes = 256_901_120; // 245 MiB
+    const userDataBytes = (18 + profiles.length * 2) * 1024 * 1024;
+    const vmBaseAllocatedBytes = 3_355_443_200; // 3.125 GiB sparse blocks
+    const vmAllocatedBytes = vmBaseAllocatedBytes + mockGuestVmCacheBytes;
+    const vmLogicalBytes = 68_719_476_736; // 64 GiB sparse qcow2/raw virtual capacity
+
+    const categories: StorageCategoryEntry[] = [
+      {
+        id: 'app-bundle',
+        label: 'Claude-VM Application Bundle',
+        available: true,
+        allocatedBytes: appBundleBytes,
+        logicalBytes: appBundleBytes,
+        reclaimableBytes: 0,
+        prunable: false,
+        statusNote: 'Signed read-only application binary & runtime assets',
+      },
+      {
+        id: 'user-data',
+        label: 'Profiles, Login Cookies & Encrypted SecretVault',
+        available: true,
+        allocatedBytes: userDataBytes,
+        logicalBytes: userDataBytes,
+        reclaimableBytes: 0,
+        prunable: false,
+        statusNote: 'Protected: login Cookies, LocalStorage & SecretVault are never pruned',
+      },
+      {
+        id: 'electron-cache',
+        label: 'Electron HTTP & Code Cache',
+        available: true,
+        allocatedBytes: mockElectronCacheBytes,
+        logicalBytes: mockElectronCacheBytes,
+        reclaimableBytes: mockElectronCacheBytes,
+        prunable: true,
+        statusNote:
+          mockElectronCacheBytes > 0
+            ? 'Safe to prune HTTP disk cache & V8 bytecode cache'
+            : 'Clean (0 B cached)',
+      },
+      {
+        id: 'mihomo-cache',
+        label: 'Mihomo Rule-Set & Scratch Cache',
+        available: true,
+        allocatedBytes: mockMihomoScratchBytes,
+        logicalBytes: mockMihomoScratchBytes,
+        reclaimableBytes: mockMihomoScratchBytes,
+        prunable: true,
+        statusNote:
+          mockMihomoScratchBytes > 0
+            ? 'Safe to prune transient GeoIP/rule-set & runtime scratch bundles'
+            : 'Clean (0 B cached)',
+      },
+      {
+        id: 'lima-cache',
+        label: 'Lima OS Image Download Cache',
+        available: true,
+        allocatedBytes: mockLimaDownloadCacheBytes,
+        logicalBytes: mockLimaDownloadCacheBytes,
+        reclaimableBytes: mockLimaDownloadCacheBytes,
+        prunable: true,
+        statusNote:
+          mockLimaDownloadCacheBytes > 0
+            ? 'Cached Debian cloud-image tarballs in ~/Library/Caches/lima'
+            : 'Clean (0 B cached)',
+      },
+      {
+        id: 'vm-disk',
+        label: 'Isolated Linux VM Sparse Disk',
+        available: true,
+        allocatedBytes: vmAllocatedBytes,
+        logicalBytes: vmLogicalBytes,
+        reclaimableBytes: mockGuestVmCacheBytes,
+        prunable: true,
+        statusNote:
+          mockGuestVmCacheBytes > 0
+            ? 'APFS sparse image; guest apt/npm/pip/journal caches + fstrim reclaimable'
+            : 'Compacted via guest cache cleanup & sparse fstrim',
+      },
+    ];
+
+    const totalAllocatedBytes = categories.reduce((sum, c) => sum + c.allocatedBytes, 0);
+    const totalLogicalBytes = categories.reduce((sum, c) => sum + c.logicalBytes, 0);
+    const totalReclaimableBytes = categories.reduce((sum, c) => sum + c.reclaimableBytes, 0);
+
+    return {
+      collectedAt: new Date().toISOString(),
+      platform: 'darwin',
+      arch: 'arm64',
+      vmStatus,
+      guestRootUsedBytes: 3_093_299_200 + mockGuestVmCacheBytes,
+      guestRootTotalBytes: vmLogicalBytes,
+      totalAllocatedBytes,
+      totalLogicalBytes,
+      totalReclaimableBytes,
+      categories,
+    };
+  };
 
   const snapshotProxies = (): ProxiesStateSnapshot => ({
     sources: structuredClone(sources),
@@ -764,9 +760,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const hasOpenIsolatedWindow = isolatedWindows.has(existing.id);
       const displayChanging =
         input.display !== undefined &&
-        (input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
-          input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
-          input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
+        (input.display === null
+          ? Boolean(existing.fingerprint.display.customConfigured)
+          : input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
+            input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
+            input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
       const securityFieldChanging =
         nextProxyMode !== existing.proxy.mode ||
         nextProxyTargetId !== existing.proxy.targetId ||
@@ -821,28 +819,42 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             };
 
       const nextFingerprint: Profile['fingerprint'] =
-        input.display !== undefined
+        input.display === null
           ? {
               ...existing.fingerprint,
               display: {
-                screenWidth: input.display.screenWidth,
-                screenHeight: input.display.screenHeight,
-                windowWidth: Math.max(
-                  800,
-                  Math.min(input.display.screenWidth, Math.floor(input.display.screenWidth * 0.85)),
-                ),
-                windowHeight: Math.max(
-                  600,
-                  Math.min(
-                    input.display.screenHeight,
-                    Math.floor(input.display.screenHeight * 0.85),
-                  ),
-                ),
-                pixelRatio: input.display.pixelRatio,
-                customConfigured: true,
+                screenWidth: 1920,
+                screenHeight: 1080,
+                windowWidth: 1440,
+                windowHeight: 900,
+                pixelRatio: 1,
               },
             }
-          : existing.fingerprint;
+          : input.display !== undefined
+            ? {
+                ...existing.fingerprint,
+                display: {
+                  screenWidth: input.display.screenWidth,
+                  screenHeight: input.display.screenHeight,
+                  windowWidth: Math.max(
+                    800,
+                    Math.min(
+                      input.display.screenWidth,
+                      Math.floor(input.display.screenWidth * 0.85),
+                    ),
+                  ),
+                  windowHeight: Math.max(
+                    600,
+                    Math.min(
+                      input.display.screenHeight,
+                      Math.floor(input.display.screenHeight * 0.85),
+                    ),
+                  ),
+                  pixelRatio: input.display.pixelRatio,
+                  customConfigured: true,
+                },
+              }
+            : existing.fingerprint;
 
       const updated: Profile = {
         ...existing,
@@ -1805,7 +1817,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         vncWsToken: null,
         vncAuthPassword: null,
         limaVmName: null,
-        claudeCodeLaunchCmd: null,
+        claudeCodeLaunchCmd: `limactl shell claude-vm -- sudo -iu ${profile.fingerprint.guestUsers.workspaceUser} claude`,
         codeSessionId: `pty_${profileId.slice(0, 8)}`,
         tunnelConnected: profile.runtimeMode === 'remote-vps',
         appliedEnv: {
@@ -3056,6 +3068,104 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         rankedCandidates,
         skippedProfiles,
         decidedAt,
+      };
+    },
+
+    async getStorageDiagnostics(): Promise<StorageDiagnosticsReport> {
+      return buildMockStorageDiagnostics();
+    },
+
+    async pruneCaches(rawInput?: Partial<PruneCachesInput>): Promise<PruneCachesResult> {
+      const limaDownloadCache = rawInput?.limaDownloadCache ?? true;
+      const guestVmCaches = rawInput?.guestVmCaches ?? true;
+      const electronHttpCache = rawInput?.electronHttpCache ?? true;
+      const mihomoAndScratchCache = rawInput?.mihomoAndScratchCache ?? true;
+
+      let reclaimedAllocatedBytes = 0;
+      const steps: PruneCachesResult['steps'] = [];
+
+      if (electronHttpCache) {
+        const freed = mockElectronCacheBytes;
+        mockElectronCacheBytes = 0;
+        reclaimedAllocatedBytes += freed;
+        steps.push({
+          id: 'electron-cache',
+          status: 'pruned',
+          reclaimedBytes: freed,
+          detail: 'Cleared Electron HTTP & code caches across partitions (Cookies & LocalStorage preserved).',
+        });
+      } else {
+        steps.push({
+          id: 'electron-cache',
+          status: 'skipped',
+          reclaimedBytes: 0,
+          detail: 'Skipped Electron HTTP cache.',
+        });
+      }
+
+      if (mihomoAndScratchCache) {
+        const freed = mockMihomoScratchBytes;
+        mockMihomoScratchBytes = 0;
+        reclaimedAllocatedBytes += freed;
+        steps.push({
+          id: 'mihomo-cache',
+          status: 'pruned',
+          reclaimedBytes: freed,
+          detail: 'Removed stale Mihomo rule-set cache & stopped scratch bundles.',
+        });
+      } else {
+        steps.push({
+          id: 'mihomo-cache',
+          status: 'skipped',
+          reclaimedBytes: 0,
+          detail: 'Skipped Mihomo & scratch cache.',
+        });
+      }
+
+      if (limaDownloadCache) {
+        const freed = mockLimaDownloadCacheBytes;
+        mockLimaDownloadCacheBytes = 0;
+        reclaimedAllocatedBytes += freed;
+        steps.push({
+          id: 'lima-cache',
+          status: 'pruned',
+          reclaimedBytes: freed,
+          detail: 'Pruned cached Lima OS download tarballs.',
+        });
+      } else {
+        steps.push({
+          id: 'lima-cache',
+          status: 'skipped',
+          reclaimedBytes: 0,
+          detail: 'Skipped Lima download cache.',
+        });
+      }
+
+      if (guestVmCaches) {
+        const freed = mockGuestVmCacheBytes;
+        mockGuestVmCacheBytes = 0;
+        reclaimedAllocatedBytes += freed;
+        steps.push({
+          id: 'vm-disk',
+          status: 'pruned',
+          reclaimedBytes: freed,
+          detail: 'Cleared guest apt/npm/pip/journal caches and ran fstrim on sparse disk.',
+        });
+      } else {
+        steps.push({
+          id: 'vm-disk',
+          status: 'skipped',
+          reclaimedBytes: 0,
+          detail: 'Skipped guest VM cache cleanup.',
+        });
+      }
+
+      return {
+        prunedAt: new Date().toISOString(),
+        reclaimedAllocatedBytes,
+        reclaimedLogicalBytes: reclaimedAllocatedBytes,
+        steps,
+        diagnostics: buildMockStorageDiagnostics(),
       };
     },
   };

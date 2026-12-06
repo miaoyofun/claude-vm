@@ -27,11 +27,21 @@ export interface VerifyExitOptions {
   proxyHost?: string; // defaults to '127.0.0.1'
   mixedPort: number;
   proxyProtocol?: 'http' | 'socks5'; // defaults to 'http'
+  proxyAuth?: {
+    username?: string;
+    password?: string;
+  };
   expectedCountryCode?: string | null;
   localeMode?: LocaleMode;
   timeoutMs?: number;
   endpointUrls?: readonly string[]; // defaults to ['https://ipwho.is/', 'https://ipapi.co/json/']
+  /** Test-only override allowing private/loopback/reserved exit IPs in GeoIP responses; defaults to false. */
+  allowPrivateExitIp?: boolean;
+  /** When true, also verifies mixed-port SOCKS5 handshake support within the deadline. */
+  verifySocks5Handshake?: boolean;
 }
+
+export type VerifyEgressOptions = VerifyExitOptions;
 
 const DEFAULT_EGRESS_ENDPOINTS: readonly string[] = [
   'https://ipwho.is/',
@@ -99,7 +109,10 @@ interface ParsedGeoPayload {
   timezone: string | null;
 }
 
-function extractGeoPayload(rawJson: string): ParsedGeoPayload {
+export function extractGeoPayload(
+  rawJson: string,
+  options?: { allowPrivateExitIp?: boolean },
+): ParsedGeoPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
@@ -136,9 +149,18 @@ function extractGeoPayload(rawJson: string): ParsedGeoPayload {
     throw new Error(errDetail);
   }
 
-  const exitIp = cleanGeoString(parsed.ip) ?? cleanGeoString(parsed.query);
-  if (!exitIp) {
+  const rawIp = cleanGeoString(parsed.ip) ?? cleanGeoString(parsed.query);
+  if (!rawIp) {
     throw new Error('GeoIP response did not include an exit IP address.');
+  }
+  const exitIp = stripHostBrackets(rawIp);
+  if (net.isIP(exitIp) === 0) {
+    throw new Error(`GeoIP response returned invalid IP address "${rawIp}".`);
+  }
+  if (!options?.allowPrivateExitIp && isForbiddenPrivateIp(exitIp)) {
+    throw new Error(
+      `GeoIP response returned forbidden private or reserved exit IP "${exitIp}".`,
+    );
   }
 
   const rawCountry = cleanGeoString(parsed.country);
@@ -297,6 +319,7 @@ function executeHttpForwardProxyRequest(
   mixedPort: number,
   remainingTimeoutMs: number,
   totalTimeoutMs: number,
+  proxyAuth?: { username?: string; password?: string },
 ): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -311,6 +334,20 @@ function executeHttpForwardProxyRequest(
       else if (res) resolve(res);
     };
 
+    const headers: Record<string, string> = {
+      Host: targetUrl.host,
+      Accept: 'application/json',
+      'User-Agent': 'curl/8.7.1',
+      Connection: 'close',
+    };
+    if (proxyAuth && (proxyAuth.username !== undefined || proxyAuth.password !== undefined)) {
+      const token = Buffer.from(
+        `${proxyAuth.username ?? ''}:${proxyAuth.password ?? ''}`,
+        'utf8',
+      ).toString('base64');
+      headers['Proxy-Authorization'] = `Basic ${token}`;
+    }
+
     // Strictly connect ONLY to proxyHost:mixedPort using full absolute request-URI
     const req = http.request(
       {
@@ -318,12 +355,7 @@ function executeHttpForwardProxyRequest(
         port: mixedPort,
         method: 'GET',
         path: targetUrl.href,
-        headers: {
-          Host: targetUrl.host,
-          Accept: 'application/json',
-          'User-Agent': 'curl/8.7.1',
-          Connection: 'close',
-        },
+        headers,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -376,6 +408,131 @@ function executeHttpForwardProxyRequest(
   });
 }
 
+function probeSocks5Handshake(
+  proxyHost: string,
+  proxyPort: number,
+  deadlineMs: number,
+  totalTimeoutMs: number,
+  proxyAuth?: { username?: string; password?: string },
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      reject(new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`));
+      return;
+    }
+
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const socket = net.createConnection({
+      host: stripHostBrackets(proxyHost),
+      port: proxyPort,
+    });
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Proxy egress verification timed out after ${totalTimeoutMs}ms`));
+    }, Math.max(1, remainingMs));
+
+    const hasAuth = Boolean(
+      proxyAuth && (proxyAuth.username !== undefined || proxyAuth.password !== undefined),
+    );
+    let stage: 'greeting' | 'auth' = 'greeting';
+    let rxBuf = Buffer.alloc(0);
+
+    socket.once('connect', () => {
+      socket.write(
+        hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]),
+      );
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+
+      if (stage === 'greeting') {
+        if (rxBuf.length < 2) return;
+        const ver = rxBuf[0]!;
+        const method = rxBuf[1]!;
+        rxBuf = rxBuf.subarray(2);
+
+        if (ver !== 0x05) {
+          finish(
+            new Error(
+              `SOCKS5 handshake probe failed: expected version 0x05, received 0x${ver.toString(16)}.`,
+            ),
+          );
+          return;
+        }
+
+        if (method === 0x00) {
+          finish();
+          return;
+        }
+
+        if (method === 0x02 && hasAuth) {
+          const uBuf = Buffer.from(proxyAuth?.username ?? '', 'utf8');
+          const pBuf = Buffer.from(proxyAuth?.password ?? '', 'utf8');
+          if (uBuf.length > 255 || pBuf.length > 255) {
+            finish(new Error('SOCKS5 handshake probe failed: credentials exceed 255 bytes.'));
+            return;
+          }
+          stage = 'auth';
+          socket.write(
+            Buffer.concat([
+              Buffer.from([0x01, uBuf.length]),
+              uBuf,
+              Buffer.from([pBuf.length]),
+              pBuf,
+            ]),
+          );
+        } else {
+          finish(
+            new Error(
+              `SOCKS5 handshake probe failed: listener rejected authentication methods (0x${method.toString(16)}).`,
+            ),
+          );
+          return;
+        }
+      }
+
+      if (stage === 'auth') {
+        if (rxBuf.length < 2) return;
+        const authVer = rxBuf[0]!;
+        const authStatus = rxBuf[1]!;
+        if (authVer === 0x01 && authStatus === 0x00) {
+          finish();
+        } else {
+          finish(
+            new Error(
+              `SOCKS5 handshake probe failed: username/password authentication rejected (status 0x${authStatus.toString(16)}).`,
+            ),
+          );
+        }
+      }
+    });
+
+    socket.once('end', () => {
+      finish(new Error('SOCKS5 handshake probe failed: listener closed connection prematurely.'));
+    });
+
+    socket.once('close', () => {
+      finish(new Error('SOCKS5 handshake probe failed: listener closed connection prematurely.'));
+    });
+
+    socket.once('error', (err) => {
+      finish(err);
+    });
+  });
+}
+
 async function fetchJsonViaProxyOnly(
   rawEndpointUrl: string,
   proxyHost: string,
@@ -383,19 +540,24 @@ async function fetchJsonViaProxyOnly(
   proxyProtocol: 'http' | 'socks5',
   deadlineMs: number,
   totalTimeoutMs: number,
+  proxyAuth?: { username?: string; password?: string },
 ): Promise<{ body: string; latencyMs: number }> {
   const start = performance.now();
   let currentUrl = new URL(rawEndpointUrl);
   const urlProxyHost = formatProxyHostForUrl(proxyHost);
+  const authPrefix =
+    proxyAuth && (proxyAuth.username !== undefined || proxyAuth.password !== undefined)
+      ? `${encodeURIComponent(proxyAuth.username ?? '')}:${encodeURIComponent(proxyAuth.password ?? '')}@`
+      : '';
 
   const createAgent = (remainingMs: number): http.Agent => {
     const effectiveTimeout = Math.max(1, remainingMs);
     if (proxyProtocol === 'socks5') {
-      return new SocksProxyAgent(`socks5h://${urlProxyHost}:${mixedPort}`, {
+      return new SocksProxyAgent(`socks5h://${authPrefix}${urlProxyHost}:${mixedPort}`, {
         timeout: effectiveTimeout,
       });
     }
-    return new HttpsProxyAgent(`http://${urlProxyHost}:${mixedPort}`, {
+    return new HttpsProxyAgent(`http://${authPrefix}${urlProxyHost}:${mixedPort}`, {
       timeout: effectiveTimeout,
     });
   };
@@ -438,6 +600,7 @@ async function fetchJsonViaProxyOnly(
             mixedPort,
             fallbackRemainingMs,
             totalTimeoutMs,
+            proxyAuth,
           );
         }
       } catch (err) {
@@ -461,6 +624,7 @@ async function fetchJsonViaProxyOnly(
             mixedPort,
             fallbackRemainingMs,
             totalTimeoutMs,
+            proxyAuth,
           );
         } else {
           throw err;
@@ -540,6 +704,33 @@ export async function verifyExitThroughProxy(
   let lastErrorMsg = 'No egress check endpoints configured.';
   const deadlineMs = Date.now() + timeoutMs;
 
+  if (options.verifySocks5Handshake === true) {
+    try {
+      await probeSocks5Handshake(
+        proxyHost,
+        mixedPort,
+        deadlineMs,
+        timeoutMs,
+        options.proxyAuth,
+      );
+    } catch (err) {
+      return EgressCheckResultSchema.parse({
+        ok: false,
+        exitIp: null,
+        countryCode: null,
+        countryName: null,
+        city: null,
+        asn: null,
+        timezone: null,
+        alignedLocale: null,
+        alignedBrowserLang: null,
+        latencyMs: null,
+        checkedAt: new Date().toISOString(),
+        error: formatProxyConnectionError(err, proxyHost, mixedPort),
+      });
+    }
+  }
+
   for (let i = 0; i < endpoints.length; i++) {
     const endpointUrl = endpoints[i]!;
     const remainingTotalMs = deadlineMs - Date.now();
@@ -565,8 +756,11 @@ export async function verifyExitThroughProxy(
         proxyProtocol,
         attemptDeadlineMs,
         perAttemptBudgetMs,
+        options.proxyAuth,
       );
-      const geo = extractGeoPayload(body);
+      const geo = extractGeoPayload(body, {
+        allowPrivateExitIp: options.allowPrivateExitIp,
+      });
 
       const expectedCc = options.expectedCountryCode?.trim().toUpperCase() ?? null;
       if (expectedCc) {

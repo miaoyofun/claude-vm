@@ -336,7 +336,7 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
               res.writeHead(302, { Location: `/slow/${hop + 1}` });
               res.end();
             }
-          }, 55);
+          }, 140);
           return;
         }
         res.writeHead(200);
@@ -386,12 +386,12 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       ).rejects.toThrow(/ZIP archives are not supported/i);
       expect(requestCount).toBe(1);
 
-      // 4. Single wall-clock deadline across redirect hops (multiple 55ms hops exceed 180ms total budget)
+      // 4. Single wall-clock deadline across redirect hops (multiple 140ms hops exceed 450ms total budget)
       await expect(
         installMihomoBinary({
           workDir,
           downloadUrl: `http://127.0.0.1:${port}/slow/0`,
-          timeoutMs: 180,
+          timeoutMs: 450,
           allowInsecureTestUrl: true,
         }),
       ).rejects.toThrow(/timed out/i);

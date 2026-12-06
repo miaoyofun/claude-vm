@@ -9,6 +9,7 @@ import {
   RFB_ENCODING_COPY_RECT,
   RFB_ENCODING_DESKTOP_SIZE,
   RFB_ENCODING_EXTENDED_CLIPBOARD,
+  RFB_ENCODING_HEXTILE,
   RFB_ENCODING_RAW,
   RFB_EXT_CLIP_ACTION_CAPS,
   RFB_EXT_CLIP_ACTION_NOTIFY,
@@ -16,6 +17,11 @@ import {
   RFB_EXT_CLIP_ACTION_PROVIDE,
   RFB_EXT_CLIP_ACTION_REQUEST,
   RFB_EXT_CLIP_FORMAT_UTF8,
+  RFB_HEXTILE_ANY_SUBRECTS,
+  RFB_HEXTILE_BACKGROUND_SPECIFIED,
+  RFB_HEXTILE_FOREGROUND_SPECIFIED,
+  RFB_HEXTILE_RAW,
+  RFB_HEXTILE_SUBRECTS_COLORED,
   RFB_SECURITY_TYPE_VNC_AUTH,
   RfbClient,
   decodeExtendedClipboardUtf8Provide,
@@ -242,14 +248,15 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     expect(setPixelFormat[16]).toBe(16); // bShift
 
     const setEncodings = sent[4]!;
-    expect(setEncodings.byteLength).toBe(20);
+    expect(setEncodings.byteLength).toBe(24);
     const encView = new DataView(setEncodings.buffer);
     expect(setEncodings[0]).toBe(2); // SetEncodings
-    expect(encView.getUint16(2, false)).toBe(4);
-    expect(encView.getInt32(4, false)).toBe(RFB_ENCODING_RAW);
-    expect(encView.getInt32(8, false)).toBe(RFB_ENCODING_COPY_RECT);
-    expect(encView.getInt32(12, false)).toBe(RFB_ENCODING_DESKTOP_SIZE);
-    expect(encView.getInt32(16, false)).toBe(RFB_ENCODING_EXTENDED_CLIPBOARD);
+    expect(encView.getUint16(2, false)).toBe(5);
+    expect(encView.getInt32(4, false)).toBe(RFB_ENCODING_COPY_RECT);
+    expect(encView.getInt32(8, false)).toBe(RFB_ENCODING_HEXTILE);
+    expect(encView.getInt32(12, false)).toBe(RFB_ENCODING_RAW);
+    expect(encView.getInt32(16, false)).toBe(RFB_ENCODING_DESKTOP_SIZE);
+    expect(encView.getInt32(20, false)).toBe(RFB_ENCODING_EXTENDED_CLIPBOARD);
 
     const fbReq = sent[5]!;
     expect(fbReq.byteLength).toBe(10);
@@ -1653,5 +1660,172 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
 
     client.close();
     expect(internalBuffer.buf.byteLength).toBe(8192);
+  });
+
+  it('decodes 1-byte fragmented RFC 6143 §7.7.4 Hextile multi-tile rectangles (Raw, Background, Foreground, Monochrome & Colored Subrects, edge tiles) and rejects out-of-bounds subrects', async () => {
+    const rawRects: RfbRawRect[] = [];
+    const sent: Uint8Array[] = [];
+    const errors: Error[] = [];
+    let bells = 0;
+
+    const client = new RfbClient({
+      send: (d) => sent.push(new Uint8Array(d)),
+      onRawRect: (r) => rawRects.push(r),
+      onBell: () => {
+        bells += 1;
+      },
+      onError: (e) => errors.push(e),
+    });
+
+    client.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(64, 48, 'Hextile-Desktop'),
+      ),
+    );
+    expect(client.getState()).toBe('connected');
+    sent.length = 0;
+
+    // Build a 20x18 Hextile rect at (4, 6) -> 4 tiles in row-major order:
+    // Tile (0,0) = 16x16: BackgroundSpecified [10,20,30] + ForegroundSpecified [200,210,220] + 1 monochrome subrect at (2,3) 4x5
+    const tile00 = new Uint8Array([
+      RFB_HEXTILE_BACKGROUND_SPECIFIED |
+        RFB_HEXTILE_FOREGROUND_SPECIFIED |
+        RFB_HEXTILE_ANY_SUBRECTS,
+      10, 20, 30, 0, // bg (alpha 0 on wire -> forced 255)
+      200, 210, 220, 0, // fg
+      1, // 1 subrect
+      (2 << 4) | 3, // x=2, y=3
+      ((4 - 1) << 4) | (5 - 1), // w=4, h=5
+    ]);
+
+    // Tile (16,0) = 4x16: Inherits bg [10,20,30] & fg [200,210,220] + AnySubrects (1 subrect at (1,0) 3x2)
+    const tile10 = new Uint8Array([
+      RFB_HEXTILE_ANY_SUBRECTS,
+      1,
+      (1 << 4) | 0, // x=1, y=0
+      ((3 - 1) << 4) | (2 - 1), // w=3, h=2
+    ]);
+
+    // Tile (0,16) = 16x2: BackgroundSpecified [40,50,60] + AnySubrects + SubrectsColored (2 colored subrects)
+    const tile01 = new Uint8Array([
+      RFB_HEXTILE_BACKGROUND_SPECIFIED |
+        RFB_HEXTILE_ANY_SUBRECTS |
+        RFB_HEXTILE_SUBRECTS_COLORED,
+      40, 50, 60, 0, // new bg
+      2, // 2 colored subrects
+      111, 122, 133, 0, // color #1
+      (0 << 4) | 0, // x=0, y=0
+      ((5 - 1) << 4) | (2 - 1), // w=5, h=2
+      240, 100, 50, 0, // color #2
+      (10 << 4) | 1, // x=10, y=1
+      ((6 - 1) << 4) | (1 - 1), // w=6, h=1
+    ]);
+
+    // Tile (16,16) = 4x2: Raw tile (4 * 2 * 4 = 32 pixel bytes with wire alpha=0)
+    const rawTilePixels = new Uint8Array(4 * 2 * 4);
+    for (let i = 0; i < 8; i += 1) {
+      rawTilePixels[i * 4] = 70 + i;
+      rawTilePixels[i * 4 + 1] = 80 + i;
+      rawTilePixels[i * 4 + 2] = 90 + i;
+      rawTilePixels[i * 4 + 3] = 0; // wire pad -> forced 255
+    }
+    const tile11 = concatBytes(new Uint8Array([RFB_HEXTILE_RAW]), rawTilePixels);
+
+    const hextileHeader = new Uint8Array(12);
+    const hv = new DataView(hextileHeader.buffer);
+    hv.setUint16(0, 4, false); // x = 4
+    hv.setUint16(2, 6, false); // y = 6
+    hv.setUint16(4, 20, false); // width = 20
+    hv.setUint16(6, 18, false); // height = 18
+    hv.setInt32(8, RFB_ENCODING_HEXTILE, false);
+
+    const hextileUpdate = concatBytes(
+      buildFramebufferUpdate(concatBytes(hextileHeader, tile00, tile10, tile01, tile11)),
+      new Uint8Array([2]), // trailing Bell to prove exact byte alignment
+    );
+
+    // Feed 1 byte at a time across every tile and subrect boundary!
+    feedFragmented(client, hextileUpdate, [1]);
+
+    expect(errors).toHaveLength(0);
+    expect(bells).toBe(1);
+    expect(rawRects).toHaveLength(1);
+    const decoded = rawRects[0]!;
+    expect(decoded.x).toBe(4);
+    expect(decoded.y).toBe(6);
+    expect(decoded.width).toBe(20);
+    expect(decoded.height).toBe(18);
+
+    const pixelAt = (px: number, py: number): number[] => {
+      const off = (py * 20 + px) * 4;
+      return [
+        decoded.rgba[off]!,
+        decoded.rgba[off + 1]!,
+        decoded.rgba[off + 2]!,
+        decoded.rgba[off + 3]!,
+      ];
+    };
+
+    // Tile (0,0): background at (0,0), monochrome fg subrect at (2..5, 3..7)
+    expect(pixelAt(0, 0)).toEqual([10, 20, 30, 255]);
+    expect(pixelAt(2, 3)).toEqual([200, 210, 220, 255]);
+    expect(pixelAt(5, 7)).toEqual([200, 210, 220, 255]);
+    expect(pixelAt(6, 7)).toEqual([10, 20, 30, 255]);
+
+    // Tile (16,0): inherited bg at (16,0), inherited fg subrect at (17..19, 0..1)
+    expect(pixelAt(16, 0)).toEqual([10, 20, 30, 255]);
+    expect(pixelAt(17, 0)).toEqual([200, 210, 220, 255]);
+    expect(pixelAt(19, 1)).toEqual([200, 210, 220, 255]);
+    expect(pixelAt(17, 2)).toEqual([10, 20, 30, 255]);
+
+    // Tile (0,16): new bg [40,50,60] at (6,16), colored subrect #1 at (0..4, 16..17), colored subrect #2 at (10..15, 17)
+    expect(pixelAt(6, 16)).toEqual([40, 50, 60, 255]);
+    expect(pixelAt(4, 17)).toEqual([111, 122, 133, 255]);
+    expect(pixelAt(12, 17)).toEqual([240, 100, 50, 255]);
+    expect(pixelAt(12, 16)).toEqual([40, 50, 60, 255]);
+
+    // Tile (16,16): Raw 4x2 edge tile with alpha forced to 255
+    expect(pixelAt(16, 16)).toEqual([70, 80, 90, 255]);
+    expect(pixelAt(19, 17)).toEqual([77, 87, 97, 255]);
+
+    // Incremental FramebufferUpdateRequest sent automatically after completing Hextile rect
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![0]).toBe(3);
+    expect(sent[0]![1]).toBe(1);
+
+    // Rejects out-of-tile-bounds Hextile subrect cleanly
+    const badErrors: Error[] = [];
+    const badClient = new RfbClient({
+      send: () => {},
+      onError: (e) => badErrors.push(e),
+    });
+    badClient.feed(
+      concatBytes(
+        asciiBytes('RFB 003.008\n'),
+        new Uint8Array([1, 1]),
+        new Uint8Array([0, 0, 0, 0]),
+        buildServerInit(32, 32, 'Bad-Hextile'),
+      ),
+    );
+    const badHeader = new Uint8Array(12);
+    const bhv = new DataView(badHeader.buffer);
+    bhv.setUint16(4, 4, false); // 4x4 tile
+    bhv.setUint16(6, 4, false);
+    bhv.setInt32(8, RFB_ENCODING_HEXTILE, false);
+    const badTile = new Uint8Array([
+      RFB_HEXTILE_ANY_SUBRECTS,
+      1,
+      (3 << 4) | 0, // sx = 3
+      ((4 - 1) << 4) | 0, // sw = 4 -> sx + sw = 7 > tileW(4)!
+    ]);
+    badClient.feed(buildFramebufferUpdate(concatBytes(badHeader, badTile)));
+    expect(badClient.getState()).toBe('error');
+    expect(badErrors[0]?.message).toMatch(/Hextile subrectangle out of tile bounds/i);
+
+    await client.waitForIdleForTests();
+    client.close();
   });
 });

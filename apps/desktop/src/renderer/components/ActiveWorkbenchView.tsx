@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   AppWindow,
+  ArrowUp,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -593,6 +594,7 @@ export function ActiveWorkbenchView({
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagCopyFeedback, setDiagCopyFeedback] = useState('');
   const [diagCopied, setDiagCopied] = useState(false);
+  const [copiedLaunchCmd, setCopiedLaunchCmd] = useState(false);
 
   // Isolated Anti-Detect Window state (scoped per profile ID so switching profiles never leaks state or freezes controls)
   const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
@@ -620,6 +622,7 @@ export function ActiveWorkbenchView({
   const prevProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const diagCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cmdCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDiagAnnounceRef = useRef('');
 
   activeProfileIdRef.current = activeProfile?.id ?? null;
@@ -628,6 +631,13 @@ export function ActiveWorkbenchView({
     if (diagCopyTimerRef.current !== null) {
       globalThis.clearTimeout(diagCopyTimerRef.current);
       diagCopyTimerRef.current = null;
+    }
+  };
+
+  const clearCmdCopyTimer = () => {
+    if (cmdCopyTimerRef.current !== null) {
+      globalThis.clearTimeout(cmdCopyTimerRef.current);
+      cmdCopyTimerRef.current = null;
     }
   };
 
@@ -668,6 +678,7 @@ export function ActiveWorkbenchView({
       fileReqSeqRef.current += 1;
       activeProfileIdRef.current = null;
       clearDiagCopyTimer();
+      clearCmdCopyTimer();
     };
   }, []);
 
@@ -717,7 +728,9 @@ export function ActiveWorkbenchView({
       setIsolatedWindowInfo(null);
       setWindowError(null);
       clearDiagCopyTimer();
+      clearCmdCopyTimer();
       setDiagCopied(false);
+      setCopiedLaunchCmd(false);
       setDiagCopyFeedback('');
     }
 
@@ -1098,6 +1111,40 @@ export function ActiveWorkbenchView({
       );
     }
   };
+
+  const handleCopyClaudeCodeCmd = async (cmd: string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setCopiedLaunchCmd(false);
+      announceDiagCopyFeedback(
+        t(
+          '剪贴板 API 不可用，请手动复制启动命令',
+          'Clipboard API unavailable; please copy launch command manually',
+        ),
+        false,
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(cmd);
+      clearCmdCopyTimer();
+      setCopiedLaunchCmd(true);
+      cmdCopyTimerRef.current = globalThis.setTimeout(() => {
+        cmdCopyTimerRef.current = null;
+        setCopiedLaunchCmd(false);
+      }, 2500);
+    } catch (err) {
+      setCopiedLaunchCmd(false);
+      announceDiagCopyFeedback(
+        t(
+          `复制启动命令失败：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to copy launch command: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        false,
+      );
+    }
+  };
+
+  const parentExplorerRelPath = breadcrumbSegments.slice(0, -1).join('/');
 
   return (
     <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
@@ -1490,12 +1537,38 @@ export function ActiveWorkbenchView({
 
               {activeRuntimeInfo?.claudeCodeLaunchCmd ? (
                 <div className="cell-stack" style={{ gap: '0.45rem' }}>
-                  <span className="field__hint">
-                    {t(
-                      '在宿主机终端运行下方命令，即可直接进入该环境的独立 netns 与 /workspace/projects 净室 Claude Code CLI：',
-                      'Run the command below in a host terminal to enter this profile isolated netns and /workspace/projects clean-room Claude Code CLI:',
-                    )}
-                  </span>
+                  <div className="card__header">
+                    <span className="field__hint">
+                      {t(
+                        '在宿主机终端运行下方命令，即可直接进入该环境的独立 netns 与 /workspace/projects 净室 Claude Code CLI：',
+                        'Run the command below in a host terminal to enter this profile isolated netns and /workspace/projects clean-room Claude Code CLI:',
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      data-testid="copy-claude-code-cmd-btn"
+                      onClick={() => void handleCopyClaudeCodeCmd(activeRuntimeInfo.claudeCodeLaunchCmd!)}
+                    >
+                      {copiedLaunchCmd ? (
+                        <>
+                          <Check size={12} aria-hidden="true" />
+                          {t('已复制', 'Copied')}
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={12} aria-hidden="true" />
+                          {isEn ? (
+                            'Copy'
+                          ) : (
+                            <>
+                              复制命令<span className="sr-only"> (Copy)</span>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </button>
+                  </div>
                   <pre className="code-pre">{activeRuntimeInfo.claudeCodeLaunchCmd}</pre>
                 </div>
               ) : null}
@@ -1619,32 +1692,53 @@ export function ActiveWorkbenchView({
                       aria-label="Jailed Project File Explorer"
                     >
                       <div className="file-explorer__header">
-                        <nav aria-label="Jailed mount breadcrumbs" className="breadcrumbs">
-                          <button
-                            type="button"
-                            className="breadcrumb-btn mono"
-                            onClick={() => void loadJailedDirectory(selectedMountAlias, '')}
-                          >
-                            /workspace/projects/{selectedMountAlias}
-                          </button>
-                          {breadcrumbSegments.map((seg, idx) => {
-                            const nextPath = breadcrumbSegments.slice(0, idx + 1).join('/');
-                            return (
-                              <span key={nextPath} className="badge-row">
-                                <ChevronRight size={12} aria-hidden="true" />
-                                <button
-                                  type="button"
-                                  className="breadcrumb-btn mono"
-                                  onClick={() =>
-                                    void loadJailedDirectory(selectedMountAlias, nextPath)
-                                  }
-                                >
-                                  {seg}
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </nav>
+                        <div className="toolbar-group">
+                          {explorerRelPath !== '' ? (
+                            <button
+                              type="button"
+                              className="btn btn--sm"
+                              data-testid="explorer-parent-dir-btn"
+                              onClick={() =>
+                                void loadJailedDirectory(selectedMountAlias, parentExplorerRelPath)
+                              }
+                            >
+                              <ArrowUp size={12} aria-hidden="true" />
+                              {isEn ? (
+                                'Up (..)'
+                              ) : (
+                                <>
+                                  返回上级 (..)<span className="sr-only"> (Up ..)</span>
+                                </>
+                              )}
+                            </button>
+                          ) : null}
+                          <nav aria-label="Jailed mount breadcrumbs" className="breadcrumbs">
+                            <button
+                              type="button"
+                              className="breadcrumb-btn mono"
+                              onClick={() => void loadJailedDirectory(selectedMountAlias, '')}
+                            >
+                              /workspace/projects/{selectedMountAlias}
+                            </button>
+                            {breadcrumbSegments.map((seg, idx) => {
+                              const nextPath = breadcrumbSegments.slice(0, idx + 1).join('/');
+                              return (
+                                <span key={nextPath} className="badge-row">
+                                  <ChevronRight size={12} aria-hidden="true" />
+                                  <button
+                                    type="button"
+                                    className="breadcrumb-btn mono"
+                                    onClick={() =>
+                                      void loadJailedDirectory(selectedMountAlias, nextPath)
+                                    }
+                                  >
+                                    {seg}
+                                  </button>
+                                </span>
+                              );
+                            })}
+                          </nav>
+                        </div>
                         <span className="badge badge--ok">
                           <ShieldCheck size={11} aria-hidden="true" />{' '}
                           {isEn ? (

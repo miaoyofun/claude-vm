@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { getBridgeApi, validateMountPathClientPreview } from './bridge/mock-bridge.js';
+import {
+  getBridgeApi,
+  resetMockBridgeForTesting,
+  validateMountPathClientPreview,
+} from './bridge/mock-bridge.js';
 
 describe('validateMountPathClientPreview & getBridgeApi guard', () => {
   it('refuses mock-bridge fallback when preload bridge is missing in production mode', () => {
@@ -36,5 +40,24 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
     expect(
       validateMountPathClientPreview('/Users/alice/work/webapp/packages/ui', 'ui', existing),
     ).toMatch(/overlapping/i);
+  });
+
+  it('aligns mock-bridge pruneCaches steps[].id with DeckService storage categories', async () => {
+    resetMockBridgeForTesting();
+    const api = getBridgeApi({ DEV: false, MODE: 'test' });
+    const pruned = await api.pruneCaches({
+      electronHttpCache: true,
+      mihomoAndScratchCache: true,
+      limaDownloadCache: true,
+      guestVmCaches: false,
+    });
+    expect(pruned.steps.map((s) => s.id)).toEqual([
+      'electron-cache',
+      'mihomo-cache',
+      'lima-cache',
+      'vm-disk',
+    ]);
+    expect(pruned.steps.find((s) => s.id === 'vm-disk')?.status).toBe('skipped');
+    expect(pruned.steps.find((s) => s.id === 'electron-cache')?.status).toBe('pruned');
   });
 });

@@ -12,6 +12,7 @@ import {
   type RuntimeInstanceInfo,
 } from '@claudedeck/shared';
 import {
+  CSP_META_TAG_REGEX,
   GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS,
   buildMainConsoleCsp,
   evaluateHostClipboardReadGuard,
@@ -164,20 +165,23 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 44 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(44);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 46 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(46);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
     expect(indexSource).toContain("process.platform === 'darwin' ? null : safeStorage");
     expect(indexSource).toContain("'claude-vm-data'");
     expect(indexSource).toContain('buildMainConsoleCsp');
+    expect(indexSource).toContain('CSP_META_TAG_REGEX');
     expect(indexSource).toContain('isAllowedMainConsoleRequestUrl');
     expect(indexSource).toContain('onBeforeRequest');
     expect(indexSource).toContain("key.toLowerCase() !== 'content-security-policy'");
     expect(indexSource).toContain('evaluateHostClipboardReadGuard');
     expect(indexSource).toContain('resolveClipboardOriginKey');
     expect(indexSource).toContain('getPopoutProfileIdForWebContentsId');
+    expect(indexSource).toContain('closeVncPopoutWindowForProfile');
+    expect(indexSource).toContain('pendingPopoutOpens');
     expect(indexSource).toContain('redactProfileForPopout');
     expect(indexSource).toContain('redactRuntimeStatusForPopout');
     expect(indexSource).toContain('isAllowedPopoutNavigationUrl');
@@ -185,17 +189,21 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('vncPopoutCloser');
     expect(indexSource).toContain('onStateBroadcast');
     expect(indexSource).toContain('onWindowClosed');
+    expect(indexSource).toContain('STORAGE_DIAGNOSTICS');
+    expect(indexSource).toContain('STORAGE_PRUNE_CACHES');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 44)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 46)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(44);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(46);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
     expect(preloadSource).toContain('onStateChanged');
     expect(preloadSource).toContain('removeListener');
+    expect(preloadSource).toContain('getStorageDiagnostics');
+    expect(preloadSource).toContain('pruneCaches');
 
     expect(indexSource).toContain("protocol.handle('file'");
     expect(indexSource).toContain('fs.realpathSync.native');
@@ -420,7 +428,7 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
       }),
     ).toBe('user-copied-on-macos-host');
 
-    // 6. After 120s TTL expires, auto-read is no longer blocked by stale write record
+    // 6. Even after 120s TTL elapses, non-userInitiated cross-profile auto-read remains blocked while SHA-256 matches
     expect(
       evaluateHostClipboardReadGuard({
         boundedText: secretFromGuestA,
@@ -428,6 +436,17 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
         hasFocusedWindow: true,
         isSmokeTest: false,
         lastGuestClipWrite: guestAWrite,
+        nowMs: baseNow + GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS + 1,
+      }),
+    ).toBe('');
+    expect(
+      evaluateHostClipboardReadGuard({
+        boundedText: secretFromGuestA,
+        senderId: 202,
+        hasFocusedWindow: true,
+        isSmokeTest: false,
+        lastGuestClipWrite: guestAWrite,
+        rawOptions: { userInitiated: true },
         nowMs: baseNow + GUEST_CLIPBOARD_CROSS_PROFILE_TTL_MS + 1,
       }),
     ).toBe(secretFromGuestA);
@@ -622,6 +641,30 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
         null,
         'win32',
       ),
+    ).toBe(false);
+  });
+
+  it('matches Content-Security-Policy meta tags regardless of attribute order or quote style via CSP_META_TAG_REGEX', () => {
+    expect(
+      CSP_META_TAG_REGEX.test(
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'" />',
+      ),
+    ).toBe(true);
+    expect(
+      CSP_META_TAG_REGEX.test(
+        '<meta content="default-src \'self\'" http-equiv="Content-Security-Policy">',
+      ),
+    ).toBe(true);
+    expect(
+      CSP_META_TAG_REGEX.test(
+        "<META id='csp-tag' content='default-src none' HTTP-EQUIV='content-security-policy'/>",
+      ),
+    ).toBe(true);
+    expect(
+      CSP_META_TAG_REGEX.test('<meta charset="utf-8" />'),
+    ).toBe(false);
+    expect(
+      CSP_META_TAG_REGEX.test('<meta name="viewport" content="width=device-width" />'),
     ).toBe(false);
   });
 });

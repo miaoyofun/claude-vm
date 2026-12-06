@@ -5,18 +5,21 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
   AccountDispatchDecisionSchema,
   DeckStateSchema,
   FleetAuditReportSchema,
+  resolveEffectiveDisplayScale,
   type Profile,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
 } from '@claudedeck/shared';
 import {
+  CLI_VERSION,
   persistVerifiedGeoPatchesToStateFile,
   redactHostHome,
   redactHostPaths,
@@ -32,6 +35,8 @@ import {
   type BatchVerifyReport,
   type DoctorReport,
   type ProfileInspectionReport,
+  type ProfileListItem,
+  type PruneReport,
 } from './index.js';
 
 function listenOnRandomLocalPort(server: http.Server | net.Server): Promise<number> {
@@ -48,18 +53,58 @@ function listenOnRandomLocalPort(server: http.Server | net.Server): Promise<numb
   });
 }
 
-function getUnusedLocalPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(port);
+async function getUnusedLocalPort(): Promise<number> {
+  const maxAttempts = 5;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        const srv = net.createServer();
+        srv.unref();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address();
+          if (typeof addr !== 'object' || addr === null || addr.port <= 0) {
+            srv.close(() => reject(new Error('Failed to obtain ephemeral port')));
+            return;
+          }
+          const boundPort = addr.port;
+          srv.close((err) => {
+            if (err) {
+              reject(err);
+              return;
+            }
+            resolve(boundPort);
+          });
+        });
       });
-    });
-  });
+
+      // Confirm nothing immediately claimed the released ephemeral port on 127.0.0.1
+      const isFree = await new Promise<boolean>((resolve) => {
+        const probe = net.connect({ host: '127.0.0.1', port, timeout: 150 });
+        probe.once('connect', () => {
+          probe.destroy();
+          resolve(false);
+        });
+        probe.once('timeout', () => {
+          probe.destroy();
+          resolve(true);
+        });
+        probe.once('error', () => {
+          probe.destroy();
+          resolve(true);
+        });
+      });
+      if (isFree) {
+        return port;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Unable to allocate an unused local port');
 }
 
 function closeServer(server: http.Server | net.Server): Promise<void> {
@@ -325,6 +370,7 @@ describe('@claudedeck/cli', () => {
       expect(helpRes.stdout).toContain('doctor');
       expect(helpRes.stdout).toContain('verify');
       expect(helpRes.stdout).toContain('verify --all');
+      expect(helpRes.stdout).toContain('prune');
       expect(helpRes.stdout).toContain('backup export');
       expect(helpRes.stdout).toContain('backup verify');
       expect(helpRes.stdout).toContain('inspect');
@@ -332,11 +378,51 @@ describe('@claudedeck/cli', () => {
 
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
-      expect(verRes.stdout).toMatch(/claude-vm v\d+\.\d+\.\d+/);
+      expect(verRes.stdout).toBe(`claude-vm v${CLI_VERSION}\n`);
+      expect(CLI_VERSION).toBe('0.1.3');
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);
       expect(badRes.stderr).toContain('Unknown command');
+    });
+
+    it('keeps CLI_VERSION === 0.1.3 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
+      expect(CLI_VERSION).toBe('0.1.3');
+
+      const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+      const relativePackageJsonPaths = [
+        'package.json',
+        'apps/desktop/package.json',
+        'apps/server/package.json',
+        'packages/shared/package.json',
+        'packages/fingerprint/package.json',
+        'packages/proxy-core/package.json',
+        'packages/tunnel/package.json',
+        'packages/runtime-driver/package.json',
+        'packages/cli/package.json',
+      ];
+
+      // Also verify every directory under packages/* is covered dynamically
+      const packagesRoot = path.join(repoRoot, 'packages');
+      const packageDirs = await fsp.readdir(packagesRoot, { withFileTypes: true });
+      for (const dirent of packageDirs) {
+        if (dirent.isDirectory()) {
+          const rel = `packages/${dirent.name}/package.json`;
+          if (!relativePackageJsonPaths.includes(rel)) {
+            relativePackageJsonPaths.push(rel);
+          }
+        }
+      }
+
+      for (const relPath of relativePackageJsonPaths) {
+        const fullPath = path.join(repoRoot, relPath);
+        const parsed = JSON.parse(await fsp.readFile(fullPath, 'utf8')) as {
+          name?: string;
+          version?: string;
+        };
+        expect(parsed.version, `${relPath} version`).toBe('0.1.3');
+        expect(parsed.version, `${relPath} matches CLI_VERSION`).toBe(CLI_VERSION);
+      }
     });
   });
 
@@ -425,6 +511,8 @@ describe('@claudedeck/cli', () => {
         name: 'Clean-1',
         mixedPort: 24100,
         dnsPort: 34100,
+        proxyTargetId: 'node-us-1',
+        email: 'clean1@example.com',
         authorizedMounts: [
           { id: 'm1', hostPath: projectDir, guestAlias: 'app-repo', readOnly: false },
         ],
@@ -433,6 +521,8 @@ describe('@claudedeck/cli', () => {
         name: 'Clean-2',
         mixedPort: 24101,
         dnsPort: 34101,
+        proxyTargetId: 'node-gb-1',
+        email: 'clean2@example.com',
         exitIp: '203.0.113.20',
         countryCode: 'GB',
         expectedCountryCode: 'GB',
@@ -440,7 +530,13 @@ describe('@claudedeck/cli', () => {
         existingProfiles: [p1],
       });
 
-      await writeStateFixture(dataDir, { profiles: [p1, p2] });
+      await writeStateFixture(dataDir, {
+        profiles: [p1, p2],
+        proxyNodes: [
+          makeSecretBearingProxyNode('node-us-1', 'US-SiliconValley'),
+          makeSecretBearingProxyNode('node-gb-1', 'GB-London'),
+        ],
+      });
 
       const res = await runCliCommand(['audit', '--json'], { dataDir });
       expect(res.exitCode).toBe(0);
@@ -908,6 +1004,116 @@ describe('@claudedeck/cli', () => {
       const reInspectReport = JSON.parse(reInspectRes.stdout) as ProfileInspectionReport;
       expect(reInspectReport.warnings).toEqual([]);
       expect(reInspectReport.artifacts['guest-env.json']?.LANG).toBe('zh_CN.UTF-8');
+    });
+
+    it('enforces 100% display scale parity between in-memory inspect, inspect --write-bundle, and list --json', async () => {
+      const dataDir = await makeTempDir('claudedeck-cli-display-parity-');
+
+      // Profile 1: pixelRatio=2 without customConfigured -> resolveEffectiveDisplayScale normalizes to 1
+      const pDefaultScale = makeProfile({
+        id: 'dddd1111-1111-4111-8111-111111111111',
+        name: 'Display-Default-Scale',
+        mixedPort: 24150,
+        dnsPort: 34150,
+      });
+      pDefaultScale.fingerprint = {
+        ...pDefaultScale.fingerprint,
+        display: {
+          ...pDefaultScale.fingerprint.display,
+          screenWidth: 2560,
+          screenHeight: 1440,
+          pixelRatio: 2,
+          customConfigured: false,
+        },
+      };
+
+      // Profile 2: pixelRatio=2 with customConfigured=true -> resolveEffectiveDisplayScale preserves 2
+      const pCustomScale = makeProfile({
+        id: 'dddd2222-2222-4222-8222-222222222222',
+        name: 'Display-Custom-Scale',
+        mixedPort: 24151,
+        dnsPort: 34151,
+        existingProfiles: [pDefaultScale],
+      });
+      pCustomScale.fingerprint = {
+        ...pCustomScale.fingerprint,
+        display: {
+          ...pCustomScale.fingerprint.display,
+          screenWidth: 2880,
+          screenHeight: 1800,
+          pixelRatio: 2,
+          customConfigured: true,
+        },
+      };
+
+      await writeStateFixture(dataDir, { profiles: [pDefaultScale, pCustomScale] });
+
+      const expectedDefaultEffective = resolveEffectiveDisplayScale(
+        pDefaultScale.fingerprint.display,
+      );
+      const expectedCustomEffective = resolveEffectiveDisplayScale(
+        pCustomScale.fingerprint.display,
+      );
+
+      // 1. Check list --json display summary
+      const listRes = await runCliCommand(['list', '--json'], { dataDir });
+      expect(listRes.exitCode).toBe(0);
+      const listParsed = JSON.parse(listRes.stdout) as { profiles: ProfileListItem[] };
+      expect(listParsed.profiles[0]?.display).toEqual({
+        screenWidth: 2560,
+        screenHeight: 1440,
+        pixelRatio: 2,
+        effectiveScaleFactor: expectedDefaultEffective,
+        customConfigured: false,
+      });
+      expect(listParsed.profiles[1]?.display).toEqual({
+        screenWidth: 2880,
+        screenHeight: 1800,
+        pixelRatio: 2,
+        effectiveScaleFactor: expectedCustomEffective,
+        customConfigured: true,
+      });
+
+      // 2. For both profiles, in-memory `inspect` and `inspect --write-bundle` must agree 100% on --force-device-scale-factor
+      for (const [profile, expectedEffective, expectedCustom] of [
+        [pDefaultScale, expectedDefaultEffective, false],
+        [pCustomScale, expectedCustomEffective, true],
+      ] as const) {
+        const inMemRes = await runCliCommand(['inspect', profile.name, '--json'], { dataDir });
+        expect(inMemRes.exitCode).toBe(0);
+        const inMemReport = JSON.parse(inMemRes.stdout) as ProfileInspectionReport;
+        expect(inMemReport.bundleMaterialized).toBe(false);
+        expect(inMemReport.profile.display).toEqual({
+          screenWidth: profile.fingerprint.display.screenWidth,
+          screenHeight: profile.fingerprint.display.screenHeight,
+          pixelRatio: profile.fingerprint.display.pixelRatio,
+          effectiveScaleFactor: expectedEffective,
+          customConfigured: expectedCustom,
+        });
+
+        const textInspectRes = await runCliCommand(['inspect', profile.name], { dataDir });
+        expect(textInspectRes.exitCode).toBe(0);
+        expect(textInspectRes.stdout).toContain(
+          `Display:      ${profile.fingerprint.display.screenWidth}x${profile.fingerprint.display.screenHeight} (pixelRatio=${profile.fingerprint.display.pixelRatio}, effectiveScaleFactor=${expectedEffective}, customConfigured=${expectedCustom})`,
+        );
+
+        const writeRes = await runCliCommand(
+          ['inspect', profile.name, '--write-bundle', '--json'],
+          { dataDir },
+        );
+        expect(writeRes.exitCode).toBe(0);
+        const writeReport = JSON.parse(writeRes.stdout) as ProfileInspectionReport;
+        expect(writeReport.bundleMaterialized).toBe(true);
+
+        const inMemScaleArg = inMemReport.artifacts['chromium-flags.json'].args.find((a) =>
+          a.startsWith('--force-device-scale-factor='),
+        );
+        const writeScaleArg = writeReport.artifacts['chromium-flags.json'].args.find((a) =>
+          a.startsWith('--force-device-scale-factor='),
+        );
+        expect(inMemScaleArg).toBe(`--force-device-scale-factor=${expectedEffective}`);
+        expect(writeScaleArg).toBe(inMemScaleArg);
+      }
     });
   });
 
@@ -2779,6 +2985,8 @@ describe('@claudedeck/cli', () => {
         ['verify'],
         ['verify', 'some-profile', '--all'],
         ['inspect'],
+        ['prune', 'unexpected-positional'],
+        ['prune', '--dry-run', '--yes'],
         ['backup'],
         ['backup', 'unknown-sub'],
         ['backup', 'export'],
@@ -2792,6 +3000,328 @@ describe('@claudedeck/cli', () => {
         expect(res.stderr).toContain('claude-vm ');
         expect(res.stderr).not.toContain('claudedeck ');
       }
+    });
+  });
+
+  describe('prune command (storage & cache hygiene)', () => {
+    it('defaults safely to dry-run without deleting anything, then deletes orphaned runtimes, stale mihomo/temp artifacts & regenerable browser caches with --yes while preserving active profile data, cookies, storage, and secrets', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-prune-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const userDataDir = path.join(fakeHome, 'Library', 'Application Support', 'Claude-VM');
+      const dataDir = path.join(userDataDir, 'claude-vm-data');
+      const partitionsDir = path.join(userDataDir, 'Partitions');
+      const isolatedTmpDir = path.join(fakeHome, 'isolated-tmp');
+      await fsp.mkdir(isolatedTmpDir, { recursive: true, mode: 0o700 });
+
+      const stoppedProfile = makeProfile({
+        id: '11112222-3333-4444-8555-666677778888',
+        name: 'Stopped-Keep',
+        status: 'stopped',
+        mixedPort: 24501,
+        dnsPort: 34501,
+      });
+      const deletedProfileId = '99998888-7777-4666-8555-444433332222';
+
+      await writeStateFixture(dataDir, { profiles: [stoppedProfile] });
+      const secretsPath = path.join(dataDir, 'secrets.enc.json');
+      const vaultKeyPath = path.join(dataDir, '.vault.key');
+      await fsp.writeFile(secretsPath, '{"version":1,"records":{}}', { mode: 0o600 });
+      await fsp.writeFile(vaultKeyPath, crypto.randomBytes(32), { mode: 0o600 });
+
+      // 1. Active/known profile runtime dir (MUST be preserved) vs orphaned runtime dir (MUST be pruned)
+      const keptRuntimeFile = path.join(dataDir, 'runtimes', stoppedProfile.id, 'nftables.conf');
+      const orphanRuntimeDir = path.join(dataDir, 'runtimes', deletedProfileId);
+      const orphanRuntimeFile = path.join(orphanRuntimeDir, 'lima-base.yaml');
+      await fsp.mkdir(path.dirname(keptRuntimeFile), { recursive: true });
+      await fsp.mkdir(orphanRuntimeDir, { recursive: true });
+      await fsp.writeFile(keptRuntimeFile, 'table inet filter {}', 'utf8');
+      await fsp.writeFile(orphanRuntimeFile, 'orphan-lima-bundle-bytes-1234567890', 'utf8');
+
+      // 2. <dataDir>/mihomo: *.tmp, *.yaml, instance-* (MUST be pruned) vs bin/mihomo & country.mmdb (MUST be preserved)
+      const mihomoDir = path.join(dataDir, 'mihomo');
+      const mihomoBinFile = path.join(mihomoDir, 'bin', 'mihomo');
+      const mihomoMmdbFile = path.join(mihomoDir, 'country.mmdb');
+      const mihomoTmpFile = path.join(mihomoDir, 'compile-991.tmp');
+      const mihomoYamlFile = path.join(mihomoDir, 'stale-profile.yaml');
+      const mihomoInstanceDir = path.join(mihomoDir, 'instance-24599');
+      await fsp.mkdir(path.dirname(mihomoBinFile), { recursive: true });
+      await fsp.mkdir(mihomoInstanceDir, { recursive: true });
+      await fsp.writeFile(mihomoBinFile, '#!/bin/sh\n', { mode: 0o700 });
+      await fsp.writeFile(mihomoMmdbFile, 'MMDB-KEEP', 'utf8');
+      await fsp.writeFile(mihomoTmpFile, 'tmp-bytes', 'utf8');
+      await fsp.writeFile(mihomoYamlFile, 'mixed-port: 24599\n', 'utf8');
+      await fsp.writeFile(path.join(mihomoInstanceDir, 'cache.db'), 'instance-cache', 'utf8');
+
+      // 3. tmpDir entries: matching stale prefixes (MUST be pruned) vs active PID-locked & unrelated temp dirs (MUST be preserved)
+      const tmpMihomoRuntime = path.join(isolatedTmpDir, 'claudedeck-mihomo-runtime-stale1');
+      const tmpMihomoHome = path.join(isolatedTmpDir, 'claudedeck-mihomo-home-stale2');
+      const tmpScratch = path.join(isolatedTmpDir, 'claudedeck-scratch-stale3');
+      const tmpElectronCache = path.join(isolatedTmpDir, 'claude-vm-electron-cache-stale4');
+      const tmpActiveLocked = path.join(isolatedTmpDir, 'claudedeck-mihomo-runtime-active');
+      const tmpUnrelated = path.join(isolatedTmpDir, 'other-app-temp-keep');
+      for (const d of [
+        tmpMihomoRuntime,
+        tmpMihomoHome,
+        tmpScratch,
+        tmpElectronCache,
+        tmpActiveLocked,
+        tmpUnrelated,
+      ]) {
+        await fsp.mkdir(d, { recursive: true });
+        await fsp.writeFile(path.join(d, 'payload.bin'), 'temp-payload-data', 'utf8');
+      }
+      // Mark tmpActiveLocked with our live process.pid so it is recognized as active
+      await fsp.writeFile(path.join(tmpActiveLocked, 'mihomo.pid'), `${process.pid}\n`, 'utf8');
+
+      // 4. Adjacent Electron Partitions:
+      //    - Stopped profile partition: Cache, Code Cache, GPUCache, DawnGraphiteCache, DawnWebGPUCache (pruned ONLY with --include-browser-cache)
+      //      AND Cookies, Local Storage, IndexedDB (NEVER touched!)
+      //    - Orphaned partition claudedeck-p-<deletedId>: pruned completely ONLY with --include-browser-cache
+      const stoppedPartDir = path.join(partitionsDir, `claudedeck-p-${stoppedProfile.id}`);
+      const cacheDirs = [
+        'Cache',
+        'Code Cache',
+        'GPUCache',
+        'DawnGraphiteCache',
+        'DawnWebGPUCache',
+      ];
+      for (const sub of cacheDirs) {
+        const subDir = path.join(stoppedPartDir, sub);
+        await fsp.mkdir(subDir, { recursive: true });
+        await fsp.writeFile(path.join(subDir, 'data_0'), `cache-${sub}`, 'utf8');
+      }
+      const cookiesFile = path.join(stoppedPartDir, 'Cookies');
+      const localStorageDir = path.join(stoppedPartDir, 'Local Storage', 'leveldb');
+      const indexedDbDir = path.join(stoppedPartDir, 'IndexedDB', 'https_claude.ai_0.indexeddb');
+      await fsp.mkdir(localStorageDir, { recursive: true });
+      await fsp.mkdir(indexedDbDir, { recursive: true });
+      await fsp.writeFile(cookiesFile, 'SQLite-session-cookies-KEEP', 'utf8');
+      await fsp.writeFile(path.join(localStorageDir, '000003.log'), 'local-storage-KEEP', 'utf8');
+      await fsp.writeFile(path.join(indexedDbDir, 'blob'), 'indexeddb-KEEP', 'utf8');
+
+      const orphanPartDir = path.join(partitionsDir, `claudedeck-p-${deletedProfileId}`);
+      await fsp.mkdir(orphanPartDir, { recursive: true });
+      await fsp.writeFile(path.join(orphanPartDir, 'CacheData'), 'orphan-partition-bytes', 'utf8');
+
+      // Step A: Default `claude-vm prune` (no --yes) is DRY-RUN, redacts $HOME, and deletes NOTHING!
+      const dryDefaultRes = await runCliCommand(['prune', '--include-browser-cache', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+        tmpDir: isolatedTmpDir,
+      });
+      expect(dryDefaultRes.exitCode).toBe(0);
+      expect(dryDefaultRes.stderr).toBe('');
+      expect(dryDefaultRes.stdout).not.toContain(fakeHome);
+      expect(dryDefaultRes.stdout).not.toContain(realFakeHome);
+      expect(dryDefaultRes.stdout).toContain('<redacted-home>');
+
+      const dryReport = JSON.parse(dryDefaultRes.stdout) as PruneReport;
+      expect(dryReport.ok).toBe(true);
+      expect(dryReport.dryRun).toBe(true);
+      expect(dryReport.prunedCount).toBe(0);
+      expect(dryReport.reclaimedBytes).toBeGreaterThan(100);
+      expect(dryReport.items.length).toBe(1 + 3 + 4 + 5 + 1); // 1 orphan runtime + 3 mihomo + 4 temp + 5 cache subdirs + 1 orphan partition
+      expect(dryReport.items.every((item) => item.pruned === false)).toBe(true);
+
+      // Confirm human-readable dry-run text output also redacts $HOME and deletes nothing
+      const dryTextRes = await runCliCommand(['prune', '--dry-run', '--include-browser-cache'], {
+        dataDir,
+        homeDir: fakeHome,
+        tmpDir: isolatedTmpDir,
+      });
+      expect(dryTextRes.exitCode).toBe(0);
+      expect(dryTextRes.stdout).toContain('DRY RUN');
+      expect(dryTextRes.stdout).not.toContain(fakeHome);
+      expect(dryTextRes.stdout).not.toContain(realFakeHome);
+      expect(fs.existsSync(orphanRuntimeFile)).toBe(true);
+      expect(fs.existsSync(mihomoTmpFile)).toBe(true);
+      expect(fs.existsSync(tmpScratch)).toBe(true);
+      expect(fs.existsSync(orphanPartDir)).toBe(true);
+
+      // Step B: `claude-vm prune --yes` WITHOUT --include-browser-cache deletes non-browser items but leaves Partitions untouched
+      const pruneNoBrowserRes = await runCliCommand(['prune', '--yes', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+        tmpDir: isolatedTmpDir,
+      });
+      expect(pruneNoBrowserRes.exitCode).toBe(0);
+      const noBrowserReport = JSON.parse(pruneNoBrowserRes.stdout) as PruneReport;
+      expect(noBrowserReport.ok).toBe(true);
+      expect(noBrowserReport.dryRun).toBe(false);
+      expect(noBrowserReport.prunedCount).toBe(8); // 1 orphan runtime + 3 mihomo + 4 temp
+      expect(noBrowserReport.reclaimedBytes).toBeGreaterThan(50);
+
+      expect(fs.existsSync(orphanRuntimeDir)).toBe(false);
+      expect(fs.existsSync(mihomoTmpFile)).toBe(false);
+      expect(fs.existsSync(mihomoYamlFile)).toBe(false);
+      expect(fs.existsSync(mihomoInstanceDir)).toBe(false);
+      expect(fs.existsSync(tmpMihomoRuntime)).toBe(false);
+      expect(fs.existsSync(tmpMihomoHome)).toBe(false);
+      expect(fs.existsSync(tmpScratch)).toBe(false);
+      expect(fs.existsSync(tmpElectronCache)).toBe(false);
+
+      // Preserved items check!
+      expect(fs.existsSync(keptRuntimeFile)).toBe(true);
+      expect(fs.existsSync(mihomoBinFile)).toBe(true);
+      expect(fs.existsSync(mihomoMmdbFile)).toBe(true);
+      expect(fs.existsSync(tmpActiveLocked)).toBe(true);
+      expect(fs.existsSync(tmpUnrelated)).toBe(true);
+      expect(fs.existsSync(path.join(stoppedPartDir, 'Cache'))).toBe(true);
+      expect(fs.existsSync(orphanPartDir)).toBe(true);
+
+      // Step C: `claude-vm prune --yes --include-browser-cache` prunes stopped cache subdirs + orphaned partition while preserving Cookies/Storage/Secrets!
+      const pruneBrowserRes = await runCliCommand(
+        ['prune', '--yes', '--include-browser-cache', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        },
+      );
+      expect(pruneBrowserRes.exitCode).toBe(0);
+      expect(pruneBrowserRes.stdout).not.toContain(fakeHome);
+      expect(pruneBrowserRes.stdout).not.toContain(realFakeHome);
+      const browserReport = JSON.parse(pruneBrowserRes.stdout) as PruneReport;
+      expect(browserReport.ok).toBe(true);
+      expect(browserReport.dryRun).toBe(false);
+      expect(browserReport.prunedCount).toBe(6); // 5 cache subdirs + 1 orphan partition
+
+      for (const sub of cacheDirs) {
+        expect(fs.existsSync(path.join(stoppedPartDir, sub))).toBe(false);
+      }
+      expect(fs.existsSync(orphanPartDir)).toBe(false);
+
+      // Strictly preserved session & vault files!
+      expect(await fsp.readFile(cookiesFile, 'utf8')).toBe('SQLite-session-cookies-KEEP');
+      expect(await fsp.readFile(path.join(localStorageDir, '000003.log'), 'utf8')).toBe(
+        'local-storage-KEEP',
+      );
+      expect(await fsp.readFile(path.join(indexedDbDir, 'blob'), 'utf8')).toBe('indexeddb-KEEP');
+      expect(fs.existsSync(path.join(dataDir, 'state.json'))).toBe(true);
+      expect(fs.existsSync(secretsPath)).toBe(true);
+      expect(fs.existsSync(vaultKeyPath)).toBe(true);
+    });
+
+    it('refuses to delete anything with exitCode 1 when any profile is running, provisioning, verifying_egress, or stopping', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-prune-active-');
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const isolatedTmpDir = path.join(fakeHome, 'tmp');
+      await fsp.mkdir(isolatedTmpDir, { recursive: true });
+
+      const orphanRuntimeDir = path.join(dataDir, 'runtimes', 'deadbeef-0000-4000-8000-000000000000');
+      await fsp.mkdir(orphanRuntimeDir, { recursive: true });
+      await fsp.writeFile(path.join(orphanRuntimeDir, 'artifact.txt'), 'do-not-delete', 'utf8');
+
+      for (const activeStatus of [
+        'running',
+        'provisioning',
+        'verifying_egress',
+        'stopping',
+      ] as const) {
+        const activeProfile = makeProfile({
+          name: `Active-${activeStatus}`,
+          status: activeStatus,
+          mixedPort: 24520,
+          dnsPort: 34520,
+        });
+        await writeStateFixture(dataDir, { profiles: [activeProfile] });
+
+        const textRes = await runCliCommand(['prune', '--yes'], {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        });
+        expect(textRes.exitCode).toBe(1);
+        expect(textRes.stderr).toContain(`Active-${activeStatus}`);
+        expect(textRes.stderr).toContain(activeStatus);
+        expect(textRes.stderr).not.toContain(fakeHome);
+        expect(fs.existsSync(path.join(orphanRuntimeDir, 'artifact.txt'))).toBe(true);
+
+        const jsonRes = await runCliCommand(['prune', '--yes', '--json'], {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        });
+        expect(jsonRes.exitCode).toBe(1);
+        expect(jsonRes.stdout).not.toContain(fakeHome);
+        const parsed = JSON.parse(jsonRes.stdout) as PruneReport;
+        expect(parsed.ok).toBe(false);
+        expect(parsed.prunedCount).toBe(0);
+        expect(parsed.error).toContain(`Active-${activeStatus}`);
+        expect(fs.existsSync(path.join(orphanRuntimeDir, 'artifact.txt'))).toBe(true);
+      }
+    });
+
+    it('rejects symlink --data-dir / state.json and never follows symlinks inside runtimes, mihomo, tmpdir, or Partitions', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-prune-symlink-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const userDataDir = path.join(fakeHome, 'Claude-VM');
+      const dataDir = path.join(userDataDir, 'claude-vm-data');
+      const partitionsDir = path.join(userDataDir, 'Partitions');
+      const isolatedTmpDir = path.join(fakeHome, 'tmp');
+      const externalProtectedDir = path.join(fakeHome, 'external-protected');
+      const externalSecretFile = path.join(externalProtectedDir, 'important.txt');
+      await fsp.mkdir(externalProtectedDir, { recursive: true });
+      await fsp.mkdir(isolatedTmpDir, { recursive: true });
+      await fsp.writeFile(externalSecretFile, 'PROTECTED_OUTSIDE_CONTENT', 'utf8');
+
+      const stoppedProfile = makeProfile({
+        id: 'aaaa1111-2222-4333-8444-555566667777',
+        name: 'Symlink-Guard-Profile',
+        status: 'stopped',
+        mixedPort: 24530,
+        dnsPort: 34530,
+      });
+      await writeStateFixture(dataDir, { profiles: [stoppedProfile] });
+
+      // 1. Symlink --data-dir MUST fail closed with exitCode 1
+      const symlinkDataDir = path.join(fakeHome, 'symlink-data-dir');
+      await fsp.symlink(dataDir, symlinkDataDir);
+      const symDataRes = await runCliCommand(['prune', '--yes', '--data-dir', symlinkDataDir], {
+        homeDir: fakeHome,
+        tmpDir: isolatedTmpDir,
+      });
+      expect(symDataRes.exitCode).toBe(1);
+      expect(symDataRes.stderr).toMatch(/symbolic link/i);
+      expect(symDataRes.stderr).not.toContain(fakeHome);
+      expect(symDataRes.stderr).not.toContain(realFakeHome);
+
+      // 2. Symlinks planted inside runtimes/, mihomo/, tmpDir/, and Partitions/ MUST NEVER be followed or delete their targets
+      await fsp.mkdir(path.join(dataDir, 'runtimes'), { recursive: true });
+      await fsp.mkdir(path.join(dataDir, 'mihomo'), { recursive: true });
+      const stoppedPartDir = path.join(partitionsDir, `claudedeck-p-${stoppedProfile.id}`);
+      await fsp.mkdir(stoppedPartDir, { recursive: true });
+
+      const symRuntime = path.join(dataDir, 'runtimes', 'orphan-symlink-runtime');
+      const symMihomo = path.join(dataDir, 'mihomo', 'evil.yaml');
+      const symTmp = path.join(isolatedTmpDir, 'claudedeck-scratch-evil-link');
+      const symCache = path.join(stoppedPartDir, 'Cache');
+      await fsp.symlink(externalProtectedDir, symRuntime);
+      await fsp.symlink(externalSecretFile, symMihomo);
+      await fsp.symlink(externalProtectedDir, symTmp);
+      await fsp.symlink(externalProtectedDir, symCache);
+
+      const res = await runCliCommand(
+        ['prune', '--yes', '--include-browser-cache', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          tmpDir: isolatedTmpDir,
+        },
+      );
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).not.toContain(fakeHome);
+      expect(res.stdout).not.toContain(realFakeHome);
+
+      const report = JSON.parse(res.stdout) as PruneReport;
+      expect(report.ok).toBe(true);
+      expect(report.prunedCount).toBe(0);
+      expect(report.skippedSymlinks?.length).toBe(4);
+      expect(await fsp.readFile(externalSecretFile, 'utf8')).toBe('PROTECTED_OUTSIDE_CONTENT');
+      expect((await fsp.lstat(symRuntime)).isSymbolicLink()).toBe(true);
+      expect((await fsp.lstat(symMihomo)).isSymbolicLink()).toBe(true);
+      expect((await fsp.lstat(symTmp)).isSymbolicLink()).toBe(true);
+      expect((await fsp.lstat(symCache)).isSymbolicLink()).toBe(true);
     });
   });
 });

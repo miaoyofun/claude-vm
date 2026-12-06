@@ -16,6 +16,7 @@ export {
   generateBrowserPolicy,
   generateDisplayIdentity,
   generateFingerprint,
+  generateFingerprintIdentity,
   generateGuestUsers,
   generateHardwareUuid,
   generateHostname,

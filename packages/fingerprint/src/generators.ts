@@ -382,7 +382,7 @@ export function generateDisplayIdentity(options?: GenerateDisplayOptions): Displ
   const resolvedScreenHeight =
     options.screenHeight ??
     DISPLAY_PRESETS.find((p) => p.screenWidth === options.screenWidth)?.screenHeight ??
-    Math.max(600, Math.min(2160, Math.round((resolvedScreenWidth * 9) / 16)));
+    Math.max(600, Math.min(2400, Math.round((resolvedScreenWidth * 9) / 16)));
 
   const matchedPreset = DISPLAY_PRESETS.find(
     (p) => p.screenWidth === resolvedScreenWidth && p.screenHeight === resolvedScreenHeight,
@@ -498,11 +498,15 @@ export function generateFingerprint(
     exclusions.audioSinkNamesLower,
     exclusions.audioSerialSuffixesLower,
   );
+  const hasExplicitDisplayOverride =
+    options?.screenWidth !== undefined ||
+    options?.screenHeight !== undefined ||
+    options?.pixelRatio !== undefined;
   const display = generateDisplayIdentity({
     screenWidth: options?.screenWidth,
     screenHeight: options?.screenHeight,
     pixelRatio: options?.pixelRatio,
-    customDisplay: options?.customDisplay,
+    customDisplay: options?.customDisplay ?? (hasExplicitDisplayOverride ? true : undefined),
   });
   const browserPolicy = generateBrowserPolicy({
     webgl: options?.webgl,
@@ -526,6 +530,8 @@ export function generateFingerprint(
     rotatedAt: timestamp,
   });
 }
+
+export const generateFingerprintIdentity = generateFingerprint;
 
 export function rotateFingerprintIdentity(
   existing: FingerprintIdentity,
@@ -605,6 +611,7 @@ export function cloneFingerprintIdentity(
   source: FingerprintIdentity,
   now?: Date,
   existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
+  overrides?: { customDisplay?: boolean },
 ): FingerprintIdentity {
   const validatedSource = FingerprintIdentitySchema.parse(source);
   const timestamp = (now ?? new Date()).toISOString();
@@ -628,6 +635,7 @@ export function cloneFingerprintIdentity(
     screenWidth: validatedSource.display.screenWidth,
     screenHeight: validatedSource.display.screenHeight,
     pixelRatio: validatedSource.display.pixelRatio,
+    customDisplay: overrides?.customDisplay ?? validatedSource.display.customConfigured,
   });
   const browserPolicy = generateBrowserPolicy({
     webgl: validatedSource.browserPolicy.webgl,
@@ -676,7 +684,6 @@ export function buildChromiumFingerprintArgs(
     `--force-device-scale-factor=${validatedFp.display.pixelRatio}`,
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--enforce-webrtc-ip-permission-check',
-    '--disable-ipv6',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',

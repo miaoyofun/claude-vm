@@ -11,6 +11,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
+  PruneCachesResultSchema,
+  StorageDiagnosticsReportSchema,
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
   type Profile,
@@ -24,6 +26,7 @@ import {
   isForbiddenSubscriptionIp,
   isPrivateOrLoopbackHost,
   type MihomoManagerLike,
+  type MihomoUnexpectedExitContext,
   type RuntimeDriverLike,
 } from './deck-service.js';
 import {
@@ -42,7 +45,7 @@ import {
   extractAndStripNodeSecrets as extractSecretsDirect,
   rehydrateProxyNode,
 } from './proxy-secrets.js';
-import type { SafeStorageAdapter } from './secret-vault.js';
+import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
 import {
   defaultFetchHttpsText,
@@ -53,8 +56,15 @@ import {
 const tempRoots: string[] = [];
 
 function makeWorkspaceTemp(prefix: string): string {
-  // Place test project dirs outside os.tmpdir() root or inside dedicated sub-tree
-  const base = path.join(os.tmpdir(), 'claudedeck-service-tests');
+  // Place test project dirs outside $HOME/AppData on Windows (forbidden by validateAuthorizedMount)
+  const rawTmp = os.tmpdir();
+  const homeDir = os.homedir();
+  const appDataRoot = path.join(homeDir, 'AppData');
+  const tmpInsideAppData =
+    process.platform === 'win32' &&
+    rawTmp.toLowerCase().startsWith(appDataRoot.toLowerCase());
+  const rootBase = tmpInsideAppData ? homeDir : rawTmp;
+  const base = path.join(rootBase, 'claudedeck-service-tests');
   fs.mkdirSync(base, { recursive: true });
   const dir = fs.mkdtempSync(path.join(base, prefix));
   tempRoots.push(dir);
@@ -163,8 +173,7 @@ describe('DeckStateStore & DeckService', () => {
   it('orchestrates proxies, chains, mount jailing, identity reset, runtime preflight, and 5-point security diagnostics', async () => {
     const dataDir = makeWorkspaceTemp('svc-data-');
     // Create an allowed non-dot project directory outside $HOME root
-    const projectParent = fs.mkdtempSync('/var/tmp/claudedeck_proj_');
-    tempRoots.push(projectParent);
+    const projectParent = makeWorkspaceTemp('claudedeck_proj_');
     const validProjectDir = path.join(projectParent, 'acme-webapp');
     fs.mkdirSync(validProjectDir, { recursive: true });
 
@@ -554,7 +563,9 @@ describe('DeckStateStore & DeckService', () => {
         id: profile.id,
         proxyTargetId: node2.id,
       }),
-    ).rejects.toThrow(/Cannot modify proxy, locale, or runtime target while profile is running/i);
+    ).rejects.toThrow(
+      /Cannot modify proxy, locale, display, or runtime target while profile is running/i,
+    );
 
     // Changing localeMode or runtimeMode while running MUST be rejected
     await expect(
@@ -562,7 +573,9 @@ describe('DeckStateStore & DeckService', () => {
         id: profile.id,
         localeMode: 'auto-english-by-country',
       }),
-    ).rejects.toThrow(/Cannot modify proxy, locale, or runtime target while profile is running/i);
+    ).rejects.toThrow(
+      /Cannot modify proxy, locale, display, or runtime target while profile is running/i,
+    );
 
     // Updating non-security metadata (name/tags) while keeping same security fields succeeds
     const renamed = await service.updateProfile({
@@ -803,8 +816,7 @@ describe('DeckStateStore & DeckService', () => {
 
   it('lists and reads jailed project mounts with clean guest paths, binary/128KiB handling, zero hostPath leak, and traversal rejection', async () => {
     const dataDir = makeWorkspaceTemp('svc-mounts-data-');
-    const projectParent = fs.mkdtempSync('/var/tmp/claudedeck_jail_');
-    tempRoots.push(projectParent);
+    const projectParent = makeWorkspaceTemp('claudedeck_jail_');
 
     const projectDir = path.join(projectParent, 'repo-alpha');
     const nestedDir = path.join(projectDir, 'src');
@@ -1686,8 +1698,12 @@ describe('DeckStateStore & DeckService', () => {
     // 5. Mihomo onUnexpectedExit kill-switch immediately closes ALL open isolated windows
     expect(unexpectedExitCb).toBeTypeOf('function');
     unexpectedExitCb!(1, null);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(await service.listIsolatedWindows()).toHaveLength(0);
+    await vi.waitFor(
+      async () => {
+        expect(await service.listIsolatedWindows()).toHaveLength(0);
+      },
+      { interval: 5 },
+    );
 
     // 6. openIsolatedWindow hard-fails when syncMihomoSidecar throws (never swallowed)
     mihomoFailSync = true;
@@ -2400,8 +2416,7 @@ describe('DeckStateStore & DeckService', () => {
 
   it('hardens DeckService lifecycle: saveProxyChain stop+geo clear, failed verifyProfileEgress geo clear, stopped diagnostics guard, installMihomo stop-first, mount running guard, localeMode reset, scratch-tools cleanup, shutdown stopAll, and Mihomo crash stop', async () => {
     const dataDir = makeWorkspaceTemp('svc-m4-hardening-');
-    const projectParent = fs.mkdtempSync('/var/tmp/claudedeck_m4_proj_');
-    tempRoots.push(projectParent);
+    const projectParent = makeWorkspaceTemp('claudedeck_m4_proj_');
     const projectDir = path.join(projectParent, 'repo-one');
     fs.mkdirSync(projectDir, { recursive: true });
 
@@ -2723,8 +2738,12 @@ describe('DeckStateStore & DeckService', () => {
     await service.startProfileRuntime(profile.id);
     expect(spyRuntime.getStatus(profile.id)?.status).toBe('running');
     unexpectedExitCb!(1, null);
-    await new Promise((r) => setTimeout(r, 15));
-    expect(spyRuntime.getStatus(profile.id)?.status).toBe('stopped');
+    await vi.waitFor(
+      () => {
+        expect(spyRuntime.getStatus(profile.id)?.status).toBe('stopped');
+      },
+      { interval: 5 },
+    );
 
     // 9. resetProfileIdentity validates existence BEFORE clearProfilePartition & removes scratch-tools
     const clearBeforeUnknown = clearPartitionCalls;
@@ -2733,7 +2752,11 @@ describe('DeckStateStore & DeckService', () => {
     );
     expect(clearPartitionCalls).toBe(clearBeforeUnknown);
 
-    const tmpScratchDir = path.join(os.tmpdir(), 'claudedeck-scratch', 'scratch-tools', profile.id);
+    const scratchRootName =
+      process.platform === 'win32'
+        ? 'claudedeck-scratch'
+        : `claudedeck-scratch-${process.getuid?.() ?? 'user'}`;
+    const tmpScratchDir = path.join(os.tmpdir(), scratchRootName, 'scratch-tools', profile.id);
     const legacyScratchDir = path.join(dataDir, 'scratch-tools', profile.id);
     fs.mkdirSync(tmpScratchDir, { recursive: true });
     fs.mkdirSync(legacyScratchDir, { recursive: true });
@@ -3066,8 +3089,13 @@ describe('DeckStateStore & DeckService', () => {
 
     // 3. Important #9: verifyProfileEgress discards stale result when proxy binding changes mid-flight
     let releaseVerify!: () => void;
+    let notifyVerifyEntered!: () => void;
+    const verifyEntered = new Promise<void>((resolve) => {
+      notifyVerifyEntered = resolve;
+    });
     verifyResponder = () =>
       new Promise((resolve) => {
+        notifyVerifyEntered();
         releaseVerify = () =>
           resolve({
             ok: true,
@@ -3086,7 +3114,7 @@ describe('DeckStateStore & DeckService', () => {
       });
 
     const inFlightVerify = service.verifyProfileEgress(validProfile.id);
-    await new Promise((r) => setTimeout(r, 10));
+    await verifyEntered;
     await service.updateProfile({
       id: validProfile.id,
       proxyTargetId: entryNode.id,
@@ -4319,8 +4347,7 @@ describe('DeckStateStore & DeckService', () => {
 
   it('enforces fleet-unique fingerprints & /30 subnet slots, resets cloned claudeAccount auth, pre-stages allConfiguredMounts, and tracks live activeSessionCount', async () => {
     const dataDir = makeWorkspaceTemp('wave2a-fp-mounts-sessions-');
-    const projRoot = fs.mkdtempSync('/var/tmp/claudedeck_w2a_proj_');
-    tempRoots.push(projRoot);
+    const projRoot = makeWorkspaceTemp('claudedeck_w2a_proj_');
     const mountDirA = path.join(projRoot, 'repo-vm-a');
     const mountDirB = path.join(projRoot, 'repo-vm-b');
     fs.mkdirSync(mountDirA, { recursive: true });
@@ -4925,10 +4952,14 @@ describe('DeckStateStore & DeckService', () => {
       await service.startProfileRuntime(remoteProfile.id);
       expect(mihomoExitHandler).toBeTypeOf('function');
       mihomoExitHandler!(1, null);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(closedPopoutIds).toContain(remoteProfile.id);
-      expect(broadcastReasons).toContain('mihomo-unexpected-exit');
-      expect((await service.listProfiles())[0]!.status).toBe('stopped');
+      await vi.waitFor(
+        async () => {
+          expect(closedPopoutIds).toContain(remoteProfile.id);
+          expect(broadcastReasons).toContain('mihomo-unexpected-exit');
+          expect((await service.listProfiles())[0]!.status).toBe('stopped');
+        },
+        { interval: 5 },
+      );
 
       // 4. Remote tunnel onReconnectExhausted transitions profile out of 'running' fail-closed, redacts token, closes VNC popout, and broadcasts
       closedPopoutIds.length = 0;
@@ -4940,9 +4971,14 @@ describe('DeckStateStore & DeckService', () => {
         remoteProfile.id,
         new Error('WSS handshake rejected Bearer super-secret-remote-bearer-token'),
       );
-      await new Promise((r) => setTimeout(r, 20));
-      expect(closedPopoutIds).toContain(remoteProfile.id);
-      expect(broadcastReasons).toContain('remote-tunnel-reconnect-exhausted');
+      await vi.waitFor(
+        async () => {
+          expect(closedPopoutIds).toContain(remoteProfile.id);
+          expect(broadcastReasons).toContain('remote-tunnel-reconnect-exhausted');
+          expect((await service.listProfiles())[0]!.status).toBe('stopped');
+        },
+        { interval: 5 },
+      );
       const afterTunnelExhausted = (await service.listProfiles())[0]!;
       expect(afterTunnelExhausted.status).toBe('stopped');
       expect(afterTunnelExhausted.claudeAccount.activeSessionCount).toBe(0);
@@ -5355,7 +5391,14 @@ describe('DeckStateStore & DeckService', () => {
 
       // Simulate unexpected Mihomo crash -> closedWindowIds snapshot must reset activeSessionCount & set fail-closed lastError
       triggerUnexpectedExit!();
-      await new Promise((r) => setTimeout(r, 25));
+      await vi.waitFor(
+        async () => {
+          expect(await service.listIsolatedWindows()).toHaveLength(0);
+          const cur = (await service.listProfiles()).find((p) => p.id === pContainer.id)!;
+          expect(cur.claudeAccount.activeSessionCount).toBe(0);
+        },
+        { interval: 5 },
+      );
 
       const afterCrash = (await service.listProfiles()).find((p) => p.id === pContainer.id)!;
       expect(afterCrash.claudeAccount.activeSessionCount).toBe(0);
@@ -5561,7 +5604,7 @@ describe('DeckStateStore & DeckService', () => {
           id: profile.id,
           localeMode: 'zh_CN',
         }),
-      ).rejects.toThrow(/Cannot modify proxy, locale, or runtime target/i);
+      ).rejects.toThrow(/Cannot modify proxy, locale, display, or runtime target/i);
 
       // Deleting the profile mid-provisioning must queue stop() and tear down the booted runtime cleanly
       const deletePromise = service.deleteProfile(profile.id);
@@ -5718,8 +5761,12 @@ describe('DeckStateStore & DeckService', () => {
       expect((await service.listProfiles())[0]?.status).toBe('provisioning');
 
       triggerUnexpectedMihomoExit!();
-      await new Promise((r) => setTimeout(r, 15));
-      expect((await service.listProfiles())[0]?.status).toBe('stopped');
+      await vi.waitFor(
+        async () => {
+          expect((await service.listProfiles())[0]?.status).toBe('stopped');
+        },
+        { interval: 5 },
+      );
 
       releaseBoot();
       await expect(crashedBoot).rejects.toThrow(/Mihomo proxy sidecar exited unexpectedly/i);
@@ -6251,6 +6298,981 @@ describe('DeckStateStore & DeckService', () => {
       if (origPlatformDesc) {
         Object.defineProperty(process, 'platform', origPlatformDesc);
       }
+      await service.shutdown();
+    }
+  });
+
+  it('hardens SecretVault (.bak recovery, per-record validation, atomic-before-memory commit, 0o700/0o600/O_NOFOLLOW) and preserves empty password in proxy-secrets', () => {
+    // 1. proxy-secrets preserves empty string password: "" (e.g. TUIC v5) instead of deleting the key
+    const tuicExtracted = extractSecretsDirect({
+      type: 'tuic',
+      server: 'tuic.example.net',
+      port: 443,
+      uuid: '11111111-2222-4333-8444-555555555555',
+      password: '',
+    });
+    expect(tuicExtracted.sanitizedOutbound).toHaveProperty('password', '');
+    expect(tuicExtracted.secretPayload).toEqual({
+      uuid: '11111111-2222-4333-8444-555555555555',
+    });
+
+    // 2. SecretVault maintains secrets.enc.json.bak and recovers automatically when primary file is corrupted
+    const vaultDir = makeWorkspaceTemp('vault-bak-recovery-');
+    const vault1 = new SecretVault({ dataDir: vaultDir, safeStorage: null });
+    const s1 = vault1.putSecret('alpha-secret-token');
+    const s2 = vault1.putSecret('beta-secret-token');
+    expect(fs.existsSync(path.join(vaultDir, 'secrets.enc.json.bak'))).toBe(true);
+
+    if (process.platform !== 'win32') {
+      const dirMode = fs.statSync(vaultDir).mode & 0o777;
+      const keyMode = fs.statSync(path.join(vaultDir, '.vault.key')).mode & 0o777;
+      expect(dirMode).toBe(0o700);
+      expect(keyMode).toBe(0o600);
+    }
+
+    // Corrupt primary secrets.enc.json -> reload recovers both secrets from secrets.enc.json.bak!
+    fs.writeFileSync(path.join(vaultDir, 'secrets.enc.json'), '{corrupt-json!!!', 'utf8');
+    const vaultRecovered = new SecretVault({ dataDir: vaultDir, safeStorage: null });
+    expect(vaultRecovered.getSecret(s1)).toBe('alpha-secret-token');
+    expect(vaultRecovered.getSecret(s2)).toBe('beta-secret-token');
+
+    // 3. Individual malformed records in envelope are skipped on load without brick-crashing startup
+    const rawPrimary = JSON.parse(
+      fs.readFileSync(path.join(vaultDir, 'secrets.enc.json.bak'), 'utf8'),
+    ) as { version: number; records: Record<string, unknown> };
+    rawPrimary.records['bad-missing-iv-id'] = {
+      scheme: 'aes-256-gcm',
+      iv: 12345,
+      tag: Buffer.alloc(16).toString('base64'),
+      payload: Buffer.from('abcd').toString('base64'),
+      updatedAt: new Date().toISOString(),
+    };
+    rawPrimary.records['bad-b64-id'] = {
+      scheme: 'aes-256-gcm',
+      iv: Buffer.alloc(12).toString('base64'),
+      tag: Buffer.alloc(16).toString('base64'),
+      payload: '!!!not-valid-b64!!!',
+      updatedAt: new Date().toISOString(),
+    };
+    const mixedJson = JSON.stringify(rawPrimary, null, 2);
+    fs.writeFileSync(path.join(vaultDir, 'secrets.enc.json'), mixedJson, 'utf8');
+    fs.writeFileSync(path.join(vaultDir, 'secrets.enc.json.bak'), mixedJson, 'utf8');
+
+    const vaultPartial = new SecretVault({ dataDir: vaultDir, safeStorage: null });
+    expect(vaultPartial.getSecret(s1)).toBe('alpha-secret-token');
+    expect(vaultPartial.hasSecret('bad-missing-iv-id')).toBe(false);
+    expect(vaultPartial.hasSecret('bad-b64-id')).toBe(false);
+
+    // 4. Failed atomic persist does NOT mutate in-memory this.records
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementationOnce(() => {
+      throw new Error('ENOSPC: simulated disk full');
+    });
+    expect(() => vaultPartial.deleteSecret(s1)).toThrow(/ENOSPC/);
+    openSpy.mockRestore();
+    expect(vaultPartial.getSecret(s1)).toBe('alpha-secret-token');
+
+    // 5. Symlink .vault.key is rejected on POSIX via O_NOFOLLOW / lstat guard
+    if (process.platform !== 'win32') {
+      const symDir = makeWorkspaceTemp('vault-symlink-guard-');
+      const outsideTarget = path.join(makeWorkspaceTemp('vault-outside-'), 'stolen.key');
+      fs.writeFileSync(outsideTarget, crypto.randomBytes(32), { mode: 0o600 });
+      fs.symlinkSync(outsideTarget, path.join(symDir, '.vault.key'));
+      const symVault = new SecretVault({ dataDir: symDir, safeStorage: null });
+      expect(() => symVault.putSecret('must-not-follow-symlink')).toThrow();
+    }
+  });
+
+  it('scopes Mihomo per-profile crash handling, validates chain compatibility & missing-binary protocols, passes verifySocks5Handshake, resets display: null, orders shutdown(), and validates IDs', async () => {
+    const dataDir = makeWorkspaceTemp('wave2b-scoped-crash-');
+    const eventOrder: string[] = [];
+
+    let crashCb:
+      | ((
+          code: number | null,
+          signal: NodeJS.Signals | null,
+          context?: MihomoUnexpectedExitContext,
+        ) => void)
+      | null = null;
+    let simulateNoMihomoBinary = false;
+
+    const controllableMihomo: MihomoManagerLike = {
+      findBinaryPath: () => (simulateNoMihomoBinary ? null : '/usr/local/bin/mihomo'),
+      isRunning: () => !simulateNoMihomoBinary,
+      async applyConfig(params) {
+        if (simulateNoMihomoBinary) {
+          return {
+            running: false,
+            binaryPath: null,
+            usingBinary: false,
+            configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+            fallbackBridgePorts: [],
+          };
+        }
+        return {
+          running: params.nodes.length > 0,
+          binaryPath: '/usr/local/bin/mihomo',
+          usingBinary: true,
+          configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        eventOrder.push('mihomo.stop');
+      },
+      setOnUnexpectedExit(handler) {
+        crashCb = handler;
+      },
+    };
+
+    const runningIds = new Set<string>();
+    const stopBaseVmFlags: Array<boolean | undefined> = [];
+    const runtimeStub: RuntimeDriverLike & {
+      stopAll(options?: { stopBaseVm?: boolean }): Promise<void>;
+    } = {
+      async start(profile) {
+        runningIds.add(profile.id);
+        return {
+          profileId: profile.id,
+          status: 'running',
+          runtimeMode: profile.runtimeMode,
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profile.id.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+      },
+      async stop(profileId) {
+        runningIds.delete(profileId);
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async stopAll(options) {
+        eventOrder.push('runtime.stopAll');
+        stopBaseVmFlags.push(options?.stopBaseVm);
+        runningIds.clear();
+      },
+      async openSurface(profileId) {
+        return this.getStatus(profileId)!;
+      },
+      getStatus(profileId) {
+        if (!runningIds.has(profileId)) return null;
+        return {
+          profileId,
+          status: 'running',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: ['diagnostics'],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: `code-${profileId.slice(0, 8)}`,
+          tunnelConnected: false,
+          appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    let nextWinId = 9500;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class MockWin implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+    const isolatedWindowManager = new IsolatedWindowManager({ electronModule: mockElectron });
+    const origCloseAll = isolatedWindowManager.closeAll.bind(isolatedWindowManager);
+    vi.spyOn(isolatedWindowManager, 'closeAll').mockImplementation(async () => {
+      eventOrder.push('windows.closeAll');
+      await origCloseAll();
+    });
+
+    const observedSocksFlags: Array<boolean | undefined> = [];
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: controllableMihomo,
+      runtimeManager: runtimeStub,
+      isolatedWindowManager,
+      verifyExitFn: async (opts) => {
+        observedSocksFlags.push(opts.verifySocks5Handshake);
+        return {
+          ok: true,
+          exitIp: '198.51.100.77',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'Denver',
+          asn: 'AS15169',
+          timezone: 'America/Denver',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 16,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        };
+      },
+    });
+
+    try {
+      // 1. Public ID arguments validate bounds via Zod
+      await expect(service.deleteProfile('')).rejects.toThrow();
+      await expect(service.verifyProfileEgress('x'.repeat(200))).rejects.toThrow();
+
+      // 2. Import http + socks5 + trojan + hysteria2 nodes; validateProxyChainCompatibility blocks QUIC/UDP hop over TCP-only HTTP entry
+      const imported = await service.importProxyContent({
+        sourceName: 'Mixed Pool',
+        kind: 'uri-list',
+        contentOrUrl: [
+          'http://u0:p0@h1.example.net:8080#Http-Entry',
+          'socks5://u1:p1@s1.example.net:1080#Socks-Entry',
+          'socks5://u2:p2@s2.example.net:1080#Socks-Sibling',
+          'trojan://secretpass@tr.example.net:443?sni=tr.example.net#Trojan-Node',
+          'hysteria2://hy2pass@hy2.example.net:443?sni=hy2.example.net#Hy2-Exit',
+        ].join('\n'),
+      });
+      const httpEntry = imported.nodes.find((n) => n.name === 'Http-Entry')!;
+      const socksEntry = imported.nodes.find((n) => n.name === 'Socks-Entry')!;
+      const socksSibling = imported.nodes.find((n) => n.name === 'Socks-Sibling')!;
+      const trojanNode = imported.nodes.find((n) => n.name === 'Trojan-Node')!;
+      const hy2Node = imported.nodes.find((n) => n.name === 'Hy2-Exit')!;
+
+      await expect(
+        service.saveProxyChain({
+          name: 'Invalid-QUIC-Over-HTTP-Hop',
+          hopNodeIds: [httpEntry.id, hy2Node.id],
+        }),
+      ).rejects.toThrow(/hysteria2|QUIC|UDP|HTTP/i);
+
+      // 3. Fail-early actionable error when Mihomo binary is missing and profile uses Trojan
+      const pTrojan = await service.createProfile({
+        name: 'Trojan-Profile',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: trojanNode.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      simulateNoMihomoBinary = true;
+      await expect(service.verifyProfileEgress(pTrojan.id)).rejects.toThrow(
+        /Mihomo proxy binary is not installed.*Install Mihomo/i,
+      );
+      await expect(service.startProfileRuntime(pTrojan.id)).rejects.toThrow(
+        /Mihomo proxy binary is not installed.*Install Mihomo/i,
+      );
+      simulateNoMihomoBinary = false;
+
+      // 4. Scoped Mihomo crash stops ONLY crashed profile (status='error' + sanitized recentStderr) and leaves sibling running!
+      const pA = await service.createProfile({
+        name: 'Scoped-Crash-A',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: socksEntry.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      const pB = await service.createProfile({
+        name: 'Scoped-Healthy-B',
+        group: 'Pool',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: socksSibling.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      await service.verifyProfileEgress(pA.id);
+      await service.verifyProfileEgress(pB.id);
+      expect(observedSocksFlags).toEqual([true, true]);
+
+      await service.startProfileRuntime(pA.id);
+      await service.startProfileRuntime(pB.id);
+      await service.openIsolatedWindow({ profileId: pA.id, target: 'self-test' });
+      await service.openIsolatedWindow({ profileId: pB.id, target: 'self-test' });
+
+      crashCb!(1, null, {
+        profileId: pA.id,
+        mixedPort: pA.proxy.dedicatedMixedPort,
+        recentStderr: `fatal panic: Bearer super-secret-jwt-123 at ${dataDir}/mihomo/config.yaml`,
+      });
+
+      await vi.waitFor(
+        async () => {
+          const curA = (await service.listProfiles()).find((p) => p.id === pA.id)!;
+          expect(curA.status).toBe('error');
+        },
+        { interval: 5 },
+      );
+
+      const afterScopedProfiles = await service.listProfiles();
+      const afterA = afterScopedProfiles.find((p) => p.id === pA.id)!;
+      const afterB = afterScopedProfiles.find((p) => p.id === pB.id)!;
+      expect(afterA.status).toBe('error');
+      expect(afterA.lastError).toMatch(/Mihomo proxy sidecar exited unexpectedly/i);
+      expect(afterA.lastError).not.toContain('super-secret-jwt-123');
+      expect(afterA.lastError).not.toContain(dataDir);
+
+      // Sibling pB MUST still be running with its isolated window open!
+      expect(afterB.status).toBe('running');
+      expect(runningIds.has(pB.id)).toBe(true);
+      expect((await service.listIsolatedWindows()).map((w) => w.profileId)).toEqual([pB.id]);
+
+      // 5. Display mutation blocked while pB is running; once stopped, custom display sets customConfigured=true and display: null resets it
+      await expect(
+        service.updateProfile({
+          id: pB.id,
+          display: { screenWidth: 2560, screenHeight: 1440, pixelRatio: 2 },
+        }),
+      ).rejects.toThrow(
+        /Cannot modify proxy, locale, display, or runtime target while profile is running/i,
+      );
+
+      await service.stopProfileRuntime(pB.id);
+      await service.closeIsolatedWindow(pB.id);
+
+      const customDisp = await service.updateProfile({
+        id: pB.id,
+        display: { screenWidth: 2560, screenHeight: 1440, pixelRatio: 2 },
+      });
+      expect(customDisp.fingerprint.display.screenWidth).toBe(2560);
+      expect(customDisp.fingerprint.display.customConfigured).toBe(true);
+
+      const resetDisp = await service.updateProfile({
+        id: pB.id,
+        display: null,
+      });
+      expect(resetDisp.fingerprint.display.customConfigured).toBeUndefined();
+
+      // 6. shutdown() strictly orders windows.closeAll -> runtime.stopAll({ stopBaseVm: true }) -> mihomo.stop
+      eventOrder.length = 0;
+      stopBaseVmFlags.length = 0;
+      await service.shutdown();
+      expect(eventOrder).toEqual(['windows.closeAll', 'runtime.stopAll', 'mihomo.stop']);
+      expect(stopBaseVmFlags).toEqual([true]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('reports 6-category getStorageDiagnostics without leaking host paths and safely prunes caches without touching Cookies, Local Storage, IndexedDB, or secrets', async () => {
+    const fakeHome = makeWorkspaceTemp('storage-home-');
+    const userDataDir = path.join(fakeHome, 'AppSupport', 'Claude-VM');
+    const dataDir = path.join(userDataDir, 'claude-vm-data');
+    const appBundleDir = path.join(fakeHome, 'Apps', 'Claude-VM.app');
+    fs.mkdirSync(path.join(appBundleDir, 'Contents', 'MacOS'), { recursive: true });
+    fs.writeFileSync(
+      path.join(appBundleDir, 'Contents', 'MacOS', 'Claude-VM'),
+      Buffer.alloc(4096, 0x7f),
+    );
+
+    let vmPruneOptions: unknown = null;
+    const storageRuntime: RuntimeDriverLike & {
+      inspectStorageFootprint(knownIds?: readonly string[]): Promise<{
+        vmStatus: 'stopped';
+        vmAllocatedBytes: number;
+        vmLogicalBytes: number;
+        vmReclaimableBytes: number;
+        guestRootUsedBytes: number;
+        guestRootTotalBytes: number;
+        limaCacheAllocatedBytes: number;
+        limaCacheReclaimableBytes: number;
+        statusNote: string;
+      }>;
+      pruneStorageCaches(opts?: unknown): Promise<{
+        limaReclaimedBytes: number;
+        guestReclaimedBytes: number;
+        limaStatus: 'pruned';
+        limaDetail: string;
+        guestStatus: 'pruned';
+        guestDetail: string;
+      }>;
+    } = {
+      async start() {
+        throw new Error('not started');
+      },
+      async stop(profileId) {
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'local-vm',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface() {
+        throw new Error('not used');
+      },
+      getStatus() {
+        return null;
+      },
+      async inspectStorageFootprint() {
+        return {
+          vmStatus: 'stopped',
+          vmAllocatedBytes: 2 * 1024 * 1024 * 1024,
+          vmLogicalBytes: 10 * 1024 * 1024 * 1024,
+          vmReclaimableBytes: 128 * 1024 * 1024,
+          guestRootUsedBytes: 1500 * 1024 * 1024,
+          guestRootTotalBytes: 10 * 1024 * 1024 * 1024,
+          limaCacheAllocatedBytes: 350 * 1024 * 1024,
+          limaCacheReclaimableBytes: 350 * 1024 * 1024,
+          statusNote: `Base VM stopped at ${fakeHome}/.lima/claudedeck-base`,
+        };
+      },
+      async pruneStorageCaches(opts) {
+        vmPruneOptions = opts;
+        return {
+          limaReclaimedBytes: 350 * 1024 * 1024,
+          guestReclaimedBytes: 128 * 1024 * 1024,
+          limaStatus: 'pruned',
+          limaDetail: `Removed cached ISO under ${fakeHome}/Library/Caches/lima`,
+          guestStatus: 'pruned',
+          guestDetail: 'Trimmed apt & journald logs inside guest VM.',
+        };
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      userDataDir,
+      appBundlePath: appBundleDir,
+      homeDir: fakeHome,
+      mihomoManager: createStubMihomo(),
+      runtimeManager: storageRuntime,
+    });
+
+    try {
+      const liveProfile = await service.createProfile({
+        name: 'Live-Storage-Profile',
+        group: 'Storage',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-vm',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+      service.vault.putSecret('must-survive-prune-secret');
+
+      const orphanId = crypto.randomUUID();
+      // Populate Chromium top-level caches, live partition (Cookies + Local Storage + IndexedDB + Cache), and orphaned partition
+      fs.mkdirSync(path.join(userDataDir, 'Cache'), { recursive: true });
+      fs.writeFileSync(path.join(userDataDir, 'Cache', 'entry_0'), Buffer.alloc(2048, 1));
+      fs.mkdirSync(path.join(userDataDir, 'GPUCache'), { recursive: true });
+      fs.writeFileSync(path.join(userDataDir, 'GPUCache', 'shader_0'), Buffer.alloc(1024, 2));
+
+      const livePartDir = path.join(userDataDir, 'Partitions', `claudedeck-p-${liveProfile.id}`);
+      fs.mkdirSync(path.join(livePartDir, 'Cache'), { recursive: true });
+      fs.mkdirSync(path.join(livePartDir, 'Code Cache'), { recursive: true });
+      fs.mkdirSync(path.join(livePartDir, 'Local Storage'), { recursive: true });
+      fs.mkdirSync(path.join(livePartDir, 'IndexedDB'), { recursive: true });
+      fs.writeFileSync(path.join(livePartDir, 'Cookies'), 'AUTH_SESSION_COOKIE=1', 'utf8');
+      fs.writeFileSync(path.join(livePartDir, 'Local Storage', 'leveldb.ldb'), 'LS_DATA', 'utf8');
+      fs.writeFileSync(path.join(livePartDir, 'IndexedDB', 'idb.blob'), 'IDB_DATA', 'utf8');
+      fs.writeFileSync(path.join(livePartDir, 'Cache', 'http_cache'), Buffer.alloc(4096, 3));
+      fs.writeFileSync(path.join(livePartDir, 'Code Cache', 'wasm_cache'), Buffer.alloc(2048, 4));
+
+      const orphanPartDir = path.join(userDataDir, 'Partitions', `claudedeck-p-${orphanId}`);
+      fs.mkdirSync(path.join(orphanPartDir, 'Cache'), { recursive: true });
+      fs.writeFileSync(path.join(orphanPartDir, 'Cache', 'stale'), Buffer.alloc(8192, 5));
+
+      // Populate Mihomo binary (must survive) + stale temp/instance files (must be pruned)
+      const mihomoBinPath = path.join(dataDir, 'mihomo', 'bin', 'mihomo');
+      const mihomoTmpFile = path.join(dataDir, 'mihomo', 'mihomo.yaml.tmp');
+      const mihomoOrphanInstDir = path.join(dataDir, 'mihomo', 'instances', orphanId);
+      fs.mkdirSync(path.dirname(mihomoBinPath), { recursive: true });
+      fs.mkdirSync(mihomoOrphanInstDir, { recursive: true });
+      fs.writeFileSync(mihomoBinPath, Buffer.alloc(2048, 9));
+      fs.writeFileSync(mihomoTmpFile, 'stale-temp-config', 'utf8');
+      fs.writeFileSync(path.join(mihomoOrphanInstDir, 'config.yaml'), 'orphan-inst', 'utf8');
+
+      // 1. Inspect storage diagnostics -> validates against Zod schema with all 6 categories & zero raw host path leaks
+      const diag = await service.getStorageDiagnostics();
+      expect(() => StorageDiagnosticsReportSchema.parse(diag)).not.toThrow();
+      expect(diag.categories.map((c) => c.id)).toEqual([
+        'app-bundle',
+        'user-data',
+        'electron-cache',
+        'mihomo-cache',
+        'lima-cache',
+        'vm-disk',
+      ]);
+      const serializedDiag = JSON.stringify(diag);
+      expect(serializedDiag).not.toContain(fakeHome);
+
+      const electronCat = diag.categories.find((c) => c.id === 'electron-cache')!;
+      expect(electronCat.prunable).toBe(true);
+      expect(electronCat.reclaimableBytes).toBeGreaterThanOrEqual(2048 + 1024 + 4096 + 2048 + 8192);
+
+      // 2. Run one-click pruneCaches() -> reclaims caches + orphans while preserving auth cookies, storage, vault, state, and Mihomo binary
+      const pruned = await service.pruneCaches();
+      expect(() => PruneCachesResultSchema.parse(pruned)).not.toThrow();
+      expect(JSON.stringify(pruned)).not.toContain(fakeHome);
+      expect(pruned.reclaimedAllocatedBytes).toBeGreaterThan(0);
+      expect(vmPruneOptions).toEqual({
+        limaDownloadCache: true,
+        guestVmCaches: true,
+        knownProfileIds: [liveProfile.id],
+      });
+
+      // Pruned targets removed
+      expect(fs.existsSync(path.join(userDataDir, 'Cache'))).toBe(false);
+      expect(fs.existsSync(path.join(userDataDir, 'GPUCache'))).toBe(false);
+      expect(fs.existsSync(path.join(livePartDir, 'Cache'))).toBe(false);
+      expect(fs.existsSync(path.join(livePartDir, 'Code Cache'))).toBe(false);
+      expect(fs.existsSync(orphanPartDir)).toBe(false);
+      expect(fs.existsSync(mihomoTmpFile)).toBe(false);
+      expect(fs.existsSync(mihomoOrphanInstDir)).toBe(false);
+
+      // Sacred user state 100% preserved!
+      expect(fs.readFileSync(path.join(livePartDir, 'Cookies'), 'utf8')).toBe(
+        'AUTH_SESSION_COOKIE=1',
+      );
+      expect(fs.readFileSync(path.join(livePartDir, 'Local Storage', 'leveldb.ldb'), 'utf8')).toBe(
+        'LS_DATA',
+      );
+      expect(fs.readFileSync(path.join(livePartDir, 'IndexedDB', 'idb.blob'), 'utf8')).toBe(
+        'IDB_DATA',
+      );
+      expect(fs.existsSync(path.join(dataDir, 'secrets.enc.json'))).toBe(true);
+      expect(fs.existsSync(path.join(dataDir, '.vault.key'))).toBe(true);
+      expect(fs.existsSync(path.join(dataDir, 'state.json'))).toBe(true);
+      expect(fs.existsSync(mihomoBinPath)).toBe(true);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('preserves live Mihomo volatile instance-<12char>-<port> dirs & open window partition caches during pruneCaches(), ignores EBUSY/EPERM/EACCES locks, and allows 30s shutdown stopAll margin', async () => {
+    const fakeHome = makeWorkspaceTemp('storage-live-hygiene-');
+    const userDataDir = path.join(fakeHome, 'AppSupport', 'Claude-VM');
+    const dataDir = path.join(userDataDir, 'claude-vm-data');
+    const mihomoWorkDir = path.join(dataDir, 'mihomo');
+
+    const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+    const workDirShortHash = crypto
+      .createHash('sha256')
+      .update(path.resolve(mihomoWorkDir))
+      .digest('hex')
+      .slice(0, 12);
+    const volatileMihomoDir = path.join(
+      os.tmpdir(),
+      `claudedeck-mihomo-runtime${uidSuffix}`,
+      `${path.basename(mihomoWorkDir)}-${workDirShortHash}`,
+    );
+
+    let mihomoRunning = true;
+    let mihomoStopped = false;
+    const liveMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => mihomoRunning,
+      async applyConfig() {
+        return {
+          running: mihomoRunning,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: path.join(volatileMihomoDir, 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        mihomoRunning = false;
+        mihomoStopped = true;
+      },
+    };
+
+    let stopAllPromiseControl: { resolve: () => void } | null = null;
+    let hangStopAll = false;
+    const runtimeWithHangingStopAll: RuntimeDriverLike & {
+      stopAll(opts?: { stopBaseVm?: boolean }): Promise<void>;
+    } = {
+      async start() {
+        throw new Error('not started');
+      },
+      async stop(profileId) {
+        return {
+          profileId,
+          status: 'stopped',
+          runtimeMode: 'preview-sandbox',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface() {
+        throw new Error('not used');
+      },
+      getStatus() {
+        return null;
+      },
+      async stopAll() {
+        if (!hangStopAll) {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          stopAllPromiseControl = { resolve };
+        });
+      },
+    };
+
+    let nextWinId = 4100;
+    const mockElectron: ElectronRuntimeLike = {
+      BrowserWindow: class HygieneWindow implements IsolatedBrowserWindowLike {
+        public readonly id = nextWinId++;
+        private destroyed = false;
+        private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        public readonly webContents = {
+          debugger: {
+            attached: false,
+            isAttached() {
+              return this.attached;
+            },
+            attach() {
+              this.attached = true;
+            },
+            detach() {
+              this.attached = false;
+            },
+            async sendCommand() {
+              return {};
+            },
+            on() {},
+          },
+          setWebRTCIPHandlingPolicy() {},
+          setWindowOpenHandler() {},
+          on() {},
+        };
+        isDestroyed() {
+          return this.destroyed;
+        }
+        async loadURL() {}
+        setBounds() {}
+        show() {}
+        close() {
+          this.destroyed = true;
+          for (const fn of this.listeners.get('closed') ?? []) {
+            fn();
+          }
+        }
+        destroy() {
+          this.close();
+        }
+        on(event: string, listener: (...args: unknown[]) => void) {
+          const list = this.listeners.get(event) ?? [];
+          list.push(listener);
+          this.listeners.set(event, list);
+        }
+      },
+      session: {
+        fromPartition() {
+          return {
+            async setProxy() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            webRequest: { onBeforeRequest() {} },
+          };
+        },
+      },
+      screen: {
+        getPrimaryDisplay() {
+          return { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
+        },
+      },
+    };
+
+    const isolatedWindowManager = new IsolatedWindowManager({
+      electronModule: mockElectron,
+      userDataDir,
+    });
+
+    const service = new DeckService({
+      dataDir,
+      userDataDir,
+      homeDir: fakeHome,
+      mihomoManager: liveMihomo,
+      runtimeManager: runtimeWithHangingStopAll,
+      isolatedWindowManager,
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.44',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'San Jose',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 18,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const imported = await service.importProxyContent({
+        sourceName: 'Live Hygiene Pool',
+        kind: 'uri-list',
+        contentOrUrl: 'socks5://u:p@hygiene.example.net:1080#US-Hygiene',
+      });
+      const nodeId = imported.nodes[0]!.id;
+
+      const openProfile = await service.createProfile({
+        name: 'Open-Window-Profile',
+        group: 'Hygiene',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: nodeId,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      const stoppedProfile = await service.createProfile({
+        name: 'Stopped-Window-Profile',
+        group: 'Hygiene',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: nodeId,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      await service.verifyProfileEgress(openProfile.id);
+      await service.openIsolatedWindow({ profileId: openProfile.id, target: 'self-test' });
+      expect((await service.listIsolatedWindows()).map((w) => w.profileId)).toEqual([
+        openProfile.id,
+      ]);
+
+      // 1. Populate volatile Mihomo runtime dir with realistic live instance-<12char>-<port>, fallback p1-<port>, and stale instance-deadbeef1234-29999
+      const live12Slug = `${openProfile.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12)}-${openProfile.proxy.dedicatedMixedPort}`;
+      const fallbackIdxSlug = `p1-${openProfile.proxy.dedicatedMixedPort}`;
+      const liveMihomoInstDir = path.join(volatileMihomoDir, `instance-${live12Slug}`);
+      const fallbackMihomoInstDir = path.join(volatileMihomoDir, `instance-${fallbackIdxSlug}`);
+      const staleMihomoInstDir = path.join(volatileMihomoDir, 'instance-deadbeef1234-29999');
+
+      fs.mkdirSync(liveMihomoInstDir, { recursive: true });
+      fs.mkdirSync(fallbackMihomoInstDir, { recursive: true });
+      fs.mkdirSync(staleMihomoInstDir, { recursive: true });
+      fs.writeFileSync(path.join(liveMihomoInstDir, 'cache.db'), Buffer.alloc(4096, 0xaa));
+      fs.writeFileSync(path.join(fallbackMihomoInstDir, 'cache.db'), Buffer.alloc(2048, 0xbb));
+      fs.writeFileSync(path.join(staleMihomoInstDir, 'cache.db'), Buffer.alloc(8192, 0xcc));
+
+      // 2. Populate userData locked caches + open window partition caches + stopped window partition caches + orphan partition
+      const lockedTopCache = path.join(userDataDir, 'Cache');
+      const lockedGpuCache = path.join(userDataDir, 'GPUCache');
+      fs.mkdirSync(lockedTopCache, { recursive: true });
+      fs.mkdirSync(lockedGpuCache, { recursive: true });
+      fs.writeFileSync(path.join(lockedTopCache, 'data_0'), Buffer.alloc(4096, 1));
+      fs.writeFileSync(path.join(lockedGpuCache, 'shader_0'), Buffer.alloc(2048, 2));
+
+      const openPartDir = path.join(userDataDir, 'Partitions', `claudedeck-p-${openProfile.id}`);
+      fs.mkdirSync(path.join(openPartDir, 'Cache'), { recursive: true });
+      fs.mkdirSync(path.join(openPartDir, 'Code Cache'), { recursive: true });
+      fs.writeFileSync(path.join(openPartDir, 'Cache', 'active_http'), Buffer.alloc(4096, 3));
+      fs.writeFileSync(path.join(openPartDir, 'Code Cache', 'active_js'), Buffer.alloc(2048, 4));
+      fs.writeFileSync(path.join(openPartDir, 'Cookies'), 'OPEN_AUTH=1', 'utf8');
+
+      const stoppedPartDir = path.join(
+        userDataDir,
+        'Partitions',
+        `claudedeck-p-${stoppedProfile.id}`,
+      );
+      fs.mkdirSync(path.join(stoppedPartDir, 'Cache'), { recursive: true });
+      fs.mkdirSync(path.join(stoppedPartDir, 'Code Cache'), { recursive: true });
+      fs.writeFileSync(path.join(stoppedPartDir, 'Cache', 'stopped_http'), Buffer.alloc(4096, 5));
+      fs.writeFileSync(path.join(stoppedPartDir, 'Code Cache', 'stopped_js'), Buffer.alloc(2048, 6));
+      fs.writeFileSync(path.join(stoppedPartDir, 'Cookies'), 'STOPPED_AUTH=1', 'utf8');
+
+      const orphanPartDir = path.join(
+        userDataDir,
+        'Partitions',
+        `claudedeck-p-${crypto.randomUUID()}`,
+      );
+      fs.mkdirSync(path.join(orphanPartDir, 'Cache'), { recursive: true });
+      fs.writeFileSync(path.join(orphanPartDir, 'Cache', 'orphan_http'), Buffer.alloc(4096, 7));
+
+      // Simulate Windows EBUSY / EPERM locks on live top-level userData/{Cache,GPUCache}
+      const realRm = fs.promises.rm.bind(fs.promises);
+      const rmSpy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, opts) => {
+        const resolved = path.resolve(String(target));
+        if (resolved === path.resolve(lockedTopCache)) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+        }
+        if (resolved === path.resolve(lockedGpuCache)) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return realRm(target, opts);
+      });
+
+      try {
+        mihomoRunning = true;
+        const diagBefore = await service.getStorageDiagnostics();
+        const mihomoBefore = diagBefore.categories.find((c) => c.id === 'mihomo-cache')!;
+        expect(mihomoBefore.reclaimableBytes).toBeGreaterThanOrEqual(8192);
+
+        const pruned = await service.pruneCaches();
+        const electronStep = pruned.steps.find((s) => s.id === 'electron-cache')!;
+        const mihomoStep = pruned.steps.find((s) => s.id === 'mihomo-cache')!;
+        expect(electronStep.status).toBe('pruned');
+        expect(mihomoStep.status).toBe('pruned');
+        expect(electronStep.reclaimedBytes).toBeGreaterThan(0);
+        expect(mihomoStep.reclaimedBytes).toBeGreaterThan(0);
+
+        // Live Mihomo instance-<12char>-<port> & fallback p1-<port> preserved; stale instance-deadbeef1234-29999 deleted!
+        expect(fs.existsSync(path.join(liveMihomoInstDir, 'cache.db'))).toBe(true);
+        expect(fs.existsSync(path.join(fallbackMihomoInstDir, 'cache.db'))).toBe(true);
+        expect(fs.existsSync(staleMihomoInstDir)).toBe(false);
+
+        // Open Isolated Window partition caches untouched mid-session!
+        expect(fs.existsSync(path.join(openPartDir, 'Cache', 'active_http'))).toBe(true);
+        expect(fs.existsSync(path.join(openPartDir, 'Code Cache', 'active_js'))).toBe(true);
+        expect(fs.readFileSync(path.join(openPartDir, 'Cookies'), 'utf8')).toBe('OPEN_AUTH=1');
+
+        // Stopped profile partition caches & orphan partition deleted despite EBUSY/EPERM on top-level Cache/GPUCache!
+        expect(fs.existsSync(lockedTopCache)).toBe(true);
+        expect(fs.existsSync(lockedGpuCache)).toBe(true);
+        expect(fs.existsSync(path.join(stoppedPartDir, 'Cache'))).toBe(false);
+        expect(fs.existsSync(path.join(stoppedPartDir, 'Code Cache'))).toBe(false);
+        expect(fs.readFileSync(path.join(stoppedPartDir, 'Cookies'), 'utf8')).toBe(
+          'STOPPED_AUTH=1',
+        );
+        expect(fs.existsSync(orphanPartDir)).toBe(false);
+      } finally {
+        rmSpy.mockRestore();
+      }
+
+      // 3. Verify shutdown() allows 30_000 ms for stopAll({ stopBaseVm: true }) (does not cut off at 15_000 ms)
+      vi.useFakeTimers();
+      try {
+        hangStopAll = true;
+        mihomoStopped = false;
+        const shutdownPromise = service.shutdown();
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        // At 20s (< 30s), stopAll is still given margin before proceeding to mihomo.stop()
+        expect(mihomoStopped).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await shutdownPromise;
+        expect(mihomoStopped).toBe(true);
+        stopAllPromiseControl?.resolve();
+      } finally {
+        hangStopAll = false;
+        vi.useRealTimers();
+      }
+    } finally {
+      fs.rmSync(volatileMihomoDir, { recursive: true, force: true });
       await service.shutdown();
     }
   });

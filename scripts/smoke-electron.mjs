@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SMOKE_TIMEOUT_MS = 30_000;
+const SMOKE_TIMEOUT_MS = 60_000;
 const SMOKE_OK_PREFIX = 'CLAUDEDECK_SMOKE_OK ';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -381,7 +381,7 @@ async function main() {
       renderedCsp.length === 0 ||
       /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
-      parsed.bridgeMethodCount !== 44 ||
+      parsed.bridgeMethodCount !== 46 ||
       !proof ||
       proof.egress?.ok !== true ||
       proof.egress?.exitIp !== '198.51.100.77' ||

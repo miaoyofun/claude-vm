@@ -19,6 +19,7 @@ import {
   buildChromiumFingerprintArgs,
   cloneFingerprintIdentity,
   generateFingerprint,
+  generateFingerprintIdentity,
   generateHostname,
   generateLocallyAdministeredMac,
   randomIntUniform,
@@ -100,6 +101,16 @@ describe('@claudedeck/fingerprint', () => {
         expect(preset.windowWidth).toBeLessThanOrEqual(preset.screenWidth);
         expect(preset.windowHeight).toBeLessThanOrEqual(preset.screenHeight);
       }
+
+      const preset4k = DISPLAY_PRESETS.find(
+        (d) => d.screenWidth === 3840 && d.screenHeight === 2160,
+      );
+      expect(preset4k?.pixelRatio).toBe(1);
+
+      const presetQhd = DISPLAY_PRESETS.find(
+        (d) => d.screenWidth === 2560 && d.screenHeight === 1440,
+      );
+      expect(presetQhd?.pixelRatio).toBe(2);
     });
   });
 
@@ -284,10 +295,25 @@ describe('@claudedeck/fingerprint', () => {
       expect(fp.createdAt).toBe('2026-05-01T12:30:00.000Z');
       expect(fp.rotatedAt).toBe('2026-05-01T12:30:00.000Z');
 
+      const fp2400 = generateFingerprint({
+        screenWidth: 3840,
+        screenHeight: 2400,
+      });
+      expect(fp2400.display.screenWidth).toBe(3840);
+      expect(fp2400.display.screenHeight).toBe(2400);
+      expect(fp2400.display.windowHeight).toBeLessThanOrEqual(2400);
+
+      const fpHeightOnly2400 = generateFingerprint({
+        screenHeight: 2400,
+      });
+      expect(fpHeightOnly2400.display.screenHeight).toBe(2400);
+      expect(fpHeightOnly2400.display.screenWidth).toBe(3840);
+
       expect(() => generateFingerprint({ hostname: 'claude-host' })).toThrow();
       expect(() => generateFingerprint({ hostname: 'docker-worker1' })).toThrow();
       expect(() => generateFingerprint({ hostname: 'THIS-HOSTNAME-IS-TOO-LONG' })).toThrow();
       expect(() => generateFingerprint({ screenWidth: 640, screenHeight: 480 })).toThrow();
+      expect(() => generateFingerprint({ screenWidth: 3840, screenHeight: 2401 })).toThrow();
     });
 
     it('guarantees fleet-wide zero collision when passing existingFingerprints via 2nd argument or options', () => {
@@ -519,6 +545,38 @@ describe('@claudedeck/fingerprint', () => {
       expect(new Set(profiles.map((p) => p.audioDevice.sinkName)).size).toBe(3);
       expect(new Set(profiles.map((p) => p.browserPolicy.extensionId)).size).toBe(3);
     });
+
+    it('preserves customConfigured: true and exact 1x/2x scale across generateFingerprintIdentity and cloneFingerprintIdentity', () => {
+      const autoFp = generateFingerprintIdentity();
+      expect(autoFp.display.customConfigured).toBeUndefined();
+
+      const customQhd1x = generateFingerprintIdentity({
+        screenWidth: 2560,
+        screenHeight: 1440,
+        pixelRatio: 1,
+      });
+      expect(customQhd1x.display.screenWidth).toBe(2560);
+      expect(customQhd1x.display.screenHeight).toBe(1440);
+      expect(customQhd1x.display.pixelRatio).toBe(1);
+      expect(customQhd1x.display.customConfigured).toBe(true);
+
+      const clonedCustom = cloneFingerprintIdentity(customQhd1x);
+      expect(clonedCustom.display.screenWidth).toBe(2560);
+      expect(clonedCustom.display.screenHeight).toBe(1440);
+      expect(clonedCustom.display.pixelRatio).toBe(1);
+      expect(clonedCustom.display.customConfigured).toBe(true);
+
+      const clonedAuto = cloneFingerprintIdentity(autoFp);
+      expect(clonedAuto.display.customConfigured).toBeUndefined();
+
+      const explicitNonCustom = generateFingerprint({
+        screenWidth: 2560,
+        screenHeight: 1440,
+        pixelRatio: 2,
+        customDisplay: false,
+      });
+      expect(explicitNonCustom.display.customConfigured).toBeUndefined();
+    });
   });
 
   describe('Chromium fingerprint flag builder', () => {
@@ -542,7 +600,7 @@ describe('@claudedeck/fingerprint', () => {
       expect(firstArgs).toContain(`--force-device-scale-factor=${fp.display.pixelRatio}`);
       expect(firstArgs).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
       expect(firstArgs).toContain('--enforce-webrtc-ip-permission-check');
-      expect(firstArgs).toContain('--disable-ipv6');
+      expect(firstArgs).not.toContain('--disable-ipv6');
       expect(firstArgs).toContain('--no-first-run');
       expect(firstArgs).toContain('--no-default-browser-check');
       expect(firstArgs).toContain('--disable-background-networking');

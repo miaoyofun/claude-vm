@@ -22,7 +22,12 @@ const BUNDLE_ID = 'com.claudevm.desktop';
 const APP_VERSION = rootPkg.version || '0.1.0';
 const ELECTRON_VERSION = electronPkg.version;
 const OUTPUT_DIR = path.join(repoRoot, 'release-artifacts');
-const CACHE_DIR = path.join(os.tmpdir(), 'claude-vm-electron-cache', `v${ELECTRON_VERSION}`);
+const CACHE_ROOT_DIR = path.join(
+  os.tmpdir(),
+  `claude-vm-electron-cache-${process.getuid?.() ?? 'user'}`,
+);
+const CACHE_DIR = path.join(CACHE_ROOT_DIR, `v${ELECTRON_VERSION}`);
+const STRICT_SEMVER_REGEX = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 function parseTargetsArg() {
   const arg = process.argv.slice(2).find((item) => item.startsWith('--targets='));
@@ -38,6 +43,78 @@ function parseTargetsArg() {
 
 function parseRequireNsisArg() {
   return process.argv.slice(2).includes('--require-nsis');
+}
+
+function parseExpectVersionArg() {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const item = argv[i];
+    if (item.startsWith('--expect-version=')) {
+      const value = item.slice('--expect-version='.length).trim();
+      if (!value || !STRICT_SEMVER_REGEX.test(value)) {
+        throw new Error(
+          `Invalid --expect-version value "${value}" (expected valid semver without leading "v").`,
+        );
+      }
+      return value;
+    }
+    if (item === '--expect-version') {
+      const next = (argv[++i] ?? '').trim();
+      if (!next || !STRICT_SEMVER_REGEX.test(next)) {
+        throw new Error(
+          `Invalid --expect-version value "${next}" (expected valid semver without leading "v").`,
+        );
+      }
+      return next;
+    }
+  }
+  return null;
+}
+
+function ensurePrivateCacheDir() {
+  for (const dirPath of [CACHE_ROOT_DIR, CACHE_DIR]) {
+    try {
+      const preStat = fs.lstatSync(dirPath);
+      if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
+        throw new Error(`Refusing to use symlinked or non-directory cache path: ${dirPath}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const postStat = fs.lstatSync(dirPath);
+    if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
+      throw new Error(`Refusing to use symlinked or non-directory cache path: ${dirPath}`);
+    }
+    if (process.platform !== 'win32') {
+      fs.chmodSync(dirPath, 0o700);
+    }
+  }
+}
+
+function parseAndValidateShasums(rawContent) {
+  const map = new Map();
+  let matchingVersionEntries = 0;
+  const expectedToken = `electron-v${ELECTRON_VERSION}`;
+  const lines = rawContent.split(/\r?\n/);
+  for (const line of lines) {
+    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(line.trim());
+    if (match) {
+      const fileName = match[2];
+      map.set(fileName, match[1].toLowerCase());
+      if (fileName.includes(expectedToken)) {
+        matchingVersionEntries += 1;
+      }
+    }
+  }
+  if (matchingVersionEntries === 0) {
+    throw new Error(
+      `Downloaded SHASUMS256.txt failed validation: no "${expectedToken}" entries found.`,
+    );
+  }
+  return map;
 }
 
 function sha256File(filePath) {
@@ -87,24 +164,33 @@ function findExecutable(candidates) {
 }
 
 async function fetchElectronChecksums() {
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  ensurePrivateCacheDir();
   const shasumsPath = path.join(CACHE_DIR, 'SHASUMS256.txt');
   const shasumsUrl = `https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/SHASUMS256.txt`;
-  if (!fs.existsSync(shasumsPath)) {
-    process.stdout.write(`[package] Fetching official Electron v${ELECTRON_VERSION} SHASUMS256.txt...\n`);
-    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', shasumsPath, shasumsUrl], {
-      stdio: 'inherit',
-    });
-  }
-  const map = new Map();
-  const lines = fs.readFileSync(shasumsPath, 'utf8').split(/\r?\n/);
-  for (const line of lines) {
-    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(line.trim());
-    if (match) {
-      map.set(match[2], match[1].toLowerCase());
+  if (fs.existsSync(shasumsPath)) {
+    try {
+      const existingContent = fs.readFileSync(shasumsPath, 'utf8');
+      return parseAndValidateShasums(existingContent);
+    } catch {
+      fs.rmSync(shasumsPath, { force: true });
     }
   }
-  return map;
+
+  process.stdout.write(`[package] Fetching official Electron v${ELECTRON_VERSION} SHASUMS256.txt...\n`);
+  const tmpShasumsPath = `${shasumsPath}.${process.pid}.part`;
+  fs.rmSync(tmpShasumsPath, { force: true });
+  try {
+    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', tmpShasumsPath, shasumsUrl], {
+      stdio: 'inherit',
+    });
+    const downloadedContent = fs.readFileSync(tmpShasumsPath, 'utf8');
+    const validatedMap = parseAndValidateShasums(downloadedContent);
+    fs.renameSync(tmpShasumsPath, shasumsPath);
+    return validatedMap;
+  } catch (err) {
+    fs.rmSync(tmpShasumsPath, { force: true });
+    throw err;
+  }
 }
 
 function ensureElectronRuntimeZip(target, checksums) {
@@ -289,10 +375,32 @@ function buildMacDmg({ arch, electronZipPath, stageAppDir, stageGuestDir, workDi
   plist = replacePlistString(plist, 'CFBundleShortVersionString', APP_VERSION);
   plist = replacePlistString(plist, 'CFBundleVersion', APP_VERSION);
   plist = replacePlistString(plist, 'CFBundleIconFile', 'icon.icns');
-  plist = plist.replace(
-    /<key>LSEnvironment<\/key>\s*<dict>/m,
-    `<key>LSEnvironment</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n\t\t<key>ELECTRON_FORCE_IS_PACKAGED</key>\n\t\t<string>1</string>`,
-  );
+  const lsEnvironmentEntries = [
+    '\t\t<key>PATH</key>',
+    '\t\t<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>',
+    '\t\t<key>ELECTRON_FORCE_IS_PACKAGED</key>',
+    '\t\t<string>1</string>',
+  ].join('\n');
+  if (/<key>LSEnvironment<\/key>\s*<dict>/m.test(plist)) {
+    plist = plist.replace(
+      /<key>LSEnvironment<\/key>\s*<dict>/m,
+      `<key>LSEnvironment</key>\n\t<dict>\n${lsEnvironmentEntries}`,
+    );
+  } else {
+    const rootClosePattern = /<\/dict>\s*<\/plist>\s*$/m;
+    if (!rootClosePattern.test(plist)) {
+      throw new Error('Malformed Info.plist: missing root closing </dict></plist>.');
+    }
+    plist = plist.replace(
+      rootClosePattern,
+      `\t<key>LSEnvironment</key>\n\t<dict>\n${lsEnvironmentEntries}\n\t</dict>\n</dict>\n</plist>\n`,
+    );
+  }
+  if (!plist.includes('ELECTRON_FORCE_IS_PACKAGED')) {
+    throw new Error(
+      'Packager Info.plist self-check failed: ELECTRON_FORCE_IS_PACKAGED missing from LSEnvironment.',
+    );
+  }
   fs.writeFileSync(infoPlistPath, plist, 'utf8');
 
   const resourcesDir = path.join(appBundle, 'Contents', 'Resources');
@@ -540,6 +648,12 @@ function buildWindowsPackages({
 }
 
 async function main() {
+  const expectedVersion = parseExpectVersionArg();
+  if (expectedVersion !== null && APP_VERSION !== expectedVersion) {
+    throw new Error(
+      `Release version mismatch: expected version "${expectedVersion}" (--expect-version), but root package.json version is "${APP_VERSION}".`,
+    );
+  }
   const targets = parseTargetsArg();
   const requireNsis = parseRequireNsisArg();
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });

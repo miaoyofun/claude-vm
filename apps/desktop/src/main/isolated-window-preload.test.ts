@@ -194,7 +194,9 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(screenRec.width).toBe(1920);
     expect(screenRec.height).toBe(1080);
     expect(screenRec.availWidth).toBe(1920);
-    expect(screenRec.availHeight).toBe(1080);
+    expect(screenRec.availHeight).toBe(1032);
+    expect(screenRec.colorDepth).toBe(24);
+    expect(screenRec.pixelDepth).toBe(24);
     expect(sandbox.window.devicePixelRatio).toBe(2);
 
     // 3. Navigator language, frozen languages, webdriver, hardwareConcurrency, and deviceMemory
@@ -234,16 +236,27 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(offscreen.getContext('2d')).toEqual({ kind: 'offscreen-2d' });
     expect(origOffscreenGetContext).toHaveBeenCalledTimes(1);
 
-    // 5. Canvas readback methods throw/reject SecurityError
-    expect(() => canvas.toDataURL()).toThrow(/Canvas readback is blocked/i);
-    expect(() => canvas.toBlob()).toThrow(/Canvas readback is blocked/i);
+    // 5. Canvas readback methods throw/reject authentic Chromium tainted-canvas SecurityError
+    let toDataUrlErr: Error | null = null;
+    try {
+      canvas.toDataURL();
+    } catch (err) {
+      toDataUrlErr = err as Error;
+    }
+    expect(toDataUrlErr).toBeTruthy();
+    expect(toDataUrlErr?.name).toBe('SecurityError');
+    expect(toDataUrlErr?.message).toMatch(/Tainted canvases may not be exported/i);
+
+    expect(() => canvas.toBlob()).toThrow(/Tainted canvases may not be exported/i);
 
     const ctx2d = new sandbox.CanvasRenderingContext2D() as unknown as {
       getImageData(): unknown;
     };
-    expect(() => ctx2d.getImageData()).toThrow(/Canvas readback is blocked/i);
+    expect(() => ctx2d.getImageData()).toThrow(/tainted by cross-origin data/i);
 
-    await expect(offscreen.convertToBlob()).rejects.toThrow(/Canvas readback is blocked/i);
+    await expect(offscreen.convertToBlob()).rejects.toThrow(
+      /Tainted OffscreenCanvases may not be exported/i,
+    );
   });
 
   it('preserves native WebGL and canvas readback when policies are native and sanitizes hostile language tags', async () => {
@@ -282,6 +295,31 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     process.argv = ['electron'];
     await import('../preload/isolated-window-preload.js');
     expect(mockExecuteJavaScript).not.toHaveBeenCalled();
+
+    // Valid 16:10 4K+ height up to 2400 (2161..2400) executes cleanly, while 2401 is rejected
+    const wquxgaScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 3840,
+      screenHeight: 2400,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+    });
+    expect(wquxgaScript).toBeTruthy();
+    const { sandbox: wquxgaSandbox } = createDomSandbox();
+    vm.runInNewContext(wquxgaScript!, wquxgaSandbox);
+    expect((wquxgaSandbox.window.screen as Record<string, unknown>).width).toBe(3840);
+    expect((wquxgaSandbox.window.screen as Record<string, unknown>).height).toBe(2400);
+    expect((wquxgaSandbox.window.screen as Record<string, unknown>).availHeight).toBe(2352);
+
+    expect(
+      await runIsolatedPreloadWithPayload({
+        screenWidth: 3840,
+        screenHeight: 2401,
+        pixelRatio: 2,
+        webgl: 'native',
+        canvas: 'native',
+      }),
+    ).toBeNull();
 
     // Out-of-range screenWidth
     const outOfRange = await runIsolatedPreloadWithPayload({
@@ -460,7 +498,9 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
 
     // canvas === 'block-readback' with non-zero noiseSeed STILL throws SecurityError
     const runBlocked = await runWithSeed(0x12345678, 'block-readback');
-    expect(() => runBlocked.ctx2d.getImageData(0, 0, 8, 4)).toThrow(/Canvas readback is blocked/i);
+    expect(() => runBlocked.ctx2d.getImageData(0, 0, 8, 4)).toThrow(
+      /tainted by cross-origin data/i,
+    );
   });
 
   it('spoofs WebGL UNMASKED_VENDOR/RENDERER when native, keeps null when disabled, perturbs AudioBuffer deterministically, and normalizes navigator.getBattery()', async () => {
@@ -870,7 +910,10 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       };
 
       vm.runInNewContext(match![1]!, domCtx);
-      await new Promise((r) => setTimeout(r, 15));
+      await vi.waitFor(() => {
+        expect(elements.get('status-webrtc')?.textContent).toMatch(/^(PASS|FAIL)$/);
+        expect(elements.get('status-battery')?.textContent).toMatch(/^(PASS|FAIL)$/);
+      });
 
       const out: Record<string, string> = {};
       const pairs: Array<[string, string]> = [
@@ -976,6 +1019,12 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
               this.ctx = new RealisticCtx2D(this);
             }
             return this.ctx;
+          }
+          if (type === 'webgl' || type === 'experimental-webgl') {
+            return new MockWebGL();
+          }
+          if (type === 'webgl2' || type === 'experimental-webgl2') {
+            return new MockWebGL2();
           }
           return null;
         }
@@ -1236,6 +1285,7 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     };
     vm.runInNewContext(scriptA!, customGlSandbox.sb);
     const glWebglCanvas = new customGlSandbox.RealisticHtmlCanvas();
+    glWebglCanvas.getContext('webgl');
     glWebglCanvas.backing.set(glCanvas.backing);
     const webglDataUrlBytes = Array.from(
       Buffer.from(glWebglCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
@@ -1365,13 +1415,14 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     };
     expect(disabledCanvas.getContext('webgpu')).toBeNull();
 
-    // Screen.prototype patching: Object.hasOwn(window.screen, 'width') === false & macOS availTop=25, availHeight=1055
+    // Screen.prototype patching: Object.hasOwn(window.screen, 'width') === false & macOS availTop=25, availHeight = 1080 - 25 - Dock(52..68)
     const macScreen = macDisabledSb.window.screen as Record<string, unknown>;
     expect(Object.prototype.hasOwnProperty.call(macScreen, 'width')).toBe(false);
     expect(macScreen.width).toBe(1920);
     expect(macScreen.height).toBe(1080);
     expect(macScreen.availTop).toBe(25);
-    expect(macScreen.availHeight).toBe(1055);
+    expect(macScreen.availHeight).toBeGreaterThanOrEqual(1080 - 25 - 68);
+    expect(macScreen.availHeight).toBeLessThanOrEqual(1080 - 25 - 52);
 
     // 2. WebGL enabled -> WebGPU adapter.info spoofs vendor/architecture matching webglVendor & hides host device strings
     const enabledScript = await runIsolatedPreloadWithPayload({
@@ -1428,6 +1479,7 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(spoofedAdapter.info.subgroupMinSize).toBe(32);
     expect(spoofedAdapter.info.subgroupMaxSize).toBe(32);
     expect(spoofedAdapter.info instanceof winEnabledSb.GPUAdapterInfo).toBe(true);
+    expect(Object.isFrozen(spoofedAdapter.info)).toBe(false);
 
     const spoofedDevice = await spoofedAdapter.requestDevice();
     expect(spoofedDevice.adapterInfo.vendor).toBe('nvidia');
@@ -1436,11 +1488,12 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(spoofedDevice.adapterInfo.isFallbackAdapter).toBe(false);
     expect(spoofedDevice.adapterInfo.subgroupMinSize).toBe(32);
     expect(spoofedDevice.adapterInfo.subgroupMaxSize).toBe(32);
+    expect(Object.isFrozen(spoofedDevice.adapterInfo)).toBe(false);
 
-    // Non-macOS UA keeps availTop=0 and availHeight === screenHeight
+    // Windows UA sets availTop=0 and subtracts 48px taskbar from availHeight
     const winScreen = winEnabledSb.window.screen as Record<string, unknown>;
     expect(winScreen.availTop).toBe(0);
-    expect(winScreen.availHeight).toBe(1080);
+    expect(winScreen.availHeight).toBe(1032);
 
     // 3. Native Function.prototype.toString & .name preservation across methods and getters
     const nativeStringChecks = vm.runInNewContext(
@@ -1828,10 +1881,16 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       ),
     ).toEqual([true, true, true, true, true]);
 
-    // window.devicePixelRatio writable data descriptor & spoofed window.screenX/Y/Left/Top
+    // window.devicePixelRatio native getter descriptor (set: undefined) & readonly spoofed window.screenX/Y/Left/Top
     const winProps = vm.runInContext(
       `({
+        dprVal: window.devicePixelRatio,
         dprDesc: Object.getOwnPropertyDescriptor(window, 'devicePixelRatio'),
+        dprGetterStr: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(window, 'devicePixelRatio').get),
+        screenXDescSet: Object.getOwnPropertyDescriptor(window, 'screenX').set,
+        screenLeftDescSet: Object.getOwnPropertyDescriptor(window, 'screenLeft').set,
+        screenYDescSet: Object.getOwnPropertyDescriptor(window, 'screenY').set,
+        screenTopDescSet: Object.getOwnPropertyDescriptor(window, 'screenTop').set,
         screenX: window.screenX,
         screenLeft: window.screenLeft,
         screenY: window.screenY,
@@ -1840,16 +1899,476 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       topRealm.vmCtx,
     ) as Record<string, unknown>;
     expect(winProps).toEqual({
+      dprVal: 2,
       dprDesc: {
-        value: 2,
-        writable: true,
+        get: expect.any(Function),
+        set: undefined,
         enumerable: true,
         configurable: true,
       },
+      dprGetterStr: 'function get devicePixelRatio() { [native code] }',
+      screenXDescSet: undefined,
+      screenLeftDescSet: undefined,
+      screenYDescSet: undefined,
+      screenTopDescSet: undefined,
       screenX: 0,
       screenLeft: 0,
       screenY: 25,
       screenTop: 25,
     });
+  });
+
+  it('patches same-origin sandboxed iframe contentWindow/contentDocument realms without allow-scripts, guards VideoFrame & transferControlToOffscreen flipY, scrubs error stacks, and aligns outerHeight/Intl/AnalyserByte/MediaDevices', async () => {
+    const script = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'ja-JP',
+      acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8',
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      noiseSeed: 0x2468ace1,
+      realmGuardToken: 'fedcba9876543210fedcba9876543210',
+    });
+    expect(script).toBeTruthy();
+
+    // 1. Same-origin <iframe sandbox="allow-same-origin"> (no scripts executed in child!) patched via contentWindow / contentDocument
+    const buildChildUnpatchedRealm = (topWin: Record<string, unknown>) => {
+      class ChildScreen {}
+      class ChildNavigator {
+        get userAgent() {
+          return 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
+        }
+        get webdriver() {
+          return true;
+        }
+      }
+      const childNav = new ChildNavigator();
+      const childScreen = new ChildScreen();
+      class ChildCanvas {
+        public width = 4;
+        public height = 4;
+        getContext() {
+          return null;
+        }
+        toDataURL() {
+          return 'data:image/png;base64,BBBB';
+        }
+      }
+      const childWin: Record<string, unknown> = {
+        screen: childScreen,
+        navigator: childNav,
+        devicePixelRatio: 1,
+        innerWidth: 800,
+        innerHeight: 600,
+      };
+      const childDoc = { defaultView: childWin };
+      const childCtxObj: Record<string, unknown> = {
+        window: childWin,
+        document: childDoc,
+        Screen: ChildScreen,
+        Navigator: ChildNavigator,
+        navigator: childNav,
+        HTMLCanvasElement: ChildCanvas,
+      };
+      const childVm = vm.createContext(childCtxObj);
+      childWin.window = childWin;
+      childWin.top = topWin;
+      childWin.parent = topWin;
+      for (const ctor of [
+        'Object',
+        'Function',
+        'TypeError',
+        'WeakMap',
+        'WeakSet',
+        'Symbol',
+        'Reflect',
+        'Math',
+        'Number',
+        'String',
+        'Array',
+        'Uint8Array',
+        'Uint8ClampedArray',
+        'Float32Array',
+        'Promise',
+      ]) {
+        childWin[ctor] = vm.runInContext(ctor, childVm);
+      }
+      childWin.Screen = ChildScreen;
+      childWin.Navigator = ChildNavigator;
+      childWin.HTMLCanvasElement = ChildCanvas;
+      return { childWin, childDoc, ChildNavigator, ChildScreen, ChildCanvas };
+    };
+
+    class HostScreen {}
+    class HostMediaDevices {
+      async enumerateDevices() {
+        return [
+          { deviceId: 'raw-mic-1', kind: 'audioinput', label: 'MacBook Pro Microphone', groupId: 'g1' },
+          { deviceId: 'raw-cam-1', kind: 'videoinput', label: 'FaceTime HD Camera', groupId: 'g2' },
+        ];
+      }
+    }
+    const hostMediaDevices = new HostMediaDevices();
+    class HostNavigator {
+      get userAgent() {
+        return 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
+      }
+      get mediaDevices() {
+        return hostMediaDevices;
+      }
+    }
+    const hostNav = new HostNavigator();
+    const hostScreen = new HostScreen();
+
+    let iframeChildWin: Record<string, unknown> | null = null;
+    let iframeChildDoc: Record<string, unknown> | null = null;
+    class HostIFrameElement {
+      get contentWindow() {
+        return iframeChildWin;
+      }
+      get contentDocument() {
+        return iframeChildDoc;
+      }
+    }
+
+    class HostAnalyserNode {
+      getByteFrequencyData(arr: Uint8Array) {
+        if (arr.length >= 4) {
+          arr[0] = 0;
+          arr[1] = 100;
+          arr[2] = 200;
+          arr[3] = 255;
+        }
+      }
+      getByteTimeDomainData(arr: Uint8Array) {
+        if (arr.length >= 4) {
+          arr[0] = 128;
+          arr[1] = 90;
+          arr[2] = 180;
+          arr[3] = 128;
+        }
+      }
+    }
+
+    const capturedVideoFrameSources: unknown[] = [];
+    class HostVideoFrame {
+      public readonly source: unknown;
+      constructor(source: unknown) {
+        capturedVideoFrameSources.push(source);
+        this.source = source;
+      }
+    }
+
+    const env = (() => {
+      const W = 4;
+      const H = 2;
+      const backingTemplate = new Uint8ClampedArray(W * H * 4);
+      for (let y = 0; y < H; y += 1) {
+        for (let x = 0; x < W; x += 1) {
+          const idx = (y * W + x) * 4;
+          backingTemplate[idx] = 40 + y * 50 + x * 5;
+          backingTemplate[idx + 1] = 80 + y * 30 + x * 3;
+          backingTemplate[idx + 2] = 120 + y * 20 + x * 7;
+          backingTemplate[idx + 3] = 255;
+        }
+      }
+      class HostOffscreenCtx2D {
+        constructor(public readonly canvas: HostOffscreenCanvas) {}
+        getImageData(sx: number, sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          out.set(this.canvas.backing.subarray(0, sw * sh * 4));
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }) {
+          this.canvas.backing.set(img.data);
+        }
+        drawImage(src: { backing: Uint8ClampedArray }) {
+          this.canvas.backing.set(src.backing);
+        }
+      }
+      class HostOffscreenCanvas {
+        public backing: Uint8ClampedArray;
+        constructor(public width = W, public height = H) {
+          this.backing = new Uint8ClampedArray(width * height * 4);
+          if (width === W && height === H) this.backing.set(backingTemplate);
+        }
+        getContext(type: string) {
+          if (type === '2d') return new HostOffscreenCtx2D(this);
+          if (type === 'webgl') return { kind: 'offscreen-gl' };
+          if (type === 'bitmaprenderer') return { kind: 'offscreen-bmp' };
+          return null;
+        }
+        async convertToBlob() {
+          return { bytes: Array.from(this.backing) };
+        }
+      }
+      class HostCtx2D {
+        constructor(public readonly canvas: HostCanvas) {}
+        getImageData(sx: number, sy: number, sw: number, sh: number) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          for (let y = 0; y < sh; y += 1) {
+            for (let x = 0; x < sw; x += 1) {
+              const srcIdx = ((sy + y) * this.canvas.width + (sx + x)) * 4;
+              const dstIdx = (y * sw + x) * 4;
+              out.set(this.canvas.backing.subarray(srcIdx, srcIdx + 4), dstIdx);
+            }
+          }
+          return { data: out, width: sw, height: sh };
+        }
+        putImageData(img: { data: Uint8ClampedArray }) {
+          this.canvas.backing.set(img.data);
+        }
+        drawImage(src: { backing: Uint8ClampedArray }, ...rest: number[]) {
+          if (rest.length === 8 && rest[3] === 1 && rest[7] === 1) {
+            // Row-by-row copy (used when flipY === true)
+            const sy = rest[1]!;
+            const dy = rest[5]!;
+            const rowBytes = this.canvas.width * 4;
+            this.canvas.backing.set(
+              src.backing.subarray(sy * rowBytes, (sy + 1) * rowBytes),
+              dy * rowBytes,
+            );
+          } else {
+            this.canvas.backing.set(src.backing);
+          }
+        }
+      }
+      class HostCanvas {
+        public width = W;
+        public height = H;
+        public backing = new Uint8ClampedArray(backingTemplate);
+        getContext(type: string) {
+          if (type === '2d') return new HostCtx2D(this);
+          if (type === 'webgl') return { kind: 'gl' };
+          if (type === 'bitmaprenderer') return { kind: 'bmp' };
+          return null;
+        }
+        transferControlToOffscreen() {
+          const off = new HostOffscreenCanvas(this.width, this.height);
+          off.backing.set(this.backing);
+          return off;
+        }
+        toDataURL() {
+          return 'data:image/raw;hex,' + Buffer.from(this.backing).toString('hex');
+        }
+      }
+      return { W, H, backingTemplate, HostCanvas, HostCtx2D, HostOffscreenCanvas, HostOffscreenCtx2D };
+    })();
+
+    let toolbarVisible = true;
+    const hostWin: Record<string, unknown> = {
+      screen: hostScreen,
+      navigator: hostNav,
+      devicePixelRatio: 1,
+      innerWidth: 1280,
+      innerHeight: 720,
+      outerWidth: 2560,
+      outerHeight: 1440,
+      toolbar: {
+        get visible() {
+          return toolbarVisible;
+        },
+      },
+    };
+    hostWin.window = hostWin;
+    hostWin.top = hostWin;
+    hostWin.parent = hostWin;
+
+    const hostCtxObj: Record<string, unknown> = {
+      window: hostWin,
+      document: {
+        createElement(tag: string) {
+          if (tag === 'canvas') return new env.HostCanvas();
+          return {};
+        },
+      },
+      Screen: HostScreen,
+      Navigator: HostNavigator,
+      MediaDevices: HostMediaDevices,
+      navigator: hostNav,
+      HTMLIFrameElement: HostIFrameElement,
+      HTMLCanvasElement: env.HostCanvas,
+      CanvasRenderingContext2D: env.HostCtx2D,
+      OffscreenCanvas: env.HostOffscreenCanvas,
+      OffscreenCanvasRenderingContext2D: env.HostOffscreenCtx2D,
+      AnalyserNode: HostAnalyserNode,
+      VideoFrame: HostVideoFrame,
+      DOMException,
+      Intl,
+    };
+    const hostVm = vm.createContext(hostCtxObj);
+    for (const ctor of [
+      'Object',
+      'Function',
+      'TypeError',
+      'Error',
+      'WeakMap',
+      'WeakSet',
+      'Symbol',
+      'Reflect',
+      'Math',
+      'Number',
+      'String',
+      'Array',
+      'Uint8Array',
+      'Uint8ClampedArray',
+      'Float32Array',
+      'Promise',
+    ]) {
+      hostWin[ctor] = vm.runInContext(ctor, hostVm);
+    }
+    hostWin.Intl = Intl;
+    hostWin.DOMException = DOMException;
+    hostWin.VideoFrame = HostVideoFrame;
+
+    vm.runInContext(script!, hostVm);
+
+    // Mount two fresh unpatched child realms and access via contentWindow & contentDocument
+    const child1 = buildChildUnpatchedRealm(hostWin);
+    iframeChildWin = child1.childWin;
+    iframeChildDoc = child1.childDoc;
+    const iframeEl = new HostIFrameElement();
+    const cw = iframeEl.contentWindow as {
+      navigator: { webdriver: boolean; language: string };
+      screen: { width: number; availTop: number; availHeight: number };
+      devicePixelRatio: number;
+      Function: { prototype: { toString: (this: unknown) => string } };
+    };
+    expect(cw.navigator.webdriver).toBe(false);
+    expect(cw.navigator.language).toBe('ja-JP');
+    expect(cw.screen.width).toBe(1920);
+    expect(cw.screen.availTop).toBe(28);
+    expect(cw.screen.availHeight).toBe(1052);
+    expect(cw.devicePixelRatio).toBe(2);
+    expect(cw.Function.prototype.toString.call(env.HostCanvas.prototype.toDataURL)).toBe(
+      'function toDataURL() { [native code] }',
+    );
+
+    const child2 = buildChildUnpatchedRealm(hostWin);
+    iframeChildWin = null;
+    iframeChildDoc = child2.childDoc;
+    const cd = iframeEl.contentDocument as { defaultView: { navigator: { webdriver: boolean } } };
+    expect(cd.defaultView.navigator.webdriver).toBe(false);
+
+    // 2. outerWidth / outerHeight readonly getters + Linux availTop=28 / availHeight=1052
+    const outerDesc = Object.getOwnPropertyDescriptor(hostWin, 'outerHeight')!;
+    expect(outerDesc.set).toBeUndefined();
+    const outerWithToolbar = hostWin.outerHeight as number;
+    expect(outerWithToolbar).toBeGreaterThanOrEqual(720 + 82);
+    expect(outerWithToolbar).toBeLessThanOrEqual(720 + 88);
+    toolbarVisible = false;
+    expect(hostWin.outerHeight).toBe(720 + 28);
+    expect(hostWin.outerWidth).toBe(1280);
+
+    // 3. bitmaprenderer & transferControlToOffscreen('2d') do NOT flip Y; WebGL transferControlToOffscreen('webgl') DOES
+    const bmpCanvas = new env.HostCanvas();
+    bmpCanvas.getContext('bitmaprenderer');
+    const bmpBytes = Array.from(
+      Buffer.from(bmpCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
+    );
+    const twoDCanvas = new env.HostCanvas();
+    twoDCanvas.getContext('2d');
+    const twoDBytes = Array.from(
+      Buffer.from(twoDCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
+    );
+    expect(bmpBytes).toEqual(twoDBytes);
+
+    const offscreen2dCanvas = new env.HostCanvas();
+    const transferred2d = offscreen2dCanvas.transferControlToOffscreen();
+    transferred2d.getContext('2d');
+    const transferred2dBytes = Array.from(
+      Buffer.from(offscreen2dCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
+    );
+    expect(transferred2dBytes).toEqual(twoDBytes);
+
+    const offscreenGlCanvas = new env.HostCanvas();
+    const transferredGl = offscreenGlCanvas.transferControlToOffscreen();
+    transferredGl.getContext('webgl');
+    const transferredGlBytes = Array.from(
+      Buffer.from(offscreenGlCanvas.toDataURL().slice('data:image/raw;hex,'.length), 'hex'),
+    );
+    expect(transferredGlBytes.slice(0, env.W * 4)).not.toEqual(twoDBytes.slice(0, env.W * 4));
+
+    // 4. VideoFrame clones & perturbs canvas when noiseSeed > 0, and throws SecurityError under block-readback with scrubbed stack
+    capturedVideoFrameSources.length = 0;
+    const vfInstance = vm.runInContext(
+      'new VideoFrame(new HTMLCanvasElement())',
+      hostVm,
+    ) as HostVideoFrame;
+    expect(vfInstance).toBeInstanceOf(HostVideoFrame);
+    expect(capturedVideoFrameSources).toHaveLength(1);
+    const clonedSource = capturedVideoFrameSources[0] as InstanceType<typeof env.HostCanvas>;
+    expect(Array.from(clonedSource.backing)).toEqual(twoDBytes);
+
+    const blockedScript = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'block-readback',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+    });
+    const blockedSb = createDomSandbox().sandbox;
+    (blockedSb as Record<string, unknown>).VideoFrame = HostVideoFrame;
+    (blockedSb as Record<string, unknown>).DOMException = DOMException;
+    vm.runInNewContext(blockedScript!, blockedSb);
+    const vfErr = vm.runInNewContext(
+      `(() => {
+        try {
+          new VideoFrame(new HTMLCanvasElement());
+          return null;
+        } catch (err) {
+          return { name: err.name, message: err.message, stack: String(err.stack || '') };
+        }
+      })()`,
+      blockedSb,
+    ) as { name: string; message: string; stack: string };
+    expect(vfErr.name).toBe('SecurityError');
+    expect(vfErr.message).toMatch(
+      /Failed to construct 'VideoFrame': Tainted canvases may not be exported/i,
+    );
+    expect(vfErr.stack).not.toMatch(/makeReadbackError|PatchedVideoFrame|blockedToDataURL/);
+
+    // 5. Intl.DateTimeFormat default locale aligns with primaryLang ('ja-JP') while preserving explicit caller locale
+    const defaultDtfLocale = vm.runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().locale',
+      hostVm,
+    ) as string;
+    expect(defaultDtfLocale.toLowerCase().startsWith('ja')).toBe(true);
+    const explicitDtfLocale = vm.runInContext(
+      'new Intl.DateTimeFormat("fr-FR").resolvedOptions().locale',
+      hostVm,
+    ) as string;
+    expect(explicitDtfLocale.toLowerCase().startsWith('fr')).toBe(true);
+
+    // 6. AnalyserNode byte methods perturb non-silent bins deterministically while preserving 0 / 128 silence
+    const byteAnalyser = new HostAnalyserNode();
+    const byteFreq1 = new Uint8Array(4);
+    const byteFreq2 = new Uint8Array(4);
+    byteAnalyser.getByteFrequencyData(byteFreq1);
+    byteAnalyser.getByteFrequencyData(byteFreq2);
+    expect(Array.from(byteFreq1)).toEqual(Array.from(byteFreq2));
+    expect(byteFreq1[0]).toBe(0);
+
+    const byteTime1 = new Uint8Array(4);
+    byteAnalyser.getByteTimeDomainData(byteTime1);
+    expect(byteTime1[0]).toBe(128);
+    expect(byteTime1[3]).toBe(128);
+
+    // 7. MediaDevices.prototype.enumerateDevices returns deterministic 3-device permission-redacted desktop set with WebIDL toJSON()
+    const devices = (await vm.runInContext(
+      'navigator.mediaDevices.enumerateDevices()',
+      hostVm,
+    )) as Array<{ deviceId: string; kind: string; label: string; groupId: string; toJSON: () => unknown }>;
+    expect(typeof devices[0]?.toJSON).toBe('function');
+    expect(devices.map((d) => d.toJSON())).toEqual([
+      { deviceId: '', kind: 'audioinput', label: '', groupId: '' },
+      { deviceId: '', kind: 'videoinput', label: '', groupId: '' },
+      { deviceId: '', kind: 'audiooutput', label: '', groupId: '' },
+    ]);
   });
 });

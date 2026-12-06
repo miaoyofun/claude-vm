@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
   buildChromiumFingerprintArgs,
   cloneFingerprintIdentity,
+  generateDisplayIdentity,
   generateFingerprint,
   rotateFingerprintIdentity,
 } from '@claudedeck/fingerprint';
@@ -22,6 +23,7 @@ import {
   parseProxyContent,
   probeNodeTcpLatency,
   readDiscoveredProxyClientContent,
+  validateProxyChainCompatibility,
   verifyExitThroughProxy,
 } from '@claudedeck/proxy-core';
 import {
@@ -48,11 +50,14 @@ import {
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxySourceSchema,
+  PruneCachesInputSchema,
+  PruneCachesResultSchema,
   ReadJailedMountFileInputSchema,
   RefreshProxySourceInputSchema,
   RemoteVpsConfigSchema,
   ResetIdentityModeSchema,
   SaveProxyChainInputSchema,
+  StorageDiagnosticsReportSchema,
   UpdateClaudeAccountMetaInputSchema,
   UpdateProfileInputSchema,
   VerifyAllProfilesEgressInputSchema,
@@ -97,12 +102,16 @@ import {
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
+  type PruneCachesInput,
+  type PruneCachesResult,
   type ReadJailedMountFileInput,
   type RefreshProxySourceResult,
   type RemoteVpsConfig,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
   type SaveProxyChainInput,
+  type StorageCategoryEntry,
+  type StorageDiagnosticsReport,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
   type VerifyAllProfilesEgressInput,
@@ -143,10 +152,77 @@ const JAILED_PREVIEW_BINARY_SNIFF_BYTES = 4 * 1024;
 const JAILED_PREVIEW_MAX_UTF8_BYTES = 128 * 1024;
 const EGRESS_FRESHNESS_MAX_AGE_MS = 5 * 60 * 1000;
 const BATCH_EGRESS_MAX_CONCURRENCY = 3;
+const MAX_HISTORICAL_PROXY_ENTRIES = 2048;
+
+const MIHOMO_BINARY_REQUIRED_PROTOCOLS = new Set<string>([
+  'vless',
+  'vmess',
+  'trojan',
+  'ss',
+  'hysteria2',
+  'tuic',
+  'anytls',
+  'ssh',
+]);
+
+const CHROMIUM_CACHE_DIR_NAMES = [
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+] as const;
+
+const IGNORABLE_PRUNE_RM_CODES = new Set(['ENOENT', 'EBUSY', 'EPERM', 'EACCES']);
 
 const ClientIdSchema = z.string().min(1).max(128);
+const BoundedEntityIdSchema = z.string().trim().min(1).max(128);
+const OptionalCloneNameSchema = z.string().max(120).optional();
+const NodeIdsListSchema = z.array(BoundedEntityIdSchema).max(4096);
 const ProfileIdUuidSchema = z.string().uuid();
 const TileProfileIdsSchema = z.tuple([z.string().uuid(), z.string().uuid()]);
+
+function resolveHostScratchRootName(): string {
+  if (process.platform === 'win32') {
+    return 'claudedeck-scratch';
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return `claudedeck-scratch-${String(uid)}`;
+}
+
+function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries = MAX_HISTORICAL_PROXY_ENTRIES,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    map.delete(oldestKey);
+  }
+}
+
+function formatCompactBytes(bytes: number): string {
+  const safe = Math.max(0, Math.trunc(bytes));
+  if (safe < 1024) {
+    return `${safe} B`;
+  }
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let value = safe / 1024;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  return `${value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${units[unitIdx]!}`;
+}
 
 function buildNodeRefreshIdentityKey(
   node: Pick<ProxyNode, 'protocol' | 'server' | 'port' | 'name'>,
@@ -215,6 +291,47 @@ export interface RuntimeDriverLike {
   setOnReconnectExhausted?(handler: (profileId: string, err: Error) => void): void;
 }
 
+interface RuntimeStorageFootprintSnapshot {
+  vmStatus: 'running' | 'stopped' | 'not-created' | 'unavailable';
+  vmAllocatedBytes: number;
+  vmLogicalBytes: number;
+  vmReclaimableBytes: number;
+  guestRootUsedBytes: number | null;
+  guestRootTotalBytes: number | null;
+  limaCacheAllocatedBytes: number;
+  limaCacheLogicalBytes?: number;
+  limaCacheReclaimableBytes: number;
+  statusNote: string | null;
+}
+
+interface RuntimePruneStorageResult {
+  limaReclaimedBytes: number;
+  guestReclaimedBytes: number;
+  limaStatus: 'pruned' | 'skipped' | 'failed';
+  limaDetail: string;
+  guestStatus: 'pruned' | 'skipped' | 'failed';
+  guestDetail: string;
+}
+
+interface RuntimeStorageCapable {
+  stopAll?(options?: { stopBaseVm?: boolean }): Promise<void>;
+  inspectStorageFootprint?(
+    knownProfileIds?: readonly string[],
+  ): Promise<RuntimeStorageFootprintSnapshot>;
+  pruneStorageCaches?(options?: {
+    limaDownloadCache?: boolean;
+    guestVmCaches?: boolean;
+    knownProfileIds?: readonly string[];
+  }): Promise<RuntimePruneStorageResult>;
+}
+
+export interface MihomoUnexpectedExitContext {
+  profileId?: string;
+  mixedPort?: number;
+  dnsPort?: number;
+  recentStderr?: string;
+}
+
 export interface MihomoManagerLike {
   findBinaryPath(): string | null;
   isRunning(): boolean;
@@ -231,12 +348,18 @@ export interface MihomoManagerLike {
   }>;
   stop(): Promise<void>;
   setOnUnexpectedExit?(
-    handler: (code: number | null, signal: NodeJS.Signals | null) => void,
+    handler: (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      context?: MihomoUnexpectedExitContext,
+    ) => void,
   ): void;
 }
 
 export interface DeckServiceOptions {
   dataDir: string;
+  userDataDir?: string;
+  appBundlePath?: string;
   homeDir?: string;
   safeStorage?: SafeStorageAdapter | null;
   directoryPicker?: () => Promise<string | null>;
@@ -278,6 +401,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public readonly store: DeckStateStore;
 
   private readonly homeDir?: string;
+  private readonly userDataDir: string | null;
+  private readonly appBundlePath: string | null;
   private readonly directoryPicker?: () => Promise<string | null>;
   private readonly vncPopoutOpener?: (profileId: string) => Promise<{ opened: boolean }>;
   private readonly vncPopoutCloser?: (profileId: string) => void;
@@ -298,7 +423,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly inFlightRuntimeStarts = new Map<string, Promise<RuntimeInstanceInfo>>();
   private readonly abortedInFlightStarts = new WeakMap<
     Promise<RuntimeInstanceInfo>,
-    { reason: 'shutdown' | 'mihomo-exit' | 'stopped'; errorMessage: string }
+    {
+      reason: 'shutdown' | 'mihomo-exit' | 'stopped';
+      errorMessage: string;
+      scopedErrorStatus?: boolean;
+    }
   >();
   private readonly pendingProfileDeletions = new Set<string>();
   private readonly managedSessionCounts = new Map<string, number>();
@@ -314,6 +443,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   constructor(options: DeckServiceOptions) {
     this.dataDir = path.resolve(options.dataDir);
+    this.userDataDir =
+      typeof options.userDataDir === 'string' && options.userDataDir.trim().length > 0
+        ? path.resolve(options.userDataDir)
+        : path.basename(this.dataDir) === 'claude-vm-data'
+          ? path.dirname(this.dataDir)
+          : null;
+    this.appBundlePath =
+      typeof options.appBundlePath === 'string' && options.appBundlePath.trim().length > 0
+        ? path.resolve(options.appBundlePath)
+        : null;
     this.autoExecLima = options.autoExecLima ?? false;
     this.probeHostPortsOnAllocate = options.probeHostPorts ?? options.mihomoManager === undefined;
     this.portFreeProbe =
@@ -336,11 +475,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
     this.installMihomoFn = options.installMihomoFn ?? installMihomoBinaryCore;
     this.egressEndpointUrls = options.egressEndpointUrls;
 
-    const onMihomoUnexpectedExit = (): void => {
-      void this.handleMihomoUnexpectedExit();
+    const onMihomoUnexpectedExit = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      context?: MihomoUnexpectedExitContext,
+    ): void => {
+      void this.handleMihomoUnexpectedExit(code, signal, context);
     };
     const mihomoOptions: ConstructorParameters<typeof MihomoSidecarManager>[0] & {
-      onUnexpectedExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+      onUnexpectedExit?: (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+        context?: MihomoUnexpectedExitContext,
+      ) => void;
     } = {
       workDir: path.join(this.dataDir, 'mihomo'),
       onUnexpectedExit: onMihomoUnexpectedExit,
@@ -626,9 +773,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     const displayChanging =
       input.display !== undefined &&
-      (input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
-        input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
-        input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
+      (input.display === null
+        ? true
+        : input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
+          input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
+          input.display.pixelRatio !== existing.fingerprint.display.pixelRatio ||
+          existing.fingerprint.display.customConfigured !== true);
 
     const securityFieldChanging =
       nextProxyMode !== existing.proxy.mode ||
@@ -647,7 +797,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       securityFieldChanging
     ) {
       throw new Error(
-        'Cannot modify proxy, locale, or runtime target while profile is running or has an open isolated window. Stop the profile and close its isolated window first.',
+        'Cannot modify proxy, locale, display, or runtime target while profile is running or has an open isolated window. Stop the profile and close its isolated window first.',
       );
     }
 
@@ -717,25 +867,38 @@ export class DeckService implements ClaudeDeckBridgeApi {
         };
 
     const nextFingerprint =
-      input.display !== undefined
+      input.display === null
         ? {
             ...existing.fingerprint,
-            display: {
-              screenWidth: input.display.screenWidth,
-              screenHeight: input.display.screenHeight,
-              windowWidth: Math.max(
-                800,
-                Math.min(input.display.screenWidth, Math.floor(input.display.screenWidth * 0.85)),
-              ),
-              windowHeight: Math.max(
-                600,
-                Math.min(input.display.screenHeight, Math.floor(input.display.screenHeight * 0.85)),
-              ),
-              pixelRatio: input.display.pixelRatio,
-              customConfigured: true,
-            },
+            display: generateDisplayIdentity({
+              excludeResolution: {
+                screenWidth: existing.fingerprint.display.screenWidth,
+                screenHeight: existing.fingerprint.display.screenHeight,
+              },
+            }),
           }
-        : existing.fingerprint;
+        : input.display !== undefined
+          ? {
+              ...existing.fingerprint,
+              display: {
+                screenWidth: input.display.screenWidth,
+                screenHeight: input.display.screenHeight,
+                windowWidth: Math.max(
+                  800,
+                  Math.min(input.display.screenWidth, Math.floor(input.display.screenWidth * 0.85)),
+                ),
+                windowHeight: Math.max(
+                  600,
+                  Math.min(
+                    input.display.screenHeight,
+                    Math.floor(input.display.screenHeight * 0.85),
+                  ),
+                ),
+                pixelRatio: input.display.pixelRatio,
+                customConfigured: true,
+              },
+            }
+          : existing.fingerprint;
 
     const candidate = ProfileSchema.parse({
       ...existing,
@@ -795,7 +958,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return updated;
   }
 
-  public async deleteProfile(profileId: string): Promise<void> {
+  public async deleteProfile(rawProfileId: string): Promise<void> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const existing = this.store.getState().profiles.find((p) => p.id === profileId);
     if (!existing) {
       throw new Error(`Profile "${profileId}" not found.`);
@@ -832,7 +996,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
-  public async cloneProfile(profileId: string, newName?: string): Promise<Profile> {
+  public async cloneProfile(rawProfileId: string, rawNewName?: string): Promise<Profile> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    const newName = OptionalCloneNameSchema.parse(rawNewName);
     const cloned = await this.runExclusiveProfileAllocation(async () => {
       const snapshot = this.store.getState();
       const sourceSnapshot = snapshot.profiles.find((p) => p.id === profileId);
@@ -949,9 +1115,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async resetProfileIdentity(
-    profileId: string,
+    rawProfileId: string,
     rawMode: ResetIdentityMode,
   ): Promise<Profile> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const mode = ResetIdentityModeSchema.parse(rawMode);
 
     const existingBeforeReset = this.store.getState().profiles.find((p) => p.id === profileId);
@@ -1020,9 +1187,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async addAuthorizedMount(
-    profileId: string,
+    rawProfileId: string,
     mount: { hostPath: string; guestAlias: string; readOnly?: boolean },
   ): Promise<Profile> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     return this.store.mutate((draft) => {
       const idx = draft.profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) {
@@ -1050,7 +1218,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
-  public async removeAuthorizedMount(profileId: string, mountId: string): Promise<Profile> {
+  public async removeAuthorizedMount(rawProfileId: string, rawMountId: string): Promise<Profile> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    const mountId = BoundedEntityIdSchema.parse(rawMountId);
     return this.store.mutate((draft) => {
       const idx = draft.profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) {
@@ -1447,7 +1617,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           );
           for (const chain of draft.proxyChains) {
             if (liveBrokenChainIds.has(chain.id)) {
-              this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+              setBoundedMapEntry(this.historicalProxyChainsById, chain.id, structuredClone(chain));
             }
           }
 
@@ -1923,7 +2093,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
-  public async deleteProxySource(sourceId: string): Promise<ProxiesStateSnapshot> {
+  public async deleteProxySource(rawSourceId: string): Promise<ProxiesStateSnapshot> {
+    const sourceId = BoundedEntityIdSchema.parse(rawSourceId);
     return this.runExclusiveForSource(sourceId, () =>
       this.withProxyPoolMutationLock(async () => {
         const initialState = this.store.getState();
@@ -2004,7 +2175,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             const broken = chain.hopNodeIds.some((hopId) => removedNodeIds.has(hopId));
             if (broken) {
               removedChainIds.add(chain.id);
-              this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+              setBoundedMapEntry(this.historicalProxyChainsById, chain.id, structuredClone(chain));
             }
             return !broken;
           });
@@ -2056,11 +2227,18 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     return this.withProxyPoolMutationLock(async () => {
       const initialState = this.store.getState();
-      const initialNodeIdSet = new Set(initialState.proxyNodes.map((n) => n.id));
+      const initialNodeById = new Map(initialState.proxyNodes.map((n) => [n.id, n]));
+      const initialHopNodes: ProxyNode[] = [];
       for (const hopId of input.hopNodeIds) {
-        if (!initialNodeIdSet.has(hopId)) {
+        const hopNode = initialNodeById.get(hopId);
+        if (!hopNode) {
           throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
         }
+        initialHopNodes.push(hopNode);
+      }
+      const initialCompat = validateProxyChainCompatibility(initialHopNodes);
+      if (!initialCompat.valid) {
+        throw new Error(initialCompat.reason ?? 'Incompatible proxy chain configuration.');
       }
 
       const trimmedChainId = input.id?.trim() || null;
@@ -2087,11 +2265,18 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
       let savedChain: ProxyChain | null = null;
       this.store.mutate((draft) => {
-        const nodeIdSet = new Set(draft.proxyNodes.map((n) => n.id));
+        const draftNodeById = new Map(draft.proxyNodes.map((n) => [n.id, n]));
+        const draftHopNodes: ProxyNode[] = [];
         for (const hopId of input.hopNodeIds) {
-          if (!nodeIdSet.has(hopId)) {
+          const hopNode = draftNodeById.get(hopId);
+          if (!hopNode) {
             throw new Error(`Proxy node "${hopId}" in chain does not exist.`);
           }
+          draftHopNodes.push(hopNode);
+        }
+        const draftCompat = validateProxyChainCompatibility(draftHopNodes);
+        if (!draftCompat.valid) {
+          throw new Error(draftCompat.reason ?? 'Incompatible proxy chain configuration.');
         }
 
         const liveHopsChanged = areChainHopsMutated(draft);
@@ -2141,7 +2326,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
 
       if (savedChain) {
-        this.historicalProxyChainsById.set(
+        setBoundedMapEntry(
+          this.historicalProxyChainsById,
           (savedChain as ProxyChain).id,
           structuredClone(savedChain),
         );
@@ -2151,7 +2337,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
-  public async deleteProxyChain(chainId: string): Promise<ProxiesStateSnapshot> {
+  public async deleteProxyChain(rawChainId: string): Promise<ProxiesStateSnapshot> {
+    const chainId = BoundedEntityIdSchema.parse(rawChainId);
     return this.withProxyPoolMutationLock(async () => {
       await this.stopAffectedProfilesLoop(
         (profile) => profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId,
@@ -2166,7 +2353,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
         for (const chain of draft.proxyChains) {
           if (chain.id === chainId) {
-            this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+            setBoundedMapEntry(this.historicalProxyChainsById, chain.id, structuredClone(chain));
           }
         }
         draft.proxyChains = draft.proxyChains.filter((c) => c.id !== chainId);
@@ -2196,7 +2383,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
   }
 
-  public async probeNodesLatency(nodeIds?: string[]): Promise<ProxiesStateSnapshot> {
+  public async probeNodesLatency(rawNodeIds?: string[]): Promise<ProxiesStateSnapshot> {
+    const nodeIds = rawNodeIds !== undefined ? NodeIdsListSchema.parse(rawNodeIds) : undefined;
     const state = this.store.getState();
     const targetSet = nodeIds && nodeIds.length > 0 ? new Set(nodeIds) : null;
     const targets = state.proxyNodes.filter((n) => (targetSet ? targetSet.has(n.id) : true));
@@ -2270,7 +2458,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return this.getProxiesState();
   }
 
-  public async verifyProfileEgress(profileId: string): Promise<EgressCheckResult> {
+  public async verifyProfileEgress(rawProfileId: string): Promise<EgressCheckResult> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     if (this.installingMihomo) {
       throw new Error(
         'Cannot verify profile egress while Mihomo binary installation is in progress. Wait for installation to finish.',
@@ -2356,7 +2545,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     let strictNodeIds: Set<string>;
     try {
       strictNodeIds = this.assertBoundProxyNodesRehydratableStrict(state, profile);
-      await this.syncMihomoSidecar({ strictNodeIds });
+      await this.syncMihomoSidecar({ strictNodeIds, targetProfile: profile });
     } catch (err) {
       const isRunningBeforeErr = this.runtimeManager.getStatus(profileId)?.status === 'running';
       const hasOpenWinBeforeErr =
@@ -2409,6 +2598,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       mixedPort: profile.proxy.dedicatedMixedPort,
       expectedCountryCode: profile.proxy.expectedCountryCode,
       localeMode: profile.geo.localeMode,
+      verifySocks5Handshake: true,
       ...(this.egressEndpointUrls && this.egressEndpointUrls.length > 0
         ? { endpointUrls: this.egressEndpointUrls }
         : {}),
@@ -2559,7 +2749,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return sanitizedResult;
   }
 
-  public async startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
+  public async startProfileRuntime(rawProfileId: string): Promise<RuntimeInstanceInfo> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const state = this.store.getState();
     const profile = state.profiles.find((p) => p.id === profileId);
     if (!profile) {
@@ -2606,6 +2797,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
         if (latestProfile.proxy.targetId) {
           this.assertBoundProxyNodesRehydratableStrict(latestState, latestProfile);
+          if (this.mihomo.findBinaryPath() === null) {
+            const requiredProto = this.getRequiredMihomoProtocolForProfile(
+              latestState,
+              latestProfile,
+            );
+            if (requiredProto) {
+              throw new Error(
+                `Mihomo proxy binary is not installed, which is required for "${requiredProto.toUpperCase()}" outbound nodes on profile "${latestProfile.name}". Install Mihomo in Proxies & Network before starting this profile.`,
+              );
+            }
+          }
         }
 
         this.store.mutate((draft) => {
@@ -2654,7 +2856,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             this.store.mutate((draft) => {
               const target = draft.profiles.find((p) => p.id === profileId);
               if (target) {
-                target.status = 'stopped';
+                target.status = postAbort?.scopedErrorStatus ? 'error' : 'stopped';
                 target.claudeAccount = {
                   ...target.claudeAccount,
                   activeSessionCount: liveCount,
@@ -2718,7 +2920,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             this.store.mutate((draft) => {
               const target = draft.profiles.find((p) => p.id === profileId);
               if (target) {
-                target.status = 'stopped';
+                target.status = abortInfo.scopedErrorStatus ? 'error' : 'stopped';
                 target.claudeAccount = {
                   ...target.claudeAccount,
                   activeSessionCount: liveCount,
@@ -2765,7 +2967,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return startPromise;
   }
 
-  public async stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
+  public async stopProfileRuntime(rawProfileId: string): Promise<RuntimeInstanceInfo> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const inFlight = this.inFlightRuntimeStarts.get(profileId);
     if (inFlight) {
       this.abortedInFlightStarts.set(inFlight, {
@@ -2794,14 +2997,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async openWorkbenchSurface(
-    profileId: string,
+    rawProfileId: string,
     rawSurface: WorkbenchSurface,
   ): Promise<RuntimeInstanceInfo> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const surface = WorkbenchSurfaceSchema.parse(rawSurface);
     return this.runtimeManager.openSurface(profileId, surface);
   }
 
-  public async openVncPopoutWindow(profileId: string): Promise<{ opened: boolean }> {
+  public async openVncPopoutWindow(rawProfileId: string): Promise<{ opened: boolean }> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const status = this.runtimeManager.getStatus(profileId);
     if (!status || status.status !== 'running') {
       throw new Error(
@@ -2814,11 +3019,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return this.vncPopoutOpener(profileId);
   }
 
-  public async getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {
+  public async getRuntimeStatus(rawProfileId: string): Promise<RuntimeInstanceInfo | null> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     return this.runtimeManager.getStatus(profileId);
   }
 
-  public async getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport> {
+  public async getProfileDiagnostics(rawProfileId: string): Promise<ProfileDiagnosticsReport> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
     const state = this.store.getState();
     const profile = state.profiles.find((p) => p.id === profileId);
     if (!profile) {
@@ -3069,7 +3276,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
     const latestState = this.store.getState();
     const strictNodeIds = this.assertBoundProxyNodesRehydratableStrict(latestState, updatedProfile);
-    await this.syncMihomoSidecar({ strictNodeIds });
+    await this.syncMihomoSidecar({ strictNodeIds, targetProfile: updatedProfile });
 
     if (!this.isolatedWindowManager) {
       throw new Error(
@@ -3400,12 +3607,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     await this.isolatedWindowManager?.closeAll().catch(() => undefined);
-    await this.mihomo.stop().catch(() => undefined);
 
-    if (typeof this.runtimeManager.stopAll === 'function') {
+    const runtimeWithStopAll = this.runtimeManager as RuntimeStorageCapable;
+    if (typeof runtimeWithStopAll.stopAll === 'function') {
       await this.withBoundedShutdownTimeout(
-        this.runtimeManager.stopAll().catch(() => undefined),
-        15_000,
+        runtimeWithStopAll.stopAll({ stopBaseVm: true }).catch(() => undefined),
+        30_000,
       );
     } else {
       const busyIds = new Set<string>(inFlightIds);
@@ -3418,6 +3625,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
         Array.from(busyIds).map((profileId) => this.runtimeManager.stop(profileId)),
       );
     }
+
+    await this.mihomo.stop().catch(() => undefined);
 
     this.managedSessionCounts.clear();
   }
@@ -3440,7 +3649,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   private getProfileScratchToolDir(profileId: string): string {
-    return path.join(os.tmpdir(), 'claudedeck-scratch', 'scratch-tools', profileId);
+    return path.join(os.tmpdir(), resolveHostScratchRootName(), 'scratch-tools', profileId);
   }
 
   private createJailedBridgeForProfile(profileId: string): JailedProjectBridge {
@@ -3550,7 +3759,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     chains: readonly ProxyChain[],
   ): void {
     for (const node of nodes) {
-      this.historicalProxyNodesById.set(node.id, {
+      setBoundedMapEntry(this.historicalProxyNodesById, node.id, {
         id: node.id,
         dedupKey: this.buildNodeDedupKey(node),
         protocol: node.protocol,
@@ -3562,7 +3771,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
     }
     for (const chain of chains) {
-      this.historicalProxyChainsById.set(chain.id, structuredClone(chain));
+      setBoundedMapEntry(this.historicalProxyChainsById, chain.id, structuredClone(chain));
     }
   }
 
@@ -3887,7 +4096,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (!rawChains || rawChains.length === 0) {
       return [];
     }
-    const validNodeIds = new Set(importedNodes.map((n) => n.id));
+    const nodeById = new Map(importedNodes.map((n) => [n.id, n]));
     const validated: ProxyChain[] = [];
     for (const rawChain of rawChains) {
       const parsed = ProxyChainSchema.safeParse(rawChain);
@@ -3898,7 +4107,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (uniqueHops.size !== parsed.data.hopNodeIds.length) {
         continue;
       }
-      if (!parsed.data.hopNodeIds.every((hopId) => validNodeIds.has(hopId))) {
+      const hopNodes: ProxyNode[] = [];
+      let allHopsExist = true;
+      for (const hopId of parsed.data.hopNodeIds) {
+        const node = nodeById.get(hopId);
+        if (!node) {
+          allHopsExist = false;
+          break;
+        }
+        hopNodes.push(node);
+      }
+      if (!allHopsExist || !validateProxyChainCompatibility(hopNodes).valid) {
         continue;
       }
       validated.push(parsed.data);
@@ -3948,6 +4167,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
     };
 
     addPathVariants(this.dataDir);
+    if (this.userDataDir) {
+      addPathVariants(this.userDataDir);
+    }
+    if (this.appBundlePath) {
+      addPathVariants(this.appBundlePath);
+    }
     addPathVariants(os.homedir());
     if (this.homeDir) {
       addPathVariants(this.homeDir);
@@ -4078,10 +4303,16 @@ export class DeckService implements ClaudeDeckBridgeApi {
     if (runtimeDir.startsWith(`${runtimesRoot}${path.sep}`)) {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }
-    const tmpScratchRoot = path.resolve(os.tmpdir(), 'claudedeck-scratch', 'scratch-tools');
-    const tmpScratchDir = path.resolve(tmpScratchRoot, profileId);
-    if (tmpScratchDir.startsWith(`${tmpScratchRoot}${path.sep}`)) {
-      fs.rmSync(tmpScratchDir, { recursive: true, force: true });
+    for (const scratchRootName of new Set([resolveHostScratchRootName(), 'claudedeck-scratch'])) {
+      const tmpScratchRoot = path.resolve(os.tmpdir(), scratchRootName, 'scratch-tools');
+      const tmpScratchDir = path.resolve(tmpScratchRoot, profileId);
+      if (tmpScratchDir.startsWith(`${tmpScratchRoot}${path.sep}`)) {
+        try {
+          fs.rmSync(tmpScratchDir, { recursive: true, force: true });
+        } catch {
+          // Ignore permissions on legacy shared scratch root owned by another UID
+        }
+      }
     }
     const legacyScratchToolsRoot = path.resolve(this.dataDir, 'scratch-tools');
     const legacyScratchToolDir = path.resolve(legacyScratchToolsRoot, profileId);
@@ -4090,10 +4321,115 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
-  private async handleMihomoUnexpectedExit(): Promise<void> {
+  private getRequiredMihomoProtocolForProfile(
+    state: { proxyNodes: readonly ProxyNode[]; proxyChains: readonly ProxyChain[] },
+    profile: Profile,
+  ): string | null {
+    const targetId = profile.proxy.targetId;
+    if (!targetId) {
+      return null;
+    }
+    const nodeById = new Map(state.proxyNodes.map((n) => [n.id, n]));
+    const candidateNodes: ProxyNode[] = [];
+    if (profile.proxy.mode === 'node') {
+      const node = nodeById.get(targetId);
+      if (node) {
+        candidateNodes.push(node);
+      }
+    } else if (profile.proxy.mode === 'chain') {
+      const chain = state.proxyChains.find((c) => c.id === targetId);
+      if (chain) {
+        for (const hopId of chain.hopNodeIds) {
+          const hop = nodeById.get(hopId);
+          if (hop) {
+            candidateNodes.push(hop);
+          }
+        }
+      }
+    }
+    for (const node of candidateNodes) {
+      const proto = node.protocol.toLowerCase();
+      if (MIHOMO_BINARY_REQUIRED_PROTOCOLS.has(proto)) {
+        return proto;
+      }
+    }
+    return null;
+  }
+
+  public async handleMihomoUnexpectedExit(
+    code: number | null = null,
+    signal: NodeJS.Signals | null = null,
+    context?: MihomoUnexpectedExitContext,
+  ): Promise<void> {
     if (this.isShuttingDown) {
       return;
     }
+
+    const scopedProfileId =
+      typeof context?.profileId === 'string' && context.profileId.trim().length > 0
+        ? context.profileId.trim()
+        : null;
+
+    const exitSummaryParts: string[] = [];
+    if (code !== null && code !== undefined) {
+      exitSummaryParts.push(`code=${String(code)}`);
+    }
+    if (signal) {
+      exitSummaryParts.push(`signal=${String(signal)}`);
+    }
+    const exitMeta = exitSummaryParts.length > 0 ? ` (${exitSummaryParts.join(', ')})` : '';
+    const rawStderrSnippet =
+      typeof context?.recentStderr === 'string'
+        ? context.recentStderr.replace(/\s+/g, ' ').trim().slice(0, 320)
+        : '';
+
+    if (scopedProfileId) {
+      this.lastEgressByProfile.delete(scopedProfileId);
+      const targetProfile = this.store.getState().profiles.find((p) => p.id === scopedProfileId);
+      const mountPaths = targetProfile ? targetProfile.authorizedMounts.map((m) => m.hostPath) : [];
+      const rawScopedMessage = rawStderrSnippet
+        ? `Mihomo proxy sidecar exited unexpectedly${exitMeta}: ${rawStderrSnippet}; runtime stopped (fail-closed).`
+        : `Mihomo proxy sidecar exited unexpectedly${exitMeta}; runtime stopped (fail-closed).`;
+      const sanitizedScopedMessage = this.redactErrorForState(rawScopedMessage, mountPaths);
+
+      const inFlightStart = this.inFlightRuntimeStarts.get(scopedProfileId);
+      if (inFlightStart) {
+        this.abortedInFlightStarts.set(inFlightStart, {
+          reason: 'mihomo-exit',
+          errorMessage: sanitizedScopedMessage,
+          scopedErrorStatus: true,
+        });
+        this.inFlightRuntimeStarts.delete(scopedProfileId);
+      }
+
+      this.safeCloseVncPopout(scopedProfileId);
+      await this.isolatedWindowManager?.closeWindow(scopedProfileId).catch(() => undefined);
+      await this.runtimeManager.stop(scopedProfileId).catch(() => undefined);
+      this.managedSessionCounts.set(scopedProfileId, 0);
+
+      if (targetProfile) {
+        const nowIso = new Date().toISOString();
+        this.store.mutate((draft) => {
+          const target = draft.profiles.find((p) => p.id === scopedProfileId);
+          if (target) {
+            target.status = 'error';
+            target.claudeAccount = {
+              ...target.claudeAccount,
+              activeSessionCount: 0,
+            };
+            target.lastError = this.redactErrorForState(
+              rawScopedMessage,
+              target.authorizedMounts.map((m) => m.hostPath),
+            );
+            target.updatedAt = nowIso;
+          }
+        });
+      }
+
+      this.safeBroadcastState('mihomo-unexpected-exit');
+      return;
+    }
+
     this.lastEgressByProfile.clear();
     const inFlightIds = Array.from(this.inFlightRuntimeStarts.keys());
     for (const [profileId, startPromise] of this.inFlightRuntimeStarts.entries()) {
@@ -4260,6 +4596,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   private async syncMihomoSidecar(options?: {
     strictNodeIds?: ReadonlySet<string>;
+    targetProfile?: Profile;
   }): Promise<void> {
     const state = this.store.getState();
     const chainById = new Map(state.proxyChains.map((c) => [c.id, c]));
@@ -4312,11 +4649,786 @@ export class DeckService implements ClaudeDeckBridgeApi {
       typeof applyRes.usingBinary === 'boolean'
         ? applyRes.usingBinary
         : Boolean(applyRes.binaryPath);
+    if (!usingBinary && options?.targetProfile) {
+      const requiredProto = this.getRequiredMihomoProtocolForProfile(state, options.targetProfile);
+      if (requiredProto) {
+        throw new Error(
+          `Mihomo proxy binary is not installed, which is required for "${requiredProto.toUpperCase()}" outbound nodes on profile "${options.targetProfile.name}". Install Mihomo in Proxies & Network before verifying or launching this profile.`,
+        );
+      }
+    }
     if (hasRequiredProxyBinding && applyRes.running === false && usingBinary) {
       throw new Error(
         'Mihomo proxy sidecar failed to start required profile listeners; aborting fail-closed.',
       );
     }
+  }
+
+  private async measurePathFootprint(
+    targetPath: string,
+    seenInodes = new Set<string>(),
+    shouldSkip?: (absPath: string, entryName: string) => boolean,
+  ): Promise<{ exists: boolean; allocatedBytes: number; logicalBytes: number }> {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.lstat(targetPath);
+    } catch {
+      return { exists: false, allocatedBytes: 0, logicalBytes: 0 };
+    }
+    if (stat.isSymbolicLink()) {
+      return { exists: true, allocatedBytes: 0, logicalBytes: 0 };
+    }
+    if (stat.isFile()) {
+      if (stat.dev > 0 && stat.ino > 0) {
+        const inodeKey = `${stat.dev}:${stat.ino}`;
+        if (seenInodes.has(inodeKey)) {
+          return { exists: true, allocatedBytes: 0, logicalBytes: 0 };
+        }
+        seenInodes.add(inodeKey);
+      }
+      const logicalBytes = Math.max(0, Math.trunc(stat.size));
+      const allocatedBytes =
+        typeof stat.blocks === 'number' && stat.blocks > 0
+          ? Math.max(0, Math.trunc(stat.blocks * 512))
+          : logicalBytes;
+      return { exists: true, allocatedBytes, logicalBytes };
+    }
+    if (!stat.isDirectory()) {
+      return { exists: true, allocatedBytes: 0, logicalBytes: 0 };
+    }
+
+    let dirEntries: fs.Dirent[];
+    try {
+      dirEntries = await fs.promises.readdir(targetPath, { withFileTypes: true });
+    } catch {
+      return { exists: true, allocatedBytes: 0, logicalBytes: 0 };
+    }
+
+    let allocatedBytes = 0;
+    let logicalBytes = 0;
+    for (const entry of dirEntries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const childPath = path.join(targetPath, entry.name);
+      if (shouldSkip?.(childPath, entry.name)) {
+        continue;
+      }
+      const child = await this.measurePathFootprint(childPath, seenInodes, shouldSkip);
+      allocatedBytes += child.allocatedBytes;
+      logicalBytes += child.logicalBytes;
+    }
+    return { exists: true, allocatedBytes, logicalBytes };
+  }
+
+  private collectPrunableElectronCacheTargets(
+    knownProfileIds: ReadonlySet<string>,
+    openWindowIds: ReadonlySet<string>,
+  ): string[] {
+    if (!this.userDataDir || !fs.existsSync(this.userDataDir)) {
+      return [];
+    }
+    const targets: string[] = [];
+    const normalizedDataDir = path.resolve(this.dataDir);
+
+    const pushIfSafeInsideUserData = (candidate: string): void => {
+      const resolved = path.resolve(candidate);
+      if (
+        !resolved.startsWith(`${this.userDataDir!}${path.sep}`) ||
+        resolved === normalizedDataDir ||
+        resolved.startsWith(`${normalizedDataDir}${path.sep}`)
+      ) {
+        return;
+      }
+      try {
+        const st = fs.lstatSync(resolved);
+        if (!st.isSymbolicLink()) {
+          targets.push(resolved);
+        }
+      } catch {
+        // Entry does not exist
+      }
+    };
+
+    for (const cacheDirName of CHROMIUM_CACHE_DIR_NAMES) {
+      pushIfSafeInsideUserData(path.join(this.userDataDir, cacheDirName));
+    }
+
+    const partitionsRoot = path.join(this.userDataDir, 'Partitions');
+    try {
+      const partStat = fs.lstatSync(partitionsRoot);
+      if (partStat.isDirectory() && !partStat.isSymbolicLink()) {
+        for (const entry of fs.readdirSync(partitionsRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) {
+            continue;
+          }
+          const partPath = path.join(partitionsRoot, entry.name);
+          if (entry.name.startsWith('claudedeck-p-')) {
+            const ownerId = entry.name.slice('claudedeck-p-'.length);
+            if (openWindowIds.has(ownerId)) {
+              // Never unlink cache directories underneath an open Isolated Window mid-session!
+              continue;
+            }
+            if (!knownProfileIds.has(ownerId)) {
+              pushIfSafeInsideUserData(partPath);
+              continue;
+            }
+          }
+          // Known stopped partition: ONLY target safe Chromium cache subdirectories, NEVER Cookies / Local Storage / IndexedDB!
+          for (const cacheDirName of CHROMIUM_CACHE_DIR_NAMES) {
+            pushIfSafeInsideUserData(path.join(partPath, cacheDirName));
+          }
+        }
+      }
+    } catch {
+      // No Partitions directory yet
+    }
+
+    return targets;
+  }
+
+  private async removePrunableTargetBestEffort(target: string): Promise<void> {
+    try {
+      await fs.promises.rm(target, { recursive: true, force: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (typeof code === 'string' && IGNORABLE_PRUNE_RM_CODES.has(code)) {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private collectPrunableMihomoAndScratchTargets(
+    profiles: readonly Profile[],
+    knownProfileIds: ReadonlySet<string>,
+    busyProfileIds: ReadonlySet<string>,
+  ): string[] {
+    const targets: string[] = [];
+    const mihomoRunning = this.mihomo.isRunning();
+    const mihomoWorkDir = path.join(this.dataDir, 'mihomo');
+
+    // 1. Inside <dataDir>/mihomo: NEVER remove bin/mihomo* executables!
+    try {
+      const workStat = fs.lstatSync(mihomoWorkDir);
+      if (workStat.isDirectory() && !workStat.isSymbolicLink()) {
+        for (const entry of fs.readdirSync(mihomoWorkDir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+          const fullPath = path.join(mihomoWorkDir, entry.name);
+          if (entry.name === 'bin') {
+            try {
+              for (const binEntry of fs.readdirSync(fullPath, { withFileTypes: true })) {
+                if (binEntry.isSymbolicLink()) {
+                  continue;
+                }
+                const lower = binEntry.name.toLowerCase();
+                if (
+                  lower.endsWith('.tmp') ||
+                  lower.endsWith('.download') ||
+                  lower.endsWith('.gz') ||
+                  lower.endsWith('.zip')
+                ) {
+                  targets.push(path.join(fullPath, binEntry.name));
+                }
+              }
+            } catch {
+              // Ignore unreadable bin dir
+            }
+            continue;
+          }
+          const lowerName = entry.name.toLowerCase();
+          const isAlwaysSafeCache =
+            lowerName === 'cache.db' ||
+            lowerName === 'logs' ||
+            lowerName === 'temp' ||
+            lowerName === 'tmp' ||
+            lowerName.endsWith('.tmp') ||
+            lowerName.endsWith('.log') ||
+            lowerName.endsWith('.bak') ||
+            lowerName.endsWith('.gz') ||
+            lowerName.endsWith('.zip');
+          if (isAlwaysSafeCache || !mihomoRunning) {
+            targets.push(fullPath);
+          }
+        }
+      }
+    } catch {
+      // No mihomo workDir yet
+    }
+
+    // 2. Volatile Mihomo runtime directory in os.tmpdir()
+    const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+    const workDirShortHash = crypto
+      .createHash('sha256')
+      .update(path.resolve(mihomoWorkDir))
+      .digest('hex')
+      .slice(0, 12);
+    const volatileMihomoDir = path.join(
+      os.tmpdir(),
+      `claudedeck-mihomo-runtime${uidSuffix}`,
+      `${path.basename(mihomoWorkDir)}-${workDirShortHash}`,
+    );
+    const activeSlugs = new Set<string>();
+    profiles.forEach((p, idx) => {
+      const sanitized12 = p.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
+      if (sanitized12) {
+        activeSlugs.add(`${sanitized12}-${p.proxy.dedicatedMixedPort}`);
+      }
+      activeSlugs.add(`p${idx + 1}-${p.proxy.dedicatedMixedPort}`);
+      activeSlugs.add(p.id.replace(/[^A-Za-z0-9_-]/g, '_'));
+      const fullSanitized = p.id.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (fullSanitized) {
+        activeSlugs.add(fullSanitized);
+      }
+    });
+    for (const id of knownProfileIds) {
+      activeSlugs.add(id.replace(/[^A-Za-z0-9_-]/g, '_'));
+      const fullSanitized = id.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (fullSanitized) {
+        activeSlugs.add(fullSanitized);
+      }
+    }
+    try {
+      const volStat = fs.lstatSync(volatileMihomoDir);
+      if (volStat.isDirectory() && !volStat.isSymbolicLink()) {
+        for (const entry of fs.readdirSync(volatileMihomoDir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+          const entryPath = path.join(volatileMihomoDir, entry.name);
+          if (!mihomoRunning) {
+            targets.push(entryPath);
+            continue;
+          }
+          if (entry.name.endsWith('.tmp') || entry.name.endsWith('.tmp.yaml')) {
+            targets.push(entryPath);
+            continue;
+          }
+          if (entry.name.startsWith('instance-')) {
+            const slug = entry.name.slice('instance-'.length);
+            if (!activeSlugs.has(slug)) {
+              targets.push(entryPath);
+            }
+          }
+        }
+      }
+    } catch {
+      // No volatile mihomo runtime dir
+    }
+
+    // 3. Per-UID scratch-tools & legacy scratch-tools (only for profiles not currently busy)
+    const scratchRoots = [
+      path.join(os.tmpdir(), resolveHostScratchRootName(), 'scratch-tools'),
+      path.join(this.dataDir, 'scratch-tools'),
+    ];
+    for (const scratchRoot of scratchRoots) {
+      try {
+        const st = fs.lstatSync(scratchRoot);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          for (const entry of fs.readdirSync(scratchRoot, { withFileTypes: true })) {
+            if (entry.isSymbolicLink()) {
+              continue;
+            }
+            if (!busyProfileIds.has(entry.name)) {
+              targets.push(path.join(scratchRoot, entry.name));
+            }
+          }
+        }
+      } catch {
+        // Scratch root not present
+      }
+    }
+
+    // 4. Orphaned <dataDir>/runtimes/<deletedProfileId> for deleted profiles
+    const runtimesRoot = path.join(this.dataDir, 'runtimes');
+    try {
+      const rtStat = fs.lstatSync(runtimesRoot);
+      if (rtStat.isDirectory() && !rtStat.isSymbolicLink()) {
+        for (const entry of fs.readdirSync(runtimesRoot, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+          if (!knownProfileIds.has(entry.name) && !busyProfileIds.has(entry.name)) {
+            targets.push(path.join(runtimesRoot, entry.name));
+          }
+        }
+      }
+    } catch {
+      // Runtimes root not present
+    }
+
+    return targets;
+  }
+
+  public async getStorageDiagnostics(): Promise<StorageDiagnosticsReport> {
+    const state = this.store.getState();
+    const knownProfileIds = new Set(state.profiles.map((p) => p.id));
+    const openWindowIds = new Set(
+      (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
+    );
+    const busyProfileIds = new Set(
+      state.profiles
+        .map((p) => p.id)
+        .filter((id) => this.isProfileRuntimeBusy(id) || openWindowIds.has(id)),
+    );
+
+    const electronCacheTargets = this.collectPrunableElectronCacheTargets(
+      knownProfileIds,
+      openWindowIds,
+    );
+    const electronCacheTargetSet = new Set(electronCacheTargets.map((p) => path.resolve(p)));
+
+    const mihomoCacheTargets = this.collectPrunableMihomoAndScratchTargets(
+      state.profiles,
+      knownProfileIds,
+      busyProfileIds,
+    );
+    const mihomoCacheTargetSet = new Set(mihomoCacheTargets.map((p) => path.resolve(p)));
+
+    const isInsideTargetSet = (absPath: string, targetSet: ReadonlySet<string>): boolean => {
+      const resolved = path.resolve(absPath);
+      if (targetSet.has(resolved)) {
+        return true;
+      }
+      for (const root of targetSet) {
+        if (resolved.startsWith(`${root}${path.sep}`)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. app-bundle (read-only)
+    const appBundleFootprint = this.appBundlePath
+      ? await this.measurePathFootprint(this.appBundlePath, new Set())
+      : { exists: false, allocatedBytes: 0, logicalBytes: 0 };
+    const appBundleEntry: StorageCategoryEntry = {
+      id: 'app-bundle',
+      label: this.redactErrorForState('Application Bundle'),
+      available: appBundleFootprint.exists,
+      allocatedBytes: appBundleFootprint.allocatedBytes,
+      logicalBytes: appBundleFootprint.logicalBytes,
+      reclaimableBytes: 0,
+      prunable: false,
+      statusNote: this.redactErrorForState(
+        appBundleFootprint.exists
+          ? 'Read-only packaged application runtime.'
+          : 'Application bundle path is not configured in headless mode.',
+      ),
+    };
+
+    // 2. electron-cache (prunable)
+    const electronSeen = new Set<string>();
+    let electronAllocated = 0;
+    let electronLogical = 0;
+    for (const target of electronCacheTargets) {
+      const fp = await this.measurePathFootprint(target, electronSeen);
+      electronAllocated += fp.allocatedBytes;
+      electronLogical += fp.logicalBytes;
+    }
+    const userDataAvailable = Boolean(this.userDataDir && fs.existsSync(this.userDataDir));
+    const electronCacheEntry: StorageCategoryEntry = {
+      id: 'electron-cache',
+      label: this.redactErrorForState('Chromium & Orphaned Partition Caches'),
+      available: userDataAvailable,
+      allocatedBytes: electronAllocated,
+      logicalBytes: electronLogical,
+      reclaimableBytes: electronAllocated,
+      prunable: true,
+      statusNote: this.redactErrorForState(
+        userDataAvailable
+          ? 'HTTP/GPU/Code caches and deleted profile partitions (Cookies & IndexedDB preserved).'
+          : 'Electron userData directory is not active in headless mode.',
+      ),
+    };
+
+    // 3. mihomo-cache (prunable)
+    const mihomoSeen = new Set<string>();
+    let mihomoAllocated = 0;
+    let mihomoLogical = 0;
+    for (const target of mihomoCacheTargets) {
+      const fp = await this.measurePathFootprint(target, mihomoSeen);
+      mihomoAllocated += fp.allocatedBytes;
+      mihomoLogical += fp.logicalBytes;
+    }
+    const mihomoCacheEntry: StorageCategoryEntry = {
+      id: 'mihomo-cache',
+      label: this.redactErrorForState('Mihomo & Scratch Runtime Artifacts'),
+      available: true,
+      allocatedBytes: mihomoAllocated,
+      logicalBytes: mihomoLogical,
+      reclaimableBytes: mihomoAllocated,
+      prunable: true,
+      statusNote: this.redactErrorForState(
+        'Temporary sidecar logs, stopped scratch tools, and orphaned bundles (mihomo binary preserved).',
+      ),
+    };
+
+    // 4. user-data (read-only: vault, state.json, mihomo binary, and live session Cookies/Storage)
+    const userDataSeen = new Set<string>();
+    const resolvedUserData = this.userDataDir ? path.resolve(this.userDataDir) : null;
+    const resolvedDataDir = path.resolve(this.dataDir);
+    const dataDirFootprint = await this.measurePathFootprint(
+      resolvedDataDir,
+      userDataSeen,
+      (absPath) => {
+        if (
+          resolvedUserData &&
+          (absPath === resolvedUserData || absPath.startsWith(`${resolvedUserData}${path.sep}`))
+        ) {
+          return true;
+        }
+        return isInsideTargetSet(absPath, mihomoCacheTargetSet);
+      },
+    );
+    const userDataExtraFootprint =
+      resolvedUserData && fs.existsSync(resolvedUserData)
+        ? await this.measurePathFootprint(resolvedUserData, userDataSeen, (absPath) => {
+            if (
+              absPath === resolvedDataDir ||
+              absPath.startsWith(`${resolvedDataDir}${path.sep}`)
+            ) {
+              return true;
+            }
+            return isInsideTargetSet(absPath, electronCacheTargetSet);
+          })
+        : { exists: false, allocatedBytes: 0, logicalBytes: 0 };
+    const userDataEntry: StorageCategoryEntry = {
+      id: 'user-data',
+      label: this.redactErrorForState('Profiles, SecretVault & Session Data'),
+      available: dataDirFootprint.exists || userDataExtraFootprint.exists,
+      allocatedBytes: dataDirFootprint.allocatedBytes + userDataExtraFootprint.allocatedBytes,
+      logicalBytes: dataDirFootprint.logicalBytes + userDataExtraFootprint.logicalBytes,
+      reclaimableBytes: 0,
+      prunable: false,
+      statusNote: this.redactErrorForState(
+        'Encrypted SecretVault, profile state, Mihomo binary, and active Cookies/IndexedDB (protected).',
+      ),
+    };
+
+    // 5 & 6. lima-cache & vm-disk (delegated to runtimeManager when supported)
+    const runtimeWithStorage = this.runtimeManager as RuntimeStorageCapable;
+    let vmStatus: StorageDiagnosticsReport['vmStatus'] = 'unavailable';
+    let guestRootUsedBytes: number | null = null;
+    let guestRootTotalBytes: number | null = null;
+    let limaCacheEntry: StorageCategoryEntry;
+    let vmDiskEntry: StorageCategoryEntry;
+
+    if (typeof runtimeWithStorage.inspectStorageFootprint === 'function') {
+      const vmSnap = await runtimeWithStorage.inspectStorageFootprint(Array.from(knownProfileIds));
+      vmStatus = vmSnap.vmStatus;
+      guestRootUsedBytes =
+        typeof vmSnap.guestRootUsedBytes === 'number' && Number.isFinite(vmSnap.guestRootUsedBytes)
+          ? Math.max(0, Math.trunc(vmSnap.guestRootUsedBytes))
+          : null;
+      guestRootTotalBytes =
+        typeof vmSnap.guestRootTotalBytes === 'number' &&
+        Number.isFinite(vmSnap.guestRootTotalBytes)
+          ? Math.max(0, Math.trunc(vmSnap.guestRootTotalBytes))
+          : null;
+      const safeVmNote = vmSnap.statusNote ? this.redactErrorForState(vmSnap.statusNote) : null;
+      const limaAllocated = Math.max(0, Math.trunc(vmSnap.limaCacheAllocatedBytes));
+      const limaLogical = Math.max(
+        0,
+        Math.trunc(vmSnap.limaCacheLogicalBytes ?? vmSnap.limaCacheAllocatedBytes),
+      );
+      const limaReclaimable = Math.max(0, Math.trunc(vmSnap.limaCacheReclaimableBytes));
+
+      limaCacheEntry = {
+        id: 'lima-cache',
+        label: this.redactErrorForState('Lima Host Download Cache'),
+        available: vmSnap.vmStatus !== 'unavailable' || limaAllocated > 0,
+        allocatedBytes: limaAllocated,
+        logicalBytes: limaLogical,
+        reclaimableBytes: limaReclaimable,
+        prunable: true,
+        statusNote: this.redactErrorForState(
+          limaReclaimable > 0
+            ? 'Cached cloud image archives eligible for host cleanup.'
+            : 'No cached Lima image downloads pending cleanup.',
+        ),
+      };
+
+      const vmAllocated = Math.max(0, Math.trunc(vmSnap.vmAllocatedBytes));
+      const vmLogical = Math.max(0, Math.trunc(vmSnap.vmLogicalBytes));
+      const vmReclaimable = Math.max(0, Math.trunc(vmSnap.vmReclaimableBytes));
+      vmDiskEntry = {
+        id: 'vm-disk',
+        label: this.redactErrorForState('Shared Debian 13 Lima VM Disk'),
+        available:
+          vmSnap.vmStatus === 'running' || vmSnap.vmStatus === 'stopped' || vmAllocated > 0,
+        allocatedBytes: vmAllocated,
+        logicalBytes: vmLogical,
+        reclaimableBytes: vmReclaimable,
+        prunable: true,
+        statusNote: safeVmNote,
+      };
+    } else {
+      limaCacheEntry = {
+        id: 'lima-cache',
+        label: this.redactErrorForState('Lima Host Download Cache'),
+        available: false,
+        allocatedBytes: 0,
+        logicalBytes: 0,
+        reclaimableBytes: 0,
+        prunable: true,
+        statusNote: this.redactErrorForState('Lima VM driver is not enabled for this runtime.'),
+      };
+      vmDiskEntry = {
+        id: 'vm-disk',
+        label: this.redactErrorForState('Shared Debian 13 Lima VM Disk'),
+        available: false,
+        allocatedBytes: 0,
+        logicalBytes: 0,
+        reclaimableBytes: 0,
+        prunable: true,
+        statusNote: this.redactErrorForState('Lima VM driver is not enabled for this runtime.'),
+      };
+    }
+
+    const categories: StorageCategoryEntry[] = [
+      appBundleEntry,
+      userDataEntry,
+      electronCacheEntry,
+      mihomoCacheEntry,
+      limaCacheEntry,
+      vmDiskEntry,
+    ];
+
+    const totalAllocatedBytes = categories.reduce((sum, c) => sum + c.allocatedBytes, 0);
+    const totalLogicalBytes = categories.reduce((sum, c) => sum + c.logicalBytes, 0);
+    const totalReclaimableBytes = categories.reduce((sum, c) => sum + c.reclaimableBytes, 0);
+
+    return StorageDiagnosticsReportSchema.parse({
+      collectedAt: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      vmStatus,
+      guestRootUsedBytes,
+      guestRootTotalBytes,
+      totalAllocatedBytes,
+      totalLogicalBytes,
+      totalReclaimableBytes,
+      categories,
+    });
+  }
+
+  public async pruneCaches(rawInput?: Partial<PruneCachesInput>): Promise<PruneCachesResult> {
+    const input = PruneCachesInputSchema.parse(rawInput ?? {});
+    const beforeDiagnostics = await this.getStorageDiagnostics();
+
+    const state = this.store.getState();
+    const knownProfileIds = new Set(state.profiles.map((p) => p.id));
+    const openWindowIds = new Set(
+      (this.isolatedWindowManager?.listOpen() ?? []).map((w) => w.profileId),
+    );
+    const busyProfileIds = new Set(
+      state.profiles
+        .map((p) => p.id)
+        .filter((id) => this.isProfileRuntimeBusy(id) || openWindowIds.has(id)),
+    );
+
+    const steps: PruneCachesResult['steps'] = [];
+
+    // Step 1: Electron HTTP/GPU/Code cache + orphaned Partitions
+    if (!input.electronHttpCache) {
+      steps.push({
+        id: 'electron-cache',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: 'Chromium & orphaned partition cache prune was not requested.',
+      });
+    } else if (!this.userDataDir || !fs.existsSync(this.userDataDir)) {
+      steps.push({
+        id: 'electron-cache',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: 'Electron userData directory is not active in headless mode.',
+      });
+    } else {
+      try {
+        const targets = this.collectPrunableElectronCacheTargets(knownProfileIds, openWindowIds);
+        const seenBefore = new Set<string>();
+        let beforeBytes = 0;
+        for (const target of targets) {
+          const fp = await this.measurePathFootprint(target, seenBefore);
+          beforeBytes += fp.allocatedBytes;
+        }
+        for (const target of targets) {
+          await this.removePrunableTargetBestEffort(target);
+        }
+        const seenAfter = new Set<string>();
+        let afterBytes = 0;
+        for (const target of targets) {
+          const fp = await this.measurePathFootprint(target, seenAfter);
+          afterBytes += fp.allocatedBytes;
+        }
+        const reclaimedBytes = Math.max(0, beforeBytes - afterBytes);
+        steps.push({
+          id: 'electron-cache',
+          status: 'pruned',
+          reclaimedBytes,
+          detail: this.redactErrorForState(
+            reclaimedBytes > 0
+              ? `Reclaimed ${formatCompactBytes(reclaimedBytes)} from Chromium caches and orphaned partitions.`
+              : 'Chromium caches and orphaned partitions were already clean (0 B reclaimed).',
+          ),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        steps.push({
+          id: 'electron-cache',
+          status: 'failed',
+          reclaimedBytes: 0,
+          detail: this.redactErrorForState(`Failed to prune Chromium caches: ${msg}`),
+        });
+      }
+    }
+
+    // Step 2: Mihomo temp/stale artifacts & stopped scratch dirs (keeping bin/mihomo* and live instances)
+    if (!input.mihomoAndScratchCache) {
+      steps.push({
+        id: 'mihomo-cache',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: 'Mihomo & scratch artifact prune was not requested.',
+      });
+    } else {
+      try {
+        const targets = this.collectPrunableMihomoAndScratchTargets(
+          state.profiles,
+          knownProfileIds,
+          busyProfileIds,
+        );
+        const seenBefore = new Set<string>();
+        let beforeBytes = 0;
+        for (const target of targets) {
+          const fp = await this.measurePathFootprint(target, seenBefore);
+          beforeBytes += fp.allocatedBytes;
+        }
+        for (const target of targets) {
+          await this.removePrunableTargetBestEffort(target);
+        }
+        const seenAfter = new Set<string>();
+        let afterBytes = 0;
+        for (const target of targets) {
+          const fp = await this.measurePathFootprint(target, seenAfter);
+          afterBytes += fp.allocatedBytes;
+        }
+        const reclaimedBytes = Math.max(0, beforeBytes - afterBytes);
+        steps.push({
+          id: 'mihomo-cache',
+          status: 'pruned',
+          reclaimedBytes,
+          detail: this.redactErrorForState(
+            reclaimedBytes > 0
+              ? `Reclaimed ${formatCompactBytes(reclaimedBytes)} from stale Mihomo and scratch artifacts.`
+              : 'Mihomo and scratch directories had no stale artifacts (0 B reclaimed).',
+          ),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        steps.push({
+          id: 'mihomo-cache',
+          status: 'failed',
+          reclaimedBytes: 0,
+          detail: this.redactErrorForState(`Failed to prune Mihomo/scratch artifacts: ${msg}`),
+        });
+      }
+    }
+
+    // Steps 3 & 4: Lima host download cache & Guest VM caches (delegated to runtimeManager when present)
+    const runtimeWithStorage = this.runtimeManager as RuntimeStorageCapable;
+    if (!input.limaDownloadCache && !input.guestVmCaches) {
+      steps.push({
+        id: 'lima-cache',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: 'Lima download cache prune was not requested.',
+      });
+      steps.push({
+        id: 'vm-disk',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: 'Guest VM cache compaction was not requested.',
+      });
+    } else if (typeof runtimeWithStorage.pruneStorageCaches === 'function') {
+      try {
+        const vmPrune = await runtimeWithStorage.pruneStorageCaches({
+          limaDownloadCache: input.limaDownloadCache,
+          guestVmCaches: input.guestVmCaches,
+          knownProfileIds: Array.from(knownProfileIds),
+        });
+        steps.push({
+          id: 'lima-cache',
+          status: vmPrune.limaStatus,
+          reclaimedBytes: Math.max(0, Math.trunc(vmPrune.limaReclaimedBytes)),
+          detail: this.redactErrorForState(vmPrune.limaDetail),
+        });
+        steps.push({
+          id: 'vm-disk',
+          status: vmPrune.guestStatus,
+          reclaimedBytes: Math.max(0, Math.trunc(vmPrune.guestReclaimedBytes)),
+          detail: this.redactErrorForState(vmPrune.guestDetail),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        steps.push({
+          id: 'lima-cache',
+          status: input.limaDownloadCache ? 'failed' : 'skipped',
+          reclaimedBytes: 0,
+          detail: input.limaDownloadCache
+            ? this.redactErrorForState(`Lima cache prune failed: ${msg}`)
+            : 'Lima download cache prune was not requested.',
+        });
+        steps.push({
+          id: 'vm-disk',
+          status: input.guestVmCaches ? 'failed' : 'skipped',
+          reclaimedBytes: 0,
+          detail: input.guestVmCaches
+            ? this.redactErrorForState(`Guest VM cache compaction failed: ${msg}`)
+            : 'Guest VM cache compaction was not requested.',
+        });
+      }
+    } else {
+      steps.push({
+        id: 'lima-cache',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: input.limaDownloadCache
+          ? 'Lima VM runtime driver is not active in this mode.'
+          : 'Lima download cache prune was not requested.',
+      });
+      steps.push({
+        id: 'vm-disk',
+        status: 'skipped',
+        reclaimedBytes: 0,
+        detail: input.guestVmCaches
+          ? 'Lima VM runtime driver is not active in this mode.'
+          : 'Guest VM cache compaction was not requested.',
+      });
+    }
+
+    const diagnostics = await this.getStorageDiagnostics();
+    const stepReclaimedSum = steps.reduce((sum, s) => sum + s.reclaimedBytes, 0);
+    const reclaimedAllocatedBytes = Math.max(
+      stepReclaimedSum,
+      Math.max(0, beforeDiagnostics.totalAllocatedBytes - diagnostics.totalAllocatedBytes),
+    );
+    const reclaimedLogicalBytes = Math.max(
+      stepReclaimedSum,
+      Math.max(0, beforeDiagnostics.totalLogicalBytes - diagnostics.totalLogicalBytes),
+    );
+
+    return PruneCachesResultSchema.parse({
+      prunedAt: new Date().toISOString(),
+      reclaimedAllocatedBytes,
+      reclaimedLogicalBytes,
+      steps,
+      diagnostics,
+    });
   }
 
   public async readClipboardText(): Promise<string> {

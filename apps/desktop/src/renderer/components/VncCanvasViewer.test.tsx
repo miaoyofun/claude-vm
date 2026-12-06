@@ -2223,4 +2223,220 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
     }
   });
+
+  it('performs bounded exponential-backoff auto-reconnect ([600, 1200, 2500, 5000]ms, max 4) with Cancel Retry and Reconnect Now overlay controls', () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    try {
+      const { unmount } = render(
+        <VncCanvasViewer
+          endpoint="vnc://127.0.0.1:5901"
+          wsEndpoint="ws://127.0.0.1:59200/vnc"
+          wsToken="auto-retry-secret"
+          hostname="T14G4-RETRY"
+          runtimeMode="local-vm"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      expect(mockWs.instances).toHaveLength(1);
+      expect(mockWs.instances[0]!.url).toBe('ws://127.0.0.1:59200/vnc?token=auto-retry-secret');
+      completeRfbHandshake(mockWs.instances[0]!, 1920, 1080, 'Retry-Desktop');
+
+      // Abnormal close (code 1006) after handshake schedules 4 bounded backoff attempts: 600, 1200, 2500, 5000ms
+      const expectedBackoffs = [600, 1200, 2500, 5000] as const;
+      for (let i = 0; i < expectedBackoffs.length; i += 1) {
+        const currentWs = mockWs.instances[i]!;
+        act(() => {
+          currentWs.onclose?.({ code: 1006 });
+        });
+        expect(screen.getByTestId('vnc-overlay-reconnect-btn')).toBeTruthy();
+        expect(screen.getByTestId('vnc-overlay-cancel-retry-btn')).toBeTruthy();
+
+        // Does NOT reconnect before backoff expires
+        act(() => {
+          vi.advanceTimersByTime(expectedBackoffs[i]! - 10);
+        });
+        expect(mockWs.instances).toHaveLength(i + 1);
+
+        // Reconnects on exact backoff boundary with token intact
+        act(() => {
+          vi.advanceTimersByTime(10);
+        });
+        expect(mockWs.instances).toHaveLength(i + 2);
+        expect(mockWs.instances[i + 1]!.url).toBe(
+          'ws://127.0.0.1:59200/vnc?token=auto-retry-secret',
+        );
+      }
+
+      // After 4 failed retry attempts, 5th abnormal close stops auto-reconnecting
+      const fifthWs = mockWs.instances[4]!;
+      act(() => {
+        fifthWs.onclose?.({ code: 1006 });
+        vi.advanceTimersByTime(20000);
+      });
+      expect(mockWs.instances).toHaveLength(5);
+      expect(screen.queryByTestId('vnc-overlay-cancel-retry-btn')).toBeNull();
+      expect(screen.getByTestId('vnc-overlay-reconnect-btn')).toBeTruthy();
+
+      // Clicking "立即重连 / Reconnect Now" resets retry counter and connects immediately
+      fireEvent.click(screen.getByTestId('vnc-overlay-reconnect-btn'));
+      expect(mockWs.instances).toHaveLength(6);
+      completeRfbHandshake(mockWs.instances[5]!, 1920, 1080, 'Recovered-Desktop');
+      expect(screen.getByTestId('vnc-status-badge').textContent).toMatch(/Connected|已连接/);
+
+      // Drop again, then click "取消自动重连 / Cancel Retry" -> stops timer cleanly
+      act(() => {
+        mockWs.instances[5]!.onclose?.({ code: 1006 });
+      });
+      fireEvent.click(screen.getByTestId('vnc-overlay-cancel-retry-btn'));
+      act(() => {
+        vi.advanceTimersByTime(10000);
+      });
+      expect(mockWs.instances).toHaveLength(6);
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+      mockWs.restore();
+    }
+  });
+
+  it('truncates 4 MiB ServerCutText DOM preview to <=240 chars (title <=512) while keeping full payload in ref, deduplicates mousemove, accumulates 24px wheel glides, and maps Mac shortcuts & cursor styles', async () => {
+    const mockWs = installMockWebSocket();
+    const originalClaudeDeck = window.claudedeck;
+    const writeClipboardText = vi.fn(async () => undefined);
+    (window as unknown as { claudedeck: unknown }).claudedeck = {
+      writeClipboardText,
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-UX"
+          runtimeMode="local-vm"
+          profileId="prof-ux-1"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'UX-Desktop');
+
+      // 1. 4 MiB ServerCutText: DOM preview capped to <=240 chars & title <=512 chars, while full 4 MiB copies intact!
+      const fourMibLen = 4 * 1024 * 1024;
+      const fourMibFrame = new Uint8Array(8 + fourMibLen);
+      fourMibFrame[0] = 3; // ServerCutText
+      new DataView(fourMibFrame.buffer).setUint32(4, fourMibLen, false);
+      fourMibFrame.fill(0x41, 8); // 'A' * 4 MiB
+      fourMibFrame[8 + fourMibLen - 1] = 0x5a; // trailing 'Z'
+
+      // Turn off auto-sync first so we specifically test manual Copy Guest Clipboard button too
+      fireEvent.click(screen.getByRole('button', { name: /双向自动同步/i }));
+
+      act(() => {
+        ws.onmessage?.({ data: fourMibFrame.buffer });
+      });
+
+      const previewEl = screen.getByTestId('vnc-guest-clipboard-preview');
+      expect((previewEl.textContent ?? '').length).toBeLessThanOrEqual(240);
+      expect((previewEl.getAttribute('title') ?? '').length).toBeLessThanOrEqual(512);
+
+      fireEvent.click(screen.getByRole('button', { name: /复制 Guest 剪贴板/i }));
+      await waitFor(() => {
+        expect(writeClipboardText).toHaveBeenCalledTimes(1);
+      });
+      const copiedArg = (writeClipboardText.mock.calls[0] as unknown[] | undefined)?.[0] as string;
+      expect(copiedArg.length).toBe(fourMibLen);
+      expect(copiedArg.endsWith('Z')).toBe(true);
+
+      // 2. Pointer move deduplication: consecutive moves mapping to identical (x, y) & mask emit 1 frame while calling getBoundingClientRect
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-UX',
+      ) as HTMLCanvasElement;
+      const rectSpy = vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 960,
+        height: 540,
+        right: 960,
+        bottom: 540,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      ws.send.mockClear();
+      fireEvent.mouseMove(canvas, { clientX: 100.1, clientY: 50.1, buttons: 0 });
+      fireEvent.mouseMove(canvas, { clientX: 100.2, clientY: 50.2, buttons: 0 }); // maps to identical (200, 100)
+      expect(rectSpy).toHaveBeenCalledTimes(2);
+      expect(ws.send).toHaveBeenCalledTimes(1);
+
+      fireEvent.mouseMove(canvas, { clientX: 105, clientY: 55, buttons: 0 }); // maps to (210, 110)
+      expect(ws.send).toHaveBeenCalledTimes(2);
+
+      // 3. Smooth 24px pixel-mode trackpad wheel accumulator: 2px / 8px glides accumulate to 24px before emitting 1 X11 click (2 frames)
+      ws.send.mockClear();
+      for (let i = 0; i < 2; i += 1) {
+        const tinyWheel = new WheelEvent('wheel', {
+          deltaY: 8,
+          deltaMode: 0,
+          clientX: 120,
+          clientY: 80,
+          bubbles: true,
+          cancelable: true,
+        });
+        act(() => {
+          canvas.dispatchEvent(tinyWheel);
+        });
+        expect(tinyWheel.defaultPrevented).toBe(true);
+      }
+      expect(ws.send).toHaveBeenCalledTimes(0);
+
+      act(() => {
+        canvas.dispatchEvent(
+          new WheelEvent('wheel', {
+            deltaY: 8,
+            deltaMode: 0,
+            clientX: 120,
+            clientY: 80,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(ws.send).toHaveBeenCalledTimes(2); // 8 + 8 + 8 = 24px -> 1 X11 scroll click (press + release)
+
+      // 4. Mac shortcuts Cmd+S, Cmd+N, Cmd+/, Cmd+[, Cmd+] map to guest Ctrl+*, while Cmd+Enter is NOT mapped to Ctrl+Enter
+      const imeProxy = screen.getByTestId('vnc-ime-proxy');
+      for (const ch of ['s', 'n', '/', '[', ']']) {
+        ws.send.mockClear();
+        fireEvent.keyDown(imeProxy, { key: ch, metaKey: true });
+        expect(ws.send).toHaveBeenCalledTimes(4); // Ctrl down, key down, key up, Ctrl up
+      }
+      ws.send.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'Enter', code: 'Enter', metaKey: true });
+      expect(ws.send).toHaveBeenCalledTimes(1); // Plain Enter KeyPress (0xff0d), NOT Ctrl+Enter!
+      expect(
+        new DataView((ws.send.mock.calls[0]![0] as Uint8Array).buffer).getUint32(4, false),
+      ).toBe(0xff0d);
+
+      // 5. 3-way cursor style toggle (dot / pointer / crosshair)
+      expect(canvas.className).toContain('vnc-viewer__canvas--cursor-dot');
+      fireEvent.click(screen.getByTestId('vnc-cursor-pointer'));
+      expect(canvas.className).toContain('vnc-viewer__canvas--cursor-pointer');
+      fireEvent.click(screen.getByTestId('vnc-cursor-crosshair'));
+      expect(canvas.className).toContain('vnc-viewer__canvas--cursor-crosshair');
+    } finally {
+      mockWs.restore();
+      (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
 });

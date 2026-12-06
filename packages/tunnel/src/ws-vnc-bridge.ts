@@ -8,7 +8,8 @@ import { verifyBearerTokenConstantTime } from './cert-pin.js';
 const DEFAULT_TARGET_HOST = '127.0.0.1';
 const DEFAULT_MAX_CONNECTIONS = 2;
 const DEFAULT_WS_HIGH_WATER_MARK_BYTES = 512 * 1024;
-const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_WS_PAYLOAD_BYTES = 4.5 * 1024 * 1024;
+export const VNC_WS_AUTH_PROTOCOL_PREFIX = 'claudedeck-vnc-v1.';
 const MIN_CUSTOM_TOKEN_LENGTH = 16;
 const DEFAULT_MAX_FAILED_AUTH_ATTEMPTS = 10;
 const DEFAULT_AUTH_LOCKOUT_WINDOW_MS = 60_000;
@@ -61,10 +62,10 @@ function isAllowedOrigin(
     return true;
   }
   const trimmed = rawOrigin.trim();
-  if (trimmed.length === 0 || trimmed.toLowerCase() === 'null') {
+  if (trimmed === 'null' || trimmed.length === 0 || trimmed.toLowerCase() === 'null') {
     return false;
   }
-  if (trimmed === 'file://' || trimmed.startsWith('file://')) {
+  if (trimmed === 'file://') {
     return true;
   }
   if (extraAllowedOrigins.has(trimmed)) {
@@ -92,21 +93,51 @@ function isAllowedOrigin(
   return hostname === 'localhost' || hostname === '127.0.0.1';
 }
 
-function extractUpgradeToken(req: IncomingMessage, parsedUrl: URL): string | null {
+function parseOfferedSubprotocols(req: IncomingMessage): string[] {
+  const rawHeader = req.headers['sec-websocket-protocol'];
+  if (rawHeader === undefined) {
+    return [];
+  }
+  const combined = Array.isArray(rawHeader) ? rawHeader.join(',') : rawHeader;
+  return combined
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+}
+
+function extractUpgradeToken(
+  req: IncomingMessage,
+  parsedUrl: URL,
+): { token: string | null; invalidSubprotocolAuth: boolean } {
+  const offeredProtocols = parseOfferedSubprotocols(req);
+  const authProtocols = offeredProtocols.filter((p) =>
+    p.startsWith(VNC_WS_AUTH_PROTOCOL_PREFIX),
+  );
+  if (authProtocols.length > 1) {
+    return { token: null, invalidSubprotocolAuth: true };
+  }
+  if (authProtocols.length === 1) {
+    const candidate = authProtocols[0]!.slice(VNC_WS_AUTH_PROTOCOL_PREFIX.length).trim();
+    if (candidate.length === 0) {
+      return { token: null, invalidSubprotocolAuth: true };
+    }
+    return { token: candidate, invalidSubprotocolAuth: false };
+  }
+
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string') {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     if (match?.[1]) {
-      return match[1].trim();
+      return { token: match[1].trim(), invalidSubprotocolAuth: false };
     }
   }
 
   const queryToken = parsedUrl.searchParams.get('token');
   if (queryToken && queryToken.trim().length > 0) {
-    return queryToken.trim();
+    return { token: queryToken.trim(), invalidSubprotocolAuth: false };
   }
 
-  return null;
+  return { token: null, invalidSubprotocolAuth: false };
 }
 
 function rawDataToBuffer(data: RawData): Buffer {
@@ -187,6 +218,7 @@ export class WsVncBridge {
   private endpoint: WsVncBridgeEndpoint | null = null;
   private inFlightStartPromise: Promise<WsVncBridgeEndpoint> | null = null;
   private pendingUpgrades = 0;
+  private readonly activeRawSockets = new Set<Duplex>();
   private readonly activeSessions = new Set<ActiveBridgeSession>();
   private readonly failedAuthByIp = new Map<string, FailedAuthRecord>();
 
@@ -322,9 +354,46 @@ export class WsVncBridge {
       res.end(JSON.stringify({ error: 'Upgrade Required: WebSocket VNC bridge only' }));
     });
 
+    httpServer.headersTimeout = 5_000;
+    httpServer.requestTimeout = 5_000;
+    httpServer.keepAliveTimeout = 1_000;
+
+    const maxRawSockets = this.maxConnections * 4;
+    httpServer.on('connection', (sock: Duplex) => {
+      if (this.activeRawSockets.size >= maxRawSockets) {
+        sock.on('error', () => {
+          // ignore rejected raw socket errors
+        });
+        try {
+          sock.destroy();
+        } catch {
+          // ignore destroy errors
+        }
+        return;
+      }
+      this.activeRawSockets.add(sock);
+      sock.once('close', () => {
+        this.activeRawSockets.delete(sock);
+      });
+    });
+
     const wss = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_WS_PAYLOAD_BYTES,
+      handleProtocols: (protocols: Set<string>): string | false => {
+        for (const proto of protocols) {
+          if (proto === 'binary') {
+            return 'binary';
+          }
+          if (proto.startsWith(VNC_WS_AUTH_PROTOCOL_PREFIX)) {
+            const candidate = proto.slice(VNC_WS_AUTH_PROTOCOL_PREFIX.length);
+            if (candidate.length > 0 && verifyBearerTokenConstantTime(candidate, activeToken)) {
+              return proto;
+            }
+          }
+        }
+        return false;
+      },
     });
 
     wss.on('error', () => {
@@ -373,8 +442,12 @@ export class WsVncBridge {
         return;
       }
 
-      const providedToken = extractUpgradeToken(req, parsedUrl) ?? '';
-      if (!verifyBearerTokenConstantTime(providedToken, activeToken)) {
+      const extractedAuth = extractUpgradeToken(req, parsedUrl);
+      const providedToken = extractedAuth.token ?? '';
+      if (
+        extractedAuth.invalidSubprotocolAuth ||
+        !verifyBearerTokenConstantTime(providedToken, activeToken)
+      ) {
         this.recordFailedAuthAttempt(remoteIp, now);
         writeRawHttpRejection(socket, '401 Unauthorized', 'Unauthorized');
         return;
@@ -462,9 +535,18 @@ export class WsVncBridge {
     let closed = false;
     let tcpPaused = false;
     let wsPaused = false;
+    let wsPausedForConnect = Boolean(tcp.connecting);
     let connectTimer: NodeJS.Timeout | null = null;
     let backpressureSafetyTimer: NodeJS.Timeout | null = null;
     let attachedDrainSocket: net.Socket | null = null;
+
+    if (wsPausedForConnect) {
+      try {
+        ws.pause();
+      } catch {
+        // ignore if ws already closed
+      }
+    }
 
     const getUnderlyingWsSocket = (): net.Socket | null => {
       const candidate = (ws as unknown as { _socket?: net.Socket | null })._socket;
@@ -584,6 +666,16 @@ export class WsVncBridge {
         clearTimeout(connectTimer);
         connectTimer = null;
       }
+      if (wsPausedForConnect) {
+        wsPausedForConnect = false;
+        if (!closed && !wsPaused && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.resume();
+          } catch {
+            // ignore if ws closed concurrently
+          }
+        }
+      }
     });
 
     // Persistent error handlers on both ws and tcp so errors never become uncaught exceptions
@@ -648,7 +740,7 @@ export class WsVncBridge {
         }
         tcp.once('drain', () => {
           wsPaused = false;
-          if (!closed && ws.readyState === WebSocket.OPEN) {
+          if (!closed && !wsPausedForConnect && ws.readyState === WebSocket.OPEN) {
             try {
               ws.resume();
             } catch {
@@ -695,6 +787,15 @@ export class WsVncBridge {
       this.wss = null;
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
+
+    for (const sock of Array.from(this.activeRawSockets)) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore raw socket destroy errors
+      }
+    }
+    this.activeRawSockets.clear();
 
     if (this.httpServer) {
       const server = this.httpServer;

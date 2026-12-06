@@ -1,4 +1,5 @@
 import {
+  useDeferredValue,
   useEffect,
   useId,
   useMemo,
@@ -52,6 +53,8 @@ export interface ProxyPoolViewProps {
 }
 
 const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB strict client-side guard
+const INITIAL_RENDER_ROW_CAP = 200;
+const LARGE_QUICK_PASTE_CHAR_THRESHOLD = 2000;
 
 const AUTO_FORMAT_EXAMPLES_ZH = [
   '198.51.100.1:8000:账号:密码',
@@ -222,6 +225,8 @@ export function ProxyPoolView({
   const [selectedProtocol, setSelectedProtocol] = useState<ProxyProtocol | 'ALL'>('ALL');
   const [sortByLatency, setSortByLatency] = useState(false);
   const [sortAnnouncement, setSortAnnouncement] = useState('');
+  const [showAllPreviewRows, setShowAllPreviewRows] = useState(false);
+  const [showAllProxyRows, setShowAllProxyRows] = useState(false);
 
   // Duplicate-submit in-flight guards
   const quickImportingRef = useRef(false);
@@ -304,14 +309,28 @@ export function ProxyPoolView({
     return keys;
   }, [proxiesState.nodes]);
 
+  const deferredQuickInputText = useDeferredValue(quickInputText);
+  const effectiveQuickInputText =
+    quickInputText.length > LARGE_QUICK_PASTE_CHAR_THRESHOLD
+      ? deferredQuickInputText
+      : quickInputText;
+
   const quickSummary = useMemo(
     () =>
-      parseAutoProxyInput(quickInputText, {
+      parseAutoProxyInput(effectiveQuickInputText, {
         defaultProtocol: quickDefaultProtocol,
         deduplicate: quickDedup,
         existingDedupKeys: quickDedup ? existingDedupKeys : undefined,
       }),
-    [quickInputText, quickDefaultProtocol, quickDedup, existingDedupKeys],
+    [effectiveQuickInputText, quickDefaultProtocol, quickDedup, existingDedupKeys],
+  );
+
+  const visiblePreviewLines = useMemo(
+    () =>
+      showAllPreviewRows || quickSummary.allLines.length <= INITIAL_RENDER_ROW_CAP
+        ? quickSummary.allLines
+        : quickSummary.allLines.slice(0, INITIAL_RENDER_ROW_CAP),
+    [quickSummary.allLines, showAllPreviewRows],
   );
 
   const canQuickImport =
@@ -343,6 +362,7 @@ export function ProxyPoolView({
         t('代理池', 'Proxy Pool'),
       );
       setQuickInputText(text);
+      setShowAllPreviewRows(false);
       setQuickLoadedFileName(displayName);
       setQuickSourceName(sourceStem);
     } catch (err) {
@@ -386,9 +406,17 @@ export function ProxyPoolView({
 
   const handleQuickImportSubmit = async () => {
     if (quickImportingRef.current || !canQuickImport) return;
+    const latestSummary =
+      effectiveQuickInputText === quickInputText
+        ? quickSummary
+        : parseAutoProxyInput(quickInputText, {
+            defaultProtocol: quickDefaultProtocol,
+            deduplicate: quickDedup,
+            existingDedupKeys: quickDedup ? existingDedupKeys : undefined,
+          });
     const targetSourceName = resolvedQuickSourceName.trim() || t('代理池', 'Proxy Pool');
     const prevNodeCount = proxiesState.nodes.length;
-    const detectedKind = quickSummary.detectedKind;
+    const detectedKind = latestSummary.detectedKind;
 
     quickImportingRef.current = true;
     setQuickImporting(true);
@@ -398,14 +426,15 @@ export function ProxyPoolView({
     try {
       const next = await api.importProxyContent({
         sourceName: targetSourceName,
-        kind: quickSummary.recommendedImportKind,
-        contentOrUrl: quickSummary.normalizedContent,
+        kind: latestSummary.recommendedImportKind,
+        contentOrUrl: latestSummary.normalizedContent,
         defaultProtocol: quickDefaultProtocol,
         deduplicate: quickDedup,
       });
       const actualAdded = Math.max(0, next.nodes.length - prevNodeCount);
       onProxiesUpdated(next);
       setQuickInputText('');
+      setShowAllPreviewRows(false);
       setQuickLoadedFileName(null);
       if (actualAdded === 0) {
         setViewInfoTone('warn');
@@ -903,6 +932,24 @@ export function ProxyPoolView({
     });
   }, [proxiesState.nodes, nodeSearchQuery, selectedProtocol, sortByLatency]);
 
+  const visibleProxyNodes = useMemo(
+    () =>
+      showAllProxyRows || displayedNodes.length <= INITIAL_RENDER_ROW_CAP
+        ? displayedNodes
+        : displayedNodes.slice(0, INITIAL_RENDER_ROW_CAP),
+    [displayedNodes, showAllProxyRows],
+  );
+
+  const chainHopOptions = useMemo(
+    () =>
+      proxiesState.nodes.map((n) => (
+        <option key={n.id} value={n.id}>
+          [{n.protocol.toUpperCase()}] {n.name}
+        </option>
+      )),
+    [proxiesState.nodes],
+  );
+
   const handleToggleSortByLatency = () => {
     const next = !sortByLatency;
     setSortByLatency(next);
@@ -1171,6 +1218,9 @@ export function ProxyPoolView({
               value={quickInputText}
               onChange={(e) => {
                 setQuickInputText(e.target.value);
+                if (!e.target.value) {
+                  setShowAllPreviewRows(false);
+                }
                 if (quickFileError) setQuickFileError(null);
               }}
             />
@@ -1251,6 +1301,7 @@ export function ProxyPoolView({
                     disabled={quickImporting}
                     onClick={() => {
                       setQuickInputText('');
+                      setShowAllPreviewRows(false);
                       setQuickLoadedFileName(null);
                       setQuickFileError(null);
                     }}
@@ -1300,7 +1351,7 @@ export function ProxyPoolView({
                 </tr>
               </thead>
               <tbody>
-                {quickSummary.allLines.map((line) => (
+                {visiblePreviewLines.map((line) => (
                   <tr key={`preview-line-${line.lineNumber}`}>
                     <td>
                       {line.protocol ? (
@@ -1370,6 +1421,33 @@ export function ProxyPoolView({
                 ))}
               </tbody>
             </table>
+            {!showAllPreviewRows && quickSummary.allLines.length > INITIAL_RENDER_ROW_CAP ? (
+              <div className="table-cap-footer">
+                <span className="field__hint">
+                  {t(
+                    `当前仅预览前 ${INITIAL_RENDER_ROW_CAP} 条（共 ${quickSummary.allLines.length} 条）`,
+                    `Showing first ${INITIAL_RENDER_ROW_CAP} of ${quickSummary.allLines.length} rows`,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => setShowAllPreviewRows(true)}
+                >
+                  {isEn ? (
+                    `Show all ${quickSummary.allLines.length} rows`
+                  ) : (
+                    <>
+                      展开全部 {quickSummary.allLines.length} 条
+                      <span className="sr-only">
+                        {' '}
+                        (Show all {quickSummary.allLines.length} rows)
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -1456,7 +1534,10 @@ export function ProxyPoolView({
                     'Search node, host, protocol, or port...',
                   )}
                   value={nodeSearchQuery}
-                  onChange={(e) => setNodeSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setNodeSearchQuery(e.target.value);
+                    setShowAllProxyRows(false);
+                  }}
                 />
                 {nodeSearchQuery.length > 0 ? (
                   <button
@@ -1465,6 +1546,7 @@ export function ProxyPoolView({
                     aria-label={t('清除搜索 (Clear proxy search)', 'Clear proxy search')}
                     onClick={() => {
                       setNodeSearchQuery('');
+                      setShowAllProxyRows(false);
                       proxySearchInputRef.current?.focus();
                     }}
                   >
@@ -1485,7 +1567,10 @@ export function ProxyPoolView({
                   type="button"
                   className="pill-btn"
                   aria-pressed={selectedProtocol === 'ALL'}
-                  onClick={() => setSelectedProtocol('ALL')}
+                  onClick={() => {
+                    setSelectedProtocol('ALL');
+                    setShowAllProxyRows(false);
+                  }}
                 >
                   {t(`全部 (${proxiesState.nodes.length})`, `All (${proxiesState.nodes.length})`)}
                 </button>
@@ -1495,7 +1580,10 @@ export function ProxyPoolView({
                     type="button"
                     className="pill-btn"
                     aria-pressed={selectedProtocol === protocol}
-                    onClick={() => setSelectedProtocol(protocol)}
+                    onClick={() => {
+                      setSelectedProtocol(protocol);
+                      setShowAllProxyRows(false);
+                    }}
                   >
                     {PROTOCOL_DISPLAY_LABELS[protocol]} ({count})
                   </button>
@@ -1634,7 +1722,7 @@ export function ProxyPoolView({
                   </td>
                 </tr>
               ) : (
-                displayedNodes.map((node) => (
+                visibleProxyNodes.map((node) => (
                   <tr key={node.id}>
                     <th scope="row">{node.name}</th>
                     <td data-label={t('协议', 'Protocol')}>
@@ -1686,6 +1774,30 @@ export function ProxyPoolView({
               )}
             </tbody>
           </table>
+          {!showAllProxyRows && displayedNodes.length > INITIAL_RENDER_ROW_CAP ? (
+            <div className="table-cap-footer">
+              <span className="field__hint">
+                {t(
+                  `当前仅显示前 ${INITIAL_RENDER_ROW_CAP} 条（共 ${displayedNodes.length} 条）`,
+                  `Showing first ${INITIAL_RENDER_ROW_CAP} of ${displayedNodes.length} rows`,
+                )}
+              </span>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => setShowAllProxyRows(true)}
+              >
+                {isEn ? (
+                  `Show all ${displayedNodes.length} rows`
+                ) : (
+                  <>
+                    展开全部 {displayedNodes.length} 条
+                    <span className="sr-only"> (Show all {displayedNodes.length} rows)</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -1794,11 +1906,7 @@ export function ProxyPoolView({
                         }}
                       >
                         <option value="">{placeholderText}</option>
-                        {proxiesState.nodes.map((n) => (
-                          <option key={n.id} value={n.id}>
-                            [{n.protocol.toUpperCase()}] {n.name}
-                          </option>
-                        ))}
+                        {chainHopOptions}
                       </select>
                       {hopIds.length > 2 ? (
                         <button

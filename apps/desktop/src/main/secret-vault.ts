@@ -36,6 +36,64 @@ export interface SecretVaultOptions {
   safeStorage?: SafeStorageAdapter | null;
 }
 
+const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64(value: unknown): Buffer | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length % 4 !== 0 || !STRICT_BASE64_REGEX.test(trimmed)) {
+    return null;
+  }
+  return Buffer.from(trimmed, 'base64');
+}
+
+function isValidStoredSecretRecord(value: unknown): value is StoredSecretRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec.scheme === 'safe-storage') {
+    const payloadBuf = decodeStrictBase64(rec.payload);
+    return (
+      payloadBuf !== null &&
+      payloadBuf.length > 0 &&
+      (rec.updatedAt === undefined || typeof rec.updatedAt === 'string')
+    );
+  }
+  if (rec.scheme === 'aes-256-gcm') {
+    const ivBuf = decodeStrictBase64(rec.iv);
+    const tagBuf = decodeStrictBase64(rec.tag);
+    const payloadBuf = decodeStrictBase64(rec.payload);
+    if (!ivBuf || ivBuf.length === 0 || !tagBuf || tagBuf.length === 0 || !payloadBuf) {
+      return false;
+    }
+    if (rec.v !== undefined && rec.v !== 1 && rec.v !== 2) {
+      return false;
+    }
+    if (rec.aadBound !== undefined && typeof rec.aadBound !== 'boolean') {
+      return false;
+    }
+    if (rec.updatedAt !== undefined && typeof rec.updatedAt !== 'string') {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function normalizeLoadedSecretRecord(record: StoredSecretRecord): StoredSecretRecord {
+  const updatedAt =
+    typeof record.updatedAt === 'string' && record.updatedAt.length > 0
+      ? record.updatedAt
+      : new Date(0).toISOString();
+  return {
+    ...record,
+    updatedAt,
+  };
+}
+
 /**
  * Filters legacy `secrets.enc.json` envelopes during macOS (`darwin`) migration so records encrypted
  * with legacy `safe-storage` (macOS Keychain) are omitted while valid `aes-256-gcm` records are preserved.
@@ -56,13 +114,8 @@ export function filterLegacySecretsEnvelopeForDarwin(rawJson: string): string {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
         continue;
       }
-      if (
-        value &&
-        typeof value === 'object' &&
-        !Array.isArray(value) &&
-        (value as { scheme?: unknown }).scheme === 'aes-256-gcm'
-      ) {
-        retained[key] = value as StoredSecretRecordAesGcm;
+      if (isValidStoredSecretRecord(value) && value.scheme === 'aes-256-gcm') {
+        retained[key] = normalizeLoadedSecretRecord(value) as StoredSecretRecordAesGcm;
       }
     }
   }
@@ -75,7 +128,7 @@ export function filterLegacySecretsEnvelopeForDarwin(rawJson: string): string {
 
 /**
  * Encrypts sensitive strings (proxy credentials, subscription URLs, remote VPS tokens)
- * at rest in `<dataDir>/secrets.enc.json` (`0o600`).
+ * at rest in `<dataDir>/secrets.enc.json` (`0o600`), with automatic `.bak` recovery.
  *
  * Uses Electron `safeStorage` when available, automatically falling back to
  * AES-256-GCM with a local `0o600` random keyfile (`<dataDir>/.vault.key`) when
@@ -84,6 +137,7 @@ export function filterLegacySecretsEnvelopeForDarwin(rawJson: string): string {
 export class SecretVault {
   private readonly dataDir: string;
   private readonly vaultFilePath: string;
+  private readonly backupFilePath: string;
   private readonly keyFilePath: string;
   private readonly safeStorage: SafeStorageAdapter | null;
   private records: Record<string, StoredSecretRecord> = Object.create(null) as Record<
@@ -95,10 +149,16 @@ export class SecretVault {
   constructor(options: SecretVaultOptions) {
     this.dataDir = path.resolve(options.dataDir);
     this.vaultFilePath = path.join(this.dataDir, 'secrets.enc.json');
+    this.backupFilePath = path.join(this.dataDir, 'secrets.enc.json.bak');
     this.keyFilePath = path.join(this.dataDir, '.vault.key');
     this.safeStorage = options.safeStorage ?? null;
 
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(this.dataDir, 0o700);
+    } catch {
+      // Ignore on filesystems that do not support POSIX directory chmod
+    }
     this.loadFromDisk();
   }
 
@@ -118,9 +178,10 @@ export class SecretVault {
     const id = existingId && existingId.trim().length > 0 ? existingId : `sec_${crypto.randomUUID()}`;
     const updatedAt = new Date().toISOString();
 
+    let nextRecord: StoredSecretRecord;
     if (this.usingSafeStorage() && this.safeStorage) {
       const encrypted = this.safeStorage.encryptString(plaintext);
-      this.records[id] = {
+      nextRecord = {
         scheme: 'safe-storage',
         payload: encrypted.toString('base64'),
         updatedAt,
@@ -133,7 +194,7 @@ export class SecretVault {
       const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
       const tag = cipher.getAuthTag();
 
-      this.records[id] = {
+      nextRecord = {
         scheme: 'aes-256-gcm',
         v: 2,
         aadBound: true,
@@ -144,7 +205,13 @@ export class SecretVault {
       };
     }
 
-    this.persistAtomically();
+    const nextRecords = Object.assign(
+      Object.create(null) as Record<string, StoredSecretRecord>,
+      this.records,
+    );
+    nextRecords[id] = nextRecord;
+    this.persistAtomically(nextRecords);
+    this.records = nextRecords;
     return id;
   }
 
@@ -202,8 +269,13 @@ export class SecretVault {
     if (!Object.prototype.hasOwnProperty.call(this.records, secretId)) {
       return false;
     }
-    delete this.records[secretId];
-    this.persistAtomically();
+    const nextRecords = Object.assign(
+      Object.create(null) as Record<string, StoredSecretRecord>,
+      this.records,
+    );
+    delete nextRecords[secretId];
+    this.persistAtomically(nextRecords);
+    this.records = nextRecords;
     return true;
   }
 
@@ -212,20 +284,58 @@ export class SecretVault {
       return this.cachedFallbackKey;
     }
 
-    if (!fs.existsSync(this.keyFilePath)) {
-      throw new Error(
-        `Missing fallback vault key at "${this.keyFilePath}": cannot decrypt AES-256-GCM secret without existing keyfile.`,
-      );
+    const noFollowFlag = process.platform !== 'win32' ? (fs.constants.O_NOFOLLOW ?? 0) : 0;
+    let fd: number;
+    try {
+      const lstat = fs.lstatSync(this.keyFilePath);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing symlink fallback vault key at "${this.keyFilePath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      fd = fs.openSync(this.keyFilePath, fs.constants.O_RDONLY | noFollowFlag);
+    } catch (err) {
+      const errno = err as NodeJS.ErrnoException;
+      if (errno && errno.code === 'ENOENT') {
+        throw new Error(
+          `Missing fallback vault key at "${this.keyFilePath}": cannot decrypt AES-256-GCM secret without existing keyfile.`,
+        );
+      }
+      if (errno && errno.code === 'ELOOP') {
+        throw new Error(
+          `Refusing symlink fallback vault key at "${this.keyFilePath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      throw err;
     }
 
-    const raw = fs.readFileSync(this.keyFilePath);
-    if (raw.length !== 32) {
-      throw new Error(
-        `Corrupted fallback vault key at "${this.keyFilePath}": expected 32 bytes, found ${raw.length} bytes. Refusing to overwrite existing keyfile.`,
-      );
+    try {
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile()) {
+        throw new Error(
+          `Invalid fallback vault key at "${this.keyFilePath}": expected regular file.`,
+        );
+      }
+      if (process.platform !== 'win32' && (fstat.mode & 0o777) !== 0o600) {
+        throw new Error(
+          `Insecure permissions (${(fstat.mode & 0o777).toString(8).padStart(4, '0')}) on fallback vault key at "${this.keyFilePath}": expected 0600.`,
+        );
+      }
+      const raw = fs.readFileSync(fd);
+      if (raw.length !== 32) {
+        throw new Error(
+          `Corrupted fallback vault key at "${this.keyFilePath}": expected 32 bytes, found ${raw.length} bytes. Refusing to overwrite existing keyfile.`,
+        );
+      }
+      this.cachedFallbackKey = raw;
+      return raw;
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
     }
-    this.cachedFallbackKey = raw;
-    return raw;
   }
 
   private getOrCreateFallbackKey(): Buffer {
@@ -233,7 +343,17 @@ export class SecretVault {
       return this.cachedFallbackKey;
     }
 
-    if (fs.existsSync(this.keyFilePath)) {
+    let keyExists = false;
+    try {
+      fs.lstatSync(this.keyFilePath);
+      keyExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    if (keyExists) {
       return this.readExistingFallbackKey();
     }
 
@@ -243,43 +363,87 @@ export class SecretVault {
     return freshKey;
   }
 
-  private loadFromDisk(): void {
-    const cleanRecords = Object.create(null) as Record<string, StoredSecretRecord>;
-    if (!fs.existsSync(this.vaultFilePath)) {
-      this.records = cleanRecords;
-      return;
-    }
-    const raw = fs.readFileSync(this.vaultFilePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<SecretsEnvelopeFile>;
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      !Array.isArray(parsed) &&
-      parsed.records &&
-      typeof parsed.records === 'object' &&
-      !Array.isArray(parsed.records)
-    ) {
+  private tryParseEnvelopeFile(filePath: string): Record<string, StoredSecretRecord> | null {
+    try {
+      if (!fs.existsSync(filePath)) {
+        return null;
+      }
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<SecretsEnvelopeFile>;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !parsed.records ||
+        typeof parsed.records !== 'object' ||
+        Array.isArray(parsed.records)
+      ) {
+        return null;
+      }
+      const cleanRecords = Object.create(null) as Record<string, StoredSecretRecord>;
       for (const [key, value] of Object.entries(parsed.records)) {
         if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
           continue;
         }
-        cleanRecords[key] = value;
+        if (!isValidStoredSecretRecord(value)) {
+          continue;
+        }
+        cleanRecords[key] = normalizeLoadedSecretRecord(value);
+      }
+      return cleanRecords;
+    } catch {
+      return null;
+    }
+  }
+
+  private loadFromDisk(): void {
+    const primaryExists = fs.existsSync(this.vaultFilePath);
+    if (primaryExists) {
+      const primaryRecords = this.tryParseEnvelopeFile(this.vaultFilePath);
+      if (primaryRecords !== null) {
+        this.records = primaryRecords;
+        return;
       }
     }
-    this.records = cleanRecords;
+
+    const backupRecords = this.tryParseEnvelopeFile(this.backupFilePath);
+    if (backupRecords !== null) {
+      this.records = backupRecords;
+      try {
+        const envelope: SecretsEnvelopeFile = {
+          version: 1,
+          records: backupRecords,
+        };
+        this.writeAtomicWithFsync(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
+      } catch {
+        // Best-effort primary vault restoration from .bak
+      }
+      return;
+    }
+
+    this.records = Object.create(null) as Record<string, StoredSecretRecord>;
   }
 
   private writeAtomicWithFsync(targetPath: string, data: string | Buffer): void {
     const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    const noFollowFlag = process.platform !== 'win32' ? (fs.constants.O_NOFOLLOW ?? 0) : 0;
     let fd: number | null = null;
     try {
-      fd = fs.openSync(tmpPath, 'w', 0o600);
+      fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag,
+        0o600,
+      );
       if (typeof data === 'string') {
         fs.writeFileSync(fd, data, 'utf8');
       } else {
         fs.writeFileSync(fd, data);
       }
-      fs.fchmodSync(fd, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // Ignore on Windows where fchmodSync may be unsupported
+      }
       fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
@@ -302,12 +466,17 @@ export class SecretVault {
     }
   }
 
-  private persistAtomically(): void {
+  private persistAtomically(recordsToPersist: Record<string, StoredSecretRecord>): void {
     const envelope: SecretsEnvelopeFile = {
       version: 1,
-      records: this.records,
+      records: recordsToPersist,
     };
     const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
     this.writeAtomicWithFsync(this.vaultFilePath, serialized);
+    try {
+      this.writeAtomicWithFsync(this.backupFilePath, serialized);
+    } catch {
+      // Best-effort .bak sync after primary atomic commit succeeds
+    }
   }
 }

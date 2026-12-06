@@ -14,6 +14,7 @@ import {
   Sliders,
   Sparkles,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   AccountDispatchDecision,
@@ -227,6 +228,7 @@ export function AccountPoolView({
 
   const dispatchReqSeqRef = useRef(0);
   const savingAccountRef = useRef(false);
+  const accountSearchInputRef = useRef<HTMLInputElement | null>(null);
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
 
@@ -882,18 +884,34 @@ export function AccountPoolView({
       {/* Filter Toolbar */}
       <div className="toolbar">
         <div className="toolbar-group">
-          <input
-            id={searchInputId}
-            type="search"
-            className="input input--search"
-            aria-label="Search account pool profiles"
-            placeholder={t(
-              '搜索环境名 / 邮箱 / 方案 / IP / 时区...',
-              'Search profile, email, plan, IP, or TZ...',
-            )}
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+          <div className="search-field search-field--clearable">
+            <input
+              ref={accountSearchInputRef}
+              id={searchInputId}
+              type="search"
+              className="input input--search"
+              aria-label="Search account pool profiles"
+              placeholder={t(
+                '搜索环境名 / 邮箱 / 方案 / IP / 时区...',
+                'Search profile, email, plan, IP, or TZ...',
+              )}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery.length > 0 ? (
+              <button
+                type="button"
+                className="proxy-search-clear"
+                aria-label={t('清除搜索 (Clear account search)', 'Clear account search')}
+                onClick={() => {
+                  setSearchQuery('');
+                  accountSearchInputRef.current?.focus();
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
           <div className="segmented-control" role="group" aria-label="Filter accounts by dispatch status">
             <button
               type="button"

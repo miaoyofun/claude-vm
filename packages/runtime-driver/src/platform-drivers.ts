@@ -85,6 +85,7 @@ export type HostCommandRunner = (
 export interface LimaVmOrchestratorOptions {
   limactlPath?: string;
   scratchRootDir?: string;
+  limaHomeDir?: string;
   tz?: string;
   posixLocale?: string;
   timeoutMs?: number;
@@ -491,15 +492,50 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   '    sync 2>/dev/null || true',
   '  fi',
   'fi',
+  'PROXY_GATEWAY_IP=""',
+  'GUEST_IP=""',
+  'VNC_PORT=""',
+  'BROWSER_VNC_PORT=""',
+  'BOOTSTRAP_ENV="/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env"',
+  'if [[ -f "${BOOTSTRAP_ENV}" && ! -L "${BOOTSTRAP_ENV}" ]]; then',
+  '  while IFS=\'=\' read -r b_key b_val || [[ -n "${b_key}" ]]; do',
+  '    case "${b_key}" in',
+  '      PROXY_GATEWAY_IP)',
+  '        if [[ "${b_val}" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}$ ]]; then PROXY_GATEWAY_IP="${b_val}"; fi',
+  '        ;;',
+  '      GUEST_IP)',
+  '        if [[ "${b_val}" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}$ ]]; then GUEST_IP="${b_val}"; fi',
+  '        ;;',
+  '      VNC_PORT)',
+  '        if [[ "${b_val}" =~ ^[0-9]{2,5}$ ]]; then VNC_PORT="${b_val}"; fi',
+  '        ;;',
+  '      BROWSER_VNC_PORT)',
+  '        if [[ "${b_val}" =~ ^[0-9]{2,5}$ ]]; then BROWSER_VNC_PORT="${b_val}"; fi',
+  '        ;;',
+  '    esac',
+  '  done < "${BOOTSTRAP_ENV}"',
+  'fi',
   'for pid_name in namespace.pid socat-proxy.pid socat-dns-udp.pid socat-dns-tcp.pid socat-vnc.pid ns-inner.pid; do',
   '  PID_FILE="/run/claudedeck/${PROFILE_ID}/${pid_name}"',
   '  if [[ -f "${PID_FILE}" ]]; then',
   '    PROC_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"',
   '    if [[ "${PROC_PID}" =~ ^[0-9]+$ && -r "/proc/${PROC_PID}/cmdline" ]]; then',
   '      PROC_CMDLINE="$({ tr \'\\0\' \' \' < "/proc/${PROC_PID}/cmdline"; } 2>/dev/null || true)"',
-  '      if [[ -n "${PROC_CMDLINE}" && ( "${PROC_CMDLINE}" == *"socat"* || "${PROC_CMDLINE}" == *"unshare"* || "${PROC_CMDLINE}" == *"${PROFILE_ID}"* || "${PROC_CMDLINE}" == *"${NETNS_NAME}"* || "${PROC_CMDLINE}" == *"127.0.0.1"* ) ]]; then',
-  '        pkill -KILL -P "${PROC_PID}" 2>/dev/null || true',
+  '      MATCH_SCOPED_PID=0',
+  '      if [[ -n "${PROC_CMDLINE}" ]]; then',
+  '        if [[ "${PROC_CMDLINE}" == *"socat"* ]]; then',
+  '          if [[ ( -n "${PROXY_GATEWAY_IP}" && "${PROC_CMDLINE}" == *"${PROXY_GATEWAY_IP}"* ) || ( -n "${GUEST_IP}" && -n "${VNC_PORT}" && "${PROC_CMDLINE}" == *"${GUEST_IP}:${VNC_PORT}"* ) || ( -n "${GUEST_IP}" && -n "${BROWSER_VNC_PORT}" && "${PROC_CMDLINE}" == *"${GUEST_IP}:${BROWSER_VNC_PORT}"* ) ]]; then',
+  '            MATCH_SCOPED_PID=1',
+  '          fi',
+  '        elif [[ "${PROC_CMDLINE}" == *"unshare"* && ( "${PROC_CMDLINE}" == *"${PROFILE_ID}"* || "${PROC_CMDLINE}" == *"${NETNS_NAME}"* ) ]]; then',
+  '          MATCH_SCOPED_PID=1',
+  '        elif [[ "${PROC_CMDLINE}" == *"${PROFILE_ID}"* || "${PROC_CMDLINE}" == *"${NETNS_NAME}"* ]]; then',
+  '          MATCH_SCOPED_PID=1',
+  '        fi',
+  '      fi',
+  '      if (( MATCH_SCOPED_PID == 1 )); then',
   '        kill -KILL "${PROC_PID}" 2>/dev/null || true',
+  '        pkill -KILL -P "${PROC_PID}" 2>/dev/null || true',
   '      fi',
   '    fi',
   '    rm -f "${PID_FILE}"',
@@ -665,9 +701,6 @@ export function generateLinuxNativeNetnsPlan(
     throw new Error(`Invalid guest workspaceHome "${workspaceHome}" for Linux netns plan.`);
   }
 
-  const proxyHttpUrl = `http://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
-  const proxySocksUrl = `socks5h://${netAlloc.proxyGatewayIp}:${profile.proxy.dedicatedMixedPort}`;
-
   const setupCommands: HostCommandSpec[] = [
     {
       binary: 'ip',
@@ -751,44 +784,6 @@ export function generateLinuxNativeNetnsPlan(
       binary: 'ip',
       args: ['netns', 'exec', netnsName, 'nft', '-f', safeNftPath],
       description: 'Load fail-closed nftables ruleset + DNS :53 DNAT BEFORE launching userland',
-      requiresShell: false,
-    },
-    {
-      binary: 'ip',
-      args: [
-        'netns',
-        'exec',
-        netnsName,
-        'unshare',
-        '--uts',
-        '--mount',
-        '--pid',
-        '--fork',
-        '--mount-proc',
-        '--kill-child=SIGKILL',
-        '--',
-        'runuser',
-        '-u',
-        workspaceUser,
-        '--',
-        '/usr/bin/env',
-        '-i',
-        `HOME=${workspaceHome}`,
-        `USER=${workspaceUser}`,
-        `LOGNAME=${workspaceUser}`,
-        'PATH=/usr/local/bin:/usr/bin:/bin',
-        `TZ=${alignedTz}`,
-        `LANG=${alignedLocale}`,
-        `LC_ALL=${alignedLocale}`,
-        `HTTP_PROXY=${proxyHttpUrl}`,
-        `HTTPS_PROXY=${proxyHttpUrl}`,
-        `ALL_PROXY=${proxySocksUrl}`,
-        'NO_PROXY=127.0.0.1,localhost',
-        '/bin/bash',
-        '--norc',
-        '--noprofile',
-      ],
-      description: `Enter unprivileged UTS/mount/PID namespaces via unshare for ${workspaceUser} (${hostname}); use bootstrapCommand (profile-netns-init.sh) for full /etc overlay, hostname, X11, audio, and app isolation`,
       requiresShell: false,
     },
   ];
@@ -1069,6 +1064,7 @@ export function generateWindowsWsl2BootstrapScript(
 export class LimaVmOrchestrator {
   private readonly limactlPath: string;
   private readonly scratchRootDir: string;
+  private readonly limaHomeDir?: string;
   private readonly tz: string;
   private readonly posixLocale: string;
   private readonly timeoutMs: number;
@@ -1081,6 +1077,11 @@ export class LimaVmOrchestrator {
     this.scratchRootDir = path.resolve(
       options.scratchRootDir ?? path.join(os.tmpdir(), 'claudedeck-scratch', 'lima'),
     );
+    if (options.limaHomeDir && options.limaHomeDir.trim().length > 0) {
+      this.limaHomeDir = path.resolve(options.limaHomeDir);
+    } else if (options.scratchRootDir && options.scratchRootDir.trim().length > 0) {
+      this.limaHomeDir = path.join(this.scratchRootDir, 'lima');
+    }
     this.tz = options.tz ?? 'UTC';
     this.posixLocale = options.posixLocale ?? 'en_US.UTF-8';
     this.timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS);
@@ -1155,12 +1156,24 @@ export class LimaVmOrchestrator {
       recursive: true,
       mode: 0o700,
     });
+    if (this.limaHomeDir) {
+      await fs.promises.mkdir(this.limaHomeDir, {
+        recursive: true,
+        mode: 0o700,
+      });
+    }
 
-    const isolatedEnv = buildIsolatedHostToolEnv({
+    const baseEnv = buildIsolatedHostToolEnv({
       scratchHomeDir: this.scratchRootDir,
       tz: this.tz,
       posixLocale: this.posixLocale,
     });
+    const isolatedEnv: Record<string, string> = this.limaHomeDir
+      ? {
+          ...baseEnv,
+          LIMA_HOME: this.limaHomeDir,
+        }
+      : baseEnv;
 
     assertZeroHostEnvLeak(isolatedEnv, {
       hostHomeDir: this.hostHomeDir,

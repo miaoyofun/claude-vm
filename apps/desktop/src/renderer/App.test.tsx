@@ -4914,4 +4914,185 @@ describe('Claude-VM Desktop Console UI', () => {
       expect(screen.getByText('1920×1080 · 1x')).toBeTruthy();
     });
   });
+
+  it('scans and prunes selected caches in SecurityGuardrailsView Storage & Cache Hygiene panel while preserving cookies & vault', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /安全基线说明/i }));
+
+    const hygieneCard = await screen.findByTestId('storage-hygiene-card');
+    expect(hygieneCard.className).toContain('surface-card');
+    expect(within(hygieneCard).getByTestId('storage-safety-badge').textContent).toContain(
+      '保留已登录 Cookie、LocalStorage 与加密凭据库',
+    );
+
+    // Wait for initial storage scan to populate all 6 breakdown categories
+    await waitFor(() => {
+      expect(within(hygieneCard).getByTestId('storage-category-app-bundle')).toBeTruthy();
+      expect(within(hygieneCard).getByTestId('storage-category-user-data')).toBeTruthy();
+      expect(within(hygieneCard).getByTestId('storage-category-electron-cache')).toBeTruthy();
+      expect(within(hygieneCard).getByTestId('storage-category-mihomo-cache')).toBeTruthy();
+      expect(within(hygieneCard).getByTestId('storage-category-lima-cache')).toBeTruthy();
+      expect(within(hygieneCard).getByTestId('storage-category-vm-disk')).toBeTruthy();
+    });
+
+    expect(within(hygieneCard).getByTestId('storage-total-logical').textContent).toMatch(/GB/);
+    expect(within(hygieneCard).getByTestId('storage-vm-status').textContent).toContain('VM:');
+    const beforeReclaimable =
+      within(hygieneCard).getByTestId('storage-total-reclaimable').textContent;
+    expect(beforeReclaimable).not.toBe('0 B');
+
+    // Uncheck guestVmCaches so only the other 3 selected cache groups are pruned first
+    const guestCacheCheckbox = within(hygieneCard).getByLabelText(/guestVmCaches/i) as HTMLInputElement;
+    expect(guestCacheCheckbox.checked).toBe(true);
+    fireEvent.click(guestCacheCheckbox);
+    expect(guestCacheCheckbox.checked).toBe(false);
+
+    fireEvent.click(within(hygieneCard).getByRole('button', { name: /一键清理缓存/i }));
+
+    const pruneAlert = await within(hygieneCard).findByTestId('storage-prune-result');
+    expect(pruneAlert.textContent).toMatch(/缓存清理完成/);
+
+    // Re-scan button refreshes diagnostics cleanly
+    fireEvent.click(within(hygieneCard).getByRole('button', { name: /扫描占用/i }));
+    await waitFor(() => {
+      expect(within(hygieneCard).getByTestId('storage-total-reclaimable').textContent).toBe(
+        '280.0 MB',
+      );
+    });
+  });
+
+  it('supports profile notes + search clear, delete confirmation modal, batch proxy rebind + batch move group + batch delete, 200-row proxy cap, and workbench copy/parent buttons', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    stubNavigatorClipboard(writeTextMock);
+
+    render(<App />);
+
+    // Seed demo pool + first profile
+    fireEvent.click(await screen.findByRole('button', { name: /一键创建演示代理与示例环境/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+    });
+
+    // Create a second profile with operator notes
+    fireEvent.click(screen.getByRole('button', { name: /新建隔离环境/i }));
+    const createModal = await screen.findByRole('dialog');
+    fireEvent.change(within(createModal).getByLabelText(/环境名称/i), {
+      target: { value: 'Claude-Notes-Alpha' },
+    });
+    const notesTextarea = within(createModal).getByLabelText(/备注/i) as HTMLTextAreaElement;
+    expect(notesTextarea.maxLength).toBe(1000);
+    fireEvent.change(notesTextarea, {
+      target: { value: 'VIP residential account for billing-team-west' },
+    });
+    fireEvent.click(within(createModal).getByRole('button', { name: /创建隔离环境/i }));
+
+    const profilesRegion = screen.getByRole('region', { name: 'Isolated Claude Profiles' });
+    await waitFor(() => {
+      expect(within(profilesRegion).getByText('Claude-Notes-Alpha')).toBeTruthy();
+      expect(within(profilesRegion).getByText(/billing-team-west/)).toBeTruthy();
+    });
+
+    // Filter by note keyword and clear with the × button
+    const searchInput = screen.getByLabelText('Search isolated profiles') as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: 'billing-team-west' } });
+    expect(screen.getByText('Claude-Notes-Alpha')).toBeTruthy();
+    expect(screen.queryByText('Claude-US-Residential-01')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /清除搜索/i }));
+    expect(searchInput.value).toBe('');
+    expect(screen.getByText('Claude-US-Residential-01')).toBeTruthy();
+
+    // Batch select both stopped profiles -> Batch Bind Proxy & Batch Move Group
+    fireEvent.click(screen.getByLabelText('Select all visible profiles'));
+    const batchBar = await screen.findByRole('region', { name: 'Batch Profile Actions' });
+    expect(batchBar.className).toContain('batch-action-bar');
+
+    fireEvent.click(within(batchBar).getByRole('button', { name: /批量改绑代理/i }));
+    const batchProxyDialog = await screen.findByRole('dialog', { name: /批量改绑代理/i });
+    const targetSelect = within(batchProxyDialog).getByLabelText(/目标代理节点/i) as HTMLSelectElement;
+    fireEvent.change(targetSelect, { target: { value: targetSelect.options[2]!.value } });
+    fireEvent.click(within(batchProxyDialog).getByRole('button', { name: /确认批量改绑/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('app-notice-banner').textContent).toMatch(/批量改绑代理完成/);
+    });
+
+    fireEvent.click(within(batchBar).getByRole('button', { name: /批量移动分组/i }));
+    const batchGroupDialog = await screen.findByRole('dialog', { name: /批量移动分组/i });
+    fireEvent.change(within(batchGroupDialog).getByLabelText(/目标分组名称/i), {
+      target: { value: 'Enterprise-Fleet' },
+    });
+    fireEvent.click(within(batchGroupDialog).getByRole('button', { name: /确认移动分组/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Enterprise-Fleet').length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Single-profile Delete opens confirmation ModalDialog: Cancel keeps profile, Confirm deletes it
+    const notesRow = screen.getByText('Claude-Notes-Alpha').closest('tr')!;
+    fireEvent.click(within(notesRow).getByRole('button', { name: /^删除/i }));
+    const confirmDialog1 = await screen.findByRole('dialog', {
+      name: /确认删除隔离环境 · Claude-Notes-Alpha/i,
+    });
+    fireEvent.click(within(confirmDialog1).getByRole('button', { name: /取消/i }));
+    expect(screen.getByText('Claude-Notes-Alpha')).toBeTruthy();
+
+    fireEvent.click(within(notesRow).getByRole('button', { name: /^删除/i }));
+    const confirmDialog2 = await screen.findByRole('dialog', {
+      name: /确认删除隔离环境 · Claude-Notes-Alpha/i,
+    });
+    fireEvent.click(within(confirmDialog2).getByTestId('confirm-delete-profile-btn'));
+    await waitFor(() => {
+      expect(screen.queryByText('Claude-Notes-Alpha')).toBeNull();
+    });
+
+    // ProxyPoolView: pasting 210 lines caps preview table to 200 rows with "展开全部 210 条"
+    fireEvent.click(screen.getByRole('button', { name: /代理与链路/i }));
+    const pasteTextarea = await screen.findByLabelText('批量粘贴代理 IP');
+    const manyLines = Array.from(
+      { length: 210 },
+      (_, idx) => `198.51.100.${(idx % 200) + 1}:${10000 + idx}:user${idx}:pass${idx}`,
+    ).join('\n');
+    fireEvent.change(pasteTextarea, { target: { value: manyLines } });
+
+    const previewRegion = await screen.findByRole('region', { name: '自动识别代理预览' });
+    await waitFor(() => {
+      expect(previewRegion.querySelectorAll('tbody tr')).toHaveLength(200);
+    });
+    fireEvent.click(within(previewRegion).getByRole('button', { name: /展开全部 210 条/i }));
+    expect(previewRegion.querySelectorAll('tbody tr')).toHaveLength(210);
+
+    // Verify ActiveWorkbenchView 1-click Copy launch command & Up (..) directory navigation
+    const api = getBridgeApi({ DEV: false, MODE: 'test' });
+    const list = await api.listProfiles();
+    const prof = list[0]!;
+    await api.addAuthorizedMount(prof.id, {
+      hostPath: '/Users/dev/work/demo-pkg',
+      guestAlias: 'demo-pkg',
+      readOnly: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /环境管理/i }));
+    const profRow = (await screen.findByText('Claude-US-Residential-01')).closest('tr')!;
+    fireEvent.click(within(profRow).getByRole('button', { name: /启动/i }));
+
+    fireEvent.click(await screen.findByRole('tab', { name: /Claude Code 终端/i }));
+    const copyLaunchBtn = await screen.findByTestId('copy-claude-code-cmd-btn');
+    fireEvent.click(copyLaunchBtn);
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /项目挂载隧道/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /\/workspace\/projects\/demo-pkg/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /src/i }));
+    const upBtn = await screen.findByTestId('explorer-parent-dir-btn');
+    expect(upBtn.textContent).toContain('返回上级 (..)');
+    fireEvent.click(upBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('explorer-parent-dir-btn')).toBeNull();
+      expect(screen.getByRole('button', { name: /README\.md/i })).toBeTruthy();
+    });
+  });
 });

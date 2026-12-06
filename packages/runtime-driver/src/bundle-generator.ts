@@ -3,6 +3,7 @@ import path from 'node:path';
 import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
 import {
   computeProfileSubnetSlot,
+  resolveEffectiveDisplayScale,
   toGuestMountPath,
   validateAuthorizedMount,
   type AlignedGeoLocale,
@@ -81,6 +82,24 @@ const SAFE_VETH_NAME_REGEX = /^[a-zA-Z0-9_-]{1,15}$/;
 const SAFE_BOOTSTRAP_KEY_REGEX = /^[A-Z][A-Z0-9_]*$/;
 const SAFE_BOOTSTRAP_VALUE_REGEX = /^[A-Za-z0-9 ._:()/+-]+$/;
 const SHA512_DIGEST_REGEX = /^sha512:[0-9a-f]{128}$/i;
+
+export const DEBIAN_13_PINNED_ARM64_IMAGE = {
+  location:
+    'https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-arm64-20261103-2651.qcow2',
+  arch: 'aarch64',
+  digest:
+    'sha512:5d3ecec46fd29605db4084388a1e2eb82fd19a80202898f962840ea73793261de721e505e3877c829ae86c37fdd2f6c205b0b3b1337a89d0d4b98d9081adc0c2',
+  variant: 'genericcloud',
+} as const;
+
+export const DEBIAN_13_PINNED_AMD64_IMAGE = {
+  location:
+    'https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-amd64-20261103-2651.qcow2',
+  arch: 'x86_64',
+  digest:
+    'sha512:d25999de0770d4cde1be72c299ba3ad94eac7ea8fd4d18f8cc86c69df69337e2e8a91d64465a9bfd8f2a78c566fcbcb0842eacc91c09efdef72d719d9f13b535',
+  variant: 'genericcloud',
+} as const;
 
 export function resolveProfileBundleDir(workRootDir: string, profileId: string): string {
   return path.join(path.resolve(workRootDir), 'runtimes', profileId);
@@ -416,36 +435,32 @@ export async function materializeProfileBundle(
 
   const useVz = process.platform === 'darwin' && process.arch === 'arm64';
   const hostLimaArch: 'aarch64' | 'x86_64' = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-  const defaultDebianImages: Array<{ location: string; arch: 'aarch64' | 'x86_64' }> = [
-    {
-      location:
-        'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2',
-      arch: 'aarch64',
-    },
-    {
-      location:
-        'https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2',
-      arch: 'x86_64',
-    },
-  ];
+  const defaultDebianImages = [
+    DEBIAN_13_PINNED_ARM64_IMAGE,
+    DEBIAN_13_PINNED_AMD64_IMAGE,
+  ] as const;
 
-  const limaImages: Array<{ location: string; arch: 'aarch64' | 'x86_64'; digest?: string }> =
-    customImageLocation
-      ? [
-          {
-            location: customImageLocation,
-            arch: hostLimaArch,
-            ...(normalizedBaseImageDigest ? { digest: normalizedBaseImageDigest } : {}),
-          },
-        ]
-      : normalizedBaseImageDigest
-        ? defaultDebianImages
-            .filter((img) => img.arch === hostLimaArch)
-            .map((img) => ({
-              ...img,
-              digest: normalizedBaseImageDigest,
-            }))
-        : defaultDebianImages;
+  const limaImages: Array<{
+    location: string;
+    arch: 'aarch64' | 'x86_64';
+    digest?: string;
+    variant?: string;
+  }> = customImageLocation
+    ? [
+        {
+          location: customImageLocation,
+          arch: hostLimaArch,
+          ...(normalizedBaseImageDigest ? { digest: normalizedBaseImageDigest } : {}),
+        },
+      ]
+    : normalizedBaseImageDigest
+      ? defaultDebianImages
+          .filter((img) => img.arch === hostLimaArch)
+          .map((img) => ({
+            ...img,
+            digest: normalizedBaseImageDigest,
+          }))
+      : defaultDebianImages.map((img) => ({ ...img }));
 
   const limaSpec = {
     vmType: useVz ? 'vz' : 'qemu',
@@ -473,26 +488,18 @@ export async function materializeProfileBundle(
     env: {},
   };
 
-  const unpinnedImageWarning = normalizedBaseImageDigest
-    ? ''
-    : [
+  const hasUnpinnedImage = limaImages.some((img) => !img.digest);
+  const unpinnedImageWarning = hasUnpinnedImage
+    ? [
         '# WARNING: Using unpinned Debian 13 cloud image URL without a verified sha512 digest.',
         '# For hardened production runs, supply baseImageLocation and baseImageDigest (sha512:...).',
         '',
-      ].join('\n');
+      ].join('\n')
+    : '';
   const limaYamlContent = `${unpinnedImageWarning}${stringifyYaml(limaSpec)}`;
   const limaYamlPath = path.join(bundleDir, 'lima-base.yaml');
 
-  const rawPixelRatio: number = profile.fingerprint.display.pixelRatio;
-  const resolvedScreenScale = profile.fingerprint.display.customConfigured
-    ? rawPixelRatio === 1 || rawPixelRatio === 2 || rawPixelRatio === 3
-      ? rawPixelRatio
-      : 1
-    : profile.fingerprint.display.screenWidth >= 2000
-      ? 2
-      : rawPixelRatio === 2 || rawPixelRatio === 3
-        ? rawPixelRatio
-        : 1;
+  const resolvedScreenScale = resolveEffectiveDisplayScale(profile.fingerprint.display);
 
   // 4. Chromium anti-leak flags (keep --force-device-scale-factor synchronized with resolvedScreenScale)
   const effectiveFingerprint =
@@ -502,7 +509,7 @@ export async function materializeProfileBundle(
           ...profile.fingerprint,
           display: {
             ...profile.fingerprint.display,
-            pixelRatio: (resolvedScreenScale === 2 ? 2 : 1) as 1 | 2,
+            pixelRatio: resolvedScreenScale,
           },
         };
   const baseChromiumArgs = (options.buildChromiumArgs ?? buildChromiumFingerprintArgs)(

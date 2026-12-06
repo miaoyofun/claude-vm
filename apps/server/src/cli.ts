@@ -1,10 +1,16 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import {
   formatConnectionBanner,
   parseServerCliArgs,
-  resolveServerTokenFromFile,
   startRemoteServer,
 } from './index.js';
+
+function readServerPackageVersion(): string {
+  const pkgUrl = new URL('../package.json', import.meta.url);
+  const parsed = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version?: string };
+  return parsed.version ?? '0.0.0';
+}
 
 function printUsage(): void {
   const text = [
@@ -12,19 +18,26 @@ function printUsage(): void {
     '',
     'Options:',
     '  --host <addr>         Listen address (default: 0.0.0.0)',
-    '  --port <port>         Listen TCP port (default: 8443)',
-    '  --public-host <host>  Public IP/DNS advertised in wss:// URL',
-    '  --public-port <port>  Public port advertised in wss:// URL (or CLAUDEDECK_PUBLIC_PORT)',
-    '  --token <secret>      Shared Bearer auth token (>= 8 chars; prefer --token-file)',
-    '  --token-file <path>   Read shared Bearer auth token from file (or CLAUDEDECK_TUNNEL_TOKEN_FILE)',
-    '  --cert <path>         Path to TLS X.509 certificate PEM',
-    '  --key <path>          Path to TLS private key PEM',
+    '  --port <port>         Listen TCP port (default: 8443; or CLAUDE_VM_PORT)',
+    '  --public-host <host>  Public IP/DNS advertised in wss:// URL (or CLAUDE_VM_PUBLIC_HOST)',
+    '  --public-port <port>  Public port advertised in wss:// URL (or CLAUDE_VM_PUBLIC_PORT)',
+    '  --data-dir <dir>      State dir for persistent tunnel.token & TLS cert/key (or CLAUDE_VM_DATA_DIR)',
+    '  --token <secret>      Shared Bearer auth token (>= 16 chars on non-loopback; prefer --data-dir/--token-file)',
+    '  --token-file <path>   Read shared Bearer auth token from file (or CLAUDE_VM_TUNNEL_TOKEN_FILE)',
+    '  --cert <path>         Path to TLS X.509 certificate PEM (or CLAUDE_VM_CERT_PATH)',
+    '  --key <path>          Path to TLS private key PEM (or CLAUDE_VM_KEY_PATH)',
     '  --json                Print startup details as single-line JSON',
+    '  -v, --version         Show claude-vm-server version',
     '  -h, --help            Show this help message',
     '',
-    'Environment:',
-    '  CLAUDEDECK_TUNNEL_TOKEN_FILE  Path to file containing shared Bearer auth token (>= 8 chars)',
-    '  CLAUDEDECK_PUBLIC_PORT        Public port advertised in wss:// URL when behind NAT/port mapping',
+    'Environment (CLAUDE_VM_* primary, CLAUDEDECK_* legacy fallback):',
+    '  CLAUDE_VM_DATA_DIR           Directory to persist/load tunnel.token, server.cert.pem, and server.key.pem',
+    '  CLAUDE_VM_PORT               Listen TCP port (default: 8443)',
+    '  CLAUDE_VM_PUBLIC_HOST        Public IP/DNS advertised in wss:// URL',
+    '  CLAUDE_VM_PUBLIC_PORT        Public port advertised in wss:// URL when behind NAT/port mapping',
+    '  CLAUDE_VM_TUNNEL_TOKEN_FILE  Path to file containing shared Bearer auth token (or CLAUDEDECK_TUNNEL_TOKEN_FILE)',
+    '  CLAUDE_VM_CERT_PATH          Path to TLS X.509 certificate PEM',
+    '  CLAUDE_VM_KEY_PATH           Path to TLS private key PEM',
   ].join('\n');
   process.stdout.write(`${text}\n`);
 }
@@ -35,13 +48,16 @@ async function main(): Promise<void> {
     printUsage();
     return;
   }
+  if (cfg.version) {
+    process.stdout.write(`${readServerPackageVersion()}\n`);
+    return;
+  }
 
-  const envTokenFile = process.env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim();
+  const envTokenFile =
+    process.env.CLAUDE_VM_TUNNEL_TOKEN_FILE?.trim() ||
+    process.env.CLAUDEDECK_TUNNEL_TOKEN_FILE?.trim();
   const tokenFilePath = cfg.tokenFile ?? envTokenFile;
   const loadedFromTokenFile = !cfg.token && Boolean(tokenFilePath);
-  if (loadedFromTokenFile && tokenFilePath) {
-    cfg.token = await resolveServerTokenFromFile(tokenFilePath);
-  }
 
   const instance = await startRemoteServer(cfg);
   const displayToken =

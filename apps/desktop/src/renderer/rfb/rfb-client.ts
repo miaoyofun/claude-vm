@@ -80,8 +80,14 @@ export interface RfbClientCallbacks {
 
 export const RFB_ENCODING_RAW = 0;
 export const RFB_ENCODING_COPY_RECT = 1;
+export const RFB_ENCODING_HEXTILE = 5;
 export const RFB_ENCODING_DESKTOP_SIZE = -223;
 export const RFB_ENCODING_EXTENDED_CLIPBOARD = -1063131698; // 0xC0A1E5CE
+export const RFB_HEXTILE_RAW = 1;
+export const RFB_HEXTILE_BACKGROUND_SPECIFIED = 2;
+export const RFB_HEXTILE_FOREGROUND_SPECIFIED = 4;
+export const RFB_HEXTILE_ANY_SUBRECTS = 8;
+export const RFB_HEXTILE_SUBRECTS_COLORED = 16;
 export const RFB_EXT_CLIP_FORMAT_UTF8 = 1 << 0;
 export const RFB_EXT_CLIP_ACTION_CAPS = 1 << 24;
 export const RFB_EXT_CLIP_ACTION_REQUEST = 1 << 25;
@@ -127,6 +133,40 @@ export function fillOpaqueRgbaAlpha(rgba: Uint8ClampedArray): void {
   for (let i = 3; i < byteLen; i += 4) {
     rgba[i] = 255;
   }
+}
+
+function packOpaqueRgba32(r: number, g: number, b: number): number {
+  return IS_LITTLE_ENDIAN
+    ? ((0xff000000 | ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)) >>> 0)
+    : ((((r & 0xff) << 24) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | 0xff) >>> 0);
+}
+
+function fillTileRect32(
+  u32: Uint32Array,
+  rectWidth: number,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+  color32: number,
+): void {
+  for (let row = 0; row < h; row += 1) {
+    const rowStart = (y0 + row) * rectWidth + x0;
+    u32.fill(color32, rowStart, rowStart + w);
+  }
+}
+
+interface ActiveHextileDecode {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+  u32: Uint32Array;
+  tx: number;
+  ty: number;
+  bgColor32: number;
+  fgColor32: number;
 }
 
 const utf8Decoder = new TextDecoder('utf-8');
@@ -824,6 +864,8 @@ export class RfbClient {
   private skipIncomingBytes = 0;
   private serverCutTextSeq = 0;
   private sessionGeneration = 0;
+  private activeHextile: ActiveHextileDecode | null = null;
+  private pendingProvidePromise: Promise<void> | null = null;
 
   constructor(callbacks: RfbClientCallbacks) {
     const { vncPassword, ...safeCallbacks } = callbacks;
@@ -848,6 +890,12 @@ export class RfbClient {
 
   public getDesktopName(): string {
     return this.desktopName;
+  }
+
+  public async waitForIdleForTests(): Promise<void> {
+    if (this.pendingProvidePromise) {
+      await this.pendingProvidePromise;
+    }
   }
 
   private isTerminal(): boolean {
@@ -964,6 +1012,8 @@ export class RfbClient {
     this.localClipboardText = null;
     this.skipIncomingBytes = 0;
     this.serverCutTextSeq = 0;
+    this.activeHextile = null;
+    this.pendingProvidePromise = null;
     this.buffer.clear();
     this.setState('closed');
   }
@@ -1020,6 +1070,8 @@ export class RfbClient {
     this.localClipboardText = null;
     this.skipIncomingBytes = 0;
     this.serverCutTextSeq = 0;
+    this.activeHextile = null;
+    this.pendingProvidePromise = null;
     this.buffer.clear();
     this.setState('error');
     try {
@@ -1259,6 +1311,7 @@ export class RfbClient {
     this.desktopName = desktopName;
     this.pendingUpdateRects = 0;
     this.needsFullUpdateAfterRects = false;
+    this.activeHextile = null;
 
     this.setState('connected');
     this.invokeCallback(() => {
@@ -1276,8 +1329,9 @@ export class RfbClient {
         if (this.getState() === 'connected') {
           this.callbacks.send(
             encodeSetEncodings([
-              RFB_ENCODING_RAW,
               RFB_ENCODING_COPY_RECT,
+              RFB_ENCODING_HEXTILE,
+              RFB_ENCODING_RAW,
               RFB_ENCODING_DESKTOP_SIZE,
               RFB_ENCODING_EXTENDED_CLIPBOARD,
             ]),
@@ -1310,6 +1364,10 @@ export class RfbClient {
       if (this.skipIncomingBytes === 0) {
         return true;
       }
+    }
+
+    if (this.activeHextile !== null) {
+      return this.stepHextileTiles(false);
     }
 
     if (this.pendingUpdateRects > 0) {
@@ -1491,7 +1549,7 @@ export class RfbClient {
       const compressed = payload.subarray(4);
       const gen = this.sessionGeneration;
       const seq = ++this.serverCutTextSeq;
-      void decodeExtendedClipboardUtf8Provide(compressed, MAX_CUT_TEXT_BYTES)
+      const provideTask = decodeExtendedClipboardUtf8Provide(compressed, MAX_CUT_TEXT_BYTES)
         .then((decoded) => {
           if (
             decoded === null ||
@@ -1507,8 +1565,150 @@ export class RfbClient {
         })
         .catch(() => {
           // Ignore malformed/oversized clipboard payload without killing the desktop session
+        })
+        .finally(() => {
+          if (this.pendingProvidePromise === provideTask) {
+            this.pendingProvidePromise = null;
+          }
         });
+      this.pendingProvidePromise = provideTask;
     }
+  }
+
+  private stepHextileTiles(initialProgress: boolean): boolean {
+    let progressed = initialProgress;
+    const alphaMask = IS_LITTLE_ENDIAN ? 0xff000000 : 0x000000ff;
+
+    while (this.activeHextile !== null && !this.isTerminal()) {
+      const ctx = this.activeHextile;
+      const tileW = Math.min(16, ctx.width - ctx.tx);
+      const tileH = Math.min(16, ctx.height - ctx.ty);
+
+      if (this.buffer.length < 1) {
+        return progressed;
+      }
+
+      const subencoding = this.buffer.peekUint8(0);
+      if ((subencoding & RFB_HEXTILE_RAW) !== 0) {
+        const rawBytes = tileW * tileH * 4;
+        if (this.buffer.length < 1 + rawBytes) {
+          return progressed;
+        }
+        const rowBytes = tileW * 4;
+        for (let row = 0; row < tileH; row += 1) {
+          const srcRow = this.buffer.peekSlice(1 + row * rowBytes, rowBytes);
+          const dstPixelOffset = (ctx.ty + row) * ctx.width + ctx.tx;
+          ctx.rgba.set(srcRow, dstPixelOffset * 4);
+          for (let col = 0; col < tileW; col += 1) {
+            ctx.u32[dstPixelOffset + col] = (ctx.u32[dstPixelOffset + col]! | alphaMask) >>> 0;
+          }
+        }
+        this.buffer.consume(1 + rawBytes);
+        progressed = true;
+      } else {
+        let requiredBytes = 1;
+        if ((subencoding & RFB_HEXTILE_BACKGROUND_SPECIFIED) !== 0) {
+          requiredBytes += 4;
+        }
+        if ((subencoding & RFB_HEXTILE_FOREGROUND_SPECIFIED) !== 0) {
+          requiredBytes += 4;
+        }
+        const anySubrects = (subencoding & RFB_HEXTILE_ANY_SUBRECTS) !== 0;
+        const subrectsColored = (subencoding & RFB_HEXTILE_SUBRECTS_COLORED) !== 0;
+        let numSubrects = 0;
+        if (anySubrects) {
+          if (this.buffer.length < requiredBytes + 1) {
+            return progressed;
+          }
+          numSubrects = this.buffer.peekUint8(requiredBytes);
+          requiredBytes += 1 + numSubrects * (subrectsColored ? 6 : 2);
+        }
+        if (this.buffer.length < requiredBytes) {
+          return progressed;
+        }
+
+        let cursor = 1;
+        if ((subencoding & RFB_HEXTILE_BACKGROUND_SPECIFIED) !== 0) {
+          const r = this.buffer.peekUint8(cursor);
+          const g = this.buffer.peekUint8(cursor + 1);
+          const b = this.buffer.peekUint8(cursor + 2);
+          ctx.bgColor32 = packOpaqueRgba32(r, g, b);
+          cursor += 4;
+        }
+
+        fillTileRect32(ctx.u32, ctx.width, ctx.tx, ctx.ty, tileW, tileH, ctx.bgColor32);
+
+        if ((subencoding & RFB_HEXTILE_FOREGROUND_SPECIFIED) !== 0) {
+          const r = this.buffer.peekUint8(cursor);
+          const g = this.buffer.peekUint8(cursor + 1);
+          const b = this.buffer.peekUint8(cursor + 2);
+          ctx.fgColor32 = packOpaqueRgba32(r, g, b);
+          cursor += 4;
+        }
+
+        if (anySubrects) {
+          const count = this.buffer.peekUint8(cursor);
+          cursor += 1;
+          for (let s = 0; s < count; s += 1) {
+            let subColor32 = ctx.fgColor32;
+            if (subrectsColored) {
+              const sr = this.buffer.peekUint8(cursor);
+              const sg = this.buffer.peekUint8(cursor + 1);
+              const sb = this.buffer.peekUint8(cursor + 2);
+              subColor32 = packOpaqueRgba32(sr, sg, sb);
+              cursor += 4;
+            }
+            const xy = this.buffer.peekUint8(cursor);
+            const wh = this.buffer.peekUint8(cursor + 1);
+            cursor += 2;
+            const sx = (xy >>> 4) & 0x0f;
+            const sy = xy & 0x0f;
+            const sw = ((wh >>> 4) & 0x0f) + 1;
+            const sh = (wh & 0x0f) + 1;
+            if (sx + sw > tileW || sy + sh > tileH) {
+              this.activeHextile = null;
+              this.fail(
+                new Error(
+                  `RFB Hextile subrectangle out of tile bounds (${sx},${sy} ${sw}x${sh} exceeds ${tileW}x${tileH} tile).`,
+                ),
+              );
+              return false;
+            }
+            fillTileRect32(ctx.u32, ctx.width, ctx.tx + sx, ctx.ty + sy, sw, sh, subColor32);
+          }
+        }
+
+        this.buffer.consume(cursor);
+        progressed = true;
+      }
+
+      ctx.tx += 16;
+      if (ctx.tx >= ctx.width) {
+        ctx.tx = 0;
+        ctx.ty += 16;
+      }
+      if (ctx.ty >= ctx.height) {
+        this.activeHextile = null;
+        this.pendingUpdateRects -= 1;
+        this.invokeCallback(() => {
+          this.callbacks.onRawRect?.({
+            x: ctx.x,
+            y: ctx.y,
+            width: ctx.width,
+            height: ctx.height,
+            rgba: ctx.rgba,
+          });
+        });
+        if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
+          const incremental = !this.needsFullUpdateAfterRects;
+          this.needsFullUpdateAfterRects = false;
+          this.requestFramebufferUpdate(incremental);
+        }
+        return true;
+      }
+    }
+
+    return progressed;
   }
 
   private stepUpdateRect(): boolean {
@@ -1604,6 +1804,47 @@ export class RfbClient {
         this.requestFramebufferUpdate(incremental);
       }
       return true;
+    }
+
+    if (encoding === RFB_ENCODING_HEXTILE) {
+      if (x + width > this.framebufferWidth || y + height > this.framebufferHeight) {
+        this.fail(
+          new Error(
+            `RFB Hextile rectangle out of bounds (${x},${y} ${width}x${height} exceeds ${this.framebufferWidth}x${this.framebufferHeight}).`,
+          ),
+        );
+        return false;
+      }
+      if (width * height > MAX_FRAMEBUFFER_PIXELS) {
+        this.fail(new Error(`RFB Hextile rectangle exceeds buffer limit (${width}x${height}).`));
+        return false;
+      }
+      this.buffer.consume(12);
+      if (width === 0 || height === 0) {
+        this.pendingUpdateRects -= 1;
+        if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
+          const incremental = !this.needsFullUpdateAfterRects;
+          this.needsFullUpdateAfterRects = false;
+          this.requestFramebufferUpdate(incremental);
+        }
+        return true;
+      }
+      const rgba = new Uint8ClampedArray(width * height * 4);
+      const u32 = new Uint32Array(rgba.buffer);
+      const black32 = packOpaqueRgba32(0, 0, 0);
+      this.activeHextile = {
+        x,
+        y,
+        width,
+        height,
+        rgba,
+        u32,
+        tx: 0,
+        ty: 0,
+        bgColor32: black32,
+        fgColor32: black32,
+      };
+      return this.stepHextileTiles(true);
     }
 
     if (encoding === RFB_ENCODING_DESKTOP_SIZE) {
