@@ -23,6 +23,46 @@ import {
 } from '../rfb/rfb-client.js';
 import { VncCanvasViewer, mapClientPointToFramebuffer } from './VncCanvasViewer.js';
 
+const REAL_SET_TIMEOUT = globalThis.setTimeout.bind(globalThis);
+
+/**
+ * Polls an assertion using the real (un-faked) setTimeout while fake timers stay frozen
+ * at their simulated timestamp, allowing libuv/Web Streams async work such as
+ * `DecompressionStream('deflate-raw')` to settle deterministically on slower CI runners.
+ */
+async function waitForUnderFakeTimers(
+  assertion: () => void,
+  timeoutMs = 2000,
+  intervalMs = 5,
+): Promise<void> {
+  const maxAttempts = Math.max(1, Math.ceil(timeoutMs / intervalMs));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      assertion();
+      return;
+    } catch (err) {
+      lastError = err;
+    }
+    await act(async () => {
+      await new Promise<void>((resolve) => REAL_SET_TIMEOUT(resolve, intervalMs));
+    });
+  }
+  throw lastError;
+}
+
+/**
+ * Ensures an in-flight Extended Clipboard `DecompressionStream` decode finishes and flushes
+ * React state before asserting negative (suppression) expectations under fake timers.
+ */
+async function flushAsyncProvideDecode(frame: ArrayBuffer): Promise<void> {
+  const bytes = new Uint8Array(frame);
+  await decodeExtendedClipboardUtf8Provide(bytes.subarray(12));
+  await act(async () => {
+    await new Promise<void>((resolve) => REAL_SET_TIMEOUT(resolve, 15));
+  });
+}
+
 interface MockWsRecord {
   url: string;
   protocols: string | string[] | undefined;
@@ -1301,12 +1341,11 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       fireEvent.compositionEnd(imeProxy, { data: '临时输入不回写剪贴板' });
 
       // Echo #1 arrives while pasteDrainingRef === true -> MUST be ignored!
+      const echo1 = buildServerProvideUtf8('临时输入不回写剪贴板');
       act(() => {
-        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+        ws.onmessage?.({ data: echo1 });
       });
-      await act(async () => {
-        await Promise.resolve();
-      });
+      await flushAsyncProvideDecode(echo1);
       expect(writeClipboardText).not.toHaveBeenCalled();
 
       // Complete paste (40ms Ctrl+V + ACTION_REQUEST + 25ms settle) -> enters 160ms restoreClipboardTimerRef
@@ -1319,12 +1358,11 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       });
 
       // Echo #2 arrives while restoreClipboardTimerRef !== null -> MUST be ignored!
+      const echo2 = buildServerProvideUtf8('临时输入不回写剪贴板');
       act(() => {
-        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+        ws.onmessage?.({ data: echo2 });
       });
-      await act(async () => {
-        await Promise.resolve();
-      });
+      await flushAsyncProvideDecode(echo2);
       expect(writeClipboardText).not.toHaveBeenCalled();
 
       // Advance 160ms -> empty "" clipboard MUST NOT send rfb.sendCutText('') so non-text/image guest clipboards are preserved!
@@ -1335,13 +1373,12 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       expect(ws.send).not.toHaveBeenCalled();
 
       // Echo #3 arrives 800ms later (from second -AlwaysShared viewer within 2500ms TTL) -> STILL ignored!
+      const echo3 = buildServerProvideUtf8('临时输入不回写剪贴板');
       act(() => {
         vi.advanceTimersByTime(800);
-        ws.onmessage?.({ data: buildServerProvideUtf8('临时输入不回写剪贴板') });
+        ws.onmessage?.({ data: echo3 });
       });
-      await act(async () => {
-        await Promise.resolve();
-      });
+      await flushAsyncProvideDecode(echo3);
       expect(writeClipboardText).not.toHaveBeenCalled();
       expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).not.toContain(
         '临时输入不回写剪贴板',
@@ -2067,15 +2104,14 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       act(() => {
         ws.onmessage?.({ data: buildServerProvideUtf8('fresh-guest-copy-after-ime') });
       });
-      await act(async () => {
-        await Promise.resolve();
-      });
 
       // Genuine guest copy MUST NOT be dropped and MUST sync to host clipboard!
-      expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).toBe(
-        'fresh-guest-copy-after-ime',
-      );
-      expect(writeClipboardText).toHaveBeenCalledWith('fresh-guest-copy-after-ime');
+      await waitForUnderFakeTimers(() => {
+        expect(screen.getByTestId('vnc-guest-clipboard-preview').textContent).toBe(
+          'fresh-guest-copy-after-ime',
+        );
+        expect(writeClipboardText).toHaveBeenCalledWith('fresh-guest-copy-after-ime');
+      });
 
       // Advance past 160ms -> cancelled restore timer MUST NOT overwrite guest clipboard with 'initial-host-clipboard'!
       ws.send.mockClear();
@@ -2097,10 +2133,9 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       act(() => {
         ws.onmessage?.({ data: buildServerProvideUtf8('ui-button-guest-copy') });
       });
-      await act(async () => {
-        await Promise.resolve();
+      await waitForUnderFakeTimers(() => {
+        expect(writeClipboardText).toHaveBeenCalledWith('ui-button-guest-copy');
       });
-      expect(writeClipboardText).toHaveBeenCalledWith('ui-button-guest-copy');
       ws.send.mockClear();
       act(() => {
         vi.advanceTimersByTime(200);
