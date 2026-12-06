@@ -2979,21 +2979,48 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     this.safeCloseVncPopout(profileId);
     await this.isolatedWindowManager?.closeWindow(profileId).catch(() => undefined);
-    const instance = await this.runtimeManager.stop(profileId);
-    const liveSessionCount = this.getLiveSessionCount(profileId);
-    this.managedSessionCounts.set(profileId, liveSessionCount);
-    this.store.mutate((draft) => {
-      const target = draft.profiles.find((p) => p.id === profileId);
-      if (target) {
-        target.status = 'stopped';
-        target.claudeAccount = {
-          ...target.claudeAccount,
-          activeSessionCount: liveSessionCount,
-        };
-        target.updatedAt = new Date().toISOString();
+    try {
+      const instance = await this.runtimeManager.stop(profileId);
+      const liveSessionCount = this.getLiveSessionCount(profileId);
+      this.managedSessionCounts.set(profileId, liveSessionCount);
+      this.store.mutate((draft) => {
+        const target = draft.profiles.find((p) => p.id === profileId);
+        if (target) {
+          if (target.status === 'error') {
+            target.lastError = null;
+          }
+          target.status = 'stopped';
+          target.claudeAccount = {
+            ...target.claudeAccount,
+            activeSessionCount: liveSessionCount,
+          };
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+      return instance;
+    } catch (err) {
+      if (!this.pendingProfileDeletions.has(profileId)) {
+        const liveSessionCount = this.getLiveSessionCount(profileId);
+        this.managedSessionCounts.set(profileId, liveSessionCount);
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.mutate((draft) => {
+          const target = draft.profiles.find((p) => p.id === profileId);
+          if (target) {
+            target.status = 'error';
+            target.claudeAccount = {
+              ...target.claudeAccount,
+              activeSessionCount: liveSessionCount,
+            };
+            target.lastError = this.redactErrorForState(
+              message,
+              target.authorizedMounts.map((m) => m.hostPath),
+            );
+            target.updatedAt = new Date().toISOString();
+          }
+        });
       }
-    });
-    return instance;
+      throw err;
+    }
   }
 
   public async openWorkbenchSurface(

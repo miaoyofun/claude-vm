@@ -399,15 +399,15 @@ describe('@claudedeck/cli', () => {
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
       expect(verRes.stdout).toBe(`claude-vm v${CLI_VERSION}\n`);
-      expect(CLI_VERSION).toBe('0.1.3');
+      expect(CLI_VERSION).toBe('0.1.4');
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);
       expect(badRes.stderr).toContain('Unknown command');
     });
 
-    it('keeps CLI_VERSION === 0.1.3 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
-      expect(CLI_VERSION).toBe('0.1.3');
+    it('keeps CLI_VERSION === 0.1.4 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
+      expect(CLI_VERSION).toBe('0.1.4');
 
       const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
       const relativePackageJsonPaths = [
@@ -440,7 +440,7 @@ describe('@claudedeck/cli', () => {
           name?: string;
           version?: string;
         };
-        expect(parsed.version, `${relPath} version`).toBe('0.1.3');
+        expect(parsed.version, `${relPath} version`).toBe('0.1.4');
         expect(parsed.version, `${relPath} matches CLI_VERSION`).toBe(CLI_VERSION);
       }
     });

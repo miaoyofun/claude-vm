@@ -1090,11 +1090,44 @@ export class LimaVmOrchestrator {
     this.commandRunner =
       options.commandRunner ??
       (async (binary, args, execOpts) => {
-        const result = await execFileAsync(binary, [...args], execOpts);
-        return {
-          stdout: typeof result.stdout === 'string' ? result.stdout : String(result.stdout),
-          stderr: typeof result.stderr === 'string' ? result.stderr : String(result.stderr),
-        };
+        try {
+          const result = await execFileAsync(binary, [...args], execOpts);
+          return {
+            stdout: typeof result.stdout === 'string' ? result.stdout : String(result.stdout),
+            stderr: typeof result.stderr === 'string' ? result.stderr : String(result.stderr),
+          };
+        } catch (err) {
+          const rec = err as NodeJS.ErrnoException & {
+            stderr?: string | Buffer;
+            stdout?: string | Buffer;
+            killed?: boolean;
+            signal?: NodeJS.Signals | null;
+          };
+          const stderrText =
+            typeof rec?.stderr === 'string'
+              ? rec.stderr.trim()
+              : Buffer.isBuffer(rec?.stderr)
+                ? rec.stderr.toString('utf8').trim()
+                : '';
+          const hasInlineScript = args.some((a) => a.includes('\n') || a.length > 160);
+          if (hasInlineScript && err instanceof Error) {
+            const safeArgs = args
+              .slice(0, 5)
+              .map((a) => (a.includes('\n') || a.length > 80 ? '<guest-script>' : a))
+              .join(' ');
+            const detail = stderrText || 'subcommand exited with non-zero status';
+            const sanitized = new Error(`Command failed (${path.basename(binary)} ${safeArgs}): ${detail}`);
+            Object.assign(sanitized, {
+              code: rec.code,
+              killed: rec.killed,
+              signal: rec.signal,
+              stdout: rec.stdout,
+              stderr: rec.stderr,
+            });
+            throw sanitized;
+          }
+          throw err;
+        }
       });
   }
 

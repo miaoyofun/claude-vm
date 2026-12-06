@@ -3054,4 +3054,127 @@ describe('@claudedeck/runtime-driver', () => {
     expect(vmRunning).toBe(false);
     expect(events[events.length - 1]).toBe('base-vm-stop');
   });
+
+  it('treats already-stopped Lima VM during stop() as cleanly stopped and strips multi-line guest scripts from Lima error messages', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'lima-stopped-vm-stop-root');
+    const instanceDir = path.join(fakeLimaRoot, 'lima', 'claudedeck-base');
+    await fs.promises.mkdir(instanceDir, { recursive: true });
+
+    const portReservations = await reserveDistinctFreeMixedPorts(2, 195);
+    const [portA, portB] = portReservations.mixedPorts as [number, number];
+
+    const profileA = createValidTestProfile({
+      name: 'Stopped-VM-Profile-A',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-stop-a',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: portA,
+        dedicatedDnsPort: portA + 1000,
+      },
+    });
+    const profileB = createValidTestProfile({
+      name: 'Running-VM-Stop-Fail-B',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-stop-b',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: portB,
+        dedicatedDnsPort: portB + 1000,
+      },
+    });
+
+    let simulateVmExternallyStopped = false;
+    let simulateUnexpectedShellFailure = false;
+    const simVncServers: net.Server[] = [];
+    const bindVncStub = async (vncPort: number): Promise<void> => {
+      const srv = net.createServer((sock) => {
+        sock.write('RFB 003.008\n');
+      });
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(vncPort, '127.0.0.1', () => resolve());
+      });
+      simVncServers.push(srv);
+    };
+
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (bin, args) => {
+        if (args[0] === 'list' && args[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: simulateVmExternallyStopped ? 'Stopped' : 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (args.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+          const envArg = args[args.indexOf('--env-file') + 1] ?? '';
+          const matchId = /\/var\/lib\/claudedeck\/([^/]+)\/bootstrap\.env$/.exec(envArg);
+          const prof = [profileA, profileB].find((p) => p.id === matchId?.[1]);
+          if (prof) {
+            await bindVncStub(
+              deriveProfileNetworkAllocation(prof.proxy.dedicatedMixedPort).workspaceVncPort,
+            );
+          }
+          return { stdout: 'namespace started', stderr: '' };
+        }
+        if (args[0] === 'shell' && args.includes('/bin/bash') && String(args.at(-1) ?? '').startsWith('vh_')) {
+          if (simulateVmExternallyStopped) {
+            const rawCmd = `${bin} ${args.join(' ')}`;
+            const stderr =
+              'time="2026-12-06T06:17:31Z" level=fatal msg="instance `claudedeck-base` is stopped, run `limactl start claudedeck-base` to start the instance"';
+            throw Object.assign(new Error(`Command failed: ${rawCmd}\n${stderr}`), { stderr });
+          }
+          if (simulateUnexpectedShellFailure) {
+            const rawCmd = `${bin} ${args.join(' ')}`;
+            const stderr = 'sudo: a password is required';
+            throw Object.assign(new Error(`Command failed: ${rawCmd}\n${stderr}`), { stderr });
+          }
+        }
+        if (args.some((a) => a.includes('READY_NEEDS_COMPACT'))) {
+          return { stdout: 'READY\n', stderr: '' };
+        }
+        if (args.some((a) => a.includes('workspace.vncsecret'))) {
+          return { stdout: '12345678\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    await portReservations.releaseAll();
+    await mgr.start(profileA);
+    await mgr.start(profileB);
+
+    // 1. Base VM stopped externally -> stop(profileA.id) must succeed cleanly with status='stopped' (NOT error!)
+    simulateVmExternallyStopped = true;
+    const stoppedA = await mgr.stop(profileA.id);
+    expect(stoppedA.status).toBe('stopped');
+    expect(mgr.getStatus(profileA.id)?.status).toBe('stopped');
+
+    // 2. Genuine shell failure while VM is running -> rejects with sanitized concise message (NEVER leaking STOP_NAMESPACE_GUEST_SCRIPT)
+    simulateVmExternallyStopped = false;
+    simulateUnexpectedShellFailure = true;
+    let capturedErr: Error | null = null;
+    try {
+      await mgr.stop(profileB.id);
+    } catch (err) {
+      capturedErr = err as Error;
+    }
+    expect(capturedErr).not.toBeNull();
+    expect(capturedErr!.message).toContain('sudo: a password is required');
+    expect(capturedErr!.message).not.toContain('TERM_PIDS=()');
+    expect(capturedErr!.message).not.toContain('MATCH_SCOPED_PID');
+    await portReservations.releaseAll();
+    for (const s of simVncServers) {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+  });
 });

@@ -1556,6 +1556,9 @@ input[type='search']::-webkit-search-decoration {
   border: 1px solid var(--border-subtle);
   font-size: 13px;
   line-height: 1.45;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .alert--error {

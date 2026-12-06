@@ -96,6 +96,17 @@ interface BannerNotice {
   message: string;
 }
 
+export function formatBridgeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const stripped = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^Error:\s*/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || raw.trim() || 'Unknown error';
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
+
 const EMPTY_PROXIES_STATE: ProxiesStateSnapshot = {
   sources: [],
   nodes: [],
@@ -369,7 +380,7 @@ function AppContent() {
     } catch (err) {
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       seedingRef.current = false;
@@ -402,7 +413,7 @@ function AppContent() {
     } catch (err) {
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       releaseProfileOp(profileId);
@@ -428,8 +439,8 @@ function AppContent() {
       setNotice({
         tone: 'error',
         message: t(
-          `启动已被安全门禁阻断：${err instanceof Error ? err.message : String(err)}`,
-          `Launch blocked by preflight gate: ${err instanceof Error ? err.message : String(err)}`,
+          `启动已被安全门禁阻断：${formatBridgeErrorMessage(err)}`,
+          `Launch blocked by preflight gate: ${formatBridgeErrorMessage(err)}`,
         ),
       });
     } finally {
@@ -472,7 +483,7 @@ function AppContent() {
     } catch (err) {
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       releaseProfileOp(profileId);
@@ -562,8 +573,8 @@ function AppContent() {
       setNotice({
         tone: 'error',
         message: t(
-          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
-          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          `批量出口验证失败：${formatBridgeErrorMessage(err)}`,
+          `Batch egress verification failed: ${formatBridgeErrorMessage(err)}`,
         ),
       });
     } finally {
@@ -615,8 +626,8 @@ function AppContent() {
       setNotice({
         tone: 'error',
         message: t(
-          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
-          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          `批量出口验证失败：${formatBridgeErrorMessage(err)}`,
+          `Batch egress verification failed: ${formatBridgeErrorMessage(err)}`,
         ),
       });
     } finally {
@@ -790,8 +801,8 @@ function AppContent() {
       setNotice({
         tone: 'error',
         message: t(
-          `并排双开窗口失败：${err instanceof Error ? err.message : String(err)}`,
-          `Failed to tile windows: ${err instanceof Error ? err.message : String(err)}`,
+          `并排双开窗口失败：${formatBridgeErrorMessage(err)}`,
+          `Failed to tile windows: ${formatBridgeErrorMessage(err)}`,
         ),
       });
     } finally {
@@ -828,8 +839,8 @@ function AppContent() {
       setNotice({
         tone: 'error',
         message: t(
-          `打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`,
-          `Failed to open isolated window: ${err instanceof Error ? err.message : String(err)}`,
+          `打开独立窗口失败：${formatBridgeErrorMessage(err)}`,
+          `Failed to open isolated window: ${formatBridgeErrorMessage(err)}`,
         ),
       });
     } finally {

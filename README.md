@@ -8,15 +8,15 @@
 
 ## 客户端下载（macOS & Windows）
 
-前往 [**GitHub Releases (v0.1.3)**](https://github.com/miaoyofun/claude-vm/releases/tag/v0.1.3) 直接下载对应平台安装包：
+前往 [**GitHub Releases (v0.1.4)**](https://github.com/miaoyofun/claude-vm/releases/tag/v0.1.4) 直接下载对应平台安装包：
 
 | 平台与架构 | 安装包下载 | 说明 |
 | --- | --- | --- |
-| **macOS（Apple Silicon `arm64`）** | [Claude-VM-0.1.3-macOS-arm64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.3/Claude-VM-0.1.3-macOS-arm64.dmg) | 适用于 M1 / M2 / M3 / M4 系列 Mac，拖入 `Applications` 即可使用 |
-| **macOS（Intel `x64`）** | [Claude-VM-0.1.3-macOS-x64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.3/Claude-VM-0.1.3-macOS-x64.dmg) | 适用于 Intel 芯片 Mac |
-| **Windows 10 / 11（`x64` 安装版）** | [Claude-VM-0.1.3-Windows-x64-Setup.exe](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.3/Claude-VM-0.1.3-Windows-x64-Setup.exe) | NSIS 向导安装器（免管理员权限，自动创建桌面与开始菜单快捷方式） |
-| **Windows 10 / 11（`x64` 免安装便携版）** | [Claude-VM-0.1.3-Windows-x64-Portable.zip](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.3/Claude-VM-0.1.3-Windows-x64-Portable.zip) | 解压后双击 `Claude-VM.exe` 直接运行 |
-| **SHA-256 校验清单** | [SHA256SUMS.txt](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.3/SHA256SUMS.txt) | 各安装包 SHA-256 完整性校验值 |
+| **macOS（Apple Silicon `arm64`）** | [Claude-VM-0.1.4-macOS-arm64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.4/Claude-VM-0.1.4-macOS-arm64.dmg) | 适用于 M1 / M2 / M3 / M4 系列 Mac，拖入 `Applications` 即可使用 |
+| **macOS（Intel `x64`）** | [Claude-VM-0.1.4-macOS-x64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.4/Claude-VM-0.1.4-macOS-x64.dmg) | 适用于 Intel 芯片 Mac |
+| **Windows 10 / 11（`x64` 安装版）** | [Claude-VM-0.1.4-Windows-x64-Setup.exe](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.4/Claude-VM-0.1.4-Windows-x64-Setup.exe) | NSIS 向导安装器（免管理员权限，自动创建桌面与开始菜单快捷方式） |
+| **Windows 10 / 11（`x64` 免安装便携版）** | [Claude-VM-0.1.4-Windows-x64-Portable.zip](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.4/Claude-VM-0.1.4-Windows-x64-Portable.zip) | 解压后双击 `Claude-VM.exe` 直接运行 |
+| **SHA-256 校验清单** | [SHA256SUMS.txt](https://github.com/miaoyofun/claude-vm/releases/download/v0.1.4/SHA256SUMS.txt) | 各安装包 SHA-256 完整性校验值 |
 
 > **首次打开提示**：由于开源安装包未附带商业硬件证书公证，macOS 首次打开如遇拦截可执行 `xattr -cr /Applications/Claude-VM.app`（或在「系统设置 → 隐私与安全性」中点击「仍要打开」）；Windows 首次运行如遇 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
 

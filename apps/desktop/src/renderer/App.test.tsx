@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 // Ensure classic JSX transform fallback works even if invoked via root vitest config without plugin-react
 (globalThis as Record<string, unknown>).React = React;
 
-import { App } from './App.js';
+import { App, formatBridgeErrorMessage } from './App.js';
 import {
   getBridgeApi,
   resetMockBridgeForTesting,
@@ -5094,5 +5094,16 @@ describe('Claude-VM Desktop Console UI', () => {
       expect(screen.queryByTestId('explorer-parent-dir-btn')).toBeNull();
       expect(screen.getByRole('button', { name: /README\.md/i })).toBeTruthy();
     });
+
+    // Verify formatBridgeErrorMessage strips Electron IPC remote method wrapper & bounds multi-line script dumps
+    const wrappedIpcErr = new Error(
+      "Error invoking remote method 'claudedeck:runtime:stop': Error: Lima command failed (limactl shell --workdir / claudedeck-base): instance `claudedeck-base` is stopped\n" +
+        'x'.repeat(500),
+    );
+    const formatted = formatBridgeErrorMessage(wrappedIpcErr);
+    expect(formatted.startsWith("Error invoking remote method")).toBe(false);
+    expect(formatted.startsWith('Error:')).toBe(false);
+    expect(formatted).toContain('Lima command failed');
+    expect(formatted.length).toBeLessThanOrEqual(360);
   });
 });

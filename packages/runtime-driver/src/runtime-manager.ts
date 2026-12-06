@@ -44,6 +44,84 @@ import { PreflightGateError, runProfilePreflightGate } from './preflight.js';
 
 const execFileAsync = promisify(execFile);
 
+function extractConciseLimaStderr(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  const fatalMatch = /level=(?:fatal|error)\s+msg="((?:[^"\\]|\\.)+)"/i.exec(trimmed);
+  if (fatalMatch?.[1]) {
+    return fatalMatch[1].replace(/\\"/g, '"').trim();
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('Command failed:'));
+  return lines.slice(-3).join(' | ');
+}
+
+function formatSanitizedLimaExecError(
+  binary: string,
+  args: readonly string[],
+  err: unknown,
+): Error {
+  const rec = err as NodeJS.ErrnoException & {
+    stderr?: string | Buffer;
+    stdout?: string | Buffer;
+    killed?: boolean;
+    signal?: NodeJS.Signals | null;
+  };
+  const stderrRaw =
+    typeof rec?.stderr === 'string'
+      ? rec.stderr
+      : Buffer.isBuffer(rec?.stderr)
+        ? rec.stderr.toString('utf8')
+        : '';
+  const hasInlineScript = args.some((a) => a.includes('\n') || a.length > 160);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+
+  if (!hasInlineScript && !rawMessage.includes('\nset -euo pipefail')) {
+    return err instanceof Error ? err : new Error(rawMessage);
+  }
+
+  const safeArgs = args
+    .slice(0, 5)
+    .map((a) => (a.includes('\n') || a.length > 80 ? '<guest-script>' : a))
+    .join(' ');
+  const conciseDetail =
+    extractConciseLimaStderr(stderrRaw) ||
+    extractConciseLimaStderr(rawMessage) ||
+    'subcommand exited with non-zero status';
+  const sanitized = new Error(
+    `Lima command failed (${path.basename(binary)} ${safeArgs}): ${conciseDetail}`,
+  );
+  Object.assign(sanitized, {
+    code: rec?.code,
+    killed: rec?.killed,
+    signal: rec?.signal,
+    stdout: rec?.stdout,
+    stderr: rec?.stderr,
+  });
+  return sanitized;
+}
+
+function isLimaInstanceAlreadyStoppedError(err: unknown): boolean {
+  const rec = err as { message?: unknown; stderr?: unknown } | null | undefined;
+  const msg = typeof rec?.message === 'string' ? rec.message : String(err ?? '');
+  const stderr =
+    typeof rec?.stderr === 'string'
+      ? rec.stderr
+      : Buffer.isBuffer(rec?.stderr)
+        ? rec.stderr.toString('utf8')
+        : '';
+  const combined = `${msg}\n${stderr}`;
+  return (
+    /\binstance\b[^\n]*\bis stopped\b/i.test(combined) ||
+    /\bis not running\b/i.test(combined) ||
+    /\bdoes not exist\b/i.test(combined) ||
+    /\bno such instance\b/i.test(combined) ||
+    /\binstance\b[^\n]*\bnot found\b/i.test(combined)
+  );
+}
+
 export type SecretLookupFn = (
   secretId: string,
 ) => Promise<string | null | undefined> | string | null | undefined;
@@ -766,19 +844,27 @@ export class ProfileRuntimeManager {
     timeoutMs: number,
   ): Promise<{ stdout: string; stderr: string }> {
     if (this.limaCommandRunner) {
-      return await this.limaCommandRunner(binary, args, { env, timeoutMs });
+      try {
+        return await this.limaCommandRunner(binary, args, { env, timeoutMs });
+      } catch (err) {
+        throw formatSanitizedLimaExecError(binary, args, err);
+      }
     }
-    const res = await execFileAsync(binary, [...args], {
-      env,
-      shell: false,
-      timeout: timeoutMs,
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    return {
-      stdout: typeof res.stdout === 'string' ? res.stdout : String(res.stdout),
-      stderr: typeof res.stderr === 'string' ? res.stderr : String(res.stderr),
-    };
+    try {
+      const res = await execFileAsync(binary, [...args], {
+        env,
+        shell: false,
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      return {
+        stdout: typeof res.stdout === 'string' ? res.stdout : String(res.stdout),
+        stderr: typeof res.stderr === 'string' ? res.stderr : String(res.stderr),
+      };
+    } catch (err) {
+      throw formatSanitizedLimaExecError(binary, args, err);
+    }
   }
 
   private async execLimaSpec(
@@ -1819,8 +1905,10 @@ export class ProfileRuntimeManager {
           );
           await this.execLimaSpec(stopSpec, limaEnv, 30_000);
         } catch (err) {
-          stopError ??= err;
-          limaStopFailed = true;
+          if (!isLimaInstanceAlreadyStoppedError(err)) {
+            stopError ??= err;
+            limaStopFailed = true;
+          }
         }
       }
       if (!limaStopFailed) {
@@ -1938,6 +2026,9 @@ export class ProfileRuntimeManager {
   }
 
   private async stopLimaBaseVmBestEffort(): Promise<void> {
+    if (!this.shouldPurgeLimaGuestState()) {
+      return;
+    }
     const limactlBin = this.resolveLimactlBinary();
     if (!limactlBin) {
       return;
@@ -2653,6 +2744,19 @@ export class ProfileRuntimeManager {
   public async inspectStorageFootprint(
     knownProfileIds?: readonly string[],
   ): Promise<VmStorageFootprint> {
+    if (!this.shouldPurgeLimaGuestState()) {
+      return {
+        vmStatus: 'not-created',
+        vmAllocatedBytes: 0,
+        vmLogicalBytes: 0,
+        vmReclaimableBytes: 0,
+        guestRootUsedBytes: null,
+        guestRootTotalBytes: null,
+        limaCacheAllocatedBytes: 0,
+        limaCacheReclaimableBytes: 0,
+        statusNote: 'Shared Lima VM hypervisor execution is disabled in this runtime context.',
+      };
+    }
     const { rootDir, limaHome } = this.peekLimaDirectories();
     const vmInstanceDir = path.join(limaHome, this.limaVmName);
 
@@ -2815,6 +2919,16 @@ export class ProfileRuntimeManager {
   public async pruneStorageCaches(
     options?: VmStoragePruneOptions,
   ): Promise<VmStoragePruneSummary> {
+    if (!this.shouldPurgeLimaGuestState()) {
+      return {
+        limaReclaimedBytes: 0,
+        guestReclaimedBytes: 0,
+        limaStatus: 'skipped',
+        limaDetail: 'Shared Lima VM hypervisor execution is disabled in this runtime context.',
+        guestStatus: 'skipped',
+        guestDetail: 'Shared Lima VM hypervisor execution is disabled in this runtime context.',
+      };
+    }
     const pruneLima = options?.limaDownloadCache ?? true;
     const pruneGuest = options?.guestVmCaches ?? true;
     const knownProfileIds = options?.knownProfileIds;
