@@ -31,18 +31,38 @@ import {
 } from './sidecar.js';
 import { resolveRedirectUrl } from './verifier.js';
 
-function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<number> {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+let nextTestPortCursor = 41_000 + (process.pid % 5_000);
+
+async function listenOnRandomLocalPort(server: net.Server | http.Server): Promise<number> {
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidatePort = 41_000 + ((nextTestPortCursor++ - 41_000) % 20_000);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(candidatePort, '127.0.0.1');
+      });
       const addr = server.address();
       if (typeof addr === 'object' && addr !== null) {
-        resolve(addr.port);
-      } else {
-        reject(new Error('Failed to get bound port'));
+        return addr.port;
       }
-    });
-  });
+      throw new Error('Failed to get bound port');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Exhausted safe test port candidates in 41000..60999');
 }
 
 function closeServer(server: net.Server | http.Server): Promise<void> {
@@ -54,18 +74,11 @@ function closeServer(server: net.Server | http.Server): Promise<void> {
   });
 }
 
-function getUnusedHighPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(port);
-      });
-    });
-  });
+async function getUnusedHighPort(): Promise<number> {
+  const probe = net.createServer();
+  const port = await listenOnRandomLocalPort(probe);
+  await closeServer(probe);
+  return port;
 }
 
 describe('@claudedeck/proxy-core', () => {

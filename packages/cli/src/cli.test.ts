@@ -39,18 +39,38 @@ import {
   type PruneReport,
 } from './index.js';
 
-function listenOnRandomLocalPort(server: http.Server | net.Server): Promise<number> {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+let nextCliTestPortCursor = 46_000 + (process.pid % 4_000);
+
+async function listenOnRandomLocalPort(server: http.Server | net.Server): Promise<number> {
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidatePort = 41_000 + ((nextCliTestPortCursor++ - 41_000) % 20_000);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(candidatePort, '127.0.0.1');
+      });
       const addr = server.address();
       if (typeof addr === 'object' && addr !== null) {
-        resolve(addr.port);
-      } else {
-        reject(new Error('Failed to obtain bound port'));
+        return addr.port;
       }
-    });
-  });
+      throw new Error('Failed to obtain bound port');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Exhausted safe CLI test port candidates in 41000..60999');
 }
 
 async function getUnusedLocalPort(): Promise<number> {

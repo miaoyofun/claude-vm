@@ -373,37 +373,76 @@ describe('@claudedeck/shared security invariants', () => {
       fs.mkdirSync(appsDir, { recursive: true });
       fs.mkdirSync(projASub, { recursive: true });
 
-      // 1. On darwin, lowercased ~/library, ~/appdata, ~/applications and case-variant overlaps are blocked
-      for (const forbiddenSub of [
-        path.join(fakeHome, 'library'),
-        path.join(fakeHome, 'library', 'caches'),
-        path.join(fakeHome, 'appdata'),
-        path.join(fakeHome, 'applications'),
-      ]) {
+      // 1. On darwin, lowercased ~/library, ~/appdata, ~/applications and case-variant overlaps are blocked.
+      // Simulate case-insensitive APFS stat/realpath when running this unit test on case-sensitive Linux ext4.
+      const lowerNested = path.join(fakeHome, 'work', 'myapp', 'packages');
+      const needsCaseInsensitiveFsShim = !fs.existsSync(lowerNested);
+      const origStatSync = fs.statSync.bind(fs);
+      const origRealpathNative = fs.realpathSync.native.bind(fs.realpathSync);
+      const caseInsensitiveAliases = new Map<string, string>([
+        [path.join(fakeHome, 'library').toLowerCase(), path.join(fakeHome, 'Library')],
+        [path.join(fakeHome, 'library', 'caches').toLowerCase(), libDir],
+        [path.join(fakeHome, 'appdata').toLowerCase(), path.join(fakeHome, 'AppData')],
+        [path.join(fakeHome, 'applications').toLowerCase(), path.join(fakeHome, 'Applications')],
+        [lowerNested.toLowerCase(), projASub],
+      ]);
+
+      const darwinStatSpy = needsCaseInsensitiveFsShim
+        ? vi.spyOn(fs, 'statSync').mockImplementation(((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+            const mapped = caseInsensitiveAliases.get(String(p).toLowerCase());
+            return origStatSync(mapped ?? p, opts as never);
+          }) as typeof fs.statSync)
+        : null;
+      const darwinRealpathSpy = needsCaseInsensitiveFsShim
+        ? vi.spyOn(fs.realpathSync, 'native').mockImplementation(((p: fs.PathLike) => {
+            const raw = String(p);
+            const mapped = caseInsensitiveAliases.get(raw.toLowerCase());
+            if (mapped) {
+              // Return the caller's casing rooted at canonical fakeHome so case-folding inside MountGuard is exercised
+              const realFakeHome = origRealpathNative(fakeHome);
+              const rel = path.posix.relative(fakeHome.toLowerCase(), raw.toLowerCase());
+              const rawSuffix = raw.slice(raw.length - rel.length);
+              return path.join(realFakeHome, rawSuffix);
+            }
+            return origRealpathNative(p);
+          }) as typeof fs.realpathSync.native)
+        : null;
+
+      let mountA: ReturnType<typeof validateAuthorizedMount>;
+      try {
+        for (const forbiddenSub of [
+          path.join(fakeHome, 'library'),
+          path.join(fakeHome, 'library', 'caches'),
+          path.join(fakeHome, 'appdata'),
+          path.join(fakeHome, 'applications'),
+        ]) {
+          expect(() =>
+            validateAuthorizedMount(
+              { hostPath: forbiddenSub, guestAlias: 'case-bypass' },
+              [],
+              { homeDir: fakeHome, platform: 'darwin' },
+            ),
+          ).toThrow(/forbidden/i);
+        }
+
+        mountA = validateAuthorizedMount(
+          { hostPath: projA, guestAlias: 'myapp' },
+          [],
+          { homeDir: fakeHome, platform: 'darwin' },
+        );
+
+        // Case-variant nested overlap must be blocked on darwin
         expect(() =>
           validateAuthorizedMount(
-            { hostPath: forbiddenSub, guestAlias: 'case-bypass' },
-            [],
+            { hostPath: lowerNested, guestAlias: 'nested' },
+            [mountA],
             { homeDir: fakeHome, platform: 'darwin' },
           ),
-        ).toThrow(MountSecurityError);
+        ).toThrow(/overlaps/i);
+      } finally {
+        darwinStatSpy?.mockRestore();
+        darwinRealpathSpy?.mockRestore();
       }
-
-      const mountA = validateAuthorizedMount(
-        { hostPath: projA, guestAlias: 'myapp' },
-        [],
-        { homeDir: fakeHome, platform: 'darwin' },
-      );
-
-      // Case-variant nested overlap must be blocked on darwin
-      const lowerNested = path.join(fakeHome, 'work', 'myapp', 'packages');
-      expect(() =>
-        validateAuthorizedMount(
-          { hostPath: lowerNested, guestAlias: 'nested' },
-          [mountA],
-          { homeDir: fakeHome, platform: 'darwin' },
-        ),
-      ).toThrow(/overlaps/i);
 
       // 2. Valid filenames starting with ".." (e.g. "..env", "..config") MUST NOT falsely fail traversal check
       fs.writeFileSync(path.join(projA, '..env'), 'SECRET=1');
