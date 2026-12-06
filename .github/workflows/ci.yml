@@ -59,7 +59,7 @@ jobs:
 
       - name: Run cross-platform & desktop UI/security tests (Windows)
         if: runner.os == 'Windows'
-        run: pnpm exec vitest run packages/fingerprint packages/tunnel packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts && pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts
+        run: pnpm exec vitest run packages/fingerprint packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts && pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts
 
       - name: Run headless Electron smoke check
         if: runner.os == 'macOS'

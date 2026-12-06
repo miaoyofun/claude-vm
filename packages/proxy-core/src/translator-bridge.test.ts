@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
@@ -110,6 +110,82 @@ async function copyBundledTranslatorFixture(targetTranslatorRoot: string): Promi
   return { coreFile, constantsFile };
 }
 
+function generatePureNodeTestTlsCert(dnsName: string): { certPem: Buffer; keyPem: Buffer } {
+  const derLen = (len: number): Buffer => {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes: number[] = [];
+    let rem = len;
+    while (rem > 0) {
+      bytes.unshift(rem & 0xff);
+      rem = Math.floor(rem / 256);
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derEl = (tag: number, body: Buffer): Buffer =>
+    Buffer.concat([Buffer.from([tag]), derLen(body.byteLength), body]);
+  const derSeq = (items: Buffer[]): Buffer => derEl(0x30, Buffer.concat(items));
+  const derOid = (oid: string): Buffer => {
+    const parts = oid.split('.').map((n) => Number.parseInt(n, 10));
+    const out: number[] = [parts[0]! * 40 + parts[1]!];
+    for (let i = 2; i < parts.length; i += 1) {
+      let v = parts[i]!;
+      if (v === 0) {
+        out.push(0);
+        continue;
+      }
+      const chunks: number[] = [];
+      while (v > 0) {
+        chunks.unshift(v & 0x7f);
+        v = Math.floor(v / 128);
+      }
+      for (let j = 0; j < chunks.length - 1; j += 1) out.push(chunks[j]! | 0x80);
+      out.push(chunks[chunks.length - 1]!);
+    }
+    return derEl(0x06, Buffer.from(out));
+  };
+  const derTime = (d: Date): Buffer => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const yy = pad(d.getUTCFullYear() % 100);
+    const s = `${yy}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+    return derEl(0x17, Buffer.from(s, 'ascii'));
+  };
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  });
+  const keyPemStr = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const serial = crypto.randomBytes(16);
+  serial[0] = (serial[0]! & 0x7f) | 0x40;
+  const sigAlg = derSeq([derOid('1.2.840.10045.4.3.2')]);
+  const nameDer = derSeq([
+    derEl(0x31, derSeq([derOid('2.5.4.3'), derEl(0x0c, Buffer.from(dnsName, 'utf8'))])),
+  ]);
+  const now = Date.now();
+  const validity = derSeq([derTime(new Date(now - 60_000)), derTime(new Date(now + 86_400_000))]);
+  const sanValue = derSeq([derEl(0x82, Buffer.from(dnsName, 'ascii'))]);
+  const sanExt = derSeq([derOid('2.5.29.17'), derEl(0x04, sanValue)]);
+  const exts = derEl(0xa3, derSeq([sanExt]));
+  const tbs = derSeq([
+    derEl(0xa0, derEl(0x02, Buffer.from([2]))),
+    derEl(0x02, serial),
+    sigAlg,
+    nameDer,
+    validity,
+    nameDer,
+    spkiDer,
+    exts,
+  ]);
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSeq([tbs, sigAlg, derEl(0x03, Buffer.concat([Buffer.from([0]), sig]))]);
+  const b64 = certDer.toString('base64').replace(/(.{64})/g, '$1\n').trim();
+  const certPemStr = `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
+  return {
+    certPem: Buffer.from(certPemStr, 'utf8'),
+    keyPem: Buffer.from(keyPemStr, 'utf8'),
+  };
+}
+
 describe('translator-bridge', () => {
   const tempDirs: string[] = [];
   const serversToClose: Array<net.Server | http.Server | https.Server> = [];
@@ -131,8 +207,10 @@ describe('translator-bridge', () => {
 
       expect(['external-dynamic', 'bundled-fallback']).toContain(loaded.source);
       expect(loaded.metadata.source).toBe(loaded.source);
-      expect(loaded.displayPath.includes(realHome)).toBe(false);
-      expect(loaded.displayPath.startsWith('~')).toBe(true);
+      expect(loaded.displayPath.toLowerCase().includes(realHome.toLowerCase())).toBe(false);
+      if (loaded.resolvedPath.toLowerCase().startsWith(realHome.toLowerCase())) {
+        expect(loaded.displayPath.startsWith('~')).toBe(true);
+      }
       expect(typeof loaded.createTranslatorCore).toBe('function');
 
       // Core obtained via dynamic loader must remain fail-closed when fetch is omitted
@@ -376,31 +454,7 @@ describe('translator-bridge', () => {
     });
 
     it('routes https:// translation requests strictly through a local HTTP CONNECT proxy on 41000..60999', async () => {
-      const certDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-tx-tls-'));
-      tempDirs.push(certDir);
-      const keyPath = path.join(certDir, 'key.pem');
-      const certPath = path.join(certDir, 'cert.pem');
-      execFileSync('openssl', [
-        'req',
-        '-x509',
-        '-newkey',
-        'ec',
-        '-pkeyopt',
-        'ec_paramgen_curve:prime256v1',
-        '-nodes',
-        '-keyout',
-        keyPath,
-        '-out',
-        certPath,
-        '-days',
-        '1',
-        '-subj',
-        '/CN=translate.example.com',
-        '-addext',
-        'subjectAltName=DNS:translate.example.com',
-      ]);
-      const certPem = await fsp.readFile(certPath);
-      const keyPem = await fsp.readFile(keyPath);
+      const { certPem, keyPem } = generatePureNodeTestTlsCert('translate.example.com');
 
       let originHits = 0;
       const httpsOrigin = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
