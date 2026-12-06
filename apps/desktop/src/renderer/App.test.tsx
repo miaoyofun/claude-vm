@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 (globalThis as Record<string, unknown>).React = React;
 
 import { App, formatBridgeErrorMessage } from './App.js';
+import { copyConsoleTextToClipboard } from './bridge/clipboard.js';
 import {
   getBridgeApi,
   resetMockBridgeForTesting,
@@ -5105,5 +5106,24 @@ describe('Claude-VM Desktop Console UI', () => {
     expect(formatted.startsWith('Error:')).toBe(false);
     expect(formatted).toContain('Lima command failed');
     expect(formatted.length).toBeLessThanOrEqual(360);
+
+    // Verify packaged Electron bridge clipboard path bypasses Web Clipboard permission denial
+    const nativeClipMock = vi.fn().mockResolvedValue(undefined);
+    stubNavigatorClipboard(
+      vi.fn().mockRejectedValue(
+        new Error("Failed to execute 'writeText' on 'Clipboard': Write permission denied."),
+      ),
+    );
+    (window as unknown as { claudedeck?: unknown }).claudedeck = {
+      writeClipboardText: nativeClipMock,
+    };
+    try {
+      await copyConsoleTextToClipboard('LIMA_HOME=/tmp/lima limactl shell claudedeck-base');
+      expect(nativeClipMock).toHaveBeenCalledWith(
+        'LIMA_HOME=/tmp/lima limactl shell claudedeck-base',
+      );
+    } finally {
+      delete (window as unknown as { claudedeck?: unknown }).claudedeck;
+    }
   });
 });

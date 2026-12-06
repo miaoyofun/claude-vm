@@ -43,6 +43,10 @@ import {
   type ProxyProtocol,
   type ProxySource,
 } from '@claudedeck/shared';
+import {
+  ClipboardUnavailableError,
+  copyConsoleTextToClipboard,
+} from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
@@ -468,21 +472,20 @@ export function ProxyPoolView({
 
   const handleCopyBrew = async (cmd: string) => {
     setViewError(null);
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      setCopiedBrew(false);
-      setViewError(
-        t(
-          '剪贴板写入不可用，请手动复制安装命令 (Clipboard API unavailable; please copy manually).',
-          'Clipboard API unavailable; please copy the install command manually.',
-        ),
-      );
-      return;
-    }
     try {
-      await navigator.clipboard.writeText(cmd);
+      await copyConsoleTextToClipboard(cmd);
       setCopiedBrew(true);
     } catch (err) {
       setCopiedBrew(false);
+      if (err instanceof ClipboardUnavailableError) {
+        setViewError(
+          t(
+            '剪贴板写入不可用，请手动复制安装命令 (Clipboard API unavailable; please copy manually).',
+            'Clipboard API unavailable; please copy the install command manually.',
+          ),
+        );
+        return;
+      }
       setViewError(
         t(
           `复制安装命令到剪贴板失败 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,

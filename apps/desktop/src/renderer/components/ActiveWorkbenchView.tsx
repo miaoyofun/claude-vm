@@ -31,6 +31,10 @@ import type {
   RuntimeInstanceInfo,
   WorkbenchSurface,
 } from '@claudedeck/shared';
+import {
+  ClipboardUnavailableError,
+  copyConsoleTextToClipboard,
+} from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { VncCanvasViewer } from './VncCanvasViewer.js';
 
@@ -1082,18 +1086,8 @@ export function ActiveWorkbenchView({
       activeDiagnostics,
     );
     const json = JSON.stringify(snapshot, null, 2);
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      announceDiagCopyFeedback(
-        t(
-          '剪贴板 API 不可用，无法复制脱敏诊断 JSON',
-          'Clipboard API unavailable; cannot copy diagnostic JSON',
-        ),
-        false,
-      );
-      return;
-    }
     try {
-      await navigator.clipboard.writeText(json);
+      await copyConsoleTextToClipboard(json);
       announceDiagCopyFeedback(
         t(
           '已复制脱敏诊断 JSON（已剥离密钥、VNC 凭据与宿主机路径）',
@@ -1102,6 +1096,16 @@ export function ActiveWorkbenchView({
         true,
       );
     } catch (err) {
+      if (err instanceof ClipboardUnavailableError) {
+        announceDiagCopyFeedback(
+          t(
+            '剪贴板 API 不可用，无法复制脱敏诊断 JSON',
+            'Clipboard API unavailable; cannot copy diagnostic JSON',
+          ),
+          false,
+        );
+        return;
+      }
       announceDiagCopyFeedback(
         t(
           `复制脱敏诊断 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1113,19 +1117,8 @@ export function ActiveWorkbenchView({
   };
 
   const handleCopyClaudeCodeCmd = async (cmd: string) => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      setCopiedLaunchCmd(false);
-      announceDiagCopyFeedback(
-        t(
-          '剪贴板 API 不可用，请手动复制启动命令',
-          'Clipboard API unavailable; please copy launch command manually',
-        ),
-        false,
-      );
-      return;
-    }
     try {
-      await navigator.clipboard.writeText(cmd);
+      await copyConsoleTextToClipboard(cmd);
       clearCmdCopyTimer();
       setCopiedLaunchCmd(true);
       cmdCopyTimerRef.current = globalThis.setTimeout(() => {
@@ -1134,6 +1127,16 @@ export function ActiveWorkbenchView({
       }, 2500);
     } catch (err) {
       setCopiedLaunchCmd(false);
+      if (err instanceof ClipboardUnavailableError) {
+        announceDiagCopyFeedback(
+          t(
+            '剪贴板 API 不可用，请手动复制启动命令',
+            'Clipboard API unavailable; please copy launch command manually',
+          ),
+          false,
+        );
+        return;
+      }
       announceDiagCopyFeedback(
         t(
           `复制启动命令失败：${err instanceof Error ? err.message : String(err)}`,

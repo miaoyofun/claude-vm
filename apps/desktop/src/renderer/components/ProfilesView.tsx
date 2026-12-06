@@ -35,6 +35,10 @@ import type {
   RuntimeMode,
   UpdateProfileInput,
 } from '@claudedeck/shared';
+import {
+  ClipboardUnavailableError,
+  copyConsoleTextToClipboard,
+} from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
 
@@ -442,21 +446,20 @@ export function ProfilesView({
   const handleCopyBackupPayload = async () => {
     if (!exportedPayload) return;
     setExportError(null);
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      setCopiedPayload(false);
-      setExportError(
-        t(
-          '剪贴板写入不可用，请手动复制下方 .cdeck 载荷 (Clipboard API unavailable; please copy manually).',
-          'Clipboard API unavailable; please copy the .cdeck payload below manually.',
-        ),
-      );
-      return;
-    }
     try {
-      await navigator.clipboard.writeText(exportedPayload);
+      await copyConsoleTextToClipboard(exportedPayload);
       setCopiedPayload(true);
     } catch (err) {
       setCopiedPayload(false);
+      if (err instanceof ClipboardUnavailableError) {
+        setExportError(
+          t(
+            '剪贴板写入不可用，请手动复制下方 .cdeck 载荷 (Clipboard API unavailable; please copy manually).',
+            'Clipboard API unavailable; please copy the .cdeck payload below manually.',
+          ),
+        );
+        return;
+      }
       setExportError(
         t(
           `复制到剪贴板失败，请手动复制下方 .cdeck 载荷 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,

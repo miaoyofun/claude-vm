@@ -626,8 +626,21 @@ function registerIpcHandlers(service: DeckService): void {
       if (typeof rawText !== 'string') {
         throw new Error('Clipboard write text payload must be a string.');
       }
+      const hasExplicitProfileOrigin =
+        getPopoutProfileIdForFrame(event.senderFrame) !== null ||
+        (typeof rawOptions === 'object' &&
+          rawOptions !== null &&
+          !Array.isArray(rawOptions) &&
+          typeof (rawOptions as { profileId?: unknown }).profileId === 'string' &&
+          (rawOptions as { profileId: string }).profileId.trim().length > 0);
+      const isMainConsoleDirectCopy = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame &&
+          !hasExplicitProfileOrigin,
+      );
       const senderFocused = isSenderBrowserWindowFocused(event);
-      if (!isSmokeTest && !senderFocused) {
+      if (!isSmokeTest && !isMainConsoleDirectCopy && !senderFocused) {
         return;
       }
       const originKey = resolveClipboardOriginKey(event, rawOptions);
@@ -636,12 +649,16 @@ function registerIpcHandlers(service: DeckService): void {
           ? rawText.slice(0, MAX_HOST_CLIPBOARD_CHARS)
           : rawText;
       await clipboard.writeText(bounded);
-      lastGuestClipWrite = {
-        sha256: hashClipboardTextSha256(bounded),
-        senderId: event.sender.id,
-        originKey,
-        at: Date.now(),
-      };
+      if (isMainConsoleDirectCopy) {
+        lastGuestClipWrite = null;
+      } else {
+        lastGuestClipWrite = {
+          sha256: hashClipboardTextSha256(bounded),
+          senderId: event.sender.id,
+          originKey,
+          at: Date.now(),
+        };
+      }
     },
   );
 }
@@ -1563,11 +1580,26 @@ async function openVncPopoutWindowForProfile(
 function registerDefaultSessionNetworkGuards(
   trustedDev: { href: string; origin: string } | null,
 ): void {
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(permission === 'fullscreen');
+  const isTrustedConsoleOrPopoutWc = (
+    wc: Electron.WebContents | null | undefined,
+  ): boolean => {
+    if (!wc || wc.isDestroyed()) return false;
+    if (mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents) {
+      return true;
+    }
+    return getPopoutProfileIdForWebContentsId(wc.id) !== null;
+  };
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
+    const allow =
+      permission === 'fullscreen' ||
+      (permission === 'clipboard-sanitized-write' && isTrustedConsoleOrPopoutWc(wc));
+    callback(allow);
   });
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
-    return permission === 'fullscreen';
+  session.defaultSession.setPermissionCheckHandler((wc, permission) => {
+    return (
+      permission === 'fullscreen' ||
+      (permission === 'clipboard-sanitized-write' && isTrustedConsoleOrPopoutWc(wc))
+    );
   });
 
   // Enforce strict dynamic Content-Security-Policy and dist-renderer jail on non-dev file:// responses
