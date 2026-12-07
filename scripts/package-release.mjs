@@ -1103,7 +1103,7 @@ function buildWindowsPackages({
       'Section "Install" SecMain',
       '  !insertmacro STOP_RUNNING_APP',
       '  SetOutPath "$INSTDIR"',
-      '  File /r "${SOURCE_DIR}/*"',
+      `  File /r "\${SOURCE_DIR}${path.sep}*"`,
       '  SetOutPath "$INSTDIR"',
       '  WriteRegStr HKCU "Software\\${APP_NAME}" "InstallDir" "$INSTDIR"',
       '  WriteUninstaller "$INSTDIR\\${UNINSTALL_EXE}"',
@@ -1147,9 +1147,12 @@ function buildWindowsPackages({
       '',
     ].join('\n');
 
-    fs.writeFileSync(nsisScriptPath, nsisScript, 'utf8');
+    const nsisContent = process.platform === 'win32' ? `\uFEFF${nsisScript}` : nsisScript;
+    fs.writeFileSync(nsisScriptPath, nsisContent, 'utf8');
     process.stdout.write(`[package] Compiling ${setupName} via makensis...\n`);
-    execFileSync(makensisBin, ['-WX', '-V2', nsisScriptPath], { stdio: 'inherit' });
+    const makensisArgs =
+      process.platform === 'win32' ? ['/V2', nsisScriptPath] : ['-WX', '-V2', nsisScriptPath];
+    execFileSync(makensisBin, makensisArgs, { stdio: 'inherit' });
     builtArtifacts.push(setupPath);
   } else if (requireNsis) {
     throw new Error(
