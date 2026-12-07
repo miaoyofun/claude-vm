@@ -565,11 +565,13 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       const installedBytes = await fsp.readFile(result.binaryPath);
       expect(installedBytes.equals(rawBinary)).toBe(true);
 
-      const binDirStat = await fsp.stat(path.join(workDir, 'bin'));
-      expect(binDirStat.mode & 0o777).toBe(0o700);
+      if (process.platform !== 'win32') {
+        const binDirStat = await fsp.stat(path.join(workDir, 'bin'));
+        expect(binDirStat.mode & 0o777).toBe(0o700);
 
-      const stat = await fsp.stat(result.binaryPath);
-      expect(stat.mode & 0o777).toBe(0o755);
+        const stat = await fsp.stat(result.binaryPath);
+        expect(stat.mode & 0o777).toBe(0o755);
+      }
 
       // Verify no stray .mihomo.tmp-* files remain
       const binEntries = await fsp.readdir(path.join(workDir, 'bin'));

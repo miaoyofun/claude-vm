@@ -1376,7 +1376,9 @@ export async function extractLimaTarGzToDir(
         }
 
         try {
-          await fs.promises.symlink(rawLinkname, destPath, symlinkType);
+          const osLinkTarget =
+            process.platform === 'win32' ? rawLinkname.replace(/\//g, path.sep) : rawLinkname;
+          await fs.promises.symlink(osLinkTarget, destPath, symlinkType);
         } catch (err) {
           const code = (err as NodeJS.ErrnoException | undefined)?.code;
           if (process.platform === 'win32' && (code === 'EPERM' || code === 'ENOSYS')) {
