@@ -2599,8 +2599,27 @@ export class MihomoSidecarManager {
               'ppid=',
             ]);
             const ppid = Number.parseInt(ppidOut.trim(), 10);
-            if (ppid !== 1) {
-              continue;
+            if (Number.isInteger(ppid) && ppid > 1) {
+              if (ppid === process.pid) {
+                continue;
+              }
+              const parentCmdOut = await this.execHostProcessTableCommand('ps', [
+                '-ww',
+                '-p',
+                String(ppid),
+                '-o',
+                'command=',
+              ]);
+              const parentCmd = parentCmdOut.trim();
+              // On Linux (PR_SET_CHILD_SUBREAPER), orphans reparent to `systemd --user` or a container/runner
+              // subreaper rather than PID 1; only skip when still parented by a live Node/Electron host process.
+              const isLiveAppOrTestHost =
+                parentCmd.length > 0 &&
+                /\b(?:node|electron|claude-vm|claudedeck)\b/i.test(parentCmd) &&
+                !/\b(?:systemd|init|launchd)\b/i.test(parentCmd);
+              if (isLiveAppOrTestHost) {
+                continue;
+              }
             }
           }
           verifiedOrphanPids.add(pid);
