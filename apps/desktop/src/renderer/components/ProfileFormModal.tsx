@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   FolderOpen,
+  KeyRound,
   Lock,
   Plus,
   RefreshCw,
+  Server,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
@@ -13,6 +16,7 @@ import type {
   CanvasPolicy,
   ClaudeDeckBridgeApi,
   CreateProfileInput,
+  EgressLockMode,
   FingerprintIdentity,
   GraphicsBackend,
   LocaleMode,
@@ -25,6 +29,22 @@ import type {
 import { validateMountPathClientPreview } from '../bridge/mount-preview-validator.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
+
+function formatBridgeErrorMessage(err: unknown, fallback = 'Unknown error'): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : err === null || err === undefined
+        ? ''
+        : String(err);
+  const stripped = raw
+    .replace(/^(?:Error:\s*)*Error invoking remote method ['"][^'"]+['"]:\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || fallback;
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
 
 export interface ProfileFormModalProps {
   open: boolean;
@@ -180,6 +200,10 @@ export function ProfileFormModal({
   const [proxyMode, setProxyMode] = useState<'node' | 'chain'>('node');
   const [proxyTargetId, setProxyTargetId] = useState<string>('');
   const [expectedCountryCode, setExpectedCountryCode] = useState<string>('');
+  const [egressLockMode, setEgressLockMode] = useState<EgressLockMode>('strict-asn-tz');
+  const [osPersonaInput, setOsPersonaInput] = useState<'' | 'macos' | 'windows' | 'linux'>('');
+  const [enableSameTzFailover, setEnableSameTzFailover] = useState<boolean>(false);
+  const [standbyNodeIds, setStandbyNodeIds] = useState<string[]>([]);
 
   // Fingerprint preview & overrides
   const [fpPreview, setFpPreview] = useState<FingerprintIdentity | null>(null);
@@ -195,6 +219,27 @@ export function ProfileFormModal({
   const [vpsEndpoint, setVpsEndpoint] = useState('wss://vps-edge.example.com:8443');
   const [vpsCertPin, setVpsCertPin] = useState('');
   const [vpsToken, setVpsToken] = useState('');
+
+  // Ephemeral 1-Click Remote VPS SSH Provisioning Wizard state (secrets wiped immediately post-provision)
+  const [sshHost, setSshHost] = useState('');
+  const [sshPortInput, setSshPortInput] = useState('22');
+  const [sshUsername, setSshUsername] = useState('root');
+  const [sshAuthMode, setSshAuthMode] = useState<'password' | 'private-key'>('password');
+  const [sshPassword, setSshPassword] = useState('');
+  const [sshPrivateKeyPem, setSshPrivateKeyPem] = useState('');
+  const [sshTunnelPortInput, setSshTunnelPortInput] = useState('8443');
+  const [probedHostKey, setProbedHostKey] = useState<{
+    host: string;
+    sshPort: number;
+    hostKeyType: string | null;
+    hostKeySha256: string;
+    detail: string;
+  } | null>(null);
+  const [vpsWizardBusy, setVpsWizardBusy] = useState<'probe' | 'provision' | null>(null);
+  const [vpsWizardFeedback, setVpsWizardFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   // Authorized project mounts
   const [mounts, setMounts] = useState<DraftMount[]>([]);
@@ -255,7 +300,9 @@ export function ProfileFormModal({
       setFpPreview(fresh);
     } catch (err) {
       if (showError && reqId === fpReqSeqRef.current) {
-        setSubmitError(err instanceof Error ? err.message : String(err));
+        setSubmitError(
+          formatBridgeErrorMessage(err, t('获取指纹预览失败', 'Failed to preview fingerprint')),
+        );
       }
     }
   };
@@ -263,6 +310,11 @@ export function ProfileFormModal({
   useEffect(() => {
     if (!open) {
       fpReqSeqRef.current += 1;
+      setSshPassword('');
+      setSshPrivateKeyPem('');
+      setProbedHostKey(null);
+      setVpsWizardBusy(null);
+      setVpsWizardFeedback(null);
       return;
     }
     setSubmitError(null);
@@ -271,6 +323,16 @@ export function ProfileFormModal({
     setMountAlias('');
     mountAliasManuallyEditedRef.current = false;
     setMountReadOnly(false);
+    setSshHost('');
+    setSshPortInput('22');
+    setSshUsername('root');
+    setSshAuthMode('password');
+    setSshPassword('');
+    setSshPrivateKeyPem('');
+    setSshTunnelPortInput('8443');
+    setProbedHostKey(null);
+    setVpsWizardBusy(null);
+    setVpsWizardFeedback(null);
 
     if (editingProfile) {
       fpReqSeqRef.current += 1;
@@ -284,6 +346,24 @@ export function ProfileFormModal({
       setProxyMode(editingProfile.proxy.mode);
       setProxyTargetId(editingProfile.proxy.targetId ?? '');
       setExpectedCountryCode(editingProfile.proxy.expectedCountryCode ?? '');
+      setEgressLockMode(editingProfile.proxy.egressLockMode ?? 'strict-asn-tz');
+      setEnableSameTzFailover(Boolean(editingProfile.proxy.enableSameTzFailover));
+      const validNodeIds = new Set(proxyNodes.map((n) => n.id));
+      setStandbyNodeIds(
+        Array.from(
+          new Set(
+            (editingProfile.proxy.standbyNodeIds ?? []).filter(
+              (id) => id !== editingProfile.proxy.targetId && validNodeIds.has(id),
+            ),
+          ),
+        ).slice(0, 4),
+      );
+      const rawPersona = editingProfile.fingerprint.osPersona as string | undefined;
+      setOsPersonaInput(
+        rawPersona === 'macos' || rawPersona === 'windows' || rawPersona === 'linux'
+          ? rawPersona
+          : '',
+      );
       setFpPreview(editingProfile.fingerprint);
       setWebglPolicy(editingProfile.fingerprint.browserPolicy.webgl);
       setCanvasPolicy(editingProfile.fingerprint.browserPolicy.canvas);
@@ -328,6 +408,10 @@ export function ProfileFormModal({
       setProxyMode('node');
       setProxyTargetId(proxyNodes[0]?.id ?? '');
       setExpectedCountryCode('');
+      setEgressLockMode('strict-asn-tz');
+      setOsPersonaInput('');
+      setEnableSameTzFailover(false);
+      setStandbyNodeIds([]);
       setWebglPolicy('native');
       setCanvasPolicy('block-readback');
       setGraphicsBackend('auto');
@@ -374,7 +458,9 @@ export function ProfileFormModal({
         handleMountPathChange(picked);
       }
     } catch (err) {
-      setMountError(err instanceof Error ? err.message : String(err));
+      setMountError(
+        formatBridgeErrorMessage(err, t('选择项目目录失败', 'Failed to pick project directory')),
+      );
     }
   };
 
@@ -419,6 +505,156 @@ export function ProfileFormModal({
 
   const handleRandomizeFingerprint = async () => {
     await loadFingerprintPreview(true);
+  };
+
+  const parsedSshPort = (() => {
+    const n = Number.parseInt(sshPortInput.trim(), 10);
+    return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : 22;
+  })();
+
+  const parsedTunnelPort = (() => {
+    const n = Number.parseInt(sshTunnelPortInput.trim(), 10);
+    return Number.isFinite(n) && n >= 1024 && n <= 65535 ? n : 8443;
+  })();
+
+  const isHostKeyVerifiedForCurrentInput = Boolean(
+    probedHostKey &&
+      probedHostKey.host === sshHost.trim() &&
+      probedHostKey.sshPort === parsedSshPort,
+  );
+
+  const handleProbeVpsHostKey = async () => {
+    if (vpsWizardBusy !== null || isEditingRunning) return;
+    if (typeof api.provisionRemoteVps !== 'function') {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: t(
+          '当前运行桥接未启用远程 VPS 自动部署接口。',
+          'Remote VPS provisioning API is unavailable in this bridge.',
+        ),
+      });
+      return;
+    }
+    const trimmedHost = sshHost.trim();
+    if (!trimmedHost) {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: t('请输入 VPS 公网 IP 或域名。', 'Enter the VPS public IP or hostname first.'),
+      });
+      return;
+    }
+    setVpsWizardBusy('probe');
+    setVpsWizardFeedback(null);
+    setProbedHostKey(null);
+    try {
+      const res = await api.provisionRemoteVps({
+        action: 'probe-host-key',
+        host: trimmedHost,
+        sshPort: parsedSshPort,
+      });
+      setProbedHostKey({
+        host: trimmedHost,
+        sshPort: parsedSshPort,
+        hostKeyType: res.hostKeyType,
+        hostKeySha256: res.hostKeySha256,
+        detail: res.detail,
+      });
+      setVpsWizardFeedback({
+        tone: 'ok',
+        text:
+          res.detail ||
+          t(
+            '已获取远端主机公钥指纹，请核对无误后执行第 2 步一键部署。',
+            'Fetched remote SSH host key fingerprint. Verify TOFU fingerprint below before provisioning.',
+          ),
+      });
+    } catch (err) {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: formatBridgeErrorMessage(
+          err,
+          t('获取主机指纹失败', 'Failed to probe SSH host key'),
+        ),
+      });
+    } finally {
+      setVpsWizardBusy(null);
+    }
+  };
+
+  const handleProvisionRemoteVps = async () => {
+    if (
+      vpsWizardBusy !== null ||
+      isEditingRunning ||
+      !probedHostKey ||
+      !isHostKeyVerifiedForCurrentInput
+    ) {
+      return;
+    }
+    if (typeof api.provisionRemoteVps !== 'function') {
+      return;
+    }
+    if (sshAuthMode === 'password' && !sshPassword) {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: t('请输入一次性 SSH 登录密码。', 'SSH password is required for provisioning.'),
+      });
+      return;
+    }
+    if (sshAuthMode === 'private-key' && !sshPrivateKeyPem.trim()) {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: t('请粘贴一次性 SSH 私钥 PEM 内容。', 'SSH private key PEM is required.'),
+      });
+      return;
+    }
+
+    setVpsWizardBusy('provision');
+    setVpsWizardFeedback(null);
+    try {
+      const res = await api.provisionRemoteVps({
+        action: 'provision',
+        host: probedHostKey.host,
+        sshPort: probedHostKey.sshPort,
+        sshUsername: sshUsername.trim() || 'root',
+        ...(sshAuthMode === 'password'
+          ? { sshPassword }
+          : { sshPrivateKeyPem: sshPrivateKeyPem.trim() }),
+        expectedHostKeySha256: probedHostKey.hostKeySha256,
+        tunnelPort: parsedTunnelPort,
+      });
+      // Immediately wipe ephemeral SSH credentials from React state
+      setSshPassword('');
+      setSshPrivateKeyPem('');
+
+      if (res.endpointUrl) {
+        setVpsEndpoint(res.endpointUrl);
+      }
+      if (res.pinnedCertSha256) {
+        setVpsCertPin(res.pinnedCertSha256);
+      }
+      if (res.credentialToken) {
+        setVpsToken(res.credentialToken);
+      }
+      setVpsWizardFeedback({
+        tone: 'ok',
+        text:
+          res.detail ||
+          t(
+            '远端加密节点部署成功！已自动填入 WSS 地址、证书 SHA-256 指纹与 Bearer 令牌，并已从内存彻底擦除 SSH 凭据。',
+            'Remote encrypted node provisioned! Auto-filled WSS endpoint, cert SHA-256 pin, and Bearer token; SSH credentials wiped from memory.',
+          ),
+      });
+    } catch (err) {
+      setVpsWizardFeedback({
+        tone: 'err',
+        text: formatBridgeErrorMessage(
+          err,
+          t('远端节点部署失败', 'Failed to provision remote VPS'),
+        ),
+      });
+    } finally {
+      setVpsWizardBusy(null);
+    }
   };
 
   const handleSave = async () => {
@@ -592,6 +828,17 @@ export function ProfileFormModal({
         .map((tag) => tag.trim())
         .filter(Boolean);
 
+      const validNodeIds = new Set(proxyNodes.map((n) => n.id));
+      const effectiveFailoverEnabled =
+        proxyMode === 'node' && Boolean(proxyTargetId) ? enableSameTzFailover : false;
+      const effectiveStandbyNodeIds = effectiveFailoverEnabled
+        ? Array.from(
+            new Set(
+              standbyNodeIds.filter((id) => id !== proxyTargetId && validNodeIds.has(id)),
+            ),
+          ).slice(0, 4)
+        : [];
+
       if (editingProfile) {
         const currentEffScale = resolveEffectiveScaleForDisplay(editingProfile.fingerprint.display);
         const shouldSendDisplayUpdate =
@@ -615,6 +862,10 @@ export function ProfileFormModal({
           proxyMode,
           proxyTargetId: proxyTargetId || null,
           expectedCountryCode: ccTrimmed || null,
+          egressLockMode,
+          enableSameTzFailover: effectiveFailoverEnabled,
+          standbyNodeIds: effectiveStandbyNodeIds,
+          osPersona: osPersonaInput ? osPersonaInput : null,
           ...(shouldSendDisplayUpdate && resolvedDisplayOverride
             ? { display: resolvedDisplayOverride }
             : {}),
@@ -725,8 +976,12 @@ export function ProfileFormModal({
           proxyMode,
           proxyTargetId: proxyTargetId || null,
           expectedCountryCode: ccTrimmed || null,
+          egressLockMode,
+          enableSameTzFailover: effectiveFailoverEnabled,
+          standbyNodeIds: effectiveStandbyNodeIds,
           fingerprintOverrides: {
             hostname: fpPreview?.hostname,
+            ...(osPersonaInput ? { osPersona: osPersonaInput } : {}),
             webgl: webglPolicy,
             canvas: canvasPolicy,
             graphicsBackend,
@@ -758,7 +1013,9 @@ export function ProfileFormModal({
       }
       onClose();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err));
+      setSubmitError(
+        formatBridgeErrorMessage(err, t('保存隔离环境失败', 'Failed to save profile')),
+      );
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -775,10 +1032,6 @@ export function ProfileFormModal({
           ? t(`编辑隔离环境 · ${editingProfile.name}`, `Edit Profile · ${editingProfile.name}`)
           : t('新建隔离环境', 'New Isolated Profile')
       }
-      subtitle={t(
-        '每个环境拥有独立硬件指纹、专属代理监听端口、出口时区对齐与白名单项目挂载',
-        'Dedicated hardware fingerprint, isolated proxy listener, exit timezone alignment, and jailed project mounts',
-      )}
       onClose={onClose}
       footer={
         <>
@@ -998,6 +1251,244 @@ export function ProfileFormModal({
               />
             </div>
           </div>
+
+          <details
+            className="card"
+            data-testid="remote-vps-ssh-wizard"
+            style={{ marginBlockStart: '0.5rem', padding: '0.7rem 0.85rem' }}
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontWeight: 600,
+                fontSize: '0.84rem',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                userSelect: 'none',
+              }}
+            >
+              <Server size={14} aria-hidden="true" />
+              <span>
+                {t(
+                  '一键 SSH 自动引导部署远端加密节点（免手动运维）',
+                  '1-Click SSH Automated Remote Encrypted Node Provisioning',
+                )}
+              </span>
+            </summary>
+
+            <div
+              style={{
+                marginBlockStart: '0.7rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.65rem',
+              }}
+            >
+              <span className="field__hint">
+                {t(
+                  '先读取远端服务器 SSH 公钥指纹进行人工首次信任核验 (TOFU)，确认后再自动部署自签名 TLS 固定证书隧道；SSH 密码/私钥仅在内存瞬时使用，部署完成后立即清零。',
+                  'Verify the remote server SSH host key (TOFU) in Step 1, then auto-deploy the cert-pinned WSS daemon in Step 2. SSH credentials are wiped from memory immediately after provisioning.',
+                )}
+              </span>
+
+              <div className="grid-3">
+                <div className="field">
+                  <label htmlFor="pf-ssh-host" className="field__label">
+                    {t('VPS 公网 IP / 域名', 'VPS Public IP / Domain')}
+                  </label>
+                  <input
+                    id="pf-ssh-host"
+                    className="input input--mono"
+                    placeholder="198.51.100.12"
+                    value={sshHost}
+                    disabled={isEditingRunning || vpsWizardBusy !== null}
+                    onChange={(e) => {
+                      setSshHost(e.target.value);
+                      setProbedHostKey(null);
+                    }}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="pf-ssh-port" className="field__label">
+                    {t('SSH 端口 (22)', 'SSH Port (22)')}
+                  </label>
+                  <input
+                    id="pf-ssh-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className="input input--mono"
+                    value={sshPortInput}
+                    disabled={isEditingRunning || vpsWizardBusy !== null}
+                    onChange={(e) => {
+                      setSshPortInput(e.target.value);
+                      setProbedHostKey(null);
+                    }}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="pf-ssh-user" className="field__label">
+                    {t('SSH 用户名 (root)', 'SSH Username (root)')}
+                  </label>
+                  <input
+                    id="pf-ssh-user"
+                    className="input input--mono"
+                    placeholder="root"
+                    value={sshUsername}
+                    disabled={isEditingRunning || vpsWizardBusy !== null}
+                    onChange={(e) => setSshUsername(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid-3">
+                <div className="field">
+                  <label htmlFor="pf-ssh-auth-mode" className="field__label">
+                    {t('SSH 认证方式', 'SSH Auth Mode')}
+                  </label>
+                  <select
+                    id="pf-ssh-auth-mode"
+                    className="select"
+                    value={sshAuthMode}
+                    disabled={isEditingRunning || vpsWizardBusy !== null}
+                    onChange={(e) => {
+                      const nextMode = e.target.value === 'private-key' ? 'private-key' : 'password';
+                      setSshAuthMode(nextMode);
+                      setSshPassword('');
+                      setSshPrivateKeyPem('');
+                    }}
+                  >
+                    <option value="password">{t('密码', 'Password')}</option>
+                    <option value="private-key">{t('私钥 PEM', 'Private Key PEM')}</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  {sshAuthMode === 'password' ? (
+                    <>
+                      <label htmlFor="pf-ssh-pw" className="field__label">
+                        <KeyRound size={11} aria-hidden="true" />{' '}
+                        {t('SSH 密码（部署后自动擦除）', 'SSH Password (Wiped After Deploy)')}
+                      </label>
+                      <input
+                        id="pf-ssh-pw"
+                        type="password"
+                        autoComplete="off"
+                        className="input input--mono"
+                        placeholder={t('一次性 SSH 登录密码', 'One-time SSH password')}
+                        value={sshPassword}
+                        disabled={isEditingRunning || vpsWizardBusy !== null}
+                        onChange={(e) => setSshPassword(e.target.value)}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <label htmlFor="pf-ssh-pem" className="field__label">
+                        <KeyRound size={11} aria-hidden="true" />{' '}
+                        {t('SSH 私钥 PEM（部署后自动擦除）', 'SSH Private Key PEM (Wiped After Deploy)')}
+                      </label>
+                      <textarea
+                        id="pf-ssh-pem"
+                        rows={2}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="textarea mono"
+                        placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                        value={sshPrivateKeyPem}
+                        disabled={isEditingRunning || vpsWizardBusy !== null}
+                        onChange={(e) => setSshPrivateKeyPem(e.target.value)}
+                      />
+                    </>
+                  )}
+                </div>
+
+                <div className="field">
+                  <label htmlFor="pf-ssh-tunnel-port" className="field__label">
+                    {t('隧道端口 (8443)', 'Tunnel Port (8443)')}
+                  </label>
+                  <input
+                    id="pf-ssh-tunnel-port"
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    className="input input--mono"
+                    value={sshTunnelPortInput}
+                    disabled={isEditingRunning || vpsWizardBusy !== null}
+                    onChange={(e) => setSshTunnelPortInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {probedHostKey && isHostKeyVerifiedForCurrentInput ? (
+                <div
+                  role="status"
+                  className="alert alert--info"
+                  data-testid="remote-vps-host-key-box"
+                  style={{ padding: '0.5rem 0.7rem', fontSize: '0.8rem' }}
+                >
+                  <ShieldCheck size={15} aria-hidden="true" />
+                  <div className="cell-stack" style={{ gap: '0.18rem' }}>
+                    <strong>
+                      {t('请核对远端主机 SSH 指纹 (TOFU)：', 'Verify Remote SSH Host Key (TOFU):')}
+                    </strong>
+                    <code className="mono">
+                      {probedHostKey.host}:{probedHostKey.sshPort} ·{' '}
+                      {probedHostKey.hostKeyType ?? 'ssh-key'} · {probedHostKey.hostKeySha256}
+                    </code>
+                  </div>
+                </div>
+              ) : null}
+
+              {vpsWizardFeedback ? (
+                <div
+                  role={vpsWizardFeedback.tone === 'err' ? 'alert' : 'status'}
+                  className={
+                    vpsWizardFeedback.tone === 'err' ? 'alert alert--error' : 'alert alert--ok'
+                  }
+                  style={{ padding: '0.45rem 0.65rem', fontSize: '0.8rem' }}
+                >
+                  {vpsWizardFeedback.tone === 'err' ? (
+                    <AlertTriangle size={14} aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 size={14} aria-hidden="true" />
+                  )}
+                  <span>{vpsWizardFeedback.text}</span>
+                </div>
+              ) : null}
+
+              <div className="toolbar-group">
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  data-testid="vps-step1-probe-btn"
+                  disabled={!sshHost.trim() || vpsWizardBusy !== null || isEditingRunning}
+                  onClick={() => void handleProbeVpsHostKey()}
+                >
+                  <ShieldCheck size={12} aria-hidden="true" />
+                  {vpsWizardBusy === 'probe'
+                    ? t('正在读取指纹…', 'Probing Host Key…')
+                    : t('1. 获取主机指纹', '1. Probe Host Key')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  data-testid="vps-step2-provision-btn"
+                  disabled={
+                    !isHostKeyVerifiedForCurrentInput ||
+                    vpsWizardBusy !== null ||
+                    isEditingRunning
+                  }
+                  onClick={() => void handleProvisionRemoteVps()}
+                >
+                  <Server size={12} aria-hidden="true" />
+                  {vpsWizardBusy === 'provision'
+                    ? t('正在自动部署…', 'Provisioning…')
+                    : t('2. 确认指纹并一键部署', '2. Confirm Key & Provision')}
+                </button>
+              </div>
+            </div>
+          </details>
         </div>
       ) : null}
 
@@ -1172,6 +1663,32 @@ export function ProfileFormModal({
           ) : null}
         </div>
 
+        <div className="field">
+          <label htmlFor="pf-os-persona" className="field__label">
+            {t('系统指纹画像 (OS Persona)', 'OS Fingerprint Persona')}
+          </label>
+          <select
+            id="pf-os-persona"
+            className="select"
+            value={osPersonaInput}
+            disabled={isEditingRunning}
+            onChange={(e) =>
+              setOsPersonaInput(e.target.value as '' | 'macos' | 'windows' | 'linux')
+            }
+          >
+            <option value="">{t('跟随宿主/默认', 'Follow Host / Default')}</option>
+            <option value="macos">macOS (Apple Silicon / Desktop)</option>
+            <option value="windows">Windows 11 Desktop</option>
+            <option value="linux">Linux Workstation</option>
+          </select>
+          <span className="field__hint">
+            {t(
+              '统一对齐隔离浏览器 User-Agent、Client Hints (Sec-CH-UA-Platform) 与 navigator.platform 画像。',
+              'Aligns User-Agent, Sec-CH-UA-Platform Client Hints, and navigator.platform across isolated browser sessions.',
+            )}
+          </span>
+        </div>
+
         {!editingProfile ? (
           <div className="grid-3">
             <div className="field">
@@ -1272,7 +1789,11 @@ export function ProfileFormModal({
               className="select"
               value={proxyTargetId}
               disabled={isEditingRunning}
-              onChange={(e) => setProxyTargetId(e.target.value)}
+              onChange={(e) => {
+                const nextTarget = e.target.value;
+                setProxyTargetId(nextTarget);
+                setStandbyNodeIds((prev) => prev.filter((id) => id !== nextTarget));
+              }}
             >
               <option value="">
                 {t('-- 未绑定（启动预检拦截） --', '-- Unbound (Blocked at Preflight) --')}
@@ -1306,6 +1827,225 @@ export function ProfileFormModal({
             />
           </div>
         </div>
+
+        <div className="field">
+          <label htmlFor="pf-egress-lock" className="field__label">
+            <Lock size={11} aria-hidden="true" />{' '}
+            {t('出口漂移锁策略 (Egress Lock)', 'Egress Drift Lock Policy')}
+          </label>
+          <select
+            id="pf-egress-lock"
+            className="select"
+            value={egressLockMode}
+            disabled={isEditingRunning}
+            onChange={(e) => setEgressLockMode(e.target.value as EgressLockMode)}
+          >
+            <option value="strict-asn-tz">
+              {t(
+                '默认：锁国家/时区与运营商 ASN',
+                'Default: Lock Country/Timezone & ISP ASN (strict-asn-tz)',
+              )}
+            </option>
+            <option value="strict-ip">
+              {t(
+                '严格：锁死单一出口 IP，适合静态独享住宅',
+                'Strict: Lock Single Exit IP for Static Dedicated Residential (strict-ip)',
+              )}
+            </option>
+            <option value="country-tz">
+              {t(
+                '宽松：仅锁国家与时区，允许同地区住宅轮换',
+                'Relaxed: Lock Country & Timezone Only for Same-Region Rotation (country-tz)',
+              )}
+            </option>
+          </select>
+        </div>
+
+        {proxyMode === 'node' && proxyTargetId ? (
+          <div
+            className="card"
+            data-testid="same-tz-failover-section"
+            style={{ padding: '0.65rem 0.8rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}
+          >
+            {(() => {
+              const primaryNode = proxyNodes.find((n) => n.id === proxyTargetId) ?? null;
+              const primaryCc =
+                (primaryNode?.verifiedCountryCode ??
+                  (editingProfile?.proxy.targetId === proxyTargetId
+                    ? editingProfile?.geo.resolvedCountryCode
+                    : null) ??
+                  expectedCountryCode.trim().toUpperCase()) ||
+                null;
+              const primaryTz =
+                primaryNode?.verifiedTimezone ??
+                (editingProfile?.proxy.targetId === proxyTargetId
+                  ? editingProfile?.geo.resolvedTimezone
+                  : null) ??
+                null;
+              const validNodeIdSet = new Set(proxyNodes.map((n) => n.id));
+              const activeStandbyIds = standbyNodeIds.filter(
+                (id) => id !== proxyTargetId && validNodeIdSet.has(id),
+              );
+              const candidateStandbys = proxyNodes.filter((n) => n.id !== proxyTargetId);
+
+              return (
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.45rem',
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.45rem',
+                        cursor: isEditingRunning ? 'not-allowed' : 'pointer',
+                        fontWeight: 600,
+                        fontSize: '0.83rem',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enableSameTzFailover}
+                        disabled={isEditingRunning}
+                        onChange={(e) => setEnableSameTzFailover(e.target.checked)}
+                      />
+                      <span>
+                        {t(
+                          '同国家/同时区备用节点自动容灾',
+                          'Same-Country / Same-Timezone Standby Failover',
+                        )}
+                      </span>
+                    </label>
+                    <span className="badge badge--cyan mono">
+                      {t(
+                        `已选 ${activeStandbyIds.length} / 4 个备用节点`,
+                        `${activeStandbyIds.length} / 4 Standby Selected`,
+                      )}
+                    </span>
+                  </div>
+
+                  <span className="field__hint">
+                    {t(
+                      'Fail-Closed 同时区铁律：仅当主节点故障且备用节点实测出口国家码与 IANA 时区与主节点 100% 一致时才自动切换；一旦检测到跨时区或跨国漂移将立即熔断阻断，绝不发生静默时区跳变。',
+                      'Fail-Closed Same-TZ Invariant: Fails over only if primary is unreachable AND standby verifies to the exact same Country & IANA Timezone; any geo/TZ mismatch fails closed.',
+                    )}
+                  </span>
+
+                  {enableSameTzFailover ? (
+                    candidateStandbys.length === 0 ? (
+                      <span className="field__hint">
+                        {t(
+                          '代理池中暂无其他可选备用节点，请先在「代理池」导入同地区备用节点。',
+                          'No additional proxy nodes available in pool to select as standby.',
+                        )}
+                      </span>
+                    ) : (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.35rem',
+                          maxBlockSize: '180px',
+                          overflowY: 'auto',
+                        }}
+                      >
+                        {candidateStandbys.map((cand) => {
+                          const checked = activeStandbyIds.includes(cand.id);
+                          const limitReached = !checked && activeStandbyIds.length >= 4;
+                          const candCc = cand.verifiedCountryCode ?? null;
+                          const candTz = cand.verifiedTimezone ?? null;
+                          const bothVerified = Boolean(primaryCc && primaryTz && candCc && candTz);
+                          const isCompatible = Boolean(
+                            bothVerified &&
+                              candCc!.toUpperCase() === primaryCc!.toUpperCase() &&
+                              candTz === primaryTz,
+                          );
+                          const hasCountryMismatch = Boolean(
+                            primaryCc &&
+                              candCc &&
+                              candCc.toUpperCase() !== primaryCc.toUpperCase(),
+                          );
+                          const hasTzMismatch = Boolean(
+                            primaryTz && candTz && candTz !== primaryTz,
+                          );
+
+                          return (
+                            <label
+                              key={cand.id}
+                              className="check-row"
+                              style={{
+                                padding: '0.38rem 0.55rem',
+                                cursor:
+                                  isEditingRunning || limitReached ? 'not-allowed' : 'pointer',
+                                opacity: limitReached ? 0.6 : 1,
+                              }}
+                            >
+                              <div className="badge-row" style={{ minInlineSize: 0 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={isEditingRunning || limitReached}
+                                  onChange={() => {
+                                    setStandbyNodeIds((prev) => {
+                                      const cleaned = prev.filter(
+                                        (id) => id !== proxyTargetId && validNodeIdSet.has(id),
+                                      );
+                                      if (cleaned.includes(cand.id)) {
+                                        return cleaned.filter((id) => id !== cand.id);
+                                      }
+                                      if (cleaned.length >= 4) {
+                                        return cleaned;
+                                      }
+                                      return [...cleaned, cand.id];
+                                    });
+                                  }}
+                                />
+                                <span className="mono" style={{ fontSize: '0.79rem' }}>
+                                  [{cand.protocol.toUpperCase()}] {cand.name}
+                                </span>
+                              </div>
+
+                              {isCompatible ? (
+                                <span className="badge badge--ok mono">
+                                  {t(
+                                    `✓ 同国家/同时区 (${candCc} · ${candTz})`,
+                                    `✓ Same Geo/TZ (${candCc} · ${candTz})`,
+                                  )}
+                                </span>
+                              ) : hasCountryMismatch || hasTzMismatch ? (
+                                <span className="badge badge--warn mono">
+                                  {t(
+                                    `⚠ 不一致 (${candCc ?? '?'} · ${candTz ?? '?'}) · 切换将拦截`,
+                                    `⚠ Mismatch (${candCc ?? '?'} · ${candTz ?? '?'}) · Blocked`,
+                                  )}
+                                </span>
+                              ) : candCc || candTz ? (
+                                <span className="badge badge--cyan mono">
+                                  {candCc ?? '--'}
+                                  {candTz ? ` · ${candTz}` : ''}
+                                </span>
+                              ) : (
+                                <span className="badge">
+                                  {t('待实测核验国家/时区', 'Geo/TZ Unverified')}
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : null}
+                </>
+              );
+            })()}
+          </div>
+        ) : null}
 
         <div className="grid-2">
           <div className="kv-item">

@@ -3,12 +3,17 @@ import {
   Activity,
   AlertTriangle,
   AppWindow,
+  ArrowRightLeft,
+  Check,
   CheckCircle2,
+  Clock,
+  Copy,
   Edit3,
   Gauge,
   Globe,
   MonitorPlay,
   PlayCircle,
+  Radio,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -19,12 +24,32 @@ import {
 import type {
   AccountDispatchDecision,
   AccountDispatchStrategy,
+  AccountTelemetrySource,
   ClaudeDeckBridgeApi,
+  HandoffAccountSessionResult,
+  HandoffSurfaceTarget,
   IsolatedWindowTarget,
   Profile,
 } from '@claudedeck/shared';
+import { copyConsoleTextToClipboard } from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
+
+function formatBridgeErrorMessage(err: unknown, fallback = 'Unknown error'): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : err === null || err === undefined
+        ? ''
+        : String(err);
+  const stripped = raw
+    .replace(/^(?:Error:\s*)*Error invoking remote method ['"][^'"]+['"]:\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || fallback;
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
 
 export interface AccountPoolViewProps {
   profiles: readonly Profile[];
@@ -135,13 +160,80 @@ function QuotaBar({ windowLabel, percent, profileName }: QuotaBarProps) {
         </span>
       </div>
       <progress
-        className={`quota-progress quota-progress--${tone}`}
+        className={`cd-progress quota-progress cd-progress--${tone} quota-progress--${tone}`}
         max={100}
         value={clamped}
         aria-label={`${profileName} ${windowLabel} quota usage ${clamped}%`}
       />
     </div>
   );
+}
+
+function formatTelemetrySourceLabel(
+  source: AccountTelemetrySource | undefined,
+  isEn: boolean,
+): { label: string; badgeClass: string } {
+  switch (source) {
+    case 'cdp-headers':
+    case 'web-usage-api':
+      return {
+        label: isEn ? 'Live Auto (Web)' : '实时自动感知 (Web)',
+        badgeClass: 'badge badge--ok cd-telemetry-badge',
+      };
+    case 'guest-credentials':
+      return {
+        label: isEn ? 'VM Auto-Sync' : 'VM 自动同步',
+        badgeClass: 'badge badge--cyan cd-telemetry-badge',
+      };
+    case 'manual':
+    default:
+      return {
+        label: isEn ? 'Manual' : '手动登记',
+        badgeClass: 'badge cd-telemetry-badge',
+      };
+  }
+}
+
+function formatRelativeTelemetryAge(
+  iso: string | null | undefined,
+  isEn: boolean,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 60) return isEn ? 'just now' : '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return isEn ? `${diffMin}m ago` : `${diffMin} 分钟前`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return isEn ? `${diffHours}h ago` : `${diffHours} 小时前`;
+  const diffDays = Math.floor(diffHours / 24);
+  return isEn ? `${diffDays}d ago` : `${diffDays} 天前`;
+}
+
+function formatLocalHhMm(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  const d = new Date(parsed);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function toDatetimeLocalValue(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return '';
+  const d = new Date(parsed);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function isProfileRateLimited(profile: Profile, nowMs: number = Date.now()): boolean {
+  const raw = profile.claudeAccount.rateLimitedUntil;
+  if (!raw) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > nowMs;
 }
 
 interface AccountEditFormState {
@@ -154,6 +246,7 @@ interface AccountEditFormState {
   fiveHourUsagePercent: string;
   sevenDayUsagePercent: string;
   activeSessionCount: string;
+  rateLimitedUntilLocal: string;
 }
 
 export type AccountPoolSortOrder =
@@ -212,6 +305,9 @@ export function formatRelativeQuotaResetCountdown(
 }
 
 function profileToFormState(profile: Profile): AccountEditFormState {
+  const activeCooldown = isProfileRateLimited(profile)
+    ? toDatetimeLocalValue(profile.claudeAccount.rateLimitedUntil)
+    : '';
   return {
     email: profile.claudeAccount.email ?? '',
     plan: profile.claudeAccount.plan ?? '',
@@ -222,6 +318,7 @@ function profileToFormState(profile: Profile): AccountEditFormState {
     fiveHourUsagePercent: String(getEffectiveFiveHourUsagePercent(profile)),
     sevenDayUsagePercent: String(profile.claudeAccount.sevenDayUsagePercent),
     activeSessionCount: String(profile.claudeAccount.activeSessionCount),
+    rateLimitedUntilLocal: activeCooldown,
   };
 }
 
@@ -265,12 +362,27 @@ export function AccountPoolView({
     fiveHourUsagePercent: '0',
     sevenDayUsagePercent: '0',
     activeSessionCount: '0',
+    rateLimitedUntilLocal: '',
   });
   const [savingAccount, setSavingAccount] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
+  // Clean-Room Session Handoff Modal state
+  const [handoffSourceProfile, setHandoffSourceProfile] = useState<Profile | null>(null);
+  const [handoffTargetProfileId, setHandoffTargetProfileId] = useState<string>('');
+  const [handoffStrategy, setHandoffStrategy] = useState<AccountDispatchStrategy>('balanced');
+  const [handoffSurface, setHandoffSurface] = useState<HandoffSurfaceTarget>('isolated-web');
+  const [handoffCopyMounts, setHandoffCopyMounts] = useState(true);
+  const [handoffMarkRateLimited, setHandoffMarkRateLimited] = useState(true);
+  const [handoffSummary, setHandoffSummary] = useState('');
+  const [handingOff, setHandingOff] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
+  const [handoffResult, setHandoffResult] = useState<HandoffAccountSessionResult | null>(null);
+  const [copiedHandoffPrompt, setCopiedHandoffPrompt] = useState(false);
+
   const dispatchReqSeqRef = useRef(0);
   const savingAccountRef = useRef(false);
+  const handingOffRef = useRef(false);
   const accountSearchInputRef = useRef<HTMLInputElement | null>(null);
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
@@ -293,6 +405,19 @@ export function AccountPoolView({
   const fiveHourInputId = useId();
   const sevenDayInputId = useId();
   const activeSessionsInputId = useId();
+  const rateLimitInputId = useId();
+  const handoffTargetSelectId = useId();
+  const handoffStrategySelectId = useId();
+  const handoffSurfaceSelectId = useId();
+  const handoffSummaryTextareaId = useId();
+
+  const saturatedOrCooldownProfiles = useMemo(() => {
+    const nowMs = Date.now();
+    return profiles.filter(
+      (p) =>
+        getEffectiveFiveHourUsagePercent(p, nowMs) >= 90 || isProfileRateLimited(p, nowMs),
+    );
+  }, [profiles]);
 
   const stats = useMemo(() => {
     let autoDispatchCount = 0;
@@ -431,7 +556,10 @@ export function AccountPoolView({
     } catch (err) {
       onNotify?.({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(
+          err,
+          t('更新自动调度状态失败', 'Failed to toggle auto-dispatch'),
+        ),
       });
     } finally {
       setTogglingProfileIds((prev) => {
@@ -504,6 +632,21 @@ export function AccountPoolView({
       return;
     }
 
+    let parsedRateLimitedUntil: string | null = null;
+    if (form.rateLimitedUntilLocal.trim() !== '') {
+      const parsedCooldownMs = Date.parse(form.rateLimitedUntilLocal.trim());
+      if (!Number.isFinite(parsedCooldownMs)) {
+        setEditError(
+          t(
+            '限流冷却截止时间格式无效 (Invalid rate-limit cooldown datetime).',
+            'Invalid rate-limit cooldown datetime.',
+          ),
+        );
+        return;
+      }
+      parsedRateLimitedUntil = new Date(parsedCooldownMs).toISOString();
+    }
+
     if (savingAccountRef.current) return;
     savingAccountRef.current = true;
     setSavingAccount(true);
@@ -523,6 +666,7 @@ export function AccountPoolView({
         priority: parsedPriority,
         fiveHourUsagePercent: parsed5h,
         sevenDayUsagePercent: parsed7d,
+        rateLimitedUntil: parsedRateLimitedUntil,
         ...(resetExpired ? { quotaResetAt: null } : {}),
         activeSessionCount: parsedSessions,
       });
@@ -537,10 +681,119 @@ export function AccountPoolView({
         ),
       });
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : String(err));
+      setEditError(
+        formatBridgeErrorMessage(err, t('保存账号配置失败', 'Failed to save account settings')),
+      );
     } finally {
       savingAccountRef.current = false;
       setSavingAccount(false);
+    }
+  };
+
+  const handleClearCooldown = async (profile: Profile) => {
+    if (!api.updateClaudeAccountMeta) return;
+    setTogglingProfileIds((prev) => new Set(prev).add(profile.id));
+    try {
+      await api.updateClaudeAccountMeta({
+        profileId: profile.id,
+        rateLimitedUntil: null,
+      });
+      await onProfilesChanged();
+      onNotify?.({
+        tone: 'ok',
+        message: t(
+          `已手动解除环境 "${profile.name}" 的限流冷却状态。`,
+          `Cleared rate-limit cooldown for "${profile.name}".`,
+        ),
+      });
+    } catch (err) {
+      onNotify?.({
+        tone: 'error',
+        message: formatBridgeErrorMessage(
+          err,
+          t('解除限流冷却失败', 'Failed to clear cooldown'),
+        ),
+      });
+    } finally {
+      setTogglingProfileIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
+    }
+  };
+
+  const openHandoffModal = (sourceProf: Profile) => {
+    setHandoffSourceProfile(sourceProf);
+    setHandoffTargetProfileId('');
+    setHandoffStrategy('balanced');
+    setHandoffSurface('isolated-web');
+    setHandoffCopyMounts(true);
+    setHandoffMarkRateLimited(true);
+    setHandoffSummary('');
+    setHandoffError(null);
+    setHandoffResult(null);
+    setCopiedHandoffPrompt(false);
+  };
+
+  const closeHandoffModal = () => {
+    if (handingOffRef.current) return;
+    setHandoffSourceProfile(null);
+    setHandoffError(null);
+    setHandoffResult(null);
+    setCopiedHandoffPrompt(false);
+  };
+
+  const handleExecuteHandoff = async () => {
+    if (!handoffSourceProfile || handingOffRef.current) return;
+    if (typeof api.handoffAccountSession !== 'function') {
+      setHandoffError('Current Electron bridge does not expose handoffAccountSession.');
+      return;
+    }
+    handingOffRef.current = true;
+    setHandingOff(true);
+    setHandoffError(null);
+    setCopiedHandoffPrompt(false);
+    try {
+      const res = await api.handoffAccountSession({
+        sourceProfileId: handoffSourceProfile.id,
+        ...(handoffTargetProfileId ? { targetProfileId: handoffTargetProfileId } : {}),
+        strategy: handoffStrategy,
+        contextSummary: handoffSummary,
+        copyAuthorizedMounts: handoffCopyMounts,
+        markSourceRateLimited: handoffMarkRateLimited,
+        launchTargetSurface: handoffSurface,
+      });
+      setHandoffResult(res);
+      await onProfilesChanged();
+      onNotify?.({
+        tone: 'ok',
+        message: t(
+          `纯净切号接力完成：已从 "${handoffSourceProfile.name}" 切换至 "${res.targetProfileName}"（同步挂载 ${res.copiedMountCount} 项，零凭据/指纹迁移）。`,
+          `Clean-room handoff complete: "${handoffSourceProfile.name}" -> "${res.targetProfileName}" (${res.copiedMountCount} mounts synced; zero cookies/fingerprints copied).`,
+        ),
+      });
+    } catch (err) {
+      setHandoffError(
+        formatBridgeErrorMessage(err, t('执行切号接力失败', 'Failed to execute handoff')),
+      );
+    } finally {
+      handingOffRef.current = false;
+      setHandingOff(false);
+    }
+  };
+
+  const handleCopyHandoffPrompt = async () => {
+    if (!handoffResult?.stagedPromptText) return;
+    setHandoffError(null);
+    try {
+      await copyConsoleTextToClipboard(handoffResult.stagedPromptText);
+      setCopiedHandoffPrompt(true);
+    } catch (err) {
+      setCopiedHandoffPrompt(false);
+      setHandoffError(
+        formatBridgeErrorMessage(err, t('复制接力提示词失败', 'Failed to copy handoff prompt')),
+      );
     }
   };
 
@@ -592,7 +845,9 @@ export function AccountPoolView({
       setDispatchDecision(decision);
     } catch (err) {
       if (reqId !== dispatchReqSeqRef.current) return;
-      setDispatchError(err instanceof Error ? err.message : String(err));
+      setDispatchError(
+        formatBridgeErrorMessage(err, t('智能账号调度失败', 'Failed to dispatch account')),
+      );
     } finally {
       if (reqId === dispatchReqSeqRef.current) {
         setDispatching(false);
@@ -622,12 +877,6 @@ export function AccountPoolView({
               </>
             )}
           </h1>
-          <p className="page-subtitle">
-            {t(
-              '监控多账号 5h / 7d 额度水位、授权状态与出口安全门禁调度',
-              'Track 5h / 7d rolling quotas, authorization status, and fail-closed account dispatch',
-            )}
-          </p>
         </div>
         <div className="toolbar-meta">
           <span className="status-meta">
@@ -667,6 +916,50 @@ export function AccountPoolView({
           ) : null}
         </div>
       </header>
+
+      {/* Non-blocking 1-Click Clean-Room Session Handoff Callout when saturated or rate-limited */}
+      {saturatedOrCooldownProfiles.length > 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="account-handoff-callout"
+          className="cd-handoff-callout"
+        >
+          <div className="cd-handoff-callout__info">
+            <ShieldAlert size={16} className="cd-handoff-callout__icon" aria-hidden="true" />
+            <div className="cell-stack" style={{ gap: '0.15rem' }}>
+              <strong className="cd-handoff-callout__title">
+                {t(
+                  `检测到 ${saturatedOrCooldownProfiles.length} 个账号接近限流或处于冷却中（${saturatedOrCooldownProfiles
+                    .slice(0, 2)
+                    .map((p) => p.name)
+                    .join('、')}）`,
+                  `${saturatedOrCooldownProfiles.length} account(s) saturated or in rate-limit cooldown (${saturatedOrCooldownProfiles
+                    .slice(0, 2)
+                    .map((p) => p.name)
+                    .join(', ')})`,
+                )}
+              </strong>
+              <span className="field__hint">
+                {t(
+                  '可发起一键纯净切号接力：仅携带脱敏任务摘要与白名单挂载目录切换至待命号，绝不复制任何 Cookie 或设备指纹。',
+                  'Switch cleanly to a standby account with redacted task context & verified mounts — zero cookies or device fingerprints copied.',
+                )}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn--sm btn--primary"
+            data-testid="callout-one-click-handoff-btn"
+            disabled={profiles.length < 2}
+            onClick={() => openHandoffModal(saturatedOrCooldownProfiles[0]!)}
+          >
+            <ArrowRightLeft size={13} aria-hidden="true" />
+            {t('一键切号接力', '1-Click Handoff')}
+          </button>
+        </div>
+      ) : null}
 
       {/* Top Smart Account Dispatcher Card */}
       <section className="card dispatch-card" aria-label="Smart Account Dispatcher">
@@ -1287,19 +1580,79 @@ export function AccountPoolView({
                           profileName={prof.name}
                         />
                         {(() => {
+                          const nowMs = Date.now();
+                          const rateLimited = isProfileRateLimited(prof, nowMs);
+                          const cooldownHhMm = rateLimited
+                            ? formatLocalHhMm(prof.claudeAccount.rateLimitedUntil)
+                            : null;
                           const countdown = formatRelativeQuotaResetCountdown(
                             prof.claudeAccount.quotaResetAt,
                             isEn,
+                            nowMs,
                           );
-                          return countdown ? (
-                            <span
-                              className="badge badge--cyan mono"
-                              data-testid={`quota-reset-countdown-${prof.id}`}
-                              title={prof.claudeAccount.quotaResetAt ?? undefined}
-                            >
-                              {countdown}
-                            </span>
-                          ) : null;
+                          const resetHhMm = countdown
+                            ? formatLocalHhMm(prof.claudeAccount.quotaResetAt)
+                            : null;
+                          const telemetryMeta = formatTelemetrySourceLabel(
+                            prof.claudeAccount.telemetrySource,
+                            isEn,
+                          );
+                          const telemetryAge = formatRelativeTelemetryAge(
+                            prof.claudeAccount.lastTelemetryAt,
+                            isEn,
+                            nowMs,
+                          );
+
+                          return (
+                            <>
+                              {rateLimited && cooldownHhMm ? (
+                                <div className="badge-row">
+                                  <span
+                                    className="badge badge--err mono"
+                                    data-testid={`rate-limited-badge-${prof.id}`}
+                                    title={prof.claudeAccount.rateLimitedUntil ?? undefined}
+                                  >
+                                    <Clock size={11} aria-hidden="true" />{' '}
+                                    {t(`限流冷却至 ${cooldownHhMm}`, `Cooldown until ${cooldownHhMm}`)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn btn--sm cd-inline-clear-btn"
+                                    data-testid={`clear-cooldown-btn-${prof.id}`}
+                                    disabled={isToggling}
+                                    onClick={() => void handleClearCooldown(prof)}
+                                  >
+                                    {t('解除冷却', 'Clear')}
+                                  </button>
+                                </div>
+                              ) : null}
+                              {countdown ? (
+                                <div className="badge-row">
+                                  <span
+                                    className="badge badge--cyan mono"
+                                    data-testid={`quota-reset-countdown-${prof.id}`}
+                                    title={prof.claudeAccount.quotaResetAt ?? undefined}
+                                  >
+                                    {countdown}
+                                  </span>
+                                  {resetHhMm ? (
+                                    <span className="badge mono">
+                                      {t(`预计重置 ${resetHhMm}`, `Est. ${resetHhMm}`)}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                              <div className="badge-row">
+                                <span
+                                  className={telemetryMeta.badgeClass}
+                                  data-testid={`telemetry-source-badge-${prof.id}`}
+                                >
+                                  <Radio size={10} aria-hidden="true" /> {telemetryMeta.label}
+                                  {telemetryAge ? ` · ${telemetryAge}` : ''}
+                                </span>
+                              </div>
+                            </>
+                          );
                         })()}
                       </div>
                     </td>
@@ -1438,6 +1791,21 @@ export function AccountPoolView({
                         <button
                           type="button"
                           className="btn btn--sm"
+                          data-testid={`handoff-btn-${prof.id}`}
+                          disabled={profiles.length < 2}
+                          title={
+                            profiles.length < 2
+                              ? t('至少需要 2 个隔离环境才能执行切号接力', 'At least 2 profiles are required for handoff')
+                              : undefined
+                          }
+                          onClick={() => openHandoffModal(prof)}
+                        >
+                          <ArrowRightLeft size={12} aria-hidden="true" />
+                          {t('切号接力', 'Handoff')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--sm"
                           onClick={() => onOpenWorkbench(prof.id)}
                         >
                           <MonitorPlay size={12} aria-hidden="true" />
@@ -1571,7 +1939,7 @@ export function AccountPoolView({
               }
             />
             <progress
-              className={`quota-progress quota-progress--${getQuotaTone(editPreview5h)}`}
+              className={`cd-progress quota-progress cd-progress--${getQuotaTone(editPreview5h)} quota-progress--${getQuotaTone(editPreview5h)}`}
               max={100}
               value={editPreview5h}
               aria-label={`5h usage preview ${editPreview5h}%`}
@@ -1595,7 +1963,7 @@ export function AccountPoolView({
               }
             />
             <progress
-              className={`quota-progress quota-progress--${getQuotaTone(editPreview7d)}`}
+              className={`cd-progress quota-progress cd-progress--${getQuotaTone(editPreview7d)} quota-progress--${getQuotaTone(editPreview7d)}`}
               max={100}
               value={editPreview7d}
               aria-label={`7d usage preview ${editPreview7d}%`}
@@ -1641,6 +2009,38 @@ export function AccountPoolView({
           </div>
         </div>
 
+        <div className="field">
+          <label htmlFor={rateLimitInputId} className="field__label">
+            {t('限流冷却截止时间（可选）', 'Rate-Limit Cooldown Until (Optional)')}
+          </label>
+          <div className="toolbar-group" style={{ flexWrap: 'nowrap' }}>
+            <input
+              id={rateLimitInputId}
+              type="datetime-local"
+              className="input input--mono"
+              value={form.rateLimitedUntilLocal}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, rateLimitedUntilLocal: e.target.value }))
+              }
+            />
+            {form.rateLimitedUntilLocal ? (
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => setForm((prev) => ({ ...prev, rateLimitedUntilLocal: '' }))}
+              >
+                {t('清除冷却', 'Clear')}
+              </button>
+            ) : null}
+          </div>
+          <span className="field__hint">
+            {t(
+              '留空或点击「清除冷却」即可立即恢复该账号参与自动调度',
+              'Leave empty or click Clear to immediately restore dispatch eligibility',
+            )}
+          </span>
+        </div>
+
         <div className="card card--inset" style={{ gap: '0.5rem' }}>
           <span className="field__label">{t('授权与自动调度开关', 'Authorizations & Dispatch')}</span>
           <div className="toolbar-group" style={{ gap: '1rem' }}>
@@ -1681,6 +2081,237 @@ export function AccountPoolView({
             </label>
           </div>
         </div>
+      </ModalDialog>
+
+      {/* Native <dialog> Clean-Room Session Handoff Modal */}
+      <ModalDialog
+        open={Boolean(handoffSourceProfile)}
+        disableClose={handingOff}
+        title={
+          handoffSourceProfile
+            ? t(
+                `纯净切号接力 · ${handoffSourceProfile.name}`,
+                `Clean-Room Session Handoff · ${handoffSourceProfile.name}`,
+              )
+            : t('纯净切号接力', 'Clean-Room Session Handoff')
+        }
+        subtitle={t(
+          '在完全隔离的新账号环境中无缝续接当前工程任务',
+          'Continue your engineering task seamlessly in a clean isolated standby profile',
+        )}
+        onClose={closeHandoffModal}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={handingOff}
+              onClick={closeHandoffModal}
+            >
+              {handoffResult ? t('完成关闭', 'Done') : t('取消', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              data-testid="confirm-handoff-btn"
+              disabled={handingOff || !handoffSourceProfile}
+              onClick={() => void handleExecuteHandoff()}
+            >
+              <ArrowRightLeft size={14} aria-hidden="true" />
+              {handingOff
+                ? t('正在切换环境...', 'Handing off...')
+                : t('执行纯净切号接力', 'Execute Clean-Room Handoff')}
+            </button>
+          </>
+        }
+      >
+        <div className="cd-cleanroom-guarantee" role="note">
+          <ShieldCheck size={16} className="cd-cleanroom-guarantee__icon" aria-hidden="true" />
+          <span>
+            {t(
+              '净室防关联承诺：仅迁移脱敏对话摘要与已校验项目挂载目录；绝不迁移 Cookie / Token / 设备指纹。',
+              'Clean-Room Guarantee: Transfers ONLY redacted conversation summary & verified project mounts; NEVER copies Cookies, Tokens, or device fingerprints.',
+            )}
+          </span>
+        </div>
+
+        {handoffError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{handoffError}</span>
+          </div>
+        ) : null}
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor={handoffTargetSelectId} className="field__label">
+              {t('接力目标账号', 'Target Standby Profile')}
+            </label>
+            <select
+              id={handoffTargetSelectId}
+              className="select"
+              value={handoffTargetProfileId}
+              disabled={handingOff}
+              onChange={(e) => setHandoffTargetProfileId(e.target.value)}
+              autoFocus
+              data-autofocus="true"
+            >
+              <option value="">
+                {t('自动调度最优待命号', 'Auto-Dispatch Optimal Standby Account')}
+              </option>
+              {profiles
+                .filter((p) => p.id !== handoffSourceProfile?.id)
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} (5h {getEffectiveFiveHourUsagePercent(p)}% ·{' '}
+                    {p.claudeAccount.plan ?? t('未设方案', 'No Plan')})
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor={handoffSurfaceSelectId} className="field__label">
+              {t('目标启动终端', 'Launch Target Surface')}
+            </label>
+            <select
+              id={handoffSurfaceSelectId}
+              className="select"
+              value={handoffSurface}
+              disabled={handingOff}
+              onChange={(e) => setHandoffSurface(e.target.value as HandoffSurfaceTarget)}
+            >
+              <option value="isolated-web">
+                {t('独立反检测浏览器', 'Isolated Anti-Detect Browser')}
+              </option>
+              <option value="claude-desktop">VM Claude Desktop</option>
+              <option value="claude-code">VM Claude Code</option>
+              <option value="none">{t('仅预备环境', 'Stage Environment Only')}</option>
+            </select>
+          </div>
+        </div>
+
+        {!handoffTargetProfileId ? (
+          <div className="field">
+            <label htmlFor={handoffStrategySelectId} className="field__label">
+              {t('自动寻优策略', 'Auto-Dispatch Strategy')}
+            </label>
+            <select
+              id={handoffStrategySelectId}
+              className="select"
+              value={handoffStrategy}
+              disabled={handingOff}
+              onChange={(e) => setHandoffStrategy(e.target.value as AccountDispatchStrategy)}
+            >
+              <option value="balanced">{t('均衡负载优先', 'Balanced Load')}</option>
+              <option value="priority-order">{t('按优先级顺序', 'Priority Order')}</option>
+            </select>
+          </div>
+        ) : null}
+
+        <div className="card card--inset" style={{ gap: '0.5rem' }}>
+          <div className="toolbar-group" style={{ gap: '1rem' }}>
+            <label className="table-select-label">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={handoffCopyMounts}
+                disabled={handingOff}
+                onChange={(e) => setHandoffCopyMounts(e.target.checked)}
+              />
+              <span>
+                {t(
+                  `同步已校验项目挂载目录 (${handoffSourceProfile?.authorizedMounts.length ?? 0})`,
+                  `Copy Verified Project Mounts (${handoffSourceProfile?.authorizedMounts.length ?? 0})`,
+                )}
+              </span>
+            </label>
+
+            <label className="table-select-label">
+              <input
+                type="checkbox"
+                className="deck-checkbox"
+                checked={handoffMarkRateLimited}
+                disabled={handingOff}
+                onChange={(e) => setHandoffMarkRateLimited(e.target.checked)}
+              />
+              <span>
+                {t(
+                  '将原账号标记为限流冷却',
+                  'Mark source account rate-limited',
+                )}
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor={handoffSummaryTextareaId} className="field__label">
+            {t('脱敏上下文摘要（可选，留空自动从翻译流提取）', 'Redacted Context Summary (Optional — auto-extracted if blank)')}
+          </label>
+          <textarea
+            id={handoffSummaryTextareaId}
+            className="textarea textarea--mono"
+            rows={3}
+            disabled={handingOff}
+            placeholder={t(
+              '留空将自动从后端最近对话流提取脱敏摘要（自动剥离宿主机路径与敏感凭据）...',
+              'Leave blank to auto-extract a redacted summary from recent translation stream...',
+            )}
+            value={handoffSummary}
+            onChange={(e) => setHandoffSummary(e.target.value)}
+          />
+        </div>
+
+        {handoffResult ? (
+          <div
+            className="cd-handoff-result"
+            role="status"
+            data-testid="handoff-result-card"
+          >
+            <div className="card__header">
+              <div className="badge-row">
+                <CheckCircle2
+                  size={15}
+                  style={{ color: 'var(--status-ok)' }}
+                  aria-hidden="true"
+                />
+                <strong>
+                  {t(
+                    `已切换至：${handoffResult.targetProfileName}`,
+                    `Handed Off To: ${handoffResult.targetProfileName}`,
+                  )}
+                </strong>
+                <span className="badge badge--ok mono">
+                  {t(
+                    `同步挂载 ${handoffResult.copiedMountCount} 项`,
+                    `${handoffResult.copiedMountCount} Mount(s)`,
+                  )}
+                </span>
+                <span className="badge badge--cyan mono">{handoffResult.launchedSurface}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn--sm btn--primary"
+                data-testid="copy-handoff-prompt-btn"
+                onClick={() => void handleCopyHandoffPrompt()}
+              >
+                {copiedHandoffPrompt ? (
+                  <>
+                    <Check size={12} aria-hidden="true" />
+                    {t('已复制提示词', 'Copied')}
+                  </>
+                ) : (
+                  <>
+                    <Copy size={12} aria-hidden="true" />
+                    {t('复制接力提示词', 'Copy Handoff Prompt')}
+                  </>
+                )}
+              </button>
+            </div>
+            <pre className="cd-handoff-result__prompt mono">{handoffResult.stagedPromptText}</pre>
+          </div>
+        ) : null}
       </ModalDialog>
     </section>
   );

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  AccountTelemetrySourceSchema,
   AuthorizedMountSchema,
   CanvasPolicySchema,
   CustomTranslationChannelSchema,
@@ -7,10 +8,12 @@ import {
   DropVncFilesResultSchema,
   DroppedHostFileItemSchema,
   EgressCheckResultSchema,
+  EgressLockModeSchema,
   FingerprintIdentitySchema,
   GraphicsBackendSchema,
   LocaleModeSchema,
   OpenHostTerminalResultSchema,
+  OsPersonaSchema,
   ProfileSchema,
   ProfileTranslationStreamSnapshotSchema,
   ProxyChainSchema,
@@ -20,6 +23,7 @@ import {
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
   RuntimeModeSchema,
+  SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
   TranslatedStreamBlockSchema,
@@ -33,19 +37,23 @@ import {
   VncTranslatorControlResultSchema,
   WebGLPolicySchema,
   WorkbenchSurfaceSchema,
+  type AccountTelemetrySource,
   type CustomTranslationChannel,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type DroppedHostFileItem,
   type EgressCheckResult,
+  type EgressLockMode,
   type FingerprintIdentity,
   type OpenHostTerminalResult,
+  type OsPersona,
   type Profile,
   type ProfileTranslationStreamSnapshot,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
   type RuntimeInstanceInfo,
+  type SubscriptionQuotaInfo,
   type TranslateTextInput,
   type TranslateTextResult,
   type TranslatedStreamBlock,
@@ -81,6 +89,7 @@ export const IPC_CHANNELS = {
   PROXIES_PROBE_LATENCY: 'claudedeck:proxies:probe-latency',
   PROXIES_VERIFY_PROFILE_EGRESS: 'claudedeck:proxies:verify-profile-egress',
   PROXIES_REFRESH_SOURCE: 'claudedeck:proxies:refresh-source',
+  PROXIES_UPDATE_SOURCE: 'claudedeck:proxies:update-source',
   PROXIES_VERIFY_ALL_EGRESS: 'claudedeck:proxies:verify-all-egress',
   PROXIES_DISCOVER_LOCAL: 'claudedeck:proxies:discover-local',
   PROXIES_IMPORT_LOCAL_CLIENT: 'claudedeck:proxies:import-local-client',
@@ -89,6 +98,7 @@ export const IPC_CHANNELS = {
 
   ACCOUNTS_UPDATE_META: 'claudedeck:accounts:update-meta',
   ACCOUNTS_DISPATCH_NEXT: 'claudedeck:accounts:dispatch-next',
+  ACCOUNTS_HANDOFF_SESSION: 'claudedeck:accounts:handoff-session',
 
   RUNTIME_START: 'claudedeck:runtime:start',
   RUNTIME_STOP: 'claudedeck:runtime:stop',
@@ -96,6 +106,12 @@ export const IPC_CHANNELS = {
   RUNTIME_OPEN_VNC_WINDOW: 'claudedeck:runtime:open-vnc-window',
   RUNTIME_OPEN_HOST_TERMINAL: 'claudedeck:runtime:open-host-terminal',
   RUNTIME_DROP_VNC_FILES: 'claudedeck:runtime:drop-vnc-files',
+  RUNTIME_LIST_GUEST_FILES: 'claudedeck:runtime:list-guest-files',
+  RUNTIME_PULL_GUEST_FILE: 'claudedeck:runtime:pull-guest-file',
+  RUNTIME_GUEST_PACKAGE_INFO: 'claudedeck:runtime:guest-package-info',
+  RUNTIME_UPGRADE_GUEST_PACKAGES: 'claudedeck:runtime:upgrade-guest-packages',
+  RUNTIME_MANAGE_SNAPSHOTS: 'claudedeck:runtime:manage-snapshots',
+  RUNTIME_PROVISION_REMOTE_VPS: 'claudedeck:runtime:provision-remote-vps',
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
   RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
@@ -112,6 +128,7 @@ export const IPC_CHANNELS = {
   MOUNTS_READ_FILE: 'claudedeck:mounts:read-file',
 
   AUDIT_FLEET: 'claudedeck:audit:fleet',
+  SECURITY_WATCHDOG_STATUS: 'claudedeck:security:watchdog-status',
   PROFILES_EXPORT_BACKUP: 'claudedeck:profiles:export-backup',
   PROFILES_IMPORT_BACKUP: 'claudedeck:profiles:import-backup',
 
@@ -126,7 +143,14 @@ export const IPC_CHANNELS = {
   TRANSLATION_TRANSLATE_TEXT: 'claudedeck:translation:translate-text',
   TRANSLATION_GET_STREAM: 'claudedeck:translation:get-stream',
   TRANSLATION_CLEAR_STREAM: 'claudedeck:translation:clear-stream',
+  TRANSLATION_EXPORT_HISTORY: 'claudedeck:translation:export-history',
   TRANSLATION_CONTROL_VNC: 'claudedeck:translation:control-vnc',
+
+  APP_CHECK_UPDATES: 'claudedeck:app:check-updates',
+  APP_INSTALL_UPDATE: 'claudedeck:app:install-update',
+
+  BROWSER_EMBEDDED_MANAGE: 'claudedeck:browser:embedded-manage',
+  TERMINAL_GUEST_MANAGE: 'claudedeck:terminal:guest-manage',
 } as const;
 
 export const CreateProfileInputSchema = z.object({
@@ -140,9 +164,13 @@ export const CreateProfileInputSchema = z.object({
   proxyMode: z.enum(['node', 'chain']).default('node'),
   proxyTargetId: z.string().nullable().default(null),
   expectedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+  egressLockMode: EgressLockModeSchema.optional(),
+  enableSameTzFailover: z.boolean().optional(),
+  standbyNodeIds: z.array(z.string().min(1)).max(8).optional(),
   fingerprintOverrides: z
     .object({
       hostname: z.string().optional(),
+      osPersona: OsPersonaSchema.optional(),
       webgl: WebGLPolicySchema.optional(),
       canvas: CanvasPolicySchema.optional(),
       graphicsBackend: GraphicsBackendSchema.optional(),
@@ -184,6 +212,10 @@ export const UpdateProfileInputSchema = z.object({
   proxyMode: z.enum(['node', 'chain']).optional(),
   proxyTargetId: z.string().nullable().optional(),
   expectedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().optional(),
+  egressLockMode: EgressLockModeSchema.optional(),
+  enableSameTzFailover: z.boolean().optional(),
+  standbyNodeIds: z.array(z.string().min(1)).max(8).optional(),
+  osPersona: OsPersonaSchema.nullable().optional(),
   display: z
     .object({
       screenWidth: z.number().int().min(800).max(3840),
@@ -209,8 +241,16 @@ export const ImportProxyContentInputSchema = z.object({
   contentOrUrl: z.string().min(1).max(8 * 1024 * 1024),
   defaultProtocol: z.enum(['socks5', 'http', 'https', 'ssh']).optional(),
   deduplicate: z.boolean().optional(),
+  autoRefreshMinutes: z.number().int().min(0).max(10080).optional(),
 });
 export type ImportProxyContentInput = z.infer<typeof ImportProxyContentInputSchema>;
+
+export const UpdateProxySourceInputSchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1).max(80).optional(),
+  autoRefreshMinutes: z.number().int().min(0).max(10080).optional(),
+});
+export type UpdateProxySourceInput = z.infer<typeof UpdateProxySourceInputSchema>;
 
 export const AddManualProxyInputSchema = z.object({
   name: z.string().min(1).max(80),
@@ -388,9 +428,42 @@ export const UpdateClaudeAccountMetaInputSchema = z.object({
   fiveHourUsagePercent: z.number().min(0).max(100).optional(),
   sevenDayUsagePercent: z.number().min(0).max(100).optional(),
   quotaResetAt: z.string().datetime().nullable().optional(),
+  rateLimitedUntil: z.string().datetime().nullable().optional(),
+  lastTelemetryAt: z.string().datetime().nullable().optional(),
+  telemetrySource: AccountTelemetrySourceSchema.optional(),
   activeSessionCount: z.number().int().nonnegative().optional(),
 });
 export type UpdateClaudeAccountMetaInput = z.infer<typeof UpdateClaudeAccountMetaInputSchema>;
+
+export const HandoffSurfaceTargetSchema = z.enum([
+  'isolated-web',
+  'claude-desktop',
+  'claude-code',
+  'none',
+]);
+export type HandoffSurfaceTarget = z.infer<typeof HandoffSurfaceTargetSchema>;
+
+export const HandoffAccountSessionInputSchema = z.object({
+  sourceProfileId: z.string().uuid(),
+  targetProfileId: z.string().uuid().optional(),
+  strategy: z.enum(['balanced', 'priority-order']).default('balanced'),
+  contextSummary: z.string().max(32 * 1024).default(''),
+  copyAuthorizedMounts: z.boolean().default(true),
+  markSourceRateLimited: z.boolean().default(true),
+  launchTargetSurface: HandoffSurfaceTargetSchema.default('isolated-web'),
+});
+export type HandoffAccountSessionInput = z.infer<typeof HandoffAccountSessionInputSchema>;
+
+export const HandoffAccountSessionResultSchema = z.object({
+  sourceProfileId: z.string().uuid(),
+  targetProfileId: z.string().uuid(),
+  targetProfileName: z.string(),
+  copiedMountCount: z.number().int().nonnegative(),
+  stagedPromptText: z.string(),
+  launchedSurface: HandoffSurfaceTargetSchema,
+  handedOffAt: z.string().datetime(),
+});
+export type HandoffAccountSessionResult = z.infer<typeof HandoffAccountSessionResultSchema>;
 
 export const AccountDispatchStrategySchema = z.enum(['balanced', 'priority-order']);
 export type AccountDispatchStrategy = z.infer<typeof AccountDispatchStrategySchema>;
@@ -584,13 +657,443 @@ export interface RefreshProxySourceResult {
   addedCount: number;
   updatedCount: number;
   removedCount: number;
+  preservedBindingsCount?: number;
+  deferredActiveProfileIds?: string[];
   warnings: string[];
 }
+
+export const GuestFileRootSchema = z.enum(['downloads', 'workspace']);
+export type GuestFileRoot = z.infer<typeof GuestFileRootSchema>;
+
+export const GuestFileEntrySchema = z.object({
+  name: z.string().min(1),
+  relativePath: z.string().min(1),
+  root: GuestFileRootSchema,
+  kind: z.enum(['file', 'dir']),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAt: z.string().datetime(),
+});
+export type GuestFileEntry = z.infer<typeof GuestFileEntrySchema>;
+
+export const ListGuestFilesInputSchema = z.object({
+  profileId: z.string().uuid(),
+  root: GuestFileRootSchema.default('downloads'),
+  subpath: z.string().max(512).default(''),
+});
+export type ListGuestFilesInput = z.infer<typeof ListGuestFilesInputSchema>;
+
+export const ListGuestFilesResultSchema = z.object({
+  profileId: z.string().uuid(),
+  root: GuestFileRootSchema,
+  subpath: z.string(),
+  entries: z.array(GuestFileEntrySchema),
+  listedAt: z.string().datetime(),
+});
+export type ListGuestFilesResult = z.infer<typeof ListGuestFilesResultSchema>;
+
+export const PullGuestFileInputSchema = z.object({
+  profileId: z.string().uuid(),
+  root: GuestFileRootSchema.default('downloads'),
+  relativePath: z.string().min(1).max(1024),
+  revealInFolder: z.boolean().default(true),
+  askDestination: z.boolean().default(false),
+});
+export type PullGuestFileInput = z.infer<typeof PullGuestFileInputSchema>;
+
+export const PullGuestFileResultSchema = z.object({
+  ok: z.boolean(),
+  savedFileName: z.string(),
+  bytesWritten: z.number().int().nonnegative(),
+  sha256: z.string(),
+  revealedInFolder: z.boolean(),
+  pulledAt: z.string().datetime(),
+});
+export type PullGuestFileResult = z.infer<typeof PullGuestFileResultSchema>;
+
+export const GetGuestPackageInfoInputSchema = z.object({
+  proxyProfileId: z.string().uuid().optional(),
+  checkRemoteLatest: z.boolean().default(false),
+});
+export type GetGuestPackageInfoInput = z.infer<typeof GetGuestPackageInfoInputSchema>;
+
+export const GuestPackageInfoResultSchema = z.object({
+  vmStatus: BaseVmStatusSchema,
+  claudeDesktopInstalledVersion: z.string().nullable(),
+  claudeCodeInstalledVersion: z.string().nullable(),
+  claudeCodeLatestVersion: z.string().nullable(),
+  proxyRouted: z.boolean(),
+  checkedAt: z.string().datetime(),
+});
+export type GuestPackageInfoResult = z.infer<typeof GuestPackageInfoResultSchema>;
+
+export const UpgradeGuestPackagesInputSchema = z.object({
+  proxyProfileId: z.string().uuid(),
+  upgradeClaudeDesktop: z.boolean().default(true),
+  upgradeClaudeCode: z.boolean().default(true),
+});
+export type UpgradeGuestPackagesInput = z.infer<typeof UpgradeGuestPackagesInputSchema>;
+
+export const UpgradeGuestPackagesResultSchema = z.object({
+  ok: z.boolean(),
+  claudeDesktopVersion: z.string().nullable(),
+  claudeCodeVersion: z.string().nullable(),
+  proxyExitIp: z.string().nullable(),
+  upgradedAt: z.string().datetime(),
+  detail: z.string(),
+});
+export type UpgradeGuestPackagesResult = z.infer<typeof UpgradeGuestPackagesResultSchema>;
+
+export const ProfileSnapshotEntrySchema = z.object({
+  snapshotId: z.string().min(1).max(80),
+  profileId: z.string().uuid(),
+  label: z.string().min(1).max(120),
+  sizeBytes: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+});
+export type ProfileSnapshotEntry = z.infer<typeof ProfileSnapshotEntrySchema>;
+
+export const ManageProfileSnapshotsInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('list'),
+    profileId: z.string().uuid(),
+  }),
+  z.object({
+    action: z.literal('create'),
+    profileId: z.string().uuid(),
+    label: z.string().min(1).max(120).default('Manual Checkpoint'),
+  }),
+  z.object({
+    action: z.literal('restore'),
+    profileId: z.string().uuid(),
+    snapshotId: z.string().min(1).max(80),
+  }),
+  z.object({
+    action: z.literal('delete'),
+    profileId: z.string().uuid(),
+    snapshotId: z.string().min(1).max(80),
+  }),
+]);
+export type ManageProfileSnapshotsInput = z.infer<typeof ManageProfileSnapshotsInputSchema>;
+
+export const ManageProfileSnapshotsResultSchema = z.object({
+  profileId: z.string().uuid(),
+  snapshots: z.array(ProfileSnapshotEntrySchema),
+  activeAction: z.enum(['list', 'create', 'restore', 'delete']),
+  detail: z.string(),
+});
+export type ManageProfileSnapshotsResult = z.infer<typeof ManageProfileSnapshotsResultSchema>;
+
+export const ProvisionRemoteVpsInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('probe-host-key'),
+    host: z.string().min(1).max(255),
+    sshPort: z.number().int().min(1).max(65535).default(22),
+  }),
+  z.object({
+    action: z.literal('provision'),
+    host: z.string().min(1).max(255),
+    sshPort: z.number().int().min(1).max(65535).default(22),
+    sshUsername: z.string().min(1).max(64).default('root'),
+    sshPassword: z.string().max(512).optional(),
+    sshPrivateKeyPem: z.string().max(32768).optional(),
+    expectedHostKeySha256: z.string().min(16).max(128),
+    tunnelPort: z.number().int().min(1024).max(65535).default(8443),
+  }),
+]);
+export type ProvisionRemoteVpsInput = z.infer<typeof ProvisionRemoteVpsInputSchema>;
+
+export const ProvisionRemoteVpsResultSchema = z.object({
+  action: z.enum(['probe-host-key', 'provision']),
+  host: z.string(),
+  sshPort: z.number().int(),
+  hostKeyType: z.string().nullable(),
+  hostKeySha256: z.string(),
+  endpointUrl: z.string().url().nullable().default(null),
+  pinnedCertSha256: z.string().nullable().default(null),
+  credentialToken: z.string().nullable().default(null),
+  detail: z.string(),
+});
+export type ProvisionRemoteVpsResult = z.infer<typeof ProvisionRemoteVpsResultSchema>;
+
+export const ExportTranslationHistoryInputSchema = z.object({
+  profileId: z.string().uuid(),
+  query: z.string().max(256).default(''),
+  format: z.enum(['markdown', 'json']).default('markdown'),
+  saveToDisk: z.boolean().default(false),
+});
+export type ExportTranslationHistoryInput = z.infer<typeof ExportTranslationHistoryInputSchema>;
+
+export const ExportTranslationHistoryResultSchema = z.object({
+  profileId: z.string().uuid(),
+  matchedCount: z.number().int().nonnegative(),
+  format: z.enum(['markdown', 'json']),
+  content: z.string(),
+  saved: z.boolean(),
+  exportedAt: z.string().datetime(),
+});
+export type ExportTranslationHistoryResult = z.infer<typeof ExportTranslationHistoryResultSchema>;
+
+export const CheckAppUpdatesInputSchema = z.object({
+  forceRefresh: z.boolean().default(false),
+});
+export type CheckAppUpdatesInput = z.infer<typeof CheckAppUpdatesInputSchema>;
+
+export const AppUpdateStatusSchema = z.object({
+  currentVersion: z.string(),
+  latestVersion: z.string().nullable(),
+  updateAvailable: z.boolean(),
+  platform: z.string(),
+  arch: z.string(),
+  assetName: z.string().nullable(),
+  assetDownloadUrl: z.string().url().nullable(),
+  expectedSha256: z.string().nullable(),
+  releaseNotes: z.string().nullable(),
+  releaseHtmlUrl: z.string().url().nullable(),
+  canAutoInstall: z.boolean(),
+  checkedAt: z.string().datetime(),
+  error: z.string().nullable().default(null),
+});
+export type AppUpdateStatus = z.infer<typeof AppUpdateStatusSchema>;
+
+export const InstallAppUpdateInputSchema = z.object({
+  expectedVersion: z.string().optional(),
+  relaunchAfterInstall: z.boolean().default(false),
+});
+export type InstallAppUpdateInput = z.infer<typeof InstallAppUpdateInputSchema>;
+
+export const InstallAppUpdateResultSchema = z.object({
+  ok: z.boolean(),
+  installedVersion: z.string(),
+  assetName: z.string(),
+  sha256: z.string(),
+  bytesDownloaded: z.number().int().nonnegative(),
+  installMethod: z.enum([
+    'macos-dmg-app-swap',
+    'windows-installer-launch',
+    'linux-appimage-swap',
+    'staged-download',
+  ]),
+  relaunchScheduled: z.boolean(),
+  detail: z.string(),
+  installedAt: z.string().datetime(),
+});
+export type InstallAppUpdateResult = z.infer<typeof InstallAppUpdateResultSchema>;
+
+export const EgressWatchdogAlertSchema = z.object({
+  id: z.string().min(1),
+  profileId: z.string().uuid(),
+  profileName: z.string(),
+  reason: z.enum([
+    'ip-changed',
+    'asn-changed',
+    'country-or-tz-changed',
+    'fleet-ip-collision',
+    'probe-failed',
+  ]),
+  previousExitIp: z.string().nullable(),
+  currentExitIp: z.string().nullable(),
+  previousAsn: z.string().nullable(),
+  currentAsn: z.string().nullable(),
+  collidingProfileId: z.string().uuid().nullable().default(null),
+  severedAt: z.string().datetime(),
+  detail: z.string(),
+});
+export type EgressWatchdogAlert = z.infer<typeof EgressWatchdogAlertSchema>;
+
+export const ManageEgressWatchdogInputSchema = z.object({
+  action: z.enum(['status', 'probe-now', 'clear-alerts']).default('status'),
+});
+export type ManageEgressWatchdogInput = z.infer<typeof ManageEgressWatchdogInputSchema>;
+
+export const EgressWatchdogStateSchema = z.object({
+  running: z.boolean(),
+  monitoredProfileIds: z.array(z.string().uuid()),
+  lastSweepAt: z.string().datetime().nullable(),
+  totalSweeps: z.number().int().nonnegative(),
+  totalSeveredCount: z.number().int().nonnegative(),
+  alerts: z.array(EgressWatchdogAlertSchema),
+});
+export type EgressWatchdogState = z.infer<typeof EgressWatchdogStateSchema>;
 
 export const VerifyAllProfilesEgressInputSchema = z.object({
   profileIds: z.array(z.string().uuid()).max(200).optional(),
 });
 export type VerifyAllProfilesEgressInput = z.infer<typeof VerifyAllProfilesEgressInputSchema>;
+
+export const WorkbenchViewIdSchema = z.enum([
+  'overview',
+  'browser',
+  'claude-desktop',
+  'claude-code',
+]);
+export type WorkbenchViewId = z.infer<typeof WorkbenchViewIdSchema>;
+
+export const EmbeddedBrowserRedirectSourceSchema = z.enum([
+  'manual',
+  'claude-desktop',
+  'claude-code',
+  'xdg-open',
+]);
+export type EmbeddedBrowserRedirectSource = z.infer<typeof EmbeddedBrowserRedirectSourceSchema>;
+
+export const EmbeddedBrowserTabSchema = z.object({
+  tabId: z.string().min(1).max(64),
+  url: z.string(),
+  title: z.string(),
+  isLoading: z.boolean(),
+  canGoBack: z.boolean(),
+  canGoForward: z.boolean(),
+  unreadRedirect: z.boolean().default(false),
+  redirectSource: EmbeddedBrowserRedirectSourceSchema.default('manual'),
+  createdAt: z.string().datetime(),
+});
+export type EmbeddedBrowserTab = z.infer<typeof EmbeddedBrowserTabSchema>;
+
+export const EmbeddedOAuthRelayEventSchema = z.object({
+  kind: z.enum(['loopback-http', 'claude-protocol']),
+  callbackOrigin: z.string(),
+  ok: z.boolean(),
+  statusCode: z.number().int().nullable().default(null),
+  targetView: WorkbenchViewIdSchema,
+  detail: z.string(),
+  completedAt: z.string().datetime(),
+});
+export type EmbeddedOAuthRelayEvent = z.infer<typeof EmbeddedOAuthRelayEventSchema>;
+
+export const EmbeddedBrowserBoundsSchema = z.object({
+  x: z.number().int().min(0).max(16384),
+  y: z.number().int().min(0).max(16384),
+  width: z.number().int().min(0).max(16384),
+  height: z.number().int().min(0).max(16384),
+});
+export type EmbeddedBrowserBounds = z.infer<typeof EmbeddedBrowserBoundsSchema>;
+
+export const ManageEmbeddedBrowserInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('get-state'),
+    profileId: z.string().uuid(),
+  }),
+  z.object({
+    action: z.literal('open-tab'),
+    profileId: z.string().uuid(),
+    url: z.string().max(4096).optional(),
+    target: IsolatedWindowTargetSchema.optional(),
+    activate: z.boolean().default(true),
+    fromGuestRedirect: z.boolean().default(false),
+    redirectSource: EmbeddedBrowserRedirectSourceSchema.default('manual'),
+  }),
+  z.object({
+    action: z.literal('activate-tab'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64),
+  }),
+  z.object({
+    action: z.literal('close-tab'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64),
+  }),
+  z.object({
+    action: z.literal('navigate'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64).optional(),
+    navAction: z.enum(['goto', 'back', 'forward', 'reload', 'stop']),
+    url: z.string().max(4096).optional(),
+  }),
+  z.object({
+    action: z.literal('set-viewport'),
+    profileId: z.string().uuid(),
+    visible: z.boolean(),
+    bounds: EmbeddedBrowserBoundsSchema,
+  }),
+  z.object({
+    action: z.literal('mark-read'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64).optional(),
+  }),
+]);
+export type ManageEmbeddedBrowserInput = z.infer<typeof ManageEmbeddedBrowserInputSchema>;
+
+export const EmbeddedBrowserStateSnapshotSchema = z.object({
+  profileId: z.string().uuid(),
+  partition: z.string(),
+  proxyPort: z.number().int(),
+  appliedTz: z.string().nullable(),
+  appliedLocale: z.string(),
+  cdpOverridesApplied: z.boolean().default(false),
+  activeTabId: z.string().nullable(),
+  unreadRedirectCount: z.number().int().nonnegative(),
+  viewportVisible: z.boolean(),
+  tabs: z.array(EmbeddedBrowserTabSchema),
+  lastOAuthEvent: EmbeddedOAuthRelayEventSchema.nullable().default(null),
+});
+export type EmbeddedBrowserStateSnapshot = z.infer<typeof EmbeddedBrowserStateSnapshotSchema>;
+
+export const WorkbenchNavigationEventSchema = z.object({
+  profileId: z.string().uuid(),
+  targetView: WorkbenchViewIdSchema,
+  reason: z.enum(['guest-open-url', 'oauth-callback-complete', 'manual']),
+  url: z.string().nullable().default(null),
+  tabId: z.string().nullable().default(null),
+  source: z
+    .enum(['claude-desktop', 'claude-code', 'xdg-open', 'claude-protocol', 'manual'])
+    .nullable()
+    .default(null),
+  message: z.string().nullable().default(null),
+  timestamp: z.string().datetime(),
+});
+export type WorkbenchNavigationEvent = z.infer<typeof WorkbenchNavigationEventSchema>;
+
+export const ManageGuestTerminalInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('open'),
+    profileId: z.string().uuid(),
+    cols: z.number().int().min(20).max(500).default(100),
+    rows: z.number().int().min(6).max(200).default(28),
+  }),
+  z.object({
+    action: z.literal('write'),
+    profileId: z.string().uuid(),
+    sessionId: z.string().min(1).max(80).optional(),
+    data: z.string().max(65536),
+  }),
+  z.object({
+    action: z.literal('resize'),
+    profileId: z.string().uuid(),
+    sessionId: z.string().min(1).max(80).optional(),
+    cols: z.number().int().min(20).max(500),
+    rows: z.number().int().min(6).max(200),
+  }),
+  z.object({
+    action: z.literal('close'),
+    profileId: z.string().uuid(),
+    sessionId: z.string().min(1).max(80).optional(),
+  }),
+  z.object({
+    action: z.literal('status'),
+    profileId: z.string().uuid(),
+  }),
+]);
+export type ManageGuestTerminalInput = z.infer<typeof ManageGuestTerminalInputSchema>;
+
+export const GuestTerminalSessionSnapshotSchema = z.object({
+  profileId: z.string().uuid(),
+  sessionId: z.string().nullable(),
+  running: z.boolean(),
+  cols: z.number().int().positive(),
+  rows: z.number().int().positive(),
+  workspaceUser: z.string().nullable(),
+  bufferedOutput: z.string().default(''),
+});
+export type GuestTerminalSessionSnapshot = z.infer<typeof GuestTerminalSessionSnapshotSchema>;
+
+export const GuestTerminalOutputEventSchema = z.object({
+  profileId: z.string().uuid(),
+  sessionId: z.string().min(1).max(80),
+  kind: z.enum(['data', 'exit']),
+  data: z.string().optional(),
+  exitCode: z.number().int().nullable().optional(),
+});
+export type GuestTerminalOutputEvent = z.infer<typeof GuestTerminalOutputEventSchema>;
 
 export interface BatchProfileEgressEntry {
   profileId: string;
@@ -645,6 +1148,7 @@ export interface ClaudeDeckBridgeApi {
   probeNodesLatency(nodeIds?: string[]): Promise<ProxiesStateSnapshot>;
   verifyProfileEgress(profileId: string): Promise<EgressCheckResult>;
   refreshProxySource(sourceId: string): Promise<RefreshProxySourceResult>;
+  updateProxySource(input: UpdateProxySourceInput): Promise<ProxiesStateSnapshot>;
   verifyAllProfilesEgress(
     input?: VerifyAllProfilesEgressInput,
   ): Promise<VerifyAllProfilesEgressResult>;
@@ -655,6 +1159,7 @@ export interface ClaudeDeckBridgeApi {
 
   updateClaudeAccountMeta(input: UpdateClaudeAccountMetaInput): Promise<Profile>;
   dispatchNextClaudeAccount(input?: Partial<DispatchAccountInput>): Promise<AccountDispatchDecision>;
+  handoffAccountSession(input: HandoffAccountSessionInput): Promise<HandoffAccountSessionResult>;
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;
   stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo>;
@@ -668,6 +1173,12 @@ export interface ClaudeDeckBridgeApi {
     input: DropVncFilesInput,
     rawDomFiles?: readonly unknown[],
   ): Promise<DropVncFilesResult>;
+  listGuestFiles(input: Partial<ListGuestFilesInput> & { profileId: string }): Promise<ListGuestFilesResult>;
+  pullGuestFile(input: Partial<PullGuestFileInput> & { profileId: string; relativePath: string }): Promise<PullGuestFileResult>;
+  getGuestPackageInfo(input?: Partial<GetGuestPackageInfoInput>): Promise<GuestPackageInfoResult>;
+  upgradeGuestPackages(input: UpgradeGuestPackagesInput): Promise<UpgradeGuestPackagesResult>;
+  manageProfileSnapshots(input: ManageProfileSnapshotsInput): Promise<ManageProfileSnapshotsResult>;
+  provisionRemoteVps(input: ProvisionRemoteVpsInput): Promise<ProvisionRemoteVpsResult>;
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
@@ -684,6 +1195,7 @@ export interface ClaudeDeckBridgeApi {
   readJailedMountFile(input: ReadJailedMountFileInput): Promise<JailedMountFilePreview>;
 
   runFleetIsolationAudit(): Promise<FleetAuditReport>;
+  manageEgressWatchdog(input?: Partial<ManageEgressWatchdogInput>): Promise<EgressWatchdogState>;
   exportProfilesBackup(
     input: ExportProfilesBackupInput,
   ): Promise<{ payload: string; count: number }>;
@@ -700,21 +1212,36 @@ export interface ClaudeDeckBridgeApi {
   translateText(input: TranslateTextInput): Promise<TranslateTextResult>;
   getProfileTranslationStream(profileId: string): Promise<ProfileTranslationStreamSnapshot>;
   clearProfileTranslationStream(profileId: string, clearCache?: boolean): Promise<void>;
+  exportTranslationHistory(
+    input: Partial<ExportTranslationHistoryInput> & { profileId: string },
+  ): Promise<ExportTranslationHistoryResult>;
   controlVncDesktop(input: VncTranslatorControlCommand): Promise<VncTranslatorControlResult>;
+
+  checkAppUpdates(input?: Partial<CheckAppUpdatesInput>): Promise<AppUpdateStatus>;
+  installAppUpdate(input?: Partial<InstallAppUpdateInput>): Promise<InstallAppUpdateResult>;
+
+  manageEmbeddedBrowser(input: ManageEmbeddedBrowserInput): Promise<EmbeddedBrowserStateSnapshot>;
+  manageGuestTerminal(input: ManageGuestTerminalInput): Promise<GuestTerminalSessionSnapshot>;
 
   onStateChanged?(listener: () => void): () => void;
   onVncControlCommand?(listener: (command: VncTranslatorControlCommand) => void): () => void;
+  onEmbeddedBrowserState?(listener: (state: EmbeddedBrowserStateSnapshot) => void): () => void;
+  onWorkbenchNavigate?(listener: (event: WorkbenchNavigationEvent) => void): () => void;
+  onGuestTerminalEvent?(listener: (event: GuestTerminalOutputEvent) => void): () => void;
 }
 
 export {
+  AccountTelemetrySourceSchema,
   AuthorizedMountSchema,
   CustomTranslationChannelSchema,
   DropVncFilesInputSchema,
   DropVncFilesResultSchema,
   DroppedHostFileItemSchema,
   EgressCheckResultSchema,
+  EgressLockModeSchema,
   FingerprintIdentitySchema,
   OpenHostTerminalResultSchema,
+  OsPersonaSchema,
   ProfileSchema,
   ProfileTranslationStreamSnapshotSchema,
   ProxyChainSchema,
@@ -722,6 +1249,7 @@ export {
   ProxySourceSchema,
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
+  SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
   TranslatedStreamBlockSchema,
@@ -734,12 +1262,16 @@ export {
   VncTranslatorControlCommandSchema,
   VncTranslatorControlResultSchema,
   WorkbenchSurfaceSchema,
+  type AccountTelemetrySource,
   type CustomTranslationChannel,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type DroppedHostFileItem,
+  type EgressLockMode,
   type OpenHostTerminalResult,
+  type OsPersona,
   type ProfileTranslationStreamSnapshot,
+  type SubscriptionQuotaInfo,
   type TranslateTextInput,
   type TranslateTextResult,
   type TranslatedStreamBlock,

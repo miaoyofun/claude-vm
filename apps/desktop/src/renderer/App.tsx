@@ -1,23 +1,38 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
+  Download,
+  Globe,
   Layers,
+  LayoutDashboard,
+  Monitor,
   MonitorPlay,
   Network,
+  Play,
+  RefreshCw,
   Rocket,
   ShieldCheck,
+  Square,
+  Terminal,
   Users,
 } from 'lucide-react';
 import type {
+  AppUpdateStatus,
+  EmbeddedBrowserStateSnapshot,
+  InstallAppUpdateResult,
   IsolatedWindowTarget,
   Profile,
   ProxiesStateSnapshot,
   ResetIdentityMode,
   UpdateProfileInput,
+  WorkbenchNavigationEvent,
+  WorkbenchViewId,
 } from '@claudedeck/shared';
-import { getBridgeApi, isMockBridgeActive } from './bridge/mock-bridge.js';
+import { getBridgeApi } from './bridge/mock-bridge.js';
 import { BrandLogo } from './components/BrandLogo.js';
+import { ModalDialog } from './components/ModalDialog.js';
 import { OnboardingWizardModal } from './components/OnboardingWizardModal.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
@@ -126,14 +141,19 @@ interface BannerNotice {
   message: string;
 }
 
-export function formatBridgeErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+export function formatBridgeErrorMessage(err: unknown, fallback = 'Unknown error'): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : err === null || err === undefined
+        ? ''
+        : String(err);
   const stripped = raw
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^(?:Error:\s*)*Error invoking remote method ['"][^'"]+['"]:\s*/i, '')
     .replace(/^(?:Error:\s*)+/i, '')
     .replace(/\s*\r?\n\s*/g, ' ')
     .trim();
-  const normalized = stripped || raw.trim() || 'Unknown error';
+  const normalized = stripped || fallback;
   return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
 }
 
@@ -211,6 +231,10 @@ function AppContent() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
   const [selectedWorkbenchProfileId, setSelectedWorkbenchProfileId] = useState<string | null>(null);
+  const [workbenchView, setWorkbenchView] = useState<WorkbenchViewId>('claude-desktop');
+  const [embeddedBrowserStates, setEmbeddedBrowserStates] = useState<
+    ReadonlyMap<string, EmbeddedBrowserStateSnapshot>
+  >(() => new Map());
   const [notice, setNotice] = useState<BannerNotice | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [batchVerifying, setBatchVerifying] = useState(false);
@@ -218,14 +242,136 @@ function AppContent() {
     readStoredColorScheme(),
   );
 
+  // In-App Supply-Chain Self-Updater state
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installResult, setInstallResult] = useState<InstallAppUpdateResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
   const reloadReqSeqRef = useRef(0);
   const hasCheckedInitialOnboardingRef = useRef(false);
   const seedingRef = useRef(false);
   const batchVerifyingRef = useRef(false);
+  const checkingUpdatesRef = useRef(false);
+  const installingUpdateRef = useRef(false);
+  const unmountedRef = useRef(false);
   const inFlightProfileIdsRef = useRef<Set<string>>(new Set());
   const busyCountsRef = useRef<Map<string, number>>(new Map());
   const profilesRef = useRef<Profile[]>([]);
   profilesRef.current = profiles;
+  const activeSectionRef = useRef<ConsoleSection>(activeSection);
+  activeSectionRef.current = activeSection;
+  const selectedWorkbenchProfileIdRef = useRef<string | null>(selectedWorkbenchProfileId);
+  selectedWorkbenchProfileIdRef.current = selectedWorkbenchProfileId;
+
+  useEffect(() => {
+    if (!notice || (notice.tone !== 'ok' && notice.tone !== 'info')) {
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      setNotice((prev) => (prev === notice ? null : prev));
+    }, 4000);
+    return () => {
+      globalThis.clearTimeout(timer);
+    };
+  }, [notice]);
+
+  const navigateSectionClean = useCallback((nextSection: ConsoleSection) => {
+    setNotice((prev) => (prev && (prev.tone === 'ok' || prev.tone === 'info') ? null : prev));
+    setActiveSection(nextSection);
+  }, []);
+
+  const upsertEmbeddedBrowserState = useCallback((snap: EmbeddedBrowserStateSnapshot) => {
+    setEmbeddedBrowserStates((prev) => {
+      const next = new Map(prev);
+      next.set(snap.profileId, snap);
+      return next;
+    });
+  }, []);
+
+  const activeWorkbenchProfile = useMemo<Profile | null>(() => {
+    if (profiles.length === 0) return null;
+    if (selectedWorkbenchProfileId) {
+      const found = profiles.find((p) => p.id === selectedWorkbenchProfileId);
+      if (found) return found;
+    }
+    return profiles.find((p) => p.status === 'running') ?? profiles[0] ?? null;
+  }, [profiles, selectedWorkbenchProfileId]);
+
+  const activeWorkbenchProfileId = activeWorkbenchProfile?.id ?? null;
+
+  useEffect(() => {
+    if (!activeWorkbenchProfileId || typeof api.manageEmbeddedBrowser !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    void api
+      .manageEmbeddedBrowser({
+        action: 'get-state',
+        profileId: activeWorkbenchProfileId,
+      })
+      .then((snap) => {
+        if (!cancelled && !unmountedRef.current) {
+          upsertEmbeddedBrowserState(snap);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkbenchProfileId, api, upsertEmbeddedBrowserState]);
+
+  useEffect(() => {
+    if (typeof api.onEmbeddedBrowserState !== 'function') {
+      return;
+    }
+    const unsubscribe = api.onEmbeddedBrowserState((snap) => {
+      if (!unmountedRef.current) {
+        upsertEmbeddedBrowserState(snap);
+      }
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [api, upsertEmbeddedBrowserState]);
+
+  useEffect(() => {
+    if (typeof api.onWorkbenchNavigate !== 'function') {
+      return;
+    }
+    const unsubscribe = api.onWorkbenchNavigate((event: WorkbenchNavigationEvent) => {
+      if (unmountedRef.current) return;
+      setSelectedWorkbenchProfileId(event.profileId);
+      setActiveSection('workbenches');
+      setWorkbenchView(event.targetView);
+      if (event.reason === 'guest-open-url') {
+        setNotice({
+          tone: 'info',
+          message: t(
+            '已拦截虚拟机外链并在内嵌浏览器打开',
+            'Intercepted Guest VM external link and opened in Embedded Browser',
+          ),
+        });
+      } else if (event.reason === 'oauth-callback-complete') {
+        setNotice({
+          tone: 'ok',
+          message: t(
+            'OAuth 登录回调已自动交接至隔离环境',
+            'OAuth login callback automatically handed off to isolated environment',
+          ),
+        });
+      }
+    });
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      }
+    };
+  }, [api, t]);
 
   useEffect(() => {
     syncColorSchemeMeta(colorScheme);
@@ -254,10 +400,109 @@ function AppContent() {
   };
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       reloadReqSeqRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof api.checkAppUpdates !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    void api
+      .checkAppUpdates({ forceRefresh: false })
+      .then((status) => {
+        if (!cancelled && !unmountedRef.current) {
+          setUpdateStatus(status);
+        }
+      })
+      .catch(() => {
+        // Silent in offline or test environments
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const handleCheckAppUpdates = useCallback(
+    async (forceRefresh = true) => {
+      if (checkingUpdatesRef.current || typeof api.checkAppUpdates !== 'function') {
+        return;
+      }
+      checkingUpdatesRef.current = true;
+      setCheckingUpdates(true);
+      setUpdateError(null);
+      try {
+        const status = await api.checkAppUpdates({ forceRefresh });
+        if (!unmountedRef.current) {
+          setUpdateStatus(status);
+          if (status.error) {
+            setUpdateError(status.error);
+          }
+        }
+      } catch (err) {
+        if (!unmountedRef.current) {
+          setUpdateError(formatBridgeErrorMessage(err));
+        }
+      } finally {
+        checkingUpdatesRef.current = false;
+        if (!unmountedRef.current) {
+          setCheckingUpdates(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  const handleOpenUpdateModal = () => {
+    setUpdateError(null);
+    setUpdateModalOpen(true);
+    if (!updateStatus && typeof api.checkAppUpdates === 'function') {
+      void handleCheckAppUpdates(false);
+    }
+  };
+
+  const handleInstallAppUpdate = async (relaunchAfterInstall: boolean) => {
+    if (installingUpdateRef.current || typeof api.installAppUpdate !== 'function') {
+      return;
+    }
+    installingUpdateRef.current = true;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    try {
+      const targetVer =
+        installResult?.installedVersion ?? updateStatus?.latestVersion ?? undefined;
+      const res = await api.installAppUpdate({
+        ...(targetVer ? { expectedVersion: targetVer } : {}),
+        relaunchAfterInstall,
+      });
+      if (!unmountedRef.current) {
+        setInstallResult(res);
+      }
+      if (typeof api.checkAppUpdates === 'function') {
+        try {
+          const refreshed = await api.checkAppUpdates({ forceRefresh: false });
+          if (!unmountedRef.current) {
+            setUpdateStatus(refreshed);
+          }
+        } catch {
+          // Ignore post-install status refresh error
+        }
+      }
+    } catch (err) {
+      if (!unmountedRef.current) {
+        setUpdateError(formatBridgeErrorMessage(err));
+      }
+    } finally {
+      installingUpdateRef.current = false;
+      if (!unmountedRef.current) {
+        setInstallingUpdate(false);
+      }
+    }
+  };
 
   const handleCloseOnboarding = useCallback(() => {
     writeOnboardingDismissed();
@@ -275,6 +520,33 @@ function AppContent() {
       const nextProfiles = Array.isArray(loadedProfiles) ? [...loadedProfiles] : loadedProfiles;
       setProfiles(nextProfiles);
       setProxiesState(loadedProxies);
+      if (Array.isArray(nextProfiles)) {
+        const validIds = new Set(nextProfiles.map((p) => p.id));
+        setEmbeddedBrowserStates((prev) => {
+          if (prev.size === 0) return prev;
+          let hasDeleted = false;
+          for (const key of prev.keys()) {
+            if (!validIds.has(key)) {
+              hasDeleted = true;
+              break;
+            }
+          }
+          if (!hasDeleted) return prev;
+          const next = new Map<string, EmbeddedBrowserStateSnapshot>();
+          for (const [key, val] of prev) {
+            if (validIds.has(key)) {
+              next.set(key, val);
+            }
+          }
+          return next;
+        });
+        if (
+          selectedWorkbenchProfileIdRef.current !== null &&
+          !validIds.has(selectedWorkbenchProfileIdRef.current)
+        ) {
+          setSelectedWorkbenchProfileId(nextProfiles[0]?.id ?? null);
+        }
+      }
       if (!hasCheckedInitialOnboardingRef.current) {
         hasCheckedInitialOnboardingRef.current = true;
         if (
@@ -494,6 +766,12 @@ function AppContent() {
     try {
       await api.startProfileRuntime(profileId);
       await reloadAll();
+      if (
+        activeSectionRef.current !== 'workbenches' ||
+        selectedWorkbenchProfileIdRef.current !== profileId
+      ) {
+        setWorkbenchView('claude-desktop');
+      }
       setSelectedWorkbenchProfileId(profileId);
       setActiveSection('workbenches');
       setNotice({
@@ -586,6 +864,16 @@ function AppContent() {
     if (!tryAcquireProfileOp(profileId)) return;
     try {
       await api.deleteProfile(profileId);
+      setEmbeddedBrowserStates((prev) => {
+        if (!prev.has(profileId)) return prev;
+        const next = new Map(prev);
+        next.delete(profileId);
+        return next;
+      });
+      if (selectedWorkbenchProfileIdRef.current === profileId) {
+        const remaining = profilesRef.current.filter((p) => p.id !== profileId);
+        setSelectedWorkbenchProfileId(remaining[0]?.id ?? null);
+      }
       await reloadAll();
       setNotice({
         tone: 'info',
@@ -937,6 +1225,20 @@ function AppContent() {
     });
   };
 
+  const isScopedWorkbenchSidebar =
+    activeSection === 'workbenches' && activeWorkbenchProfile !== null;
+  const shouldKeepWorkbenchMounted =
+    activeSection === 'workbenches' || selectedWorkbenchProfileId !== null;
+  const noticeLayoutShiftKey = notice ? `${notice.tone}:${notice.message}` : '';
+  const hasModalOverlay = Boolean(modalOpen || onboardingOpen || updateModalOpen);
+  const activeWorkbenchBrowserState = activeWorkbenchProfile
+    ? (embeddedBrowserStates.get(activeWorkbenchProfile.id) ?? null)
+    : null;
+  const activeBrowserUnreadCount = activeWorkbenchBrowserState?.unreadRedirectCount ?? 0;
+  const isWorkbenchProfileBusy = activeWorkbenchProfile
+    ? busyProfileIds.has(activeWorkbenchProfile.id)
+    : false;
+
   return (
     <div className="app-shell">
       <aside className="nav-rail">
@@ -948,120 +1250,331 @@ function AppContent() {
               </span>
               <div>
                 <p className="brand-title">Claude-VM</p>
-                <p className="brand-caption">{t('隔离控制台', 'Isolated Console')}</p>
+                <p className="brand-caption">
+                  {isScopedWorkbenchSidebar
+                    ? t('隔离工作台', 'Profile Workbench')
+                    : t('隔离控制台', 'Isolated Console')}
+                </p>
               </div>
             </div>
           </div>
 
-          <nav aria-label="Primary Console Navigation" className="nav-list">
-            <button
-              type="button"
-              className="nav-btn"
-              aria-current={activeSection === 'profiles' ? 'page' : undefined}
-              onClick={() => setActiveSection('profiles')}
-            >
-              <span className="nav-btn__left">
-                <Layers size={16} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('环境管理', 'Profiles')}</span>
+          {isScopedWorkbenchSidebar && activeWorkbenchProfile ? (
+            <div className="wb-sidebar-scope" data-testid="workbench-scoped-sidebar">
+              <button
+                type="button"
+                className="nav-btn wb-sidebar-back-btn"
+                data-testid="workbench-back-to-profiles-btn"
+                onClick={() => navigateSectionClean('profiles')}
+              >
+                <span className="nav-btn__left">
+                  <ArrowLeft size={15} aria-hidden="true" />
+                  <span className="nav-btn__labels">
+                    <span className="nav-btn__zh">
+                      {t('返回环境列表', 'Back to Profiles')}
+                      {!isEn ? (
+                        <span className="sr-only"> (环境管理 · Back to Profiles)</span>
+                      ) : null}
+                    </span>
+                  </span>
                 </span>
-              </span>
-              <span className="badge">{profiles.length}</span>
-            </button>
+              </button>
 
-            <button
-              type="button"
-              className="nav-btn"
-              aria-current={activeSection === 'accounts' ? 'page' : undefined}
-              onClick={() => setActiveSection('accounts')}
-            >
-              <span className="nav-btn__left">
-                <Users size={16} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('账号池与调度', 'Accounts')}</span>
-                </span>
-              </span>
-              <span className={autoDispatchCount > 0 ? 'badge badge--cyan' : 'badge'}>
-                {autoDispatchCount}/{profiles.length}
-              </span>
-            </button>
+              <div
+                className="wb-sidebar-profile-card"
+                data-testid="sidebar-workbench-profile-card"
+              >
+                <div className="wb-sidebar-profile-card__top">
+                  <div className="wb-sidebar-profile-card__title">
+                    <span
+                      className="accent-dot"
+                      style={{ backgroundColor: activeWorkbenchProfile.accentColor }}
+                      aria-hidden="true"
+                    />
+                    <strong title={activeWorkbenchProfile.name}>
+                      {activeWorkbenchProfile.name}
+                    </strong>
+                  </div>
 
-            <button
-              type="button"
-              className="nav-btn"
-              aria-current={activeSection === 'proxies' ? 'page' : undefined}
-              onClick={() => setActiveSection('proxies')}
-            >
-              <span className="nav-btn__left">
-                <Network size={16} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('代理与链路', 'Proxies')}</span>
-                </span>
-              </span>
-              <span className="badge">{proxiesState.nodes.length}</span>
-            </button>
+                  {activeWorkbenchProfile.status === 'running' ? (
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--danger wb-sidebar-power-btn"
+                      data-testid="sidebar-workbench-power-btn"
+                      disabled={isWorkbenchProfileBusy}
+                      onClick={() => void handleStopProfile(activeWorkbenchProfile.id)}
+                    >
+                      <Square size={10} aria-hidden="true" />
+                      {t('停止', 'Stop')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--success wb-sidebar-power-btn"
+                      data-testid="sidebar-workbench-power-btn"
+                      disabled={isWorkbenchProfileBusy}
+                      onClick={() => void handleLaunchProfile(activeWorkbenchProfile.id)}
+                    >
+                      <Play size={10} aria-hidden="true" />
+                      {t('启动', 'Start')}
+                    </button>
+                  )}
+                </div>
 
-            <button
-              type="button"
-              className="nav-btn"
-              aria-current={activeSection === 'workbenches' ? 'page' : undefined}
-              onClick={() => setActiveSection('workbenches')}
-            >
-              <span className="nav-btn__left">
-                <MonitorPlay size={16} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('隔离工作台', 'Workbenches')}</span>
-                </span>
-              </span>
-              <span className={runningCount > 0 ? 'badge badge--ok' : 'badge'}>
-                {runningCount}
-              </span>
-            </button>
+                <div className="wb-sidebar-profile-card__meta">
+                  <span className="wb-sidebar-status">
+                    <span
+                      className={
+                        activeWorkbenchProfile.status === 'running'
+                          ? 'status-dot status-dot--ok'
+                          : activeWorkbenchProfile.status === 'error'
+                            ? 'status-dot status-dot--err'
+                            : activeWorkbenchProfile.status === 'verifying_egress' ||
+                                activeWorkbenchProfile.status === 'provisioning' ||
+                                activeWorkbenchProfile.status === 'stopping'
+                              ? 'status-dot status-dot--warn'
+                              : 'status-dot'
+                      }
+                      aria-hidden="true"
+                    />
+                    {activeWorkbenchProfile.status === 'running'
+                      ? t('运行中', 'Running')
+                      : activeWorkbenchProfile.status === 'verifying_egress'
+                        ? t('核验中', 'Verifying')
+                        : activeWorkbenchProfile.status === 'provisioning'
+                          ? t('启动中', 'Starting')
+                          : activeWorkbenchProfile.status === 'stopping'
+                            ? t('停止中', 'Stopping')
+                            : activeWorkbenchProfile.status === 'error'
+                              ? t('异常', 'Error')
+                              : t('已停止', 'Stopped')}
+                  </span>
+                  <span className="wb-sidebar-egress mono">
+                    {activeWorkbenchProfile.geo.resolvedCountryCode ?? '--'} ·{' '}
+                    {activeWorkbenchProfile.geo.resolvedExitIp ?? t('待核验', 'Pending')} · :
+                    {activeWorkbenchProfile.proxy.dedicatedMixedPort}
+                  </span>
+                </div>
 
-            <button
-              type="button"
-              className="nav-btn"
-              aria-current={activeSection === 'guardrails' ? 'page' : undefined}
-              onClick={() => setActiveSection('guardrails')}
-            >
-              <span className="nav-btn__left">
-                <ShieldCheck size={16} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('安全基线说明', 'Guardrails')}</span>
-                </span>
-              </span>
-            </button>
-          </nav>
+                {profiles.length > 1 ? (
+                  <select
+                    className="select select--compact wb-sidebar-profile-select"
+                    data-testid="sidebar-workbench-profile-select"
+                    aria-label={t('切换工作台环境', 'Switch workbench profile')}
+                    value={activeWorkbenchProfile.id}
+                    onChange={(e) => setSelectedWorkbenchProfileId(e.target.value)}
+                  >
+                    {profiles.map((prof) => (
+                      <option key={prof.id} value={prof.id}>
+                        {prof.status === 'running' ? '● ' : '○ '}
+                        {prof.name} (:{prof.proxy.dedicatedMixedPort})
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+              </div>
 
-          <div className="sidebar-onboarding-slot">
-            <button
-              type="button"
-              data-testid="sidebar-open-onboarding-btn"
-              className="nav-btn sidebar-onboarding-btn"
-              title={
-                profiles.length > 0 && proxiesState.nodes.length > 0
-                  ? t('运行环境与代理池已就绪', 'Runtime & proxy pool ready')
-                  : t('打开零命令行环境配置向导', 'Open zero-CLI environment setup guide')
-              }
-              onClick={() => setOnboardingOpen(true)}
-            >
-              <span className="nav-btn__left">
-                <Rocket size={15} aria-hidden="true" />
-                <span className="nav-btn__labels">
-                  <span className="nav-btn__zh">{t('环境配置向导', 'Setup Guide')}</span>
-                </span>
-              </span>
-              {profiles.length > 0 && proxiesState.nodes.length > 0 ? (
-                <CheckCircle2
-                  size={14}
-                  className="sidebar-onboarding-btn__icon-ok"
-                  aria-hidden="true"
-                />
-              ) : (
-                <span className="status-dot status-dot--warn" aria-hidden="true" />
-              )}
-            </button>
-          </div>
+              <nav aria-label="Workbench Views" className="nav-list">
+                <button
+                  type="button"
+                  className="nav-btn"
+                  data-testid="workbench-nav-overview"
+                  aria-current={workbenchView === 'overview' ? 'page' : undefined}
+                  onClick={() => setWorkbenchView('overview')}
+                >
+                  <span className="nav-btn__left">
+                    <LayoutDashboard size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('工作台总览', 'Overview')}</span>
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  data-testid="workbench-nav-browser"
+                  aria-current={workbenchView === 'browser' ? 'page' : undefined}
+                  onClick={() => setWorkbenchView('browser')}
+                >
+                  <span className="nav-btn__left">
+                    <Globe size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('浏览器', 'Browser')}</span>
+                    </span>
+                  </span>
+                  {activeBrowserUnreadCount > 0 ? (
+                    <span
+                      className="badge badge--cyan"
+                      data-testid="sidebar-browser-unread-badge"
+                    >
+                      {activeBrowserUnreadCount}
+                    </span>
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  data-testid="workbench-nav-claude-desktop"
+                  aria-current={workbenchView === 'claude-desktop' ? 'page' : undefined}
+                  onClick={() => setWorkbenchView('claude-desktop')}
+                >
+                  <span className="nav-btn__left">
+                    <Monitor size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">Claude Desktop</span>
+                    </span>
+                  </span>
+                  {activeWorkbenchProfile.status === 'running' ? (
+                    <span
+                      className="status-dot status-dot--ok"
+                      data-testid="sidebar-desktop-running-dot"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  data-testid="workbench-nav-claude-code"
+                  aria-current={workbenchView === 'claude-code' ? 'page' : undefined}
+                  onClick={() => setWorkbenchView('claude-code')}
+                >
+                  <span className="nav-btn__left">
+                    <Terminal size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">
+                        {t('Claude Code 终端', 'Claude Code CLI')}
+                      </span>
+                    </span>
+                  </span>
+                </button>
+              </nav>
+            </div>
+          ) : (
+            <>
+              <nav aria-label="Primary Console Navigation" className="nav-list">
+                <button
+                  type="button"
+                  className="nav-btn"
+                  aria-current={activeSection === 'profiles' ? 'page' : undefined}
+                  onClick={() => navigateSectionClean('profiles')}
+                >
+                  <span className="nav-btn__left">
+                    <Layers size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('环境管理', 'Profiles')}</span>
+                    </span>
+                  </span>
+                  <span className="badge">{profiles.length}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  aria-current={activeSection === 'accounts' ? 'page' : undefined}
+                  onClick={() => navigateSectionClean('accounts')}
+                >
+                  <span className="nav-btn__left">
+                    <Users size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('账号池与调度', 'Accounts')}</span>
+                    </span>
+                  </span>
+                  <span className={autoDispatchCount > 0 ? 'badge badge--cyan' : 'badge'}>
+                    {autoDispatchCount}/{profiles.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  aria-current={activeSection === 'proxies' ? 'page' : undefined}
+                  onClick={() => navigateSectionClean('proxies')}
+                >
+                  <span className="nav-btn__left">
+                    <Network size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('代理与链路', 'Proxies')}</span>
+                    </span>
+                  </span>
+                  <span className="badge">{proxiesState.nodes.length}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  aria-current={activeSection === 'workbenches' ? 'page' : undefined}
+                  onClick={() => {
+                    const fallback =
+                      (selectedWorkbenchProfileId &&
+                        profiles.find((p) => p.id === selectedWorkbenchProfileId)) ||
+                      profiles.find((p) => p.status === 'running') ||
+                      profiles[0] ||
+                      null;
+                    setSelectedWorkbenchProfileId(fallback ? fallback.id : null);
+                    navigateSectionClean('workbenches');
+                  }}
+                >
+                  <span className="nav-btn__left">
+                    <MonitorPlay size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('隔离工作台', 'Workbenches')}</span>
+                    </span>
+                  </span>
+                  <span className={runningCount > 0 ? 'badge badge--ok' : 'badge'}>
+                    {runningCount}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="nav-btn"
+                  aria-current={activeSection === 'guardrails' ? 'page' : undefined}
+                  onClick={() => navigateSectionClean('guardrails')}
+                >
+                  <span className="nav-btn__left">
+                    <ShieldCheck size={16} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('安全基线说明', 'Guardrails')}</span>
+                    </span>
+                  </span>
+                </button>
+              </nav>
+
+              <div className="sidebar-onboarding-slot">
+                <button
+                  type="button"
+                  data-testid="sidebar-open-onboarding-btn"
+                  className="nav-btn sidebar-onboarding-btn"
+                  title={
+                    profiles.length > 0 && proxiesState.nodes.length > 0
+                      ? t('运行环境与代理池已就绪', 'Runtime & proxy pool ready')
+                      : t('打开零命令行环境配置向导', 'Open zero-CLI environment setup guide')
+                  }
+                  onClick={() => setOnboardingOpen(true)}
+                >
+                  <span className="nav-btn__left">
+                    <Rocket size={15} aria-hidden="true" />
+                    <span className="nav-btn__labels">
+                      <span className="nav-btn__zh">{t('环境配置向导', 'Setup Guide')}</span>
+                    </span>
+                  </span>
+                  {profiles.length > 0 && proxiesState.nodes.length > 0 ? (
+                    <CheckCircle2
+                      size={14}
+                      className="sidebar-onboarding-btn__icon-ok"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <span className="status-dot status-dot--warn" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="rail-footer" aria-label="Security Engine Telemetry">
@@ -1115,33 +1628,43 @@ function AppContent() {
             </button>
           </div>
 
-          <div className="rail-meta">
-            <div className="rail-status-row">
-              <span className="field__hint">{t('路由', 'Routing')}</span>
-              <span className="rail-status-val mono">
-                <span className="status-dot status-dot--ok" aria-hidden="true" />
-                MATCH,REJECT
+          <button
+            type="button"
+            data-testid="sidebar-check-updates-btn"
+            className="nav-btn sidebar-update-btn"
+            onClick={handleOpenUpdateModal}
+          >
+            <span className="nav-btn__left">
+              <Download size={14} aria-hidden="true" />
+              <span className="nav-btn__labels">
+                <span className="nav-btn__zh">{t('检查更新', 'Check Updates')}</span>
               </span>
-            </div>
-            <div className="rail-status-row">
-              <span className="field__hint">{t('语言', 'Locale')}</span>
-              <span className="rail-status-val mono">en_US.UTF-8</span>
-            </div>
-            <div className="rail-status-row">
-              <span className="field__hint">{t('桥接', 'Bridge')}</span>
-              <span className="rail-status-val mono">
-                {isMockBridgeActive()
-                  ? isEn
-                    ? 'In-Memory Preview'
-                    : '内存预览'
-                  : 'Electron IPC'}
+            </span>
+            {updateStatus?.updateAvailable && updateStatus.latestVersion ? (
+              <span
+                className="badge badge--cyan cd-update-pill"
+                data-testid="sidebar-update-pill"
+              >
+                {t(`新版本 v${updateStatus.latestVersion}`, `New v${updateStatus.latestVersion}`)}
               </span>
-            </div>
-          </div>
+            ) : (
+              <span className="badge mono">
+                v{updateStatus?.currentVersion || '0.2.0'}
+              </span>
+            )}
+          </button>
         </div>
       </aside>
 
-      <main className="main-pane">
+      <main
+        className={
+          isScopedWorkbenchSidebar && workbenchView !== 'overview'
+            ? 'main-pane main-pane--workbench-bleed'
+            : isScopedWorkbenchSidebar
+              ? 'main-pane main-pane--workbench'
+              : 'main-pane'
+        }
+      >
         <div className="window-drag-strip" aria-hidden="true" />
         <div
           role={notice?.tone === 'error' ? 'alert' : 'status'}
@@ -1200,8 +1723,11 @@ function AppContent() {
             onLaunchProfile={(id) => void handleLaunchProfile(id)}
             onStopProfile={(id) => void handleStopProfile(id)}
             onOpenWorkbench={(id) => {
+              if (activeWorkbenchProfile?.id !== id) {
+                setWorkbenchView('claude-desktop');
+              }
               setSelectedWorkbenchProfileId(id);
-              setActiveSection('workbenches');
+              navigateSectionClean('workbenches');
             }}
             onVerifyEgress={(id) => void handleVerifyEgress(id)}
             onCloneProfile={(id) => void handleCloneProfile(id)}
@@ -1222,7 +1748,9 @@ function AppContent() {
           />
         ) : null}
 
-        {activeSection !== 'profiles' ? (
+        {activeSection === 'accounts' ||
+        activeSection === 'proxies' ||
+        activeSection === 'guardrails' ? (
           <Suspense
             fallback={
               <div className="card" role="status" aria-busy="true">
@@ -1238,8 +1766,11 @@ function AppContent() {
                 onProfilesChanged={reloadAll}
                 onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
                 onOpenWorkbench={(id) => {
+                  if (activeWorkbenchProfile?.id !== id) {
+                    setWorkbenchView('claude-desktop');
+                  }
                   setSelectedWorkbenchProfileId(id);
-                  setActiveSection('workbenches');
+                  navigateSectionClean('workbenches');
                 }}
                 onVerifyEgress={(id) => void handleVerifyEgress(id)}
                 onNotify={setNotice}
@@ -1257,19 +1788,6 @@ function AppContent() {
               />
             ) : null}
 
-            {activeSection === 'workbenches' ? (
-              <ActiveWorkbenchView
-                profiles={profiles}
-                selectedProfileId={selectedWorkbenchProfileId}
-                busyProfileIds={busyProfileIds}
-                api={api}
-                onSelectProfileId={setSelectedWorkbenchProfileId}
-                onLaunchProfile={(id) => void handleLaunchProfile(id)}
-                onStopProfile={(id) => void handleStopProfile(id)}
-                onStateChanged={reloadAll}
-              />
-            ) : null}
-
             {activeSection === 'guardrails' ? (
               <SecurityGuardrailsView
                 profiles={profiles}
@@ -1281,6 +1799,49 @@ function AppContent() {
               />
             ) : null}
           </Suspense>
+        ) : null}
+
+        {shouldKeepWorkbenchMounted ? (
+          <div
+            className={
+              activeSection === 'workbenches'
+                ? 'wb-section-keepalive'
+                : 'wb-section-keepalive wb-section-keepalive--hidden'
+            }
+            data-testid="workbench-section-keepalive"
+            hidden={activeSection !== 'workbenches'}
+            aria-hidden={activeSection !== 'workbenches'}
+            style={{ display: activeSection === 'workbenches' ? undefined : 'none' }}
+          >
+            <Suspense
+              fallback={
+                activeSection === 'workbenches' ? (
+                  <div className="card" role="status" aria-busy="true">
+                    <span className="field__hint">{t('正在加载模块...', 'Loading view...')}</span>
+                  </div>
+                ) : null
+              }
+            >
+              <ActiveWorkbenchView
+                profiles={profiles}
+                selectedProfileId={activeWorkbenchProfile?.id ?? selectedWorkbenchProfileId}
+                busyProfileIds={busyProfileIds}
+                api={api}
+                activeView={workbenchView}
+                isSectionActive={activeSection === 'workbenches'}
+                layoutShiftKey={noticeLayoutShiftKey}
+                hasModalOverlay={hasModalOverlay}
+                embeddedBrowserState={activeWorkbenchBrowserState}
+                onEmbeddedBrowserStateChange={upsertEmbeddedBrowserState}
+                onSelectView={setWorkbenchView}
+                onBackToProfiles={() => navigateSectionClean('profiles')}
+                onSelectProfileId={setSelectedWorkbenchProfileId}
+                onLaunchProfile={(id) => void handleLaunchProfile(id)}
+                onStopProfile={(id) => void handleStopProfile(id)}
+                onStateChanged={reloadAll}
+              />
+            </Suspense>
+          </div>
         ) : null}
       </main>
 
@@ -1331,6 +1892,142 @@ function AppContent() {
           onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
         />
       ) : null}
+
+      <ModalDialog
+        open={updateModalOpen}
+        disableClose={installingUpdate}
+        title={t('应用内安全更新', 'Software Update')}
+        onClose={() => {
+          if (installingUpdate) return;
+          setUpdateModalOpen(false);
+          setUpdateError(null);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={installingUpdate || checkingUpdates}
+              onClick={() => void handleCheckAppUpdates(true)}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              {checkingUpdates ? t('检查中...', 'Checking...') : t('重新检查', 'Check Again')}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={installingUpdate}
+              onClick={() => {
+                setUpdateModalOpen(false);
+                setUpdateError(null);
+              }}
+            >
+              {t('关闭', 'Close')}
+            </button>
+            {installResult?.ok && !installResult.relaunchScheduled ? (
+              <button
+                type="button"
+                className="btn btn--primary"
+                data-testid="relaunch-after-update-btn"
+                disabled={installingUpdate}
+                onClick={() => void handleInstallAppUpdate(true)}
+              >
+                {t('立即重启体验新版本', 'Relaunch Now')}
+              </button>
+            ) : updateStatus?.updateAvailable ? (
+              <button
+                type="button"
+                className="btn btn--primary"
+                data-testid="install-app-update-btn"
+                disabled={
+                  installingUpdate ||
+                  !updateStatus.canAutoInstall ||
+                  typeof api.installAppUpdate !== 'function'
+                }
+                onClick={() => void handleInstallAppUpdate(false)}
+              >
+                <Download size={14} aria-hidden="true" />
+                {installingUpdate
+                  ? t('正在校验并安装...', 'Verifying & Installing...')
+                  : t('校验 SHA-256 并一键安装更新', 'Verify SHA-256 & Install Update')}
+              </button>
+            ) : null}
+          </>
+        }
+      >
+        {updateError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{updateError}</span>
+          </div>
+        ) : null}
+
+        {installResult?.ok ? (
+          <div role="status" className="alert alert--ok" data-testid="update-install-result">
+            <CheckCircle2 size={16} aria-hidden="true" />
+            <span>{installResult.detail}</span>
+          </div>
+        ) : null}
+
+        <div className="grid-2">
+          <div className="kv-item">
+            <span className="kv-item__key">{t('当前运行版本', 'Current Version')}</span>
+            <span className="kv-item__val mono">
+              v{updateStatus?.currentVersion || '0.2.0'}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-item__key">{t('最新发布版本', 'Latest Release')}</span>
+            <span className="kv-item__val">
+              {updateStatus?.latestVersion ? (
+                <span
+                  className={
+                    updateStatus.updateAvailable ? 'badge badge--cyan mono' : 'badge badge--ok mono'
+                  }
+                >
+                  v{updateStatus.latestVersion}{' '}
+                  {updateStatus.updateAvailable
+                    ? t('(可升级)', '(Available)')
+                    : t('(已是最新)', '(Up to date)')}
+                </span>
+              ) : (
+                <span className="badge">{t('待检查', 'Pending')}</span>
+              )}
+            </span>
+          </div>
+        </div>
+
+        {updateStatus?.assetName ? (
+          <div className="kv-item">
+            <span className="kv-item__key">
+              {t('目标架构安装包', 'Target Platform Asset')}
+            </span>
+            <span className="kv-item__val mono" data-testid="update-asset-name">
+              {updateStatus.assetName} ({updateStatus.platform}/{updateStatus.arch})
+            </span>
+          </div>
+        ) : null}
+
+        {updateStatus?.expectedSha256 ? (
+          <div className="field">
+            <span className="field__label">
+              {t('官方签名 SHA-256 摘要校验码', 'Expected SHA-256 Supply-Chain Digest')}
+            </span>
+            <code className="cd-update-digest mono" data-testid="update-expected-sha256">
+              {updateStatus.expectedSha256}
+            </code>
+          </div>
+        ) : null}
+
+        {updateStatus?.releaseNotes ? (
+          <div className="field">
+            <span className="field__label">{t('版本更新说明', 'Release Notes')}</span>
+            <pre className="cd-update-notes" data-testid="update-release-notes">
+              {updateStatus.releaseNotes}
+            </pre>
+          </div>
+        ) : null}
+      </ModalDialog>
     </div>
   );
 }

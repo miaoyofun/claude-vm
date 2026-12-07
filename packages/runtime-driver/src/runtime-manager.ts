@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
@@ -22,6 +23,7 @@ import {
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
+  type GuestTerminalSessionSnapshot,
   type PrepareBaseVmInput,
   type PrepareBaseVmResult,
   type Profile,
@@ -43,7 +45,10 @@ import {
   type MaterializedProfileBundle,
 } from './bundle-generator.js';
 import {
+  GUEST_PTY_RELAY_PYTHON_SCRIPT,
   buildClaudeCodeLaunchCommand,
+  buildGuestOAuthDeliverLimaCommand,
+  buildGuestPtyRelayLimaCommand,
   buildReadVncAuthSecretCommand,
   buildStageBundleToLimaCommand,
   buildStartProfileNamespaceCommand,
@@ -220,6 +225,191 @@ export interface BaseVmInspectionResult {
   limactlPath: string | null;
 }
 
+export interface GuestClaudeStreamEvent {
+  turnId: string;
+  text: string;
+  isFinal: boolean;
+  updatedAt: string;
+}
+
+export interface PollGuestClaudeStreamEventsResult {
+  events: GuestClaudeStreamEvent[];
+  nextByteOffset: number;
+}
+
+export interface GuestClaudeAuthTelemetry {
+  desktopAuthorized: boolean;
+  codeAuthorized: boolean;
+  email: string | null;
+  plan: string | null;
+}
+
+export type GuestFileExchangeRoot = 'downloads' | 'workspace';
+
+export interface GuestFileEntry {
+  name: string;
+  relativePath: string;
+  kind: 'file' | 'directory';
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
+export interface ListGuestFilesInput {
+  root?: GuestFileExchangeRoot;
+  subpath?: string;
+}
+
+export interface ListGuestFilesResult {
+  root: GuestFileExchangeRoot;
+  subpath: string;
+  jailRoot: string;
+  entries: GuestFileEntry[];
+}
+
+export interface PullGuestFileToHostInput {
+  root?: GuestFileExchangeRoot;
+  relativePath: string;
+  destHostFilePath: string;
+}
+
+export interface PullGuestFileToHostResult {
+  bytesWritten: number;
+  sha256: string;
+}
+
+export interface PushHostFileToGuestInput {
+  hostFilePath: string;
+  root?: GuestFileExchangeRoot;
+  guestFileName?: string;
+}
+
+export interface PushHostFileToGuestResult {
+  guestPath: string;
+  bytesWritten: number;
+}
+
+export interface GetGuestPackageInfoOptions {
+  proxyUrl?: string | null;
+  checkRemoteLatest?: boolean;
+}
+
+export interface GuestPackageInfoResult {
+  vmStatus: BaseVmStatus;
+  claudeDesktopVersion: string | null;
+  claudeCodeInstalledVersion: string | null;
+  claudeCodeLatestVersion: string | null;
+  updateAvailable: boolean;
+  checkedAt: string;
+}
+
+export interface UpgradeGuestPackagesOptions {
+  proxyUrl: string;
+  proxyExitIp?: string | null;
+  upgradeClaudeDesktop?: boolean;
+  upgradeClaudeCode?: boolean;
+}
+
+export interface UpgradeGuestPackagesResult {
+  ok: boolean;
+  proxyUrl: string;
+  proxyExitIp: string | null;
+  upgradedClaudeDesktop: boolean;
+  upgradedClaudeCode: boolean;
+  claudeDesktopVersion: string | null;
+  claudeCodeInstalledVersion: string | null;
+  upgradedAt: string;
+}
+
+export type ProfileSnapshotAction = 'list' | 'create' | 'restore' | 'delete';
+
+export interface ManageProfileSnapshotsInput {
+  action: ProfileSnapshotAction;
+  snapshotId?: string;
+  label?: string;
+}
+
+export interface ProfileSnapshotMetadata {
+  snapshotId: string;
+  profileId: string;
+  label: string;
+  createdAt: string;
+  sizeBytes: number;
+}
+
+export interface ManageProfileSnapshotsResult {
+  action: ProfileSnapshotAction;
+  profileId: string;
+  snapshot: ProfileSnapshotMetadata | null;
+  snapshots: ProfileSnapshotMetadata[];
+}
+
+export type { GuestTerminalSessionSnapshot };
+
+export type GuestOpenUrlSource = 'claude-desktop' | 'claude-code' | 'xdg-open';
+
+export interface GuestOpenUrlEvent {
+  id: string;
+  url: string;
+  source: GuestOpenUrlSource;
+  createdAt: string;
+}
+
+export interface PollGuestOpenUrlEventsResult {
+  events: GuestOpenUrlEvent[];
+  nextByteOffset: number;
+}
+
+export interface GuestLoopbackOAuthRelayInput {
+  url: string;
+}
+
+export interface GuestLoopbackOAuthRelayResult {
+  ok: boolean;
+  statusCode: number | null;
+  contentType: string | null;
+  bodyPreview: string;
+  redirectLocation: string | null;
+  rewrittenUrl: string;
+  deliveredClaudeProtocol: boolean;
+  detail: string;
+}
+
+export interface DeliverGuestClaudeProtocolResult {
+  ok: boolean;
+  detail: string;
+}
+
+export interface GuestPtyProcessHandle {
+  writeInput(data: Buffer): void;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
+export interface GuestPtySpawnContext {
+  profileId: string;
+  sessionId: string;
+  cols: number;
+  rows: number;
+  workspaceUser: string | null;
+  profileStateDir: string;
+  runtimeMode: Profile['runtimeMode'];
+  onStdout: (chunk: Buffer | string) => void;
+  onExit: (exitCode: number | null) => void;
+}
+
+export type GuestPtySpawnerFn = (
+  context: GuestPtySpawnContext,
+) => Promise<GuestPtyProcessHandle> | GuestPtyProcessHandle;
+
+export interface OpenGuestTerminalPtyOptions {
+  cols?: number;
+  rows?: number;
+  onData?: (chunk: string) => void;
+  onExit?: (exitCode: number | null) => void;
+}
+
+export type ProfileIdOrObject = string | Pick<Profile, 'id' | 'runtimeMode'>;
+
 export interface ProfileRuntimeManagerOptions {
   workRootDir: string;
   verifyEgress: (profile: Profile) => Promise<EgressCheckResult>;
@@ -245,6 +435,10 @@ export interface ProfileRuntimeManagerOptions {
   limactlBinaryOverride?: string | null;
   /** Optional command runner override for `limactl` invocations (primarily for deterministic testing). */
   limaCommandRunner?: LimaExecCommandFn;
+  /** Optional command runner override for non-Lima native/WSL guest helper invocations (primarily for deterministic testing). */
+  guestHelperExecRunner?: LimaExecCommandFn;
+  /** Optional custom guest PTY process spawner override (primarily for deterministic testing). */
+  ptySpawner?: GuestPtySpawnerFn;
   /** Optional byte ceiling for hot-staging a brand-new host mount via `limactl copy -r` when a sibling VM profile is running (default: 500 MiB). */
   maxHotStageMountBytes?: number;
   /** Explicitly enable/disable Lima guest state cleanup in `removeProfileArtifacts`. */
@@ -254,6 +448,8 @@ export interface ProfileRuntimeManagerOptions {
   /** Poll interval in ms for live VNC & Lima health checks when `onRuntimeUnexpectedExit` is configured (default: 5000; <= 0 disables background timer). */
   healthMonitorIntervalMs?: number;
 }
+
+export type RuntimeManagerOptions = ProfileRuntimeManagerOptions;
 
 export const DEFAULT_REMOTE_TUNNEL_RESILIENCE = {
   autoReconnect: true,
@@ -288,6 +484,335 @@ const LIMA_HOST_PROXY_UPSTREAM = '192.168.5.2';
 const DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES = 500 * 1024 * 1024;
 const DEFAULT_HEALTH_MONITOR_INTERVAL_MS = 5_000;
 const SAFE_UUID_LIKE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
+const STRICT_PROFILE_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_SNAPSHOT_ID_REGEX = /^snap-[0-9a-z-]{6,64}$/;
+const SAFE_GUEST_PROXY_URL_REGEX = /^https?:\/\/[A-Za-z0-9._:-]+$/;
+const MAX_GUEST_FILE_EXCHANGE_BYTES = 256 * 1024 * 1024;
+const SAFE_TELEMETRY_EMAIL_REGEX =
+  /^[A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,24}$/;
+const SAFE_TELEMETRY_PLAN_REGEX = /^[A-Za-z0-9 _+-]{1,32}$/;
+const STRICT_CLAUDE_PROTOCOL_URL_REGEX =
+  /^claude:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
+const DEFAULT_GUEST_PTY_COLS = 120;
+const DEFAULT_GUEST_PTY_ROWS = 34;
+const MIN_GUEST_PTY_COLS = 20;
+const MAX_GUEST_PTY_COLS = 500;
+const MIN_GUEST_PTY_ROWS = 6;
+const MAX_GUEST_PTY_ROWS = 200;
+const MAX_GUEST_PTY_BUFFER_BYTES = 64 * 1024;
+const MAX_GUEST_PTY_SINGLE_WRITE_BYTES = 1024 * 1024;
+const GUEST_PTY_WRITE_FRAME_CHUNK_BYTES = 16 * 1024;
+const RESERVED_GUEST_PROXY_LOOPBACK_PORT = 9229;
+const RESERVED_GUEST_VNC_PORT_MIN = 5900;
+const RESERVED_GUEST_VNC_PORT_MAX = 5999;
+const RESERVED_GUEST_X11_PORT_MIN = 6000;
+const RESERVED_GUEST_X11_PORT_MAX = 6063;
+
+function isReservedGuestLoopbackPort(port: number): boolean {
+  return (
+    port === RESERVED_GUEST_PROXY_LOOPBACK_PORT ||
+    (port >= RESERVED_GUEST_VNC_PORT_MIN && port <= RESERVED_GUEST_VNC_PORT_MAX) ||
+    (port >= RESERVED_GUEST_X11_PORT_MIN && port <= RESERVED_GUEST_X11_PORT_MAX)
+  );
+}
+
+interface ActiveGuestPtySession {
+  profileId: string;
+  sessionId: string;
+  running: boolean;
+  cols: number;
+  rows: number;
+  workspaceUser: string | null;
+  bufferedOutput: string;
+  decoder: StringDecoder;
+  handle: GuestPtyProcessHandle;
+  onData?: (chunk: string) => void;
+  onExit?: (exitCode: number | null) => void;
+  exitNotified: boolean;
+}
+
+function clampGuestPtyCols(cols: number | undefined): number {
+  if (typeof cols !== 'number' || !Number.isFinite(cols)) {
+    return DEFAULT_GUEST_PTY_COLS;
+  }
+  return Math.max(MIN_GUEST_PTY_COLS, Math.min(MAX_GUEST_PTY_COLS, Math.floor(cols)));
+}
+
+function clampGuestPtyRows(rows: number | undefined): number {
+  if (typeof rows !== 'number' || !Number.isFinite(rows)) {
+    return DEFAULT_GUEST_PTY_ROWS;
+  }
+  return Math.max(MIN_GUEST_PTY_ROWS, Math.min(MAX_GUEST_PTY_ROWS, Math.floor(rows)));
+}
+
+function trimUtf8StringTail(input: string, maxBytes: number): string {
+  const totalBytes = Buffer.byteLength(input, 'utf8');
+  if (totalBytes <= maxBytes) {
+    return input;
+  }
+  const approxStart = Math.max(0, input.length - maxBytes);
+  let sliced = input.slice(approxStart);
+  if (sliced.length > 0) {
+    const firstCode = sliced.charCodeAt(0);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      sliced = sliced.slice(1);
+    }
+  }
+  while (Buffer.byteLength(sliced, 'utf8') > maxBytes && sliced.length > 0) {
+    const excessBytes = Buffer.byteLength(sliced, 'utf8') - maxBytes;
+    const dropChars = Math.max(1, Math.ceil(excessBytes / 4));
+    sliced = sliced.slice(dropChars);
+    if (sliced.length > 0) {
+      const code = sliced.charCodeAt(0);
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        sliced = sliced.slice(1);
+      }
+    }
+  }
+  return sliced;
+}
+
+function normalizeGuestOpenUrlSource(candidate: unknown): GuestOpenUrlSource {
+  if (
+    candidate === 'claude-desktop' ||
+    candidate === 'claude-code' ||
+    candidate === 'xdg-open'
+  ) {
+    return candidate;
+  }
+  return 'xdg-open';
+}
+
+function hasControlOrWhitespaceCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const GUEST_OPEN_URL_SHELL_METACHAR_REGEX = /[`$\\;|<>"']/;
+
+function validateGuestOpenHttpUrl(candidate: unknown): string | null {
+  if (typeof candidate !== 'string') {
+    return null;
+  }
+  const trimmed = candidate.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 8192 ||
+    hasControlOrWhitespaceCharacters(trimmed) ||
+    GUEST_OPEN_URL_SHELL_METACHAR_REGEX.test(trimmed)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  if (parsed.protocol === 'https:') {
+    return parsed.href;
+  }
+  if (parsed.protocol === 'http:') {
+    const hostLower = parsed.hostname.toLowerCase();
+    if (hostLower === 'localhost' || hostLower === '127.0.0.1' || hostLower === '[::1]') {
+      return parsed.href;
+    }
+  }
+  return null;
+}
+
+function assertValidClaudeProtocolUrl(rawClaudeUrl: string): string {
+  if (typeof rawClaudeUrl !== 'string' || rawClaudeUrl.length === 0) {
+    throw new Error('Fail-closed: claudeUrl must be a non-empty claude:// URI string.');
+  }
+  if (rawClaudeUrl.length > 4096) {
+    throw new Error('Fail-closed: claudeUrl exceeds maximum length of 4096 bytes.');
+  }
+  if (hasControlOrWhitespaceCharacters(rawClaudeUrl) || rawClaudeUrl.includes('$(')) {
+    throw new Error(
+      'Security violation: claudeUrl contains control, whitespace, or subshell characters.',
+    );
+  }
+  if (
+    !STRICT_CLAUDE_PROTOCOL_URL_REGEX.test(rawClaudeUrl) ||
+    /^claude:\/\/\/?$/.test(rawClaudeUrl)
+  ) {
+    const safePrefix = (rawClaudeUrl.split(/[?#]/, 1)[0] ?? '').slice(0, 64);
+    throw new Error(
+      `Fail-closed: Invalid claude:// protocol URI "${safePrefix}".`,
+    );
+  }
+  return rawClaudeUrl;
+}
+
+function parseAndRewriteLoopbackOAuthCallbackUrl(rawUrl: string): {
+  relayUrl: string;
+  rewrittenUrl: string;
+  callbackOrigin: string;
+  pathname: string;
+  expectedHostHeader: string;
+  port: number;
+} {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
+    throw new Error('Fail-closed: OAuth loopback callback URL must be a non-empty string.');
+  }
+  if (rawUrl.length > 8192) {
+    throw new Error('Fail-closed: OAuth loopback callback URL exceeds 8192 bytes.');
+  }
+  if (hasControlOrWhitespaceCharacters(rawUrl) || rawUrl.includes('$(')) {
+    throw new Error(
+      'Security violation: OAuth loopback callback URL contains control, whitespace, or subshell characters.',
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Fail-closed: OAuth loopback callback URL is not a valid URL.');
+  }
+
+  if (parsed.protocol !== 'http:') {
+    throw new Error(
+      `Fail-closed: OAuth loopback callback must use plain "http:" loopback scheme (received "${parsed.protocol}").`,
+    );
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(
+      'Security violation: OAuth loopback callback URL must not include userinfo credentials.',
+    );
+  }
+
+  const hostLower = parsed.hostname.toLowerCase();
+  if (hostLower !== 'localhost' && hostLower !== '127.0.0.1' && hostLower !== '[::1]') {
+    throw new Error(
+      `Security violation: OAuth loopback callback host "${parsed.hostname}" is not an allowed loopback address (localhost, 127.0.0.1, or [::1]).`,
+    );
+  }
+
+  // Verify raw authority contains an explicit numeric port (reject default port 80, leading zeros, & out-of-range ports before URL normalization).
+  const authorityMatch = /^http:\/\/(?:\[::1\]|localhost|127\.0\.0\.1):([1-9][0-9]*)(?:[/?#]|$)/i.exec(
+    rawUrl,
+  );
+  const rawPortStr = authorityMatch?.[1];
+  if (!rawPortStr || !parsed.port) {
+    throw new Error(
+      'Fail-closed: OAuth loopback callback URL must specify an explicit TCP port (1..65535).',
+    );
+  }
+  const port = Number(rawPortStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Fail-closed: OAuth loopback callback port "${rawPortStr}" is outside valid range 1..65535.`,
+    );
+  }
+  if (isReservedGuestLoopbackPort(port)) {
+    throw new Error(
+      `Security violation: OAuth loopback callback port ${port} is reserved for internal guest services (CDP 9229, VNC 5900-5999, X11 6000-6063).`,
+    );
+  }
+
+  const pathname = parsed.pathname || '/';
+  const callbackOrigin = `http://${hostLower}:${port}`;
+  const expectedHostHeader = `${hostLower}:${port}`;
+  const relayUrl = `${callbackOrigin}${pathname}${parsed.search}`;
+  const rewrittenUrl = `http://127.0.0.1:${port}${pathname}${parsed.search}`;
+  return {
+    relayUrl,
+    rewrittenUrl,
+    callbackOrigin,
+    pathname,
+    expectedHostHeader,
+    port,
+  };
+}
+
+function assertStrictProfileUuid(profileId: string): string {
+  const trimmed = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!STRICT_PROFILE_UUID_REGEX.test(trimmed)) {
+    throw new Error(`Invalid profile.id "${profileId}": must be a strict RFC UUID.`);
+  }
+  return trimmed;
+}
+
+function assertValidSnapshotId(snapshotId: string): string {
+  const trimmed = typeof snapshotId === 'string' ? snapshotId.trim() : '';
+  if (!SAFE_SNAPSHOT_ID_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid snapshotId "${snapshotId}": must match ${SAFE_SNAPSHOT_ID_REGEX.source}.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertValidGuestProxyUrl(rawUrl: string, contextLabel: string): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    throw new Error(
+      `Fail-closed: ${contextLabel} requires a non-empty proxyUrl so guest operations never use a direct ISP connection.`,
+    );
+  }
+  if (!SAFE_GUEST_PROXY_URL_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid proxyUrl "${rawUrl}" for ${contextLabel}: must match ${SAFE_GUEST_PROXY_URL_REGEX.source}.`,
+    );
+  }
+  return trimmed;
+}
+
+function validateGuestRelativePath(
+  rawPath: string | undefined,
+  opts: { allowEmpty: boolean; label: string },
+): string {
+  const raw = rawPath ?? '';
+  if (raw.includes('\0') || raw.includes('\r') || raw.includes('\n')) {
+    throw new Error(`Security violation: ${opts.label} contains forbidden control or NUL characters.`);
+  }
+  if (raw.includes('\\')) {
+    throw new Error(`Security violation: ${opts.label} must not contain backslashes.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (opts.allowEmpty) {
+      return '';
+    }
+    throw new Error(`${opts.label} must be a non-empty relative path.`);
+  }
+  if (trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error(`Security violation: ${opts.label} must be relative and must not start with "/".`);
+  }
+  const segments = trimmed.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Security violation: ${opts.label} contains invalid or ".." traversal segment.`);
+    }
+  }
+  return segments.join('/');
+}
+
+function sanitizeTelemetryEmail(candidate: unknown): string | null {
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!SAFE_TELEMETRY_EMAIL_REGEX.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeTelemetryPlan(candidate: unknown): string | null {
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!SAFE_TELEMETRY_PLAN_REGEX.test(trimmed)) return null;
+  if (/^(sk-|eyJ|Bearer\b|sessionKey)/i.test(trimmed)) return null;
+  return trimmed;
+}
 const SAFE_PURGE_PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_GUEST_ACCOUNT_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
 const GUEST_PROVISION_READINESS_PROBE_SCRIPT =
@@ -785,12 +1310,16 @@ export class ProfileRuntimeManager {
   private readonly tunnelResilience?: RemoteTunnelResilienceOptions;
   private readonly limactlBinaryOverride?: string | null;
   private readonly limaCommandRunner?: LimaExecCommandFn;
+  private readonly guestHelperExecRunner?: LimaExecCommandFn;
+  private readonly ptySpawner?: GuestPtySpawnerFn;
   private readonly maxHotStageMountBytes: number;
   private readonly enableLimaGuestCleanup?: boolean;
   private onRuntimeUnexpectedExit?: (profileId: string, reason: string) => void;
   private readonly healthMonitorIntervalMs?: number;
 
   private readonly runtimes = new Map<string, ActiveManagedRuntime>();
+  private readonly guestPtySessions = new Map<string, ActiveGuestPtySession>();
+  private readonly guestOpenUrlWatchers = new Map<string, () => void>();
   private readonly inFlightLimaStarts = new Map<
     string,
     { vmName: string; mounts: readonly AuthorizedMount[] }
@@ -832,6 +1361,8 @@ export class ProfileRuntimeManager {
     this.tunnelResilience = options.tunnelResilience;
     this.limactlBinaryOverride = options.limactlBinaryOverride;
     this.limaCommandRunner = options.limaCommandRunner;
+    this.guestHelperExecRunner = options.guestHelperExecRunner;
+    this.ptySpawner = options.ptySpawner;
     this.maxHotStageMountBytes = Math.max(
       1024,
       options.maxHotStageMountBytes ?? DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES,
@@ -1007,7 +1538,14 @@ export class ProfileRuntimeManager {
     rootDir: string,
     vmName: string,
     syncedGuestScripts: boolean,
+    proxyUrl?: string | null,
   ): Promise<'already-ready' | 'compacted' | 'ensured-desktop' | 'provisioned'> {
+    const validatedProxyUrl =
+      typeof proxyUrl === 'string' && proxyUrl.trim().length > 0
+        ? assertValidGuestProxyUrl(proxyUrl, 'ensureGuestPackagesProvisionedLocked')
+        : null;
+    const proxyArgs = validatedProxyUrl ? ['--proxy-url', validatedProxyUrl] : [];
+
     const probeRes = await this.execLimaRaw(
       limactlBin,
       [
@@ -1054,6 +1592,7 @@ export class ProfileRuntimeManager {
           '-n',
           '/opt/claudedeck/guest/install-claude-guest.sh',
           '--ensure-claude-desktop',
+          ...proxyArgs,
         ],
         limaEnv,
         300_000,
@@ -1075,6 +1614,7 @@ export class ProfileRuntimeManager {
           '-n',
           '/opt/claudedeck/guest/install-claude-guest.sh',
           '--ensure-claude-desktop',
+          ...proxyArgs,
         ],
         limaEnv,
         300_000,
@@ -1099,6 +1639,7 @@ export class ProfileRuntimeManager {
           'sudo',
           '-n',
           '/opt/claudedeck/guest/install-claude-guest.sh',
+          ...proxyArgs,
         ],
         limaEnv,
         600_000,
@@ -1124,6 +1665,7 @@ export class ProfileRuntimeManager {
             '-n',
             'bash',
             '/tmp/claudedeck-warmup-install.sh',
+            ...proxyArgs,
           ],
           limaEnv,
           600_000,
@@ -1154,7 +1696,11 @@ export class ProfileRuntimeManager {
       const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
       rootDir = `/Users/Shared/.claude-vm-lima-${uid}`;
     } else {
-      rootDir = path.join(os.tmpdir(), 'claudedeck-lima-home');
+      const dirName =
+        typeof process.getuid === 'function'
+          ? `claudedeck-lima-home-${String(process.getuid())}`
+          : 'claudedeck-lima-home';
+      rootDir = path.join(os.tmpdir(), dirName);
     }
     return {
       rootDir,
@@ -1186,11 +1732,23 @@ export class ProfileRuntimeManager {
     tmpDir: string;
   }> {
     const { rootDir, limaHome, tmpDir } = this.peekLimaDirectories();
-    await fs.promises.mkdir(limaHome, { recursive: true, mode: 0o700 });
-    await fs.promises.mkdir(tmpDir, { recursive: true, mode: 0o700 });
-    await fs.promises.chmod(rootDir, 0o700);
-    await fs.promises.chmod(limaHome, 0o700);
-    await fs.promises.chmod(tmpDir, 0o700);
+    const ensureSafeOwnedLimaDir = async (dirPath: string, label: string): Promise<void> => {
+      await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+      const st = await fs.promises.lstat(dirPath);
+      if (
+        st.isSymbolicLink() ||
+        !st.isDirectory() ||
+        (typeof process.getuid === 'function' && st.uid !== process.getuid())
+      ) {
+        throw new Error(
+          `Security violation: ${label} is a symbolic link, non-directory, or owned by another user.`,
+        );
+      }
+      await fs.promises.chmod(dirPath, 0o700);
+    };
+    await ensureSafeOwnedLimaDir(rootDir, 'Lima root directory');
+    await ensureSafeOwnedLimaDir(limaHome, 'Lima home directory');
+    await ensureSafeOwnedLimaDir(tmpDir, 'Lima scratch tmp directory');
     return { rootDir, limaHome, tmpDir };
   }
 
@@ -1401,7 +1959,7 @@ export class ProfileRuntimeManager {
     profileValidatedMounts: readonly AuthorizedMount[],
     allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[],
     profileGuestUsers: readonly string[] = [],
-    options?: { warmupOnly?: boolean },
+    options?: { warmupOnly?: boolean; proxyUrl?: string },
   ): Promise<{
     mountsToHotStage: AuthorizedMount[];
     sharedBindSources: Map<string, string>;
@@ -1433,7 +1991,7 @@ export class ProfileRuntimeManager {
     profileValidatedMounts: readonly AuthorizedMount[],
     allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[],
     profileGuestUsers: readonly string[] = [],
-    options?: { warmupOnly?: boolean },
+    options?: { warmupOnly?: boolean; proxyUrl?: string },
   ): Promise<{
     mountsToHotStage: AuthorizedMount[];
     sharedBindSources: Map<string, string>;
@@ -1651,6 +2209,7 @@ export class ProfileRuntimeManager {
       rootDir,
       vmName,
       syncedGuestScripts,
+      options?.proxyUrl,
     );
 
     // If this profile was previously queued for deferred guest purge, clear it before staging
@@ -2231,6 +2790,7 @@ export class ProfileRuntimeManager {
             preflight.alignedGeo.posixLocale,
           );
 
+          const provisionProxyUrl = `http://${LIMA_HOST_PROXY_UPSTREAM}:${canonicalProfile.proxy.dedicatedMixedPort}`;
           const { mountsToHotStage, sharedBindSources } = await this.ensureLimaBaseVmReady(
             limactlBin,
             limaEnv,
@@ -2244,6 +2804,7 @@ export class ProfileRuntimeManager {
               canonicalProfile.fingerprint.guestUsers.workspaceUser,
               canonicalProfile.fingerprint.guestUsers.browserUser,
             ],
+            { proxyUrl: provisionProxyUrl },
           );
 
           // Clean up any leftover namespace/socat from a prior crashed session before re-staging
@@ -2407,6 +2968,10 @@ export class ProfileRuntimeManager {
     }
   }
 
+  public async stopProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
+    return await this.stop(profileId);
+  }
+
   public async stop(profileId: string): Promise<RuntimeInstanceInfo> {
     this.stoppingProfileIds.add(profileId);
     try {
@@ -2420,6 +2985,8 @@ export class ProfileRuntimeManager {
   private async stopUnlocked(profileId: string): Promise<RuntimeInstanceInfo> {
     this.stoppingProfileIds.add(profileId);
     try {
+    this.teardownGuestPtyForProfile(profileId);
+    this.teardownGuestOpenUrlWatcherForProfile(profileId);
     const existing = this.runtimes.get(profileId);
     let stopError: unknown = null;
     let limaStopFailed = false;
@@ -2561,8 +3128,16 @@ export class ProfileRuntimeManager {
       clearInterval(this.healthMonitorTimer);
       this.healthMonitorTimer = null;
     }
+    for (const watcherProfileId of Array.from(this.guestOpenUrlWatchers.keys())) {
+      this.teardownGuestOpenUrlWatcherForProfile(watcherProfileId);
+    }
     const profileIds = Array.from(
-      new Set([...this.runtimes.keys(), ...this.profileMutexes.keys()]),
+      new Set([
+        ...this.runtimes.keys(),
+        ...this.profileMutexes.keys(),
+        ...this.guestPtySessions.keys(),
+        ...this.guestOpenUrlWatchers.keys(),
+      ]),
     );
     const settled = await Promise.allSettled(
       profileIds.map((profileId) => this.stop(profileId)),
@@ -2807,6 +3382,7 @@ export class ProfileRuntimeManager {
           '  fi',
           'fi',
           'rm -rf --one-file-system -- "/var/lib/claudedeck/${PROFILE_ID}" "/run/claudedeck/${PROFILE_ID}"',
+          'rm -rf --one-file-system -- "/var/lib/claudedeck/profiles/${PROFILE_ID}" 2>/dev/null || true',
         ].join('\n'),
         '--',
         profileId,
@@ -3058,6 +3634,8 @@ export class ProfileRuntimeManager {
 
     this.stoppingProfileIds.add(profileId);
     try {
+      this.teardownGuestPtyForProfile(profileId);
+    this.teardownGuestOpenUrlWatcherForProfile(profileId);
       const prevVmName = active.limaVmName;
       if (active.tunnelClient) {
         await active.tunnelClient.close().catch(() => undefined);
@@ -4184,6 +4762,8 @@ export class ProfileRuntimeManager {
         );
       }
 
+      this.teardownGuestOpenUrlWatcherForProfile(profileId);
+
       if (this.shouldPurgeLimaGuestState()) {
         await this.purgeProfileGuestState(profileId);
       }
@@ -4263,30 +4843,6 @@ export class ProfileRuntimeManager {
       return candidate;
     };
 
-    const normalizedWorkRoot = path.resolve(this.workRootDir);
-    const normalizedHome = path.resolve(this.hostHomeDir);
-    const forbiddenHostPrefixes = [
-      path.join(normalizedHome, '.ssh'),
-      path.join(normalizedHome, '.gnupg'),
-      path.join(normalizedHome, '.aws'),
-      path.join(normalizedHome, '.kube'),
-      normalizedWorkRoot,
-    ];
-
-    const isForbiddenDroppedHostFile = (realFile: string): boolean => {
-      const cmpTarget = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
-      for (const prefix of forbiddenHostPrefixes) {
-        const cmpPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
-        if (
-          cmpTarget === cmpPrefix ||
-          cmpTarget.startsWith(`${cmpPrefix}${path.sep}`)
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-
     const hostStageDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claudedeck-drop-'));
     await fs.promises.chmod(hostStageDir, 0o700).catch(() => undefined);
 
@@ -4306,7 +4862,7 @@ export class ProfileRuntimeManager {
           } catch {
             throw new Error(`无法读取拖入文件 "${safeName}"，请确认文件存在且具有读取权限。`);
           }
-          if (isForbiddenDroppedHostFile(realFile)) {
+          if (this.isForbiddenHostPath(realFile)) {
             throw new Error(`安全策略拦截：禁止将敏感凭据或系统配置目录文件 "${safeName}" 拖入虚拟机。`);
           }
           const st = await fs.promises.stat(realFile);
@@ -4368,10 +4924,10 @@ export class ProfileRuntimeManager {
       const vmStageDir = `/tmp/claudedeck-drop-${nonce}`;
       const shortId = profile.id.replace(/-/g, '').slice(0, 8);
       const netnsName = `cd_prof_${shortId}`;
-      const screenW = Math.max(320, profile.fingerprint.display.screenWidth);
-      const screenH = Math.max(240, profile.fingerprint.display.screenHeight);
-      const clampedX = Math.max(12, Math.min(screenW - 12, parsed.dropX));
-      const clampedY = Math.max(12, Math.min(screenH - 12, parsed.dropY));
+      const fallbackScreenW = Math.max(320, profile.fingerprint.display.screenWidth);
+      const fallbackScreenH = Math.max(240, profile.fingerprint.display.screenHeight);
+      const rawDropX = Math.round(parsed.dropX);
+      const rawDropY = Math.round(parsed.dropY);
 
       await this.execLimaRaw(
         limactlBin,
@@ -4382,8 +4938,8 @@ export class ProfileRuntimeManager {
 
       const guestDropScript = [
         'set -euo pipefail',
-        'PROFILE_ID="$1"; NETNS_NAME="$2"; WS_USER="$3"; DROP_X="$4"; DROP_Y="$5"; STAGE_DIR="$6"',
-        'shift 6',
+        'PROFILE_ID="$1"; NETNS_NAME="$2"; WS_USER="$3"; RAW_DROP_X="$4"; RAW_DROP_Y="$5"; FALLBACK_W="$6"; FALLBACK_H="$7"; STAGE_DIR="$8"',
+        'shift 8',
         'cleanup() { rm -rf -- "${STAGE_DIR}" 2>/dev/null || true; }',
         'trap cleanup EXIT',
         'WS_ROOT="/var/lib/claudedeck/${PROFILE_ID}/homes/ws"',
@@ -4410,12 +4966,59 @@ export class ProfileRuntimeManager {
         '    GUEST_FILES+=("/home/${WS_USER}/Downloads/${fname}")',
         '  fi',
         'done',
-        'NPID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | head -n 1 || true)"',
+        'NPID=""',
+        'if [[ -f "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" ]]; then',
+        '  CAND_PID="$(cat "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || true)"',
+        '  if [[ "${CAND_PID}" =~ ^[0-9]+$ && "${CAND_PID}" -gt 1 ]] && kill -0 "${CAND_PID}" 2>/dev/null; then',
+        '    NPID="${CAND_PID}"',
+        '  fi',
+        'fi',
+        'if [[ -z "${NPID}" && -f "/run/claudedeck/${PROFILE_ID}/namespace.pid" ]]; then',
+        '  PARENT_NS_PID="$(cat "/run/claudedeck/${PROFILE_ID}/namespace.pid" 2>/dev/null || true)"',
+        '  if [[ "${PARENT_NS_PID}" =~ ^[0-9]+$ ]]; then',
+        '    CHILD_NS_PID="$(pgrep -P "${PARENT_NS_PID}" 2>/dev/null | head -n 1 || ps -o pid= --ppid "${PARENT_NS_PID}" 2>/dev/null | awk \'NR==1{print $1}\' || true)"',
+        '    if [[ "${CHILD_NS_PID}" =~ ^[0-9]+$ && "${CHILD_NS_PID}" -gt 1 ]] && kill -0 "${CHILD_NS_PID}" 2>/dev/null; then',
+        '      NPID="${CHILD_NS_PID}"',
+        '    fi',
+        '  fi',
+        'fi',
+        'if [[ -z "${NPID}" ]]; then',
+        '  NPID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | tail -n 1 || true)"',
+        'fi',
         'if [[ -z "${NPID}" ]]; then',
         '  echo "CLAUDEDECK_DROP_METHOD=staged-only"',
         '  exit 0',
         'fi',
-        'nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY=":2" XAUTHORITY="/run/desktop-session/ws/Xauthority" XDG_RUNTIME_DIR="/tmp/xdg-${WS_USER}" PATH="/usr/bin:/bin" python3 - "${DROP_X}" "${DROP_Y}" "${GUEST_FILES[@]}" <<\'PYEOF\'',
+        'WS_DISPLAY=":2"',
+        'BOOT_ENV_FILE="/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env"',
+        'if [[ -f "${BOOT_ENV_FILE}" && ! -L "${BOOT_ENV_FILE}" ]]; then',
+        '  while IFS=\'=\' read -r bk bv || [[ -n "${bk}" ]]; do',
+        '    if [[ "${bk}" == "VNC_DISPLAY" && "${bv}" =~ ^:[0-9]{1,4}$ ]]; then WS_DISPLAY="${bv}"; fi',
+        '  done < "${BOOT_ENV_FILE}"',
+        'fi',
+        'LIVE_W="${FALLBACK_W}"',
+        'LIVE_H="${FALLBACK_H}"',
+        'GEOM_OUT="$(nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY="${WS_DISPLAY}" XAUTHORITY="/run/desktop-session/ws/Xauthority" PATH="/usr/bin:/bin" sh -c \'if command -v xwininfo >/dev/null 2>&1; then xwininfo -root 2>/dev/null; elif command -v xdpyinfo >/dev/null 2>&1; then xdpyinfo 2>/dev/null; fi\' || true)"',
+        'if [[ "${GEOM_OUT}" =~ Width:[[:space:]]*([0-9]+) ]]; then',
+        '  PARSED_W="${BASH_REMATCH[1]}"',
+        '  if [[ "${GEOM_OUT}" =~ Height:[[:space:]]*([0-9]+) ]]; then',
+        '    PARSED_H="${BASH_REMATCH[1]}"',
+        '    if (( PARSED_W >= 320 && PARSED_H >= 240 )); then LIVE_W="${PARSED_W}"; LIVE_H="${PARSED_H}"; fi',
+        '  fi',
+        'elif [[ "${GEOM_OUT}" =~ dimensions:[[:space:]]*([0-9]+)x([0-9]+)[[:space:]]+pixels ]]; then',
+        '  PARSED_W="${BASH_REMATCH[1]}"',
+        '  PARSED_H="${BASH_REMATCH[2]}"',
+        '  if (( PARSED_W >= 320 && PARSED_H >= 240 )); then LIVE_W="${PARSED_W}"; LIVE_H="${PARSED_H}"; fi',
+        'fi',
+        'DROP_X="${RAW_DROP_X}"',
+        'DROP_Y="${RAW_DROP_Y}"',
+        'MAX_X=$(( LIVE_W - 12 ))',
+        'MAX_Y=$(( LIVE_H - 12 ))',
+        'if (( DROP_X < 12 )); then DROP_X=12; elif (( DROP_X > MAX_X )); then DROP_X="${MAX_X}"; fi',
+        'if (( DROP_Y < 12 )); then DROP_Y=12; elif (( DROP_Y > MAX_Y )); then DROP_Y="${MAX_Y}"; fi',
+        'echo "CLAUDEDECK_DROP_GEOMETRY=${LIVE_W}x${LIVE_H}"',
+        'echo "CLAUDEDECK_DROP_COORDS=${DROP_X},${DROP_Y}"',
+        'nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY="${WS_DISPLAY}" XAUTHORITY="/run/desktop-session/ws/Xauthority" XDG_RUNTIME_DIR="/tmp/xdg-${WS_USER}" PATH="/usr/bin:/bin" python3 - "${DROP_X}" "${DROP_Y}" "${GUEST_FILES[@]}" <<\'PYEOF\'',
         'import ctypes, ctypes.util, os, select, subprocess, sys, time, urllib.parse',
         'drop_x, drop_y = int(sys.argv[1]), int(sys.argv[2])',
         'files = [os.path.abspath(p) for p in sys.argv[3:]]',
@@ -4553,8 +5156,10 @@ export class ProfileRuntimeManager {
           profile.id,
           netnsName,
           workspaceUser,
-          String(clampedX),
-          String(clampedY),
+          String(rawDropX),
+          String(rawDropY),
+          String(fallbackScreenW),
+          String(fallbackScreenH),
           vmStageDir,
           ...stagedNames,
         ],
@@ -4762,4 +5367,3461 @@ export class ProfileRuntimeManager {
       ],
     };
   }
+
+  private async resolveRunningLimaExecutionContext(options?: {
+    assumeRunningIfActive?: boolean;
+  }): Promise<{
+    limactlBin: string;
+    limaEnv: Record<string, string>;
+    rootDir: string;
+    limaHome: string;
+    vmName: string;
+    vmStatus: BaseVmStatus;
+  } | null> {
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin || (!this.autoExecLima && !this.limaCommandRunner)) {
+      return null;
+    }
+
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    if (!fs.existsSync(limaHome) && !this.limaCommandRunner) {
+      return {
+        limactlBin,
+        limaEnv: {},
+        rootDir,
+        limaHome,
+        vmName: this.limaVmName,
+        vmStatus: 'not-created',
+      };
+    }
+
+    if (!this.limaCommandRunner) {
+      await this.resolveLimaDirectories();
+    }
+    const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+    if (options?.assumeRunningIfActive && !this.limaCommandRunner) {
+      for (const rt of this.runtimes.values()) {
+        if (rt.info.status === 'running' && rt.limaVmName === this.limaVmName) {
+          return {
+            limactlBin,
+            limaEnv,
+            rootDir,
+            limaHome,
+            vmName: this.limaVmName,
+            vmStatus: 'running',
+          };
+        }
+      }
+    }
+    const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+    const statuses = parseLimaListStatuses(String(listRes.stdout));
+    const rawStatus = statuses.get(this.limaVmName);
+    const vmStatus: BaseVmStatus = !rawStatus
+      ? 'not-created'
+      : rawStatus.trim().toLowerCase() === 'running'
+        ? 'running'
+        : 'stopped';
+    return {
+      limactlBin,
+      limaEnv,
+      rootDir,
+      limaHome,
+      vmName: this.limaVmName,
+      vmStatus,
+    };
+  }
+
+  private isForbiddenHostPath(realOrResolvedPath: string): boolean {
+    const safeRealpath = (candidate: string): string | null => {
+      try {
+        return fs.realpathSync(candidate);
+      } catch {
+        return null;
+      }
+    };
+    const homeBases = new Set<string>([path.resolve(this.hostHomeDir)]);
+    const realHome = safeRealpath(this.hostHomeDir);
+    if (realHome) homeBases.add(realHome);
+
+    const workBases = new Set<string>([path.resolve(this.workRootDir)]);
+    const realWork = safeRealpath(this.workRootDir);
+    if (realWork) workBases.add(realWork);
+
+    const forbiddenPrefixes: string[] = [...workBases];
+    for (const hb of homeBases) {
+      forbiddenPrefixes.push(
+        path.join(hb, '.ssh'),
+        path.join(hb, '.gnupg'),
+        path.join(hb, '.aws'),
+        path.join(hb, '.kube'),
+        path.join(hb, '.claude'),
+        path.join(hb, '.claude.json'),
+        path.join(hb, '.config'),
+        path.join(hb, '.netrc'),
+        path.join(hb, '.git-credentials'),
+        path.join(hb, '.npmrc'),
+        path.join(hb, '.pypirc'),
+        path.join(hb, 'Library', 'Keychains'),
+        path.join(hb, 'Library', 'Application Support', 'Claude-VM'),
+        path.join(hb, 'Library', 'Application Support', 'claudedeck-desktop'),
+        path.join(hb, 'AppData', 'Roaming', 'Claude-VM'),
+        path.join(hb, 'AppData', 'Local', 'Claude-VM'),
+      );
+    }
+
+    const cmpTarget =
+      process.platform === 'win32' ? realOrResolvedPath.toLowerCase() : realOrResolvedPath;
+    for (const prefix of forbiddenPrefixes) {
+      const cmpPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
+      if (cmpTarget === cmpPrefix || cmpTarget.startsWith(`${cmpPrefix}${path.sep}`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public async pollGuestClaudeStreamEvents(
+    profile: Profile,
+    cursorByteOffset?: number,
+  ): Promise<PollGuestClaudeStreamEventsResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const safeOffset =
+      typeof cursorByteOffset === 'number' &&
+      Number.isFinite(cursorByteOffset) &&
+      cursorByteOffset > 0
+        ? Math.floor(cursorByteOffset)
+        : 0;
+
+    const parseJsonlSlice = (
+      rawBuffer: Buffer,
+      baseOffset: number,
+    ): PollGuestClaudeStreamEventsResult => {
+      const lastNewlineIdx = rawBuffer.lastIndexOf(0x0a);
+      if (lastNewlineIdx < 0) {
+        return { events: [], nextByteOffset: baseOffset };
+      }
+      const completeSlice = rawBuffer.subarray(0, lastNewlineIdx + 1);
+      const nextByteOffset = baseOffset + completeSlice.byteLength;
+      const events: GuestClaudeStreamEvent[] = [];
+      for (const rawLine of completeSlice.toString('utf8').split('\n')) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (
+            typeof parsed.turnId === 'string' &&
+            parsed.turnId.length > 0 &&
+            typeof parsed.text === 'string' &&
+            typeof parsed.isFinal === 'boolean' &&
+            typeof parsed.updatedAt === 'string'
+          ) {
+            events.push({
+              turnId: parsed.turnId,
+              text: parsed.text,
+              isFinal: parsed.isFinal,
+              updatedAt: parsed.updatedAt,
+            });
+          }
+        } catch {
+          // Ignore malformed JSONL lines
+        }
+      }
+      return { events, nextByteOffset };
+    };
+
+    const limaCtx =
+      profile.runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
+        : null;
+
+    if (limaCtx && limaCtx.vmStatus === 'running') {
+      const pyPollScript = [
+        'import json, os, sys',
+        'pid = sys.argv[1]',
+        'req_off = int(sys.argv[2])',
+        'candidates = [',
+        '    f"/var/lib/claudedeck/{pid}/homes/ws/.cache/claudedeck-stream.jsonl",',
+        '    f"/var/lib/claudedeck/profiles/{pid}/homes/ws/.cache/claudedeck-stream.jsonl",',
+        ']',
+        'stream_path = None',
+        'for cand in candidates:',
+        '    if os.path.exists(cand) and not os.path.islink(cand):',
+        '        stream_path = cand',
+        '        break',
+        'if not stream_path:',
+        '    print(json.dumps({"events": [], "nextByteOffset": 0}))',
+        '    sys.exit(0)',
+        'st = os.lstat(stream_path)',
+        'if not os.path.isfile(stream_path) or os.path.islink(stream_path):',
+        '    print(json.dumps({"events": [], "nextByteOffset": 0}))',
+        '    sys.exit(0)',
+        'start_off = 0 if st.st_size < req_off else req_off',
+        'with open(stream_path, "rb") as fh:',
+        '    fh.seek(start_off)',
+        '    chunk = fh.read(524288)',
+        'nl = chunk.rfind(b"\\n")',
+        'if nl < 0:',
+        '    print(json.dumps({"events": [], "nextByteOffset": start_off}))',
+        '    sys.exit(0)',
+        'valid_bytes = chunk[:nl + 1]',
+        'next_off = start_off + len(valid_bytes)',
+        'out_events = []',
+        'for line in valid_bytes.decode("utf-8", errors="replace").split("\\n"):',
+        '    s = line.strip()',
+        '    if not s: continue',
+        '    try:',
+        '        obj = json.loads(s)',
+        '        if isinstance(obj, dict) and isinstance(obj.get("turnId"), str) and isinstance(obj.get("text"), str) and isinstance(obj.get("isFinal"), bool) and isinstance(obj.get("updatedAt"), str):',
+        '            out_events.append({"turnId": obj["turnId"], "text": obj["text"], "isFinal": obj["isFinal"], "updatedAt": obj["updatedAt"]})',
+        '    except Exception:',
+        '        pass',
+        'print(json.dumps({"events": out_events, "nextByteOffset": next_off}))',
+      ].join('\n');
+
+      const { stdout } = await this.execLimaRaw(
+        limaCtx.limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/python3',
+          '-c',
+          pyPollScript,
+          safeProfileId,
+          String(safeOffset),
+        ],
+        limaCtx.limaEnv,
+        15_000,
+      );
+      const parsed = JSON.parse(stdout.trim() || '{"events":[],"nextByteOffset":0}') as {
+        events?: GuestClaudeStreamEvent[];
+        nextByteOffset?: number;
+      };
+      return {
+        events: Array.isArray(parsed.events) ? parsed.events : [],
+        nextByteOffset:
+          typeof parsed.nextByteOffset === 'number' && Number.isFinite(parsed.nextByteOffset)
+            ? Math.max(0, Math.floor(parsed.nextByteOffset))
+            : 0,
+      };
+    }
+
+    const localStreamPath = path.join(
+      this.workRootDir,
+      'runtimes',
+      safeProfileId,
+      'homes',
+      'ws',
+      '.cache',
+      'claudedeck-stream.jsonl',
+    );
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.lstat(localStreamPath);
+    } catch {
+      return { events: [], nextByteOffset: 0 };
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { events: [], nextByteOffset: 0 };
+    }
+    const effectiveOffset = st.size < safeOffset ? 0 : safeOffset;
+    const maxRead = Math.min(512 * 1024, Math.max(0, st.size - effectiveOffset));
+    if (maxRead === 0) {
+      return { events: [], nextByteOffset: effectiveOffset };
+    }
+    const fh = await fs.promises.open(localStreamPath, 'r');
+    try {
+      const buf = Buffer.alloc(maxRead);
+      const { bytesRead } = await fh.read(buf, 0, maxRead, effectiveOffset);
+      return parseJsonlSlice(buf.subarray(0, bytesRead), effectiveOffset);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  public async probeGuestClaudeAuthTelemetry(
+    profile: Profile,
+  ): Promise<GuestClaudeAuthTelemetry | null> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const limaCtx =
+      profile.runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext()
+        : null;
+
+    if (limaCtx && limaCtx.vmStatus === 'running') {
+      const pyAuthProbe = [
+        'import json, os, re, sqlite3, sys',
+        'pid = sys.argv[1]',
+        'candidates = [',
+        '    f"/var/lib/claudedeck/{pid}/homes/ws",',
+        '    f"/var/lib/claudedeck/profiles/{pid}/homes/ws",',
+        ']',
+        'ws_home = None',
+        'for c in candidates:',
+        '    if os.path.isdir(c) and not os.path.islink(c):',
+        '        ws_home = c',
+        '        break',
+        'if not ws_home:',
+        '    print("null")',
+        '    sys.exit(0)',
+        'email_re = re.compile(r"^[A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9.-]{1,128}\\.[A-Za-z]{2,24}$")',
+        'plan_re = re.compile(r"^[A-Za-z0-9 _+-]{1,32}$")',
+        'desktop_ok = False',
+        'code_ok = False',
+        'email_val = None',
+        'plan_val = None',
+        'def pick_meta(obj):',
+        '    global email_val, plan_val',
+        '    if not isinstance(obj, dict): return',
+        '    for k in ("emailAddress", "email"):',
+        '        v = obj.get(k)',
+        '        if not email_val and isinstance(v, str) and email_re.match(v.strip()):',
+        '            email_val = v.strip()',
+        '    for k in ("subscriptionType", "billingType", "planType", "plan"):',
+        '        v = obj.get(k)',
+        '        if not plan_val and isinstance(v, str) and plan_re.match(v.strip()) and not v.strip().startswith(("sk-", "eyJ", "Bearer")):',
+        '            plan_val = v.strip()',
+        'creds_file = os.path.join(ws_home, ".claude", ".credentials.json")',
+        'if os.path.isfile(creds_file) and not os.path.islink(creds_file) and os.path.getsize(creds_file) > 2:',
+        '    try:',
+        '        cdata = json.load(open(creds_file, "r", encoding="utf-8"))',
+        '        if isinstance(cdata, dict) and bool(cdata.get("claudeAiOauth") or cdata.get("accessToken") or cdata.get("authorized")):',
+        '            code_ok = True',
+        '    except Exception:',
+        '        code_ok = True',
+        'for meta_rel in (".claude.json", os.path.join(".claude", "config.json")):',
+        '    mp = os.path.join(ws_home, meta_rel)',
+        '    if os.path.isfile(mp) and not os.path.islink(mp) and os.path.getsize(mp) <= 2097152:',
+        '        try:',
+        '            mdata = json.load(open(mp, "r", encoding="utf-8"))',
+        '            if isinstance(mdata, dict):',
+        '                oa = mdata.get("oauthAccount")',
+        '                if isinstance(oa, dict):',
+        '                    pick_meta(oa)',
+        '                    if oa.get("emailAddress") or oa.get("accountUuid"):',
+        '                        code_ok = True',
+        '                pick_meta(mdata)',
+        '        except Exception:',
+        '            pass',
+        'claude_cfg_dir = os.path.join(ws_home, ".config", "Claude")',
+        'if os.path.isdir(claude_cfg_dir) and not os.path.islink(claude_cfg_dir):',
+        '    desk_cfg = os.path.join(claude_cfg_dir, "config.json")',
+        '    if os.path.isfile(desk_cfg) and not os.path.islink(desk_cfg) and os.path.getsize(desk_cfg) <= 2097152:',
+        '        try:',
+        '            ddata = json.load(open(desk_cfg, "r", encoding="utf-8"))',
+        '            if isinstance(ddata, dict):',
+        '                pick_meta(ddata)',
+        '                if isinstance(ddata.get("account"), dict): pick_meta(ddata["account"])',
+        '                if any(k.startswith("oauth") or k in ("sessionAuthenticated", "userId", "accountUuid") for k in ddata.keys()):',
+        '                    desktop_ok = True',
+        '        except Exception:',
+        '            pass',
+        '    cookies_db = os.path.join(claude_cfg_dir, "Cookies")',
+        '    if not desktop_ok and os.path.isfile(cookies_db) and not os.path.islink(cookies_db) and os.path.getsize(cookies_db) > 0:',
+        '        try:',
+        '            conn = sqlite3.connect(f"file:{cookies_db}?mode=ro&immutable=1", uri=True, timeout=1.0)',
+        '            cur = conn.execute("SELECT 1 FROM cookies WHERE host_key LIKE \'%claude.ai\' AND name IN (\'sessionKey\', \'lastActiveOrg\') LIMIT 1")',
+        '            if cur.fetchone() is not None:',
+        '                desktop_ok = True',
+        '            conn.close()',
+        '        except Exception:',
+        '            pass',
+        'print(json.dumps({"desktopAuthorized": desktop_ok, "codeAuthorized": code_ok, "email": email_val, "plan": plan_val}))',
+      ].join('\n');
+
+      const { stdout } = await this.execLimaRaw(
+        limaCtx.limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/python3',
+          '-c',
+          pyAuthProbe,
+          safeProfileId,
+        ],
+        limaCtx.limaEnv,
+        15_000,
+      );
+      const trimmed = stdout.trim();
+      if (!trimmed || trimmed === 'null') {
+        return null;
+      }
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      return {
+        desktopAuthorized: Boolean(parsed.desktopAuthorized),
+        codeAuthorized: Boolean(parsed.codeAuthorized),
+        email: sanitizeTelemetryEmail(parsed.email),
+        plan: sanitizeTelemetryPlan(parsed.plan),
+      };
+    }
+
+    const localWsHome = path.join(this.workRootDir, 'runtimes', safeProfileId, 'homes', 'ws');
+    let wsStat: fs.Stats;
+    try {
+      wsStat = await fs.promises.lstat(localWsHome);
+    } catch {
+      return null;
+    }
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) {
+      return null;
+    }
+
+    let desktopAuthorized = false;
+    let codeAuthorized = false;
+    let email: string | null = null;
+    let plan: string | null = null;
+
+    const inspectJsonMeta = async (filePath: string): Promise<Record<string, unknown> | null> => {
+      try {
+        const st = await fs.promises.lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > 2 * 1024 * 1024) {
+          return null;
+        }
+        const parsed = JSON.parse(await fs.promises.readFile(filePath, 'utf8')) as unknown;
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const pickMeta = (obj: Record<string, unknown>): void => {
+      email ??= sanitizeTelemetryEmail(obj.emailAddress ?? obj.email);
+      plan ??= sanitizeTelemetryPlan(
+        obj.subscriptionType ?? obj.billingType ?? obj.planType ?? obj.plan,
+      );
+    };
+
+    const credsObj = await inspectJsonMeta(path.join(localWsHome, '.claude', '.credentials.json'));
+    if (credsObj && Boolean(credsObj.claudeAiOauth || credsObj.accessToken || credsObj.authorized)) {
+      codeAuthorized = true;
+    }
+
+    for (const rel of ['.claude.json', path.join('.claude', 'config.json')]) {
+      const metaObj = await inspectJsonMeta(path.join(localWsHome, rel));
+      if (metaObj) {
+        const oauthAcc = metaObj.oauthAccount;
+        if (typeof oauthAcc === 'object' && oauthAcc !== null && !Array.isArray(oauthAcc)) {
+          const accRec = oauthAcc as Record<string, unknown>;
+          pickMeta(accRec);
+          if (accRec.emailAddress || accRec.accountUuid) {
+            codeAuthorized = true;
+          }
+        }
+        pickMeta(metaObj);
+      }
+    }
+
+    const desktopCfg = await inspectJsonMeta(
+      path.join(localWsHome, '.config', 'Claude', 'config.json'),
+    );
+    if (desktopCfg) {
+      pickMeta(desktopCfg);
+      if (typeof desktopCfg.account === 'object' && desktopCfg.account !== null) {
+        pickMeta(desktopCfg.account as Record<string, unknown>);
+      }
+      if (
+        Object.keys(desktopCfg).some(
+          (k) =>
+            k.startsWith('oauth') ||
+            k === 'sessionAuthenticated' ||
+            k === 'userId' ||
+            k === 'accountUuid',
+        )
+      ) {
+        desktopAuthorized = true;
+      }
+    }
+
+    return {
+      desktopAuthorized,
+      codeAuthorized,
+      email,
+      plan,
+    };
+  }
+
+  private resolveLocalFallbackWsHome(profileId: string): string {
+    return path.join(this.workRootDir, 'runtimes', profileId, 'homes', 'ws');
+  }
+
+  private async inspectLocalFallbackWsAncestors(
+    safeProfileId: string,
+  ): Promise<{ wsBase: string; wsExists: boolean }> {
+    const resolvedWorkRoot = path.resolve(this.workRootDir);
+    try {
+      const rootSt = await fs.promises.lstat(resolvedWorkRoot);
+      if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+        throw new Error('Security violation: symlinked or invalid workRootDir.');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        return {
+          wsBase: path.join(resolvedWorkRoot, 'runtimes', safeProfileId, 'homes', 'ws'),
+          wsExists: false,
+        };
+      }
+      throw err;
+    }
+
+    let cur = resolvedWorkRoot;
+    for (const seg of ['runtimes', safeProfileId, 'homes', 'ws']) {
+      cur = path.join(cur, seg);
+      try {
+        const st = await fs.promises.lstat(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error('Security violation: symlinked guest ws home.');
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          return {
+            wsBase: path.join(resolvedWorkRoot, 'runtimes', safeProfileId, 'homes', 'ws'),
+            wsExists: false,
+          };
+        }
+        throw err;
+      }
+    }
+    return { wsBase: cur, wsExists: true };
+  }
+
+  private async ensureLocalFallbackJailRoot(
+    safeProfileId: string,
+    leafDirName: string,
+  ): Promise<string> {
+    const resolvedWorkRoot = path.resolve(this.workRootDir);
+    await fs.promises.mkdir(resolvedWorkRoot, { recursive: true, mode: 0o700 });
+    const rootSt = await fs.promises.lstat(resolvedWorkRoot);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error('Security violation: symlinked or invalid workRootDir.');
+    }
+
+    let cur = resolvedWorkRoot;
+    for (const seg of ['runtimes', safeProfileId, 'homes', 'ws']) {
+      cur = path.join(cur, seg);
+      try {
+        const preSt = await fs.promises.lstat(cur);
+        if (preSt.isSymbolicLink() || !preSt.isDirectory()) {
+          throw new Error('Security violation: symlinked guest workspace home.');
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+          throw err;
+        }
+        await fs.promises.mkdir(cur, { recursive: true, mode: 0o700 });
+        const postSt = await fs.promises.lstat(cur);
+        if (postSt.isSymbolicLink() || !postSt.isDirectory()) {
+          throw new Error('Security violation: symlinked guest workspace home.');
+        }
+      }
+    }
+
+    const jailRoot = path.join(cur, leafDirName);
+    try {
+      const preJail = await fs.promises.lstat(jailRoot);
+      if (preJail.isSymbolicLink() || !preJail.isDirectory()) {
+        throw new Error('Security violation: symlinked guest jail root.');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+        throw err;
+      }
+      await fs.promises.mkdir(jailRoot, { recursive: true, mode: 0o755 });
+      const postJail = await fs.promises.lstat(jailRoot);
+      if (postJail.isSymbolicLink() || !postJail.isDirectory()) {
+        throw new Error('Security violation: symlinked guest jail root.');
+      }
+    }
+    return jailRoot;
+  }
+
+  private async assertLocalNoSymlinkChain(
+    jailRoot: string,
+    relSegments: readonly string[],
+  ): Promise<string> {
+    const jailSt = await fs.promises.lstat(jailRoot);
+    if (jailSt.isSymbolicLink() || !jailSt.isDirectory()) {
+      throw new Error('Security violation: symlinked guest jail root.');
+    }
+    let cur = jailRoot;
+    for (const seg of relSegments) {
+      cur = path.join(cur, seg);
+      let segSt: fs.Stats;
+      try {
+        segSt = await fs.promises.lstat(cur);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          throw new Error('Requested guest path does not exist.');
+        }
+        throw err;
+      }
+      if (segSt.isSymbolicLink()) {
+        throw new Error('Security violation: symlink encountered in relativePath.');
+      }
+    }
+    return cur;
+  }
+
+  private async assertLocalRealpathContained(
+    jailRoot: string,
+    targetPath: string,
+    allowEqual: boolean,
+  ): Promise<void> {
+    const realJail = await fs.promises.realpath(jailRoot);
+    const realTarget = await fs.promises.realpath(targetPath);
+    const rel = path.relative(realJail, realTarget);
+    if (allowEqual) {
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error('Security violation: target resolves outside jailRoot.');
+      }
+      return;
+    }
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('Security violation: target resolves outside jailRoot.');
+    }
+  }
+
+  private async openRegularFileReadNoFollow(filePath: string): Promise<fs.promises.FileHandle> {
+    const preSt = await fs.promises.lstat(filePath);
+    if (preSt.isSymbolicLink() || !preSt.isFile()) {
+      throw new Error('Security violation: target is not a regular file.');
+    }
+    if (preSt.size > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+      throw new Error('File exceeds 256 MiB maximum size limit.');
+    }
+    const openFlags =
+      process.platform === 'win32'
+        ? 'r'
+        : fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fh = await fs.promises.open(filePath, openFlags);
+    try {
+      const fst = await fh.stat();
+      if (!fst.isFile() || fst.size > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+        throw new Error('Security violation: file exceeds 256 MiB limit or is non-regular.');
+      }
+      return fh;
+    } catch (err) {
+      await fh.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async streamFileHandleToPartFile(
+    srcFh: fs.promises.FileHandle,
+    partPath: string,
+    sizeLimitMessage: string,
+  ): Promise<{ bytesWritten: number; sha256: string }> {
+    const hash = crypto.createHash('sha256');
+    let bytesWritten = 0;
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    const partFh = await fs.promises.open(partPath, 'wx', 0o600);
+    try {
+      while (true) {
+        const { bytesRead } = await srcFh.read(chunkBuf, 0, chunkBuf.byteLength, null);
+        if (bytesRead === 0) {
+          break;
+        }
+        bytesWritten += bytesRead;
+        if (bytesWritten > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+          throw new Error(sizeLimitMessage);
+        }
+        const slice = chunkBuf.subarray(0, bytesRead);
+        hash.update(slice);
+        let offset = 0;
+        while (offset < bytesRead) {
+          const { bytesWritten: chunkOut } = await partFh.write(slice, offset, bytesRead - offset);
+          if (chunkOut <= 0) {
+            throw new Error('Short write while streaming guest file exchange payload.');
+          }
+          offset += chunkOut;
+        }
+      }
+    } finally {
+      await partFh.close().catch(() => undefined);
+    }
+    await fs.promises.chmod(partPath, 0o600);
+    return {
+      bytesWritten,
+      sha256: hash.digest('hex'),
+    };
+  }
+
+  private async listLocalFallbackGuestFiles(
+    safeProfileId: string,
+    root: GuestFileExchangeRoot,
+    leafDirName: string,
+    subpath: string,
+  ): Promise<ListGuestFilesResult> {
+    const { wsBase, wsExists } = await this.inspectLocalFallbackWsAncestors(safeProfileId);
+    const jailRoot = path.join(wsBase, leafDirName);
+    if (!wsExists) {
+      if (subpath) {
+        throw new Error('Requested guest directory does not exist.');
+      }
+      return { root, subpath, jailRoot, entries: [] };
+    }
+
+    let jailSt: fs.Stats;
+    try {
+      jailSt = await fs.promises.lstat(jailRoot);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        if (subpath) {
+          throw new Error('Requested guest directory does not exist.');
+        }
+        return { root, subpath, jailRoot, entries: [] };
+      }
+      throw err;
+    }
+    if (jailSt.isSymbolicLink()) {
+      throw new Error('Security violation: symlinked guest jail root.');
+    }
+    if (!jailSt.isDirectory()) {
+      throw new Error('Requested guest path is not a regular directory.');
+    }
+
+    const relSegments = subpath ? subpath.split('/') : [];
+    const targetDir = await this.assertLocalNoSymlinkChain(jailRoot, relSegments);
+    const targetSt = await fs.promises.lstat(targetDir);
+    if (targetSt.isSymbolicLink() || !targetSt.isDirectory()) {
+      throw new Error('Requested guest path is not a regular directory.');
+    }
+    await this.assertLocalRealpathContained(jailRoot, targetDir, true);
+
+    const names = await fs.promises.readdir(targetDir);
+    const entries: GuestFileEntry[] = [];
+    for (const name of names) {
+      const entryPath = path.join(targetDir, name);
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.lstat(entryPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          continue;
+        }
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        continue;
+      }
+      let kind: 'file' | 'directory';
+      if (st.isDirectory()) {
+        kind = 'directory';
+      } else if (st.isFile()) {
+        kind = 'file';
+      } else {
+        continue;
+      }
+      entries.push({
+        name,
+        relativePath: subpath ? `${subpath}/${name}` : name,
+        kind,
+        sizeBytes: st.size,
+        modifiedAt: st.mtime.toISOString(),
+      });
+    }
+
+    entries.sort((a, b) => {
+      const kindDiff = (a.kind === 'directory' ? 0 : 1) - (b.kind === 'directory' ? 0 : 1);
+      if (kindDiff !== 0) return kindDiff;
+      const aLower = a.name.toLowerCase();
+      const bLower = b.name.toLowerCase();
+      return aLower < bLower ? -1 : aLower > bLower ? 1 : 0;
+    });
+
+    return {
+      root,
+      subpath,
+      jailRoot,
+      entries,
+    };
+  }
+
+  private async pullLocalFallbackGuestFileToHost(
+    safeProfileId: string,
+    leafDirName: string,
+    relativePath: string,
+    partPath: string,
+    resolvedDest: string,
+  ): Promise<PullGuestFileToHostResult> {
+    const { wsBase, wsExists } = await this.inspectLocalFallbackWsAncestors(safeProfileId);
+    if (!wsExists) {
+      throw new Error('Security violation: guest workspace home missing or symlinked.');
+    }
+    const jailRoot = path.join(wsBase, leafDirName);
+    let jailSt: fs.Stats;
+    try {
+      jailSt = await fs.promises.lstat(jailRoot);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        throw new Error('Security violation: guest jail root missing or symlinked.');
+      }
+      throw err;
+    }
+    if (jailSt.isSymbolicLink() || !jailSt.isDirectory()) {
+      throw new Error('Security violation: guest jail root missing or symlinked.');
+    }
+
+    const targetPath = await this.assertLocalNoSymlinkChain(jailRoot, relativePath.split('/'));
+    await this.assertLocalRealpathContained(jailRoot, targetPath, false);
+
+    const srcFh = await this.openRegularFileReadNoFollow(targetPath);
+    try {
+      const streamed = await this.streamFileHandleToPartFile(
+        srcFh,
+        partPath,
+        'Guest file exceeds 256 MiB maximum pull size limit.',
+      );
+      await fs.promises.rename(partPath, resolvedDest);
+      return streamed;
+    } finally {
+      await srcFh.close().catch(() => undefined);
+    }
+  }
+
+  private async pushHostFileToLocalFallbackGuest(
+    safeProfileId: string,
+    leafDirName: string,
+    candidateGuestName: string,
+    realHost: string,
+    guestPath: string,
+  ): Promise<PushHostFileToGuestResult> {
+    const jailRoot = await this.ensureLocalFallbackJailRoot(safeProfileId, leafDirName);
+    const realJail = await fs.promises.realpath(jailRoot);
+    const destTarget = path.join(jailRoot, candidateGuestName);
+
+    const assertDestTargetNotSymlinkOrDir = async (): Promise<void> => {
+      try {
+        const destSt = await fs.promises.lstat(destTarget);
+        if (destSt.isSymbolicLink() || destSt.isDirectory()) {
+          throw new Error(
+            'Security violation: refusing to overwrite symlink or directory in guest.',
+          );
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+    };
+
+    await assertDestTargetNotSymlinkOrDir();
+    const realParent = await fs.promises.realpath(path.dirname(destTarget));
+    if (realParent !== realJail) {
+      throw new Error('Security violation: destination parent escapes jailRoot.');
+    }
+
+    const partTarget = path.join(
+      jailRoot,
+      `.${candidateGuestName}.${process.pid}-${crypto.randomBytes(6).toString('hex')}.part`,
+    );
+    const srcFh = await this.openRegularFileReadNoFollow(realHost);
+    try {
+      const streamed = await this.streamFileHandleToPartFile(
+        srcFh,
+        partTarget,
+        'Host file exceeds 256 MiB maximum push size limit.',
+      );
+      await assertDestTargetNotSymlinkOrDir();
+      await fs.promises.rename(partTarget, destTarget);
+      return {
+        guestPath,
+        bytesWritten: streamed.bytesWritten,
+      };
+    } catch (err) {
+      await fs.promises.rm(partTarget, { force: true }).catch(() => undefined);
+      throw err;
+    } finally {
+      await srcFh.close().catch(() => undefined);
+    }
+  }
+
+  public async listGuestFiles(
+    profile: Profile,
+    input?: ListGuestFilesInput,
+  ): Promise<ListGuestFilesResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const root: GuestFileExchangeRoot = input?.root === 'workspace' ? 'workspace' : 'downloads';
+    if (input?.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
+      throw new Error(`Invalid guest file root "${String(input.root)}".`);
+    }
+    const subpath = validateGuestRelativePath(input?.subpath, {
+      allowEmpty: true,
+      label: 'subpath',
+    });
+    const leafDirName = root === 'downloads' ? 'Downloads' : 'workspace';
+
+    const pyListScript = [
+      'import datetime, json, os, sys',
+      'mode, pid, leaf_name, rel_sub, local_ws = sys.argv[1:6]',
+      'if mode == "vm":',
+      '    prof_jail_ws = f"/var/lib/claudedeck/profiles/{pid}/homes/ws"',
+      '    legacy_ws = f"/var/lib/claudedeck/{pid}/homes/ws"',
+      '    ws_base = prof_jail_ws if (os.path.exists(prof_jail_ws) or not os.path.exists(legacy_ws)) else legacy_ws',
+      'else:',
+      '    ws_base = local_ws',
+      'def assert_no_symlink_chain(start_root, target_path):',
+      '    cur = os.path.abspath(start_root)',
+      '    rel = os.path.relpath(os.path.abspath(target_path), cur)',
+      '    if rel.startswith("..") or os.path.isabs(rel):',
+      '        raise RuntimeError("Security violation: path escapes jail root")',
+      '    if os.path.islink(cur):',
+      '        raise RuntimeError("Security violation: symlinked workspace root")',
+      '    if rel == ".": return',
+      '    for seg in rel.split(os.sep):',
+      '        cur = os.path.join(cur, seg)',
+      '        if os.path.islink(cur):',
+      '            raise RuntimeError("Security violation: symlink encountered in jailed path")',
+      'if os.path.islink(ws_base):',
+      '    raise RuntimeError("Security violation: symlinked guest ws home")',
+      'jail_root = os.path.join(ws_base, leaf_name)',
+      'if os.path.islink(jail_root):',
+      '    raise RuntimeError("Security violation: symlinked guest jail root")',
+      'if not os.path.exists(jail_root):',
+      '    if rel_sub:',
+      '        raise RuntimeError("Requested guest directory does not exist")',
+      '    print(json.dumps({"jailRoot": jail_root, "entries": []}))',
+      '    sys.exit(0)',
+      'real_jail = os.path.realpath(jail_root)',
+      'target_dir = os.path.join(jail_root, *rel_sub.split("/")) if rel_sub else jail_root',
+      'assert_no_symlink_chain(jail_root, target_dir)',
+      'if os.path.islink(target_dir) or not os.path.isdir(target_dir):',
+      '    raise RuntimeError("Requested guest path is not a regular directory")',
+      'real_target = os.path.realpath(target_dir)',
+      'if real_target != real_jail and not real_target.startswith(real_jail + os.sep):',
+      '    raise RuntimeError("Security violation: target resolves outside jail root")',
+      'items = []',
+      'with os.scandir(target_dir) as it:',
+      '    for entry in it:',
+      '        if entry.is_symlink():',
+      '            continue',
+      '        st = entry.stat(follow_symlinks=False)',
+      '        if entry.is_dir(follow_symlinks=False):',
+      '            kind = "directory"',
+      '        elif entry.is_file(follow_symlinks=False):',
+      '            kind = "file"',
+      '        else:',
+      '            continue',
+      '        entry_rel = f"{rel_sub}/{entry.name}" if rel_sub else entry.name',
+      '        mtime = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat().replace("+00:00", "Z")',
+      '        items.append({"name": entry.name, "relativePath": entry_rel, "kind": kind, "sizeBytes": int(st.st_size), "modifiedAt": mtime})',
+      'items.sort(key=lambda x: (0 if x["kind"] == "directory" else 1, x["name"].lower()))',
+      'print(json.dumps({"jailRoot": jail_root, "entries": items}))',
+    ].join('\n');
+
+    const limaCtx =
+      profile.runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext()
+        : null;
+
+    if (!limaCtx) {
+      return await this.listLocalFallbackGuestFiles(safeProfileId, root, leafDirName, subpath);
+    }
+    if (limaCtx.vmStatus !== 'running') {
+      throw new Error(
+        `Cannot list guest files because Lima VM "${limaCtx.vmName}" is ${limaCtx.vmStatus}.`,
+      );
+    }
+    const { stdout } = await this.execLimaRaw(
+      limaCtx.limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        limaCtx.vmName,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/python3',
+        '-c',
+        pyListScript,
+        'vm',
+        safeProfileId,
+        leafDirName,
+        subpath,
+        '',
+      ],
+      limaCtx.limaEnv,
+      20_000,
+    );
+
+    const parsed = JSON.parse(stdout.trim()) as {
+      jailRoot: string;
+      entries: GuestFileEntry[];
+    };
+    return {
+      root,
+      subpath,
+      jailRoot: parsed.jailRoot,
+      entries: parsed.entries,
+    };
+  }
+
+  public async pullGuestFileToHost(
+    profile: Profile,
+    input: PullGuestFileToHostInput,
+  ): Promise<PullGuestFileToHostResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const root: GuestFileExchangeRoot = input.root === 'workspace' ? 'workspace' : 'downloads';
+    if (input.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
+      throw new Error(`Invalid guest file root "${String(input.root)}".`);
+    }
+    const relativePath = validateGuestRelativePath(input.relativePath, {
+      allowEmpty: false,
+      label: 'relativePath',
+    });
+
+    const rawDest = typeof input.destHostFilePath === 'string' ? input.destHostFilePath.trim() : '';
+    if (!rawDest || rawDest.includes('\0')) {
+      throw new Error('destHostFilePath must be a valid non-empty host file path.');
+    }
+    const resolvedDest = path.resolve(rawDest);
+    if (this.isForbiddenHostPath(resolvedDest)) {
+      throw new Error(
+        `Security violation: refusing to write pulled guest file into protected host path "${resolvedDest}".`,
+      );
+    }
+
+    const destParent = path.dirname(resolvedDest);
+    await fs.promises.mkdir(destParent, { recursive: true });
+    const realDestParent = await fs.promises.realpath(destParent);
+    if (this.isForbiddenHostPath(realDestParent)) {
+      throw new Error(
+        `Security violation: destination parent resolves inside a protected host directory.`,
+      );
+    }
+
+    try {
+      const existingStat = await fs.promises.lstat(resolvedDest);
+      if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+        throw new Error(
+          `Security violation: refusing to overwrite symlink or directory at "${resolvedDest}".`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    const leafDirName = root === 'downloads' ? 'Downloads' : 'workspace';
+    const pyPullScript = [
+      'import os, stat, sys',
+      `MAX_BYTES = ${MAX_GUEST_FILE_EXCHANGE_BYTES}`,
+      'mode, pid, leaf_name, rel_path, local_ws = sys.argv[1:6]',
+      'if mode == "vm":',
+      '    prof_jail_ws = f"/var/lib/claudedeck/profiles/{pid}/homes/ws"',
+      '    legacy_ws = f"/var/lib/claudedeck/{pid}/homes/ws"',
+      '    ws_base = prof_jail_ws if (os.path.exists(prof_jail_ws) or not os.path.exists(legacy_ws)) else legacy_ws',
+      'else:',
+      '    ws_base = local_ws',
+      'if os.path.islink(ws_base) or not os.path.isdir(ws_base):',
+      '    sys.stderr.write("Security violation: guest workspace home missing or symlinked\\n")',
+      '    sys.exit(2)',
+      'jail_root = os.path.join(ws_base, leaf_name)',
+      'if os.path.islink(jail_root) or not os.path.isdir(jail_root):',
+      '    sys.stderr.write("Security violation: guest jail root missing or symlinked\\n")',
+      '    sys.exit(2)',
+      'cur = jail_root',
+      'for seg in rel_path.split("/"):',
+      '    cur = os.path.join(cur, seg)',
+      '    if os.path.islink(cur):',
+      '        sys.stderr.write("Security violation: symlink encountered in relativePath\\n")',
+      '        sys.exit(2)',
+      'target = cur',
+      'real_jail = os.path.realpath(jail_root)',
+      'real_target = os.path.realpath(target)',
+      'if not real_target.startswith(real_jail + os.sep):',
+      '    sys.stderr.write("Security violation: target resolves outside jailRoot\\n")',
+      '    sys.exit(2)',
+      'if os.path.islink(target) or not os.path.isfile(target):',
+      '    sys.stderr.write("Security violation: target is not a regular file\\n")',
+      '    sys.exit(2)',
+      'st = os.lstat(target)',
+      'if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:',
+      '    sys.stderr.write("Security violation: file exceeds 256 MiB limit or is non-regular\\n")',
+      '    sys.exit(2)',
+      'open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)',
+      'fd = os.open(target, open_flags)',
+      'try:',
+      '    fst = os.fstat(fd)',
+      '    if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_BYTES:',
+      '        sys.stderr.write("Security violation: fstat verification failed\\n")',
+      '        sys.exit(2)',
+      '    sent = 0',
+      '    while True:',
+      '        buf = os.read(fd, 65536)',
+      '        if not buf:',
+      '            break',
+      '        sent += len(buf)',
+      '        if sent > MAX_BYTES:',
+      '            sys.stderr.write("Security violation: file grew beyond 256 MiB during read\\n")',
+      '            sys.exit(2)',
+      '        sys.stdout.buffer.write(buf)',
+      '    sys.stdout.buffer.flush()',
+      'finally:',
+      '    os.close(fd)',
+    ].join('\n');
+
+    const partPath = path.join(
+      realDestParent,
+      `.${path.basename(resolvedDest)}.${process.pid}-${crypto.randomBytes(6).toString('hex')}.part`,
+    );
+
+    const streamProcessStdoutToPart = async (
+      binary: string,
+      args: readonly string[],
+      env: Record<string, string>,
+    ): Promise<PullGuestFileToHostResult> => {
+      const hash = crypto.createHash('sha256');
+      let bytesWritten = 0;
+      const outStream = fs.createWriteStream(partPath, { mode: 0o600, flags: 'wx' });
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const stderrChunks: Buffer[] = [];
+        const child = spawn(binary, [...args], {
+          env,
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          finishErr(new Error('Timed out streaming guest file to host.'));
+        }, 120_000);
+
+        const finishErr = (err: Error): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          outStream.destroy();
+          reject(err);
+        };
+
+        outStream.once('error', (err) => {
+          child.kill('SIGKILL');
+          finishErr(err);
+        });
+
+        child.stderr.on('data', (chunk: Buffer) => {
+          if (stderrChunks.length < 32) {
+            stderrChunks.push(chunk);
+          }
+        });
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          bytesWritten += chunk.byteLength;
+          if (bytesWritten > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+            child.kill('SIGKILL');
+            finishErr(new Error('Guest file exceeds 256 MiB maximum pull size limit.'));
+            return;
+          }
+          hash.update(chunk);
+          if (!outStream.write(chunk)) {
+            child.stdout.pause();
+            outStream.once('drain', () => child.stdout.resume());
+          }
+        });
+
+        child.once('error', (err) => finishErr(err));
+        child.once('close', (code) => {
+          if (settled) return;
+          clearTimeout(timer);
+          if (code !== 0) {
+            settled = true;
+            outStream.destroy();
+            const stderrMsg = Buffer.concat(stderrChunks).toString('utf8').trim();
+            reject(
+              new Error(
+                stderrMsg || `Guest file pull failed with exit code ${String(code)}.`,
+              ),
+            );
+            return;
+          }
+          outStream.end(() => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          });
+        });
+      });
+
+      await fs.promises.chmod(partPath, 0o600);
+      await fs.promises.rename(partPath, resolvedDest);
+      return {
+        bytesWritten,
+        sha256: hash.digest('hex'),
+      };
+    };
+
+    const limaCtx =
+      profile.runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext()
+        : null;
+
+    try {
+      if (limaCtx) {
+        if (limaCtx.vmStatus !== 'running') {
+          throw new Error(
+            `Cannot pull guest file because Lima VM "${limaCtx.vmName}" is ${limaCtx.vmStatus}.`,
+          );
+        }
+        const vmArgs = [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/python3',
+          '-c',
+          pyPullScript,
+          'vm',
+          safeProfileId,
+          leafDirName,
+          relativePath,
+          '',
+        ];
+        if (this.limaCommandRunner) {
+          const { stdout } = await this.execLimaRaw(
+            limaCtx.limactlBin,
+            vmArgs,
+            limaCtx.limaEnv,
+            60_000,
+          );
+          const payload = Buffer.from(stdout, 'utf8');
+          if (payload.byteLength > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+            throw new Error('Guest file exceeds 256 MiB maximum pull size limit.');
+          }
+          const sha256 = crypto.createHash('sha256').update(payload).digest('hex');
+          await fs.promises.writeFile(partPath, payload, { mode: 0o600, flag: 'wx' });
+          await fs.promises.chmod(partPath, 0o600);
+          await fs.promises.rename(partPath, resolvedDest);
+          return {
+            bytesWritten: payload.byteLength,
+            sha256,
+          };
+        }
+        return await streamProcessStdoutToPart(limaCtx.limactlBin, vmArgs, limaCtx.limaEnv);
+      }
+
+      return await this.pullLocalFallbackGuestFileToHost(
+        safeProfileId,
+        leafDirName,
+        relativePath,
+        partPath,
+        resolvedDest,
+      );
+    } catch (err) {
+      await fs.promises.rm(partPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  public async pushHostFileToGuest(
+    profile: Profile,
+    input: PushHostFileToGuestInput,
+  ): Promise<PushHostFileToGuestResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const root: GuestFileExchangeRoot = input.root === 'workspace' ? 'workspace' : 'downloads';
+    if (input.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
+      throw new Error(`Invalid guest file root "${String(input.root)}".`);
+    }
+
+    const rawHostPath = typeof input.hostFilePath === 'string' ? input.hostFilePath.trim() : '';
+    if (!rawHostPath || rawHostPath.includes('\0')) {
+      throw new Error('hostFilePath must be a valid non-empty file path.');
+    }
+    const resolvedHost = path.resolve(rawHostPath);
+    const hostLstat = await fs.promises.lstat(resolvedHost);
+    if (hostLstat.isSymbolicLink() || !hostLstat.isFile()) {
+      throw new Error('Security violation: hostFilePath must be a regular non-symlink file.');
+    }
+    const realHost = await fs.promises.realpath(resolvedHost);
+    if (this.isForbiddenHostPath(realHost)) {
+      throw new Error(
+        'Security violation: refusing to push file from a protected host credential or runtime directory.',
+      );
+    }
+    if (hostLstat.size > MAX_GUEST_FILE_EXCHANGE_BYTES) {
+      throw new Error('Host file exceeds 256 MiB maximum push size limit.');
+    }
+
+    const candidateGuestName =
+      input.guestFileName !== undefined ? input.guestFileName : path.basename(resolvedHost);
+    if (
+      !candidateGuestName ||
+      candidateGuestName.includes('\0') ||
+      candidateGuestName.includes('\r') ||
+      candidateGuestName.includes('\n') ||
+      candidateGuestName.includes('/') ||
+      candidateGuestName.includes('\\') ||
+      candidateGuestName === '.' ||
+      candidateGuestName === '..' ||
+      candidateGuestName.startsWith('-')
+    ) {
+      throw new Error(`Invalid guestFileName "${candidateGuestName}".`);
+    }
+
+    const leafDirName = root === 'downloads' ? 'Downloads' : 'workspace';
+    const workspaceHome = profile.fingerprint.guestUsers.workspaceHome;
+    const guestPath = `${workspaceHome}/${leafDirName}/${candidateGuestName}`;
+
+    const pyInstallPushedFile = [
+      'import os, shutil, stat, sys',
+      `MAX_BYTES = ${MAX_GUEST_FILE_EXCHANGE_BYTES}`,
+      'mode, pid, leaf_name, dest_name, src_stage, local_ws = sys.argv[1:7]',
+      'if mode == "vm":',
+      '    prof_jail_ws = f"/var/lib/claudedeck/profiles/{pid}/homes/ws"',
+      '    legacy_ws = f"/var/lib/claudedeck/{pid}/homes/ws"',
+      '    if os.path.exists(legacy_ws) and not os.path.exists(prof_jail_ws):',
+      '        ws_base = legacy_ws',
+      '    else:',
+      '        ws_base = prof_jail_ws',
+      'else:',
+      '    ws_base = local_ws',
+      'try:',
+      '    if os.path.islink(src_stage) or not os.path.isfile(src_stage):',
+      '        raise RuntimeError("Security violation: staged push input is missing or symlinked")',
+      '    src_stat = os.lstat(src_stage)',
+      '    if not stat.S_ISREG(src_stat.st_mode) or src_stat.st_size > MAX_BYTES:',
+      '        raise RuntimeError("Security violation: staged push file exceeds 256 MiB")',
+      '    if os.path.exists(ws_base) and os.path.islink(ws_base):',
+      '        raise RuntimeError("Security violation: symlinked guest workspace home")',
+      '    os.makedirs(ws_base, mode=0o700, exist_ok=True)',
+      '    ws_stat = os.lstat(ws_base)',
+      '    jail_root = os.path.join(ws_base, leaf_name)',
+      '    if os.path.exists(jail_root) and os.path.islink(jail_root):',
+      '        raise RuntimeError("Security violation: symlinked guest jail root")',
+      '    os.makedirs(jail_root, mode=0o755, exist_ok=True)',
+      '    if mode == "vm" and os.geteuid() == 0:',
+      '        os.chown(jail_root, ws_stat.st_uid, ws_stat.st_gid)',
+      '    real_jail = os.path.realpath(jail_root)',
+      '    dest_target = os.path.join(jail_root, dest_name)',
+      '    if os.path.islink(dest_target) or os.path.isdir(dest_target):',
+      '        raise RuntimeError("Security violation: refusing to overwrite symlink or directory in guest")',
+      '    real_parent = os.path.realpath(os.path.dirname(dest_target))',
+      '    if real_parent != real_jail:',
+      '        raise RuntimeError("Security violation: destination parent escapes jailRoot")',
+      '    part_target = os.path.join(jail_root, f".{dest_name}.{os.getpid()}.part")',
+      '    shutil.copyfile(src_stage, part_target, follow_symlinks=False)',
+      '    os.chmod(part_target, 0o644)',
+      '    if mode == "vm" and os.geteuid() == 0:',
+      '        os.chown(part_target, ws_stat.st_uid, ws_stat.st_gid)',
+      '    os.replace(part_target, dest_target)',
+      'finally:',
+      '    if mode == "vm" and src_stage.startswith("/tmp/claudedeck-push-"):',
+      '        try: os.unlink(src_stage)',
+      '        except OSError: pass',
+    ].join('\n');
+
+    const limaCtx =
+      profile.runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext()
+        : null;
+
+    if (limaCtx) {
+      if (limaCtx.vmStatus !== 'running') {
+        throw new Error(
+          `Cannot push file to guest because Lima VM "${limaCtx.vmName}" is ${limaCtx.vmStatus}.`,
+        );
+      }
+      const vmStageFile = `/tmp/claudedeck-push-${crypto.randomBytes(8).toString('hex')}`;
+      await this.execLimaRaw(
+        limaCtx.limactlBin,
+        ['copy', realHost, `${limaCtx.vmName}:${vmStageFile}`],
+        limaCtx.limaEnv,
+        60_000,
+      );
+      await this.execLimaRaw(
+        limaCtx.limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/python3',
+          '-c',
+          pyInstallPushedFile,
+          'vm',
+          safeProfileId,
+          leafDirName,
+          candidateGuestName,
+          vmStageFile,
+          '',
+        ],
+        limaCtx.limaEnv,
+        30_000,
+      );
+      return {
+        guestPath,
+        bytesWritten: hostLstat.size,
+      };
+    }
+
+    return await this.pushHostFileToLocalFallbackGuest(
+      safeProfileId,
+      leafDirName,
+      candidateGuestName,
+      realHost,
+      guestPath,
+    );
+  }
+
+  public async getGuestPackageInfo(
+    options?: GetGuestPackageInfoOptions,
+  ): Promise<GuestPackageInfoResult> {
+    const checkedAt = new Date().toISOString();
+    const rawProxy = options?.proxyUrl;
+    const validatedProxyUrl =
+      rawProxy !== undefined && rawProxy !== null && rawProxy.trim().length > 0
+        ? assertValidGuestProxyUrl(rawProxy, 'getGuestPackageInfo')
+        : null;
+
+    const limaCtx = await this.resolveRunningLimaExecutionContext();
+    if (!limaCtx) {
+      return {
+        vmStatus: 'unavailable',
+        claudeDesktopVersion: null,
+        claudeCodeInstalledVersion: null,
+        claudeCodeLatestVersion: null,
+        updateAvailable: false,
+        checkedAt,
+      };
+    }
+    if (limaCtx.vmStatus !== 'running') {
+      return {
+        vmStatus: limaCtx.vmStatus,
+        claudeDesktopVersion: null,
+        claudeCodeInstalledVersion: null,
+        claudeCodeLatestVersion: null,
+        updateAvailable: false,
+        checkedAt,
+      };
+    }
+
+    return await this.runExclusiveLimaLifecycle(async () => {
+      await this.syncGuestScriptsIntoLimaVmLocked(
+        limaCtx.limactlBin,
+        limaCtx.limaEnv,
+        limaCtx.vmName,
+      ).catch(() => false);
+
+      const checkRemote = options?.checkRemoteLatest ?? Boolean(validatedProxyUrl);
+      const scriptArgs = ['--check-versions'];
+      if (checkRemote && validatedProxyUrl) {
+        scriptArgs.push('--proxy-url', validatedProxyUrl);
+      }
+
+      const { stdout } = await this.execLimaRaw(
+        limaCtx.limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          ...scriptArgs,
+        ],
+        limaCtx.limaEnv,
+        30_000,
+      );
+
+      const jsonLine =
+        stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .reverse()
+          .find((l) => l.startsWith('{') && l.endsWith('}')) ?? '{}';
+
+      const parsed = JSON.parse(jsonLine) as {
+        claudeDesktopVersion?: string | null;
+        claudeCodeInstalledVersion?: string | null;
+        claudeCodeLatestVersion?: string | null;
+      };
+      const claudeDesktopVersion =
+        typeof parsed.claudeDesktopVersion === 'string' && parsed.claudeDesktopVersion.trim()
+          ? parsed.claudeDesktopVersion.trim()
+          : null;
+      const claudeCodeInstalledVersion =
+        typeof parsed.claudeCodeInstalledVersion === 'string' &&
+        parsed.claudeCodeInstalledVersion.trim()
+          ? parsed.claudeCodeInstalledVersion.trim()
+          : null;
+      const claudeCodeLatestVersion =
+        typeof parsed.claudeCodeLatestVersion === 'string' && parsed.claudeCodeLatestVersion.trim()
+          ? parsed.claudeCodeLatestVersion.trim()
+          : null;
+      const updateAvailable = Boolean(
+        claudeCodeLatestVersion &&
+          claudeCodeInstalledVersion !== claudeCodeLatestVersion,
+      );
+
+      return {
+        vmStatus: 'running',
+        claudeDesktopVersion,
+        claudeCodeInstalledVersion,
+        claudeCodeLatestVersion,
+        updateAvailable,
+        checkedAt,
+      };
+    });
+  }
+
+  public async upgradeGuestPackages(
+    options: UpgradeGuestPackagesOptions,
+  ): Promise<UpgradeGuestPackagesResult> {
+    const validatedProxyUrl = assertValidGuestProxyUrl(
+      options?.proxyUrl ?? '',
+      'upgradeGuestPackages',
+    );
+    const upgradeClaudeDesktop = options.upgradeClaudeDesktop ?? true;
+    const upgradeClaudeCode = options.upgradeClaudeCode ?? true;
+    if (!upgradeClaudeDesktop && !upgradeClaudeCode) {
+      throw new Error(
+        'upgradeGuestPackages requires at least one of upgradeClaudeDesktop or upgradeClaudeCode to be true.',
+      );
+    }
+
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin || (!this.autoExecLima && !this.limaCommandRunner)) {
+      throw new Error(
+        'Fail-closed: Cannot upgrade guest packages because Lima (limactl) is unavailable.',
+      );
+    }
+
+    const { rootDir, limaHome } = this.limaCommandRunner
+      ? this.peekLimaDirectories()
+      : await this.resolveLimaDirectories();
+    const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+
+    return await this.runExclusiveLimaLifecycle(async () => {
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      const rawStatus = statuses.get(this.limaVmName);
+      if (!rawStatus) {
+        throw new Error(
+          `Cannot upgrade guest packages because Lima VM "${this.limaVmName}" has not been created yet.`,
+        );
+      }
+      if (rawStatus.trim().toLowerCase() !== 'running') {
+        await this.execLimaRaw(
+          limactlBin,
+          ['start', '--tty=false', this.limaVmName],
+          limaEnv,
+          240_000,
+        );
+      }
+
+      await this.syncGuestScriptsIntoLimaVmLocked(limactlBin, limaEnv, this.limaVmName);
+
+      const upgradeArgs = ['--upgrade-claude', '--proxy-url', validatedProxyUrl];
+      if (!upgradeClaudeDesktop) {
+        upgradeArgs.push('--no-desktop');
+      }
+      if (!upgradeClaudeCode) {
+        upgradeArgs.push('--no-code');
+      }
+
+      await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          this.limaVmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          ...upgradeArgs,
+        ],
+        limaEnv,
+        600_000,
+      );
+
+      const checkRes = await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          this.limaVmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          '--check-versions',
+        ],
+        limaEnv,
+        20_000,
+      );
+
+      const jsonLine =
+        checkRes.stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .reverse()
+          .find((l) => l.startsWith('{') && l.endsWith('}')) ?? '{}';
+      const parsed = JSON.parse(jsonLine) as {
+        claudeDesktopVersion?: string | null;
+        claudeCodeInstalledVersion?: string | null;
+      };
+
+      return {
+        ok: true,
+        proxyUrl: validatedProxyUrl,
+        proxyExitIp:
+          typeof options.proxyExitIp === 'string' && options.proxyExitIp.trim()
+            ? options.proxyExitIp.trim()
+            : null,
+        upgradedClaudeDesktop: upgradeClaudeDesktop,
+        upgradedClaudeCode: upgradeClaudeCode,
+        claudeDesktopVersion:
+          typeof parsed.claudeDesktopVersion === 'string' && parsed.claudeDesktopVersion.trim()
+            ? parsed.claudeDesktopVersion.trim()
+            : null,
+        claudeCodeInstalledVersion:
+          typeof parsed.claudeCodeInstalledVersion === 'string' &&
+          parsed.claudeCodeInstalledVersion.trim()
+            ? parsed.claudeCodeInstalledVersion.trim()
+            : null,
+        upgradedAt: new Date().toISOString(),
+      };
+    });
+  }
+
+  public async manageProfileSnapshots(
+    profile: Profile,
+    input: ManageProfileSnapshotsInput,
+  ): Promise<ManageProfileSnapshotsResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    const action = input.action;
+    if (action !== 'list' && action !== 'create' && action !== 'restore' && action !== 'delete') {
+      throw new Error(`Unsupported snapshot action "${String(action)}".`);
+    }
+
+    const assertProfileNotActive = (): void => {
+      const active = this.runtimes.get(safeProfileId);
+      if (
+        this.inFlightLimaStarts.has(safeProfileId) ||
+        active?.info.status === 'running' ||
+        active?.info.status === 'provisioning' ||
+        active?.info.status === 'verifying_egress' ||
+        active?.limaVmName !== null && active?.limaVmName !== undefined
+      ) {
+        throw new Error(
+          `Fail-closed: Cannot ${action} snapshot for profile "${safeProfileId}" while its runtime is active. Stop the profile runtime first.`,
+        );
+      }
+    };
+
+    if (action !== 'list') {
+      assertProfileNotActive();
+    }
+
+    const snapshotId =
+      action === 'create'
+        ? input.snapshotId !== undefined
+          ? assertValidSnapshotId(input.snapshotId)
+          : `snap-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`
+        : action === 'restore' || action === 'delete'
+          ? assertValidSnapshotId(input.snapshotId ?? '')
+          : input.snapshotId !== undefined
+            ? assertValidSnapshotId(input.snapshotId)
+            : '';
+
+    const sanitizedLabel = Array.from(input.label ?? 'Stopped Checkpoint')
+      .filter((ch) => {
+        const c = ch.charCodeAt(0);
+        return c >= 0x20 && c !== 0x7f;
+      })
+      .join('')
+      .trim()
+      .slice(0, 120) || 'Stopped Checkpoint';
+
+    const executeOperation = async (): Promise<ManageProfileSnapshotsResult> => {
+      if (action !== 'list') {
+        assertProfileNotActive();
+      }
+
+      const limaCtx =
+        profile.runtimeMode !== 'preview-sandbox'
+          ? await this.resolveRunningLimaExecutionContext()
+          : null;
+
+      if (limaCtx && limaCtx.vmStatus === 'running') {
+        const guestSnapshotScript = [
+          'set -euo pipefail',
+          'ACTION="$1"',
+          'PROFILE_ID="$2"',
+          'SNAP_ID="$3"',
+          'SNAP_LABEL="$4"',
+          'NOW_ISO="$5"',
+          'SHORT_ID="${PROFILE_ID//-/}"',
+          'SHORT_ID="${SHORT_ID:0:8}"',
+          'NETNS_NAME="cd_prof_${SHORT_ID}"',
+          'if [[ "${ACTION}" != "list" ]]; then',
+          '  if [[ -e "/run/claudedeck/${PROFILE_ID}" ]] || (command -v ip >/dev/null 2>&1 && ip netns list 2>/dev/null | awk \'{print $1}\' | grep -Fxq "${NETNS_NAME}"); then',
+          '    echo "Fail-closed: profile namespace is currently active inside VM." >&2',
+          '    exit 1',
+          '  fi',
+          'fi',
+          'SNAPS_ROOT="/var/lib/claudedeck/profiles/${PROFILE_ID}/snapshots"',
+          'LIVE_STATE_DIR="/var/lib/claudedeck/${PROFILE_ID}"',
+          'LIVE_HOMES="${LIVE_STATE_DIR}/homes"',
+          'install -d -m 0700 -o root -g root "/var/lib/claudedeck/profiles" "/var/lib/claudedeck/profiles/${PROFILE_ID}" "${SNAPS_ROOT}"',
+          'if [[ "${ACTION}" == "create" ]]; then',
+          '  DEST_SNAP="${SNAPS_ROOT}/${SNAP_ID}"',
+          '  if [[ -e "${DEST_SNAP}" || -L "${DEST_SNAP}" ]]; then',
+          '    echo "Snapshot ${SNAP_ID} already exists." >&2',
+          '    exit 1',
+          '  fi',
+          '  TMP_SNAP="${SNAPS_ROOT}/.tmp-${SNAP_ID}-$$"',
+          '  rm -rf --one-file-system -- "${TMP_SNAP}"',
+          '  install -d -m 0700 -o root -g root "${TMP_SNAP}"',
+          '  if [[ -d "${LIVE_HOMES}" && ! -L "${LIVE_HOMES}" ]]; then',
+          '    cp -a --reflink=auto "${LIVE_HOMES}" "${TMP_SNAP}/homes" 2>/dev/null || cp -a "${LIVE_HOMES}" "${TMP_SNAP}/homes"',
+          '  else',
+          '    install -d -m 0711 -o root -g root "${TMP_SNAP}/homes"',
+          '  fi',
+          '  SIZE_BYTES="$(du -sb "${TMP_SNAP}/homes" 2>/dev/null | awk \'{print $1}\' || echo 0)"',
+          '  python3 -c \'import json, os, sys; p, sid, pid, lbl, ts, sz = sys.argv[1:7]; open(p, "w", encoding="utf-8").write(json.dumps({"snapshotId": sid, "profileId": pid, "label": lbl, "createdAt": ts, "sizeBytes": int(sz)}, indent=2) + "\\n"); os.chmod(p, 0o600)\' "${TMP_SNAP}/meta.json" "${SNAP_ID}" "${PROFILE_ID}" "${SNAP_LABEL}" "${NOW_ISO}" "${SIZE_BYTES}"',
+          '  mv "${TMP_SNAP}" "${DEST_SNAP}"',
+          'elif [[ "${ACTION}" == "restore" ]]; then',
+          '  SRC_SNAP="${SNAPS_ROOT}/${SNAP_ID}"',
+          '  if [[ ! -d "${SRC_SNAP}" || -L "${SRC_SNAP}" || ! -f "${SRC_SNAP}/meta.json" || ! -d "${SRC_SNAP}/homes" || -L "${SRC_SNAP}/homes" ]]; then',
+          '    echo "Snapshot ${SNAP_ID} not found or incomplete." >&2',
+          '    exit 1',
+          '  fi',
+          '  install -d -m 0711 -o root -g root "${LIVE_STATE_DIR}"',
+          '  TMP_RESTORE="${LIVE_STATE_DIR}/.homes-restore-$$"',
+          '  PREV_HOMES="${LIVE_STATE_DIR}/.homes-prev-$$"',
+          '  rm -rf --one-file-system -- "${TMP_RESTORE}" "${PREV_HOMES}"',
+          '  cp -a --reflink=auto "${SRC_SNAP}/homes" "${TMP_RESTORE}" 2>/dev/null || cp -a "${SRC_SNAP}/homes" "${TMP_RESTORE}"',
+          '  if [[ -e "${LIVE_HOMES}" ]]; then mv "${LIVE_HOMES}" "${PREV_HOMES}"; fi',
+          '  mv "${TMP_RESTORE}" "${LIVE_HOMES}"',
+          '  rm -rf --one-file-system -- "${PREV_HOMES}"',
+          'elif [[ "${ACTION}" == "delete" ]]; then',
+          '  DEL_SNAP="${SNAPS_ROOT}/${SNAP_ID}"',
+          '  if [[ ! -d "${DEL_SNAP}" || -L "${DEL_SNAP}" ]]; then',
+          '    echo "Snapshot ${SNAP_ID} not found." >&2',
+          '    exit 1',
+          '  fi',
+          '  DEL_META_CACHE=""',
+          '  if [[ -f "${DEL_SNAP}/meta.json" && ! -L "${DEL_SNAP}/meta.json" ]]; then',
+          '    DEL_META_CACHE="$(cat "${DEL_SNAP}/meta.json")"',
+          '  fi',
+          '  rm -rf --one-file-system -- "${DEL_SNAP}"',
+          '  export CLAUDEDECK_DELETED_META="${DEL_META_CACHE}"',
+          'fi',
+          'python3 - "${ACTION}" "${PROFILE_ID}" "${SNAP_ID}" "${SNAPS_ROOT}" <<\'PYLIST\'',
+          'import json, os, re, sys',
+          'action, pid, target_sid, snaps_root = sys.argv[1:5]',
+          'pat = re.compile(r"^snap-[0-9a-z-]{6,64}$")',
+          'snaps = []',
+          'if os.path.isdir(snaps_root) and not os.path.islink(snaps_root):',
+          '    for name in os.listdir(snaps_root):',
+          '        if not pat.match(name): continue',
+          '        sdir = os.path.join(snaps_root, name)',
+          '        mpath = os.path.join(sdir, "meta.json")',
+          '        if os.path.islink(sdir) or not os.path.isdir(sdir) or os.path.islink(mpath) or not os.path.isfile(mpath): continue',
+          '        try:',
+          '            m = json.load(open(mpath, "r", encoding="utf-8"))',
+          '            snaps.append({"snapshotId": str(m["snapshotId"]), "profileId": str(m["profileId"]), "label": str(m.get("label") or ""), "createdAt": str(m["createdAt"]), "sizeBytes": int(m.get("sizeBytes") or 0)})',
+          '        except Exception: pass',
+          'snaps.sort(key=lambda x: x["createdAt"], reverse=True)',
+          'selected = None',
+          'if action in ("create", "restore"):',
+          '    for s in snaps:',
+          '        if s["snapshotId"] == target_sid: selected = s; break',
+          'elif action == "delete":',
+          '    raw_del = os.environ.get("CLAUDEDECK_DELETED_META", "")',
+          '    if raw_del:',
+          '        try: selected = json.loads(raw_del)',
+          '        except Exception: selected = None',
+          'print(json.dumps({"action": action, "profileId": pid, "snapshot": selected, "snapshots": snaps}))',
+          'PYLIST',
+        ].join('\n');
+
+        const { stdout } = await this.execLimaRaw(
+          limaCtx.limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            limaCtx.vmName,
+            '--',
+            'sudo',
+            '-n',
+            '/bin/bash',
+            '-c',
+            guestSnapshotScript,
+            '--',
+            action,
+            safeProfileId,
+            snapshotId,
+            sanitizedLabel,
+            new Date().toISOString(),
+          ],
+          limaCtx.limaEnv,
+          60_000,
+        );
+        const jsonOut =
+          stdout
+            .trim()
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .reverse()
+            .find((l) => l.startsWith('{') && l.endsWith('}')) ?? '{}';
+        return JSON.parse(jsonOut) as ManageProfileSnapshotsResult;
+      }
+
+      // Local bundle directory fallback (preview-sandbox & non-Lima host environments)
+      const localProfileRoot = path.join(this.workRootDir, 'runtimes', safeProfileId);
+      const localSnapshotsRoot = path.join(localProfileRoot, 'snapshots');
+      const localLiveHomes = path.join(localProfileRoot, 'homes');
+      await fs.promises.mkdir(localSnapshotsRoot, { recursive: true, mode: 0o700 });
+
+      const copyNonSymlinkTree = async (srcDir: string, dstDir: string): Promise<number> => {
+        const srcStat = await fs.promises.lstat(srcDir);
+        if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+          throw new Error(`Security violation: refusing symlinked snapshot directory "${srcDir}".`);
+        }
+        await fs.promises.mkdir(dstDir, { recursive: true, mode: srcStat.mode & 0o777 || 0o700 });
+        let bytes = 0;
+        const entries = await fs.promises.readdir(srcDir);
+        for (const name of entries) {
+          const sChild = path.join(srcDir, name);
+          const dChild = path.join(dstDir, name);
+          const st = await fs.promises.lstat(sChild);
+          if (st.isSymbolicLink()) {
+            continue;
+          }
+          if (st.isDirectory()) {
+            bytes += await copyNonSymlinkTree(sChild, dChild);
+          } else if (st.isFile()) {
+            await fs.promises.copyFile(sChild, dChild);
+            await fs.promises.chmod(dChild, st.mode & 0o777 || 0o600);
+            bytes += st.size;
+          }
+        }
+        return bytes;
+      };
+
+      const listLocalSnapshots = async (): Promise<ProfileSnapshotMetadata[]> => {
+        const items: ProfileSnapshotMetadata[] = [];
+        let dirNames: string[] = [];
+        try {
+          dirNames = await fs.promises.readdir(localSnapshotsRoot);
+        } catch {
+          return [];
+        }
+        for (const name of dirNames) {
+          if (!SAFE_SNAPSHOT_ID_REGEX.test(name)) continue;
+          const snapDir = path.join(localSnapshotsRoot, name);
+          const metaPath = path.join(snapDir, 'meta.json');
+          try {
+            const dStat = await fs.promises.lstat(snapDir);
+            const mStat = await fs.promises.lstat(metaPath);
+            if (
+              dStat.isSymbolicLink() ||
+              !dStat.isDirectory() ||
+              mStat.isSymbolicLink() ||
+              !mStat.isFile()
+            ) {
+              continue;
+            }
+            const parsed = JSON.parse(
+              await fs.promises.readFile(metaPath, 'utf8'),
+            ) as ProfileSnapshotMetadata;
+            if (parsed && SAFE_SNAPSHOT_ID_REGEX.test(parsed.snapshotId)) {
+              items.push({
+                snapshotId: parsed.snapshotId,
+                profileId: parsed.profileId,
+                label: String(parsed.label ?? ''),
+                createdAt: String(parsed.createdAt),
+                sizeBytes: Number(parsed.sizeBytes ?? 0),
+              });
+            }
+          } catch {
+            // Skip unreadable snapshot metadata
+          }
+        }
+        items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return items;
+      };
+
+      let targetSnapshotMeta: ProfileSnapshotMetadata | null = null;
+
+      if (action === 'create') {
+        const destSnapDir = path.join(localSnapshotsRoot, snapshotId);
+        if (fs.existsSync(destSnapDir)) {
+          throw new Error(`Snapshot "${snapshotId}" already exists.`);
+        }
+        const tmpSnapDir = path.join(
+          localSnapshotsRoot,
+          `.tmp-${snapshotId}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+        );
+        try {
+          await fs.promises.mkdir(tmpSnapDir, { recursive: true, mode: 0o700 });
+          const snapHomesDir = path.join(tmpSnapDir, 'homes');
+          let sizeBytes = 0;
+          if (fs.existsSync(localLiveHomes)) {
+            sizeBytes = await copyNonSymlinkTree(localLiveHomes, snapHomesDir);
+          } else {
+            await fs.promises.mkdir(snapHomesDir, { recursive: true, mode: 0o700 });
+          }
+          const createdMeta: ProfileSnapshotMetadata = {
+            snapshotId,
+            profileId: safeProfileId,
+            label: sanitizedLabel,
+            createdAt: new Date().toISOString(),
+            sizeBytes,
+          };
+          const metaPath = path.join(tmpSnapDir, 'meta.json');
+          await fs.promises.writeFile(metaPath, `${JSON.stringify(createdMeta, null, 2)}\n`, {
+            mode: 0o600,
+          });
+          await fs.promises.chmod(metaPath, 0o600);
+          await fs.promises.rename(tmpSnapDir, destSnapDir);
+          targetSnapshotMeta = createdMeta;
+        } catch (err) {
+          await fs.promises.rm(tmpSnapDir, { recursive: true, force: true }).catch(() => undefined);
+          throw err;
+        }
+      } else if (action === 'restore') {
+        const srcSnapDir = path.join(localSnapshotsRoot, snapshotId);
+        const srcHomesDir = path.join(srcSnapDir, 'homes');
+        const srcMetaPath = path.join(srcSnapDir, 'meta.json');
+        let sStat: fs.Stats;
+        try {
+          sStat = await fs.promises.lstat(srcSnapDir);
+        } catch {
+          throw new Error(`Snapshot "${snapshotId}" not found.`);
+        }
+        if (sStat.isSymbolicLink() || !sStat.isDirectory() || !fs.existsSync(srcHomesDir)) {
+          throw new Error(`Snapshot "${snapshotId}" is invalid or incomplete.`);
+        }
+        targetSnapshotMeta = JSON.parse(
+          await fs.promises.readFile(srcMetaPath, 'utf8'),
+        ) as ProfileSnapshotMetadata;
+
+        const tmpRestoreHomes = path.join(
+          localProfileRoot,
+          `.homes-restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+        );
+        const prevHomes = path.join(
+          localProfileRoot,
+          `.homes-prev-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+        );
+        await copyNonSymlinkTree(srcHomesDir, tmpRestoreHomes);
+        if (fs.existsSync(localLiveHomes)) {
+          await fs.promises.rename(localLiveHomes, prevHomes);
+        }
+        try {
+          await fs.promises.rename(tmpRestoreHomes, localLiveHomes);
+          await fs.promises.rm(prevHomes, { recursive: true, force: true }).catch(() => undefined);
+        } catch (err) {
+          if (!fs.existsSync(localLiveHomes) && fs.existsSync(prevHomes)) {
+            await fs.promises.rename(prevHomes, localLiveHomes).catch(() => undefined);
+          }
+          await fs.promises
+            .rm(tmpRestoreHomes, { recursive: true, force: true })
+            .catch(() => undefined);
+          throw err;
+        }
+      } else if (action === 'delete') {
+        const delSnapDir = path.join(localSnapshotsRoot, snapshotId);
+        let dStat: fs.Stats;
+        try {
+          dStat = await fs.promises.lstat(delSnapDir);
+        } catch {
+          throw new Error(`Snapshot "${snapshotId}" not found.`);
+        }
+        if (dStat.isSymbolicLink() || !dStat.isDirectory()) {
+          throw new Error(`Security violation: refusing to delete symlinked snapshot "${snapshotId}".`);
+        }
+        const delMetaPath = path.join(delSnapDir, 'meta.json');
+        if (fs.existsSync(delMetaPath)) {
+          try {
+            targetSnapshotMeta = JSON.parse(
+              await fs.promises.readFile(delMetaPath, 'utf8'),
+            ) as ProfileSnapshotMetadata;
+          } catch {
+            targetSnapshotMeta = null;
+          }
+        }
+        await fs.promises.rm(delSnapDir, { recursive: true, force: true });
+      }
+
+      const snapshots = await listLocalSnapshots();
+      if ((action === 'create' || action === 'restore') && !targetSnapshotMeta) {
+        targetSnapshotMeta = snapshots.find((s) => s.snapshotId === snapshotId) ?? null;
+      }
+      return {
+        action,
+        profileId: safeProfileId,
+        snapshot: targetSnapshotMeta,
+        snapshots,
+      };
+    };
+
+    if (action === 'list') {
+      return await executeOperation();
+    }
+    return await this.runExclusiveForProfile(safeProfileId, executeOperation);
+  }
+
+  private resolveTargetProfileContext(profileOrId: ProfileIdOrObject): {
+    safeProfileId: string;
+    active: ActiveManagedRuntime | undefined;
+    runtimeMode: Profile['runtimeMode'];
+    profileStateDir: string;
+    workspaceUser: string;
+  } {
+    const rawId = typeof profileOrId === 'string' ? profileOrId : profileOrId?.id ?? '';
+    const safeProfileId = assertStrictProfileUuid(rawId);
+    const active = this.runtimes.get(safeProfileId);
+    const runtimeMode: Profile['runtimeMode'] =
+      typeof profileOrId === 'object' && profileOrId !== null && profileOrId.runtimeMode
+        ? profileOrId.runtimeMode
+        : (active?.info.runtimeMode ?? 'local-container');
+    const profileStateDir =
+      active?.bundle?.profileStateDir ?? `/var/lib/claudedeck/${safeProfileId}`;
+    const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+    const rawUser = active?.info.appliedEnv.USER;
+    const workspaceUser =
+      typeof rawUser === 'string' && SAFE_GUEST_ACCOUNT_REGEX.test(rawUser.trim())
+        ? rawUser.trim()
+        : `cd_ws_${shortId}`;
+    return {
+      safeProfileId,
+      active,
+      runtimeMode,
+      profileStateDir,
+      workspaceUser,
+    };
+  }
+
+  public async pollGuestOpenUrlEvents(
+    profileId: ProfileIdOrObject,
+    fromByteOffset = 0,
+  ): Promise<PollGuestOpenUrlEventsResult> {
+    const { safeProfileId, active, runtimeMode, profileStateDir } =
+      this.resolveTargetProfileContext(profileId);
+    const safeOffset =
+      typeof fromByteOffset === 'number' &&
+      Number.isFinite(fromByteOffset) &&
+      fromByteOffset > 0
+        ? Math.floor(fromByteOffset)
+        : 0;
+
+    const parseOpenUrlJsonlSlice = (
+      rawBuffer: Buffer,
+      baseOffset: number,
+    ): PollGuestOpenUrlEventsResult => {
+      const lastNewlineIdx = rawBuffer.lastIndexOf(0x0a);
+      if (lastNewlineIdx < 0) {
+        return { events: [], nextByteOffset: baseOffset };
+      }
+      const completeSlice = rawBuffer.subarray(0, lastNewlineIdx + 1);
+      const nextByteOffset = baseOffset + completeSlice.byteLength;
+      const events: GuestOpenUrlEvent[] = [];
+      for (const rawLine of completeSlice.toString('utf8').split('\n')) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          const validatedUrl = validateGuestOpenHttpUrl(parsed.url);
+          if (
+            validatedUrl !== null &&
+            typeof parsed.id === 'string' &&
+            parsed.id.trim().length > 0 &&
+            typeof parsed.createdAt === 'string' &&
+            parsed.createdAt.trim().length > 0
+          ) {
+            events.push({
+              id: parsed.id.trim().slice(0, 128),
+              url: validatedUrl,
+              source: normalizeGuestOpenUrlSource(parsed.source),
+              createdAt: parsed.createdAt.trim().slice(0, 64),
+            });
+          }
+        } catch {
+          // Ignore malformed JSONL lines
+        }
+      }
+      return { events, nextByteOffset };
+    };
+
+    const limaCtx =
+      runtimeMode !== 'preview-sandbox'
+        ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
+        : null;
+
+    if (limaCtx && limaCtx.vmStatus === 'running') {
+      const pyPollOpenUrlScript = [
+        'import json, os, stat, sys, urllib.parse',
+        'pid = sys.argv[1]',
+        'req_off = int(sys.argv[2])',
+        'state_dir_arg = sys.argv[3]',
+        'candidates = [',
+        '    os.path.join(state_dir_arg, "homes/ws/.cache/claudedeck-open-url.jsonl"),',
+        '    f"/var/lib/claudedeck/{pid}/homes/ws/.cache/claudedeck-open-url.jsonl",',
+        '    f"/var/lib/claudedeck/profiles/{pid}/homes/ws/.cache/claudedeck-open-url.jsonl",',
+        ']',
+        'target_path = None',
+        'for cand in candidates:',
+        '    if not cand or not os.path.exists(cand) or os.path.islink(cand):',
+        '        continue',
+        '    cache_dir = os.path.dirname(cand)',
+        '    ws_dir = os.path.dirname(cache_dir)',
+        '    if os.path.islink(cache_dir) or os.path.islink(ws_dir):',
+        '        continue',
+        '    target_path = cand',
+        '    break',
+        'if not target_path:',
+        '    print(json.dumps({"events": [], "nextByteOffset": 0}))',
+        '    sys.exit(0)',
+        'st = os.lstat(target_path)',
+        'if not stat.S_ISREG(st.st_mode):',
+        '    print(json.dumps({"events": [], "nextByteOffset": 0}))',
+        '    sys.exit(0)',
+        'start_off = 0 if st.st_size < req_off else req_off',
+        'flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)',
+        'fd = os.open(target_path, flags)',
+        'try:',
+        '    os.lseek(fd, start_off, os.SEEK_SET)',
+        '    chunk = os.read(fd, 524288)',
+        'finally:',
+        '    os.close(fd)',
+        'nl = chunk.rfind(b"\\n")',
+        'if nl < 0:',
+        '    print(json.dumps({"events": [], "nextByteOffset": start_off}))',
+        '    sys.exit(0)',
+        'valid_bytes = chunk[:nl + 1]',
+        'next_off = start_off + len(valid_bytes)',
+        'out_events = []',
+        'for line in valid_bytes.decode("utf-8", errors="replace").split("\\n"):',
+        '    s = line.strip()',
+        '    if not s: continue',
+        '    try:',
+        '        obj = json.loads(s)',
+        '        if not isinstance(obj, dict): continue',
+        '        eid = obj.get("id")',
+        '        url = obj.get("url")',
+        '        src = obj.get("source")',
+        '        cat = obj.get("createdAt")',
+        '        if not (isinstance(eid, str) and eid.strip() and isinstance(url, str) and isinstance(cat, str) and cat.strip()):',
+        '            continue',
+        '        sp = urllib.parse.urlsplit(url.strip())',
+        '        if sp.scheme not in ("http", "https") or not sp.netloc:',
+        '            continue',
+        '        norm_src = src if src in ("claude-desktop", "claude-code", "xdg-open") else "xdg-open"',
+        '        out_events.append({"id": eid.strip()[:128], "url": url.strip(), "source": norm_src, "createdAt": cat.strip()[:64]})',
+        '    except Exception:',
+        '        pass',
+        'print(json.dumps({"events": out_events, "nextByteOffset": next_off}))',
+      ].join('\n');
+
+      const { stdout } = await this.execLimaRaw(
+        limaCtx.limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          limaCtx.vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/usr/bin/python3',
+          '-c',
+          pyPollOpenUrlScript,
+          safeProfileId,
+          String(safeOffset),
+          profileStateDir,
+        ],
+        limaCtx.limaEnv,
+        15_000,
+      );
+
+      const parsed = JSON.parse(stdout.trim() || '{"events":[],"nextByteOffset":0}') as {
+        events?: unknown[];
+        nextByteOffset?: number;
+      };
+      const sanitizedEvents: GuestOpenUrlEvent[] = [];
+      if (Array.isArray(parsed.events)) {
+        for (const item of parsed.events) {
+          if (typeof item !== 'object' || item === null) continue;
+          const rec = item as Record<string, unknown>;
+          const validUrl = validateGuestOpenHttpUrl(rec.url);
+          if (
+            validUrl !== null &&
+            typeof rec.id === 'string' &&
+            rec.id.trim().length > 0 &&
+            typeof rec.createdAt === 'string' &&
+            rec.createdAt.trim().length > 0
+          ) {
+            sanitizedEvents.push({
+              id: rec.id.trim().slice(0, 128),
+              url: validUrl,
+              source: normalizeGuestOpenUrlSource(rec.source),
+              createdAt: rec.createdAt.trim().slice(0, 64),
+            });
+          }
+        }
+      }
+
+      return {
+        events: sanitizedEvents,
+        nextByteOffset:
+          typeof parsed.nextByteOffset === 'number' && Number.isFinite(parsed.nextByteOffset)
+            ? Math.max(0, Math.floor(parsed.nextByteOffset))
+            : 0,
+      };
+    }
+
+    const localCandidates: string[] = [
+      path.join(
+        this.workRootDir,
+        'runtimes',
+        safeProfileId,
+        'homes',
+        'ws',
+        '.cache',
+        'claudedeck-open-url.jsonl',
+      ),
+    ];
+    if (active?.bundle?.bundleDir) {
+      localCandidates.unshift(
+        path.join(
+          active.bundle.bundleDir,
+          'homes',
+          'ws',
+          '.cache',
+          'claudedeck-open-url.jsonl',
+        ),
+      );
+    }
+    if (process.platform === 'linux' && runtimeMode !== 'preview-sandbox') {
+      localCandidates.push(
+        path.join(profileStateDir, 'homes', 'ws', '.cache', 'claudedeck-open-url.jsonl'),
+      );
+    }
+
+    let resolvedLocalFile: string | null = null;
+    let resolvedStat: fs.Stats | null = null;
+    for (const candidate of localCandidates) {
+      try {
+        const cacheDir = path.dirname(candidate);
+        const wsDir = path.dirname(cacheDir);
+        const [wsSt, cacheSt, fileSt] = await Promise.all([
+          fs.promises.lstat(wsDir),
+          fs.promises.lstat(cacheDir),
+          fs.promises.lstat(candidate),
+        ]);
+        if (
+          wsSt.isSymbolicLink() ||
+          !wsSt.isDirectory() ||
+          cacheSt.isSymbolicLink() ||
+          !cacheSt.isDirectory() ||
+          fileSt.isSymbolicLink() ||
+          !fileSt.isFile()
+        ) {
+          continue;
+        }
+        resolvedLocalFile = candidate;
+        resolvedStat = fileSt;
+        break;
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    if (!resolvedLocalFile || !resolvedStat) {
+      return { events: [], nextByteOffset: 0 };
+    }
+
+    const effectiveOffset = resolvedStat.size < safeOffset ? 0 : safeOffset;
+    const maxRead = Math.min(512 * 1024, Math.max(0, resolvedStat.size - effectiveOffset));
+    if (maxRead === 0) {
+      return { events: [], nextByteOffset: effectiveOffset };
+    }
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fh = await fs.promises.open(resolvedLocalFile, openFlags);
+    try {
+      const buf = Buffer.alloc(maxRead);
+      const { bytesRead } = await fh.read(buf, 0, maxRead, effectiveOffset);
+      return parseOpenUrlJsonlSlice(buf.subarray(0, bytesRead), effectiveOffset);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private teardownGuestOpenUrlWatcherForProfile(profileId: string): void {
+    const dispose = this.guestOpenUrlWatchers.get(profileId);
+    if (!dispose) {
+      return;
+    }
+    this.guestOpenUrlWatchers.delete(profileId);
+    try {
+      dispose();
+    } catch {
+      // Best-effort watcher cleanup
+    }
+  }
+
+  public watchGuestOpenUrlEvents(
+    profileId: ProfileIdOrObject,
+    options: {
+      fromByteOffset?: number;
+      onEvent: (event: GuestOpenUrlEvent, nextByteOffset: number) => void;
+    },
+  ): (() => void) | null {
+    const { safeProfileId, runtimeMode, profileStateDir } =
+      this.resolveTargetProfileContext(profileId);
+    this.teardownGuestOpenUrlWatcherForProfile(safeProfileId);
+
+    if (runtimeMode === 'preview-sandbox' || !this.autoExecLima || this.limaCommandRunner) {
+      return null;
+    }
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return null;
+    }
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    if (!fs.existsSync(limaHome)) {
+      return null;
+    }
+    const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+    const safeOffset =
+      typeof options.fromByteOffset === 'number' &&
+      Number.isFinite(options.fromByteOffset) &&
+      options.fromByteOffset > 0
+        ? Math.floor(options.fromByteOffset)
+        : 0;
+
+    const pyWatchOpenUrlScript = [
+      'import json, os, select, stat, sys, urllib.parse',
+      'pid = sys.argv[1]',
+      'cur_off = int(sys.argv[2])',
+      'state_dir_arg = sys.argv[3]',
+      'q_path = f"/run/claudedeck/{pid}/namespace.pid" if os.path.isdir("/run") else os.path.join(state_dir_arg, "bootstrap.env")',
+      'candidates = [',
+      '    os.path.join(state_dir_arg, "homes/ws/.cache/claudedeck-open-url.jsonl"),',
+      '    f"/var/lib/claudedeck/{pid}/homes/ws/.cache/claudedeck-open-url.jsonl",',
+      '    f"/var/lib/claudedeck/profiles/{pid}/homes/ws/.cache/claudedeck-open-url.jsonl",',
+      ']',
+      'cur_ino = None',
+      'idle_ticks = 0',
+      'while True:',
+      '    target_path = None',
+      '    st = None',
+      '    did_read = False',
+      '    for cand in candidates:',
+      '        if not cand or os.path.islink(cand): continue',
+      '        try:',
+      '            s = os.lstat(cand)',
+      '        except OSError:',
+      '            continue',
+      '        if not stat.S_ISREG(s.st_mode): continue',
+      '        cdir = os.path.dirname(cand)',
+      '        wdir = os.path.dirname(cdir)',
+      '        if os.path.islink(cdir) or os.path.islink(wdir): continue',
+      '        target_path = cand',
+      '        st = s',
+      '        break',
+      '    if target_path and st is not None:',
+      '        if cur_ino is not None and st.st_ino != cur_ino:',
+      '            cur_off = 0',
+      '        cur_ino = st.st_ino',
+      '        if st.st_size < cur_off:',
+      '            cur_off = 0',
+      '        if st.st_size > cur_off:',
+      '            try:',
+      '                fd = os.open(target_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))',
+      '                try:',
+      '                    os.lseek(fd, cur_off, os.SEEK_SET)',
+      '                    chunk = os.read(fd, 524288)',
+      '                finally:',
+      '                    os.close(fd)',
+      '                nl = chunk.rfind(b"\\n")',
+      '                if nl >= 0:',
+      '                    did_read = True',
+      '                    valid = chunk[:nl + 1]',
+      '                    cur_off += len(valid)',
+      '                    for raw_line in valid.decode("utf-8", errors="replace").split("\\n"):',
+      '                        sline = raw_line.strip()',
+      '                        if not sline: continue',
+      '                        try:',
+      '                            obj = json.loads(sline)',
+      '                            if not isinstance(obj, dict): continue',
+      '                            eid = obj.get("id")',
+      '                            url = obj.get("url")',
+      '                            src = obj.get("source")',
+      '                            cat = obj.get("createdAt")',
+      '                            if not (isinstance(eid, str) and eid.strip() and isinstance(url, str) and isinstance(cat, str) and cat.strip()): continue',
+      '                            sp = urllib.parse.urlsplit(url.strip())',
+      '                            if sp.scheme not in ("http", "https") or not sp.netloc: continue',
+      '                            norm_src = src if src in ("claude-desktop", "claude-code", "xdg-open") else "xdg-open"',
+      '                            print(json.dumps({"event": {"id": eid.strip()[:128], "url": url.strip(), "source": norm_src, "createdAt": cat.strip()[:64]}, "nextByteOffset": cur_off}), flush=True)',
+      '                        except Exception:',
+      '                            pass',
+      '            except OSError:',
+      '                pass',
+      '    if did_read:',
+      '        idle_ticks = 0',
+      '    else:',
+      '        idle_ticks += 1',
+      '        if idle_ticks > 25:',
+      '            idle_ticks = 0',
+      '            if not os.path.isdir(os.path.dirname(q_path)):',
+      '                sys.exit(0)',
+      '    try:',
+      '        readable, _, _ = select.select([sys.stdin], [], [], 0.04)',
+      '        if readable and os.read(0, 64) == b"":',
+      '            sys.exit(0)',
+      '    except Exception:',
+      '        sys.exit(0)',
+    ].join('\n');
+
+    const child = spawn(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        this.limaVmName,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/python3',
+        '-u',
+        '-c',
+        pyWatchOpenUrlScript,
+        safeProfileId,
+        String(safeOffset),
+        profileStateDir,
+      ],
+      {
+        cwd: this.workRootDir,
+        env: limaEnv,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      },
+    );
+    child.stdin?.on('error', () => {
+      // Ignore EPIPE if watcher exits early
+    });
+    child.unref?.();
+
+    let closed = false;
+    let stdoutBuf = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (closed) return;
+      stdoutBuf += chunk.toString('utf8');
+      if (stdoutBuf.length > 524288 && !stdoutBuf.includes('\n')) {
+        stdoutBuf = '';
+        return;
+      }
+      while (true) {
+        const nlIdx = stdoutBuf.indexOf('\n');
+        if (nlIdx < 0) break;
+        const line = stdoutBuf.slice(0, nlIdx).trim();
+        stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as {
+            event?: Record<string, unknown>;
+            nextByteOffset?: unknown;
+          };
+          const rec = parsed.event;
+          if (!rec || typeof rec !== 'object') continue;
+          const validUrl = validateGuestOpenHttpUrl(rec.url);
+          if (
+            validUrl !== null &&
+            typeof rec.id === 'string' &&
+            rec.id.trim().length > 0 &&
+            typeof rec.createdAt === 'string' &&
+            rec.createdAt.trim().length > 0
+          ) {
+            const nextOff =
+              typeof parsed.nextByteOffset === 'number' && Number.isFinite(parsed.nextByteOffset)
+                ? Math.max(0, Math.floor(parsed.nextByteOffset))
+                : 0;
+            options.onEvent(
+              {
+                id: rec.id.trim().slice(0, 128),
+                url: validUrl,
+                source: normalizeGuestOpenUrlSource(rec.source),
+                createdAt: rec.createdAt.trim().slice(0, 64),
+              },
+              nextOff,
+            );
+          }
+        } catch {
+          // Ignore malformed line
+        }
+      }
+    });
+
+    let exited = false;
+    let killFallbackTimer: NodeJS.Timeout | null = null;
+    const clearKillTimer = (): void => {
+      if (killFallbackTimer !== null) {
+        clearTimeout(killFallbackTimer);
+        killFallbackTimer = null;
+      }
+    };
+
+    child.on('error', () => {
+      closed = true;
+      exited = true;
+      clearKillTimer();
+    });
+    child.on('exit', () => {
+      exited = true;
+      clearKillTimer();
+    });
+    child.on('close', () => {
+      closed = true;
+      exited = true;
+      clearKillTimer();
+      if (this.guestOpenUrlWatchers.get(safeProfileId) === dispose) {
+        this.guestOpenUrlWatchers.delete(safeProfileId);
+      }
+    });
+
+    const dispose = (): void => {
+      if (closed) return;
+      closed = true;
+      if (this.guestOpenUrlWatchers.get(safeProfileId) === dispose) {
+        this.guestOpenUrlWatchers.delete(safeProfileId);
+      }
+      try {
+        child.stdin?.end();
+      } catch {
+        // Ignore broken stdin pipe
+      }
+      const wasAlreadyKilled = child.killed;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore termination error
+      }
+      if (!wasAlreadyKilled && !exited && child.exitCode === null) {
+        killFallbackTimer = setTimeout(() => {
+          killFallbackTimer = null;
+          if (!exited && child.exitCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore ESRCH race
+            }
+          }
+        }, 500);
+        killFallbackTimer.unref?.();
+      }
+    };
+
+    this.guestOpenUrlWatchers.set(safeProfileId, dispose);
+    return dispose;
+  }
+
+  private buildCleanHostHelperEnv(): Record<string, string> {
+    const scratchHome = path.join(this.workRootDir, 'host-tool-scratch');
+    return buildIsolatedHostToolEnv({
+      scratchHomeDir: scratchHome,
+      tz: 'UTC',
+      posixLocale: 'en_US.UTF-8',
+    });
+  }
+
+  private async execGuestOAuthDeliverHelper(params: {
+    safeProfileId: string;
+    runtimeMode: Profile['runtimeMode'];
+    profileStateDir: string;
+    active: ActiveManagedRuntime | undefined;
+    subcommand: 'claude-uri' | 'http-loopback';
+    targetUrl: string;
+    timeoutMs: number;
+  }): Promise<{ stdout: string; stderr: string; simulatedPreview: boolean }> {
+    const { runtimeMode, profileStateDir, active, subcommand, targetUrl, timeoutMs } = params;
+
+    if (runtimeMode !== 'preview-sandbox') {
+      const limaCtx = await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true });
+      if (limaCtx) {
+        if (limaCtx.vmStatus !== 'running') {
+          throw new Error(
+            `Fail-closed: Cannot execute guest OAuth delivery because Lima VM "${limaCtx.vmName}" is ${limaCtx.vmStatus}.`,
+          );
+        }
+        const spec = buildGuestOAuthDeliverLimaCommand({
+          vmName: limaCtx.vmName,
+          profileStateDir,
+          subcommand,
+          targetUrl,
+          limactlBinary: limaCtx.limactlBin,
+        });
+        const res = await this.execLimaSpec(spec, limaCtx.limaEnv, timeoutMs);
+        return { stdout: res.stdout, stderr: res.stderr, simulatedPreview: false };
+      }
+    }
+
+    const wrapperPath = `${profileStateDir.replace(/\\/g, '/').replace(/\/+$/, '')}/bin/claudedeck-oauth-deliver`;
+    const cleanEnv = this.buildCleanHostHelperEnv();
+
+    if (this.guestHelperExecRunner) {
+      const isWin = process.platform === 'win32';
+      const binary = isWin ? 'wsl.exe' : '/usr/bin/sudo';
+      const args = isWin
+        ? ['-d', 'ClaudeDeck-Debian13', '-u', 'root', '--', wrapperPath, subcommand, targetUrl]
+        : ['-n', wrapperPath, subcommand, targetUrl];
+      const res = await this.guestHelperExecRunner(binary, args, {
+        env: cleanEnv,
+        timeoutMs,
+      });
+      return { stdout: res.stdout, stderr: res.stderr, simulatedPreview: false };
+    }
+
+    if (runtimeMode === 'preview-sandbox') {
+      if (!active || active.info.status !== 'running') {
+        throw new Error(
+          `Fail-closed: Cannot deliver OAuth callback because preview-sandbox profile "${params.safeProfileId}" is not running.`,
+        );
+      }
+      return { stdout: '', stderr: '', simulatedPreview: true };
+    }
+
+    if (process.platform === 'linux') {
+      await fs.promises.mkdir(path.join(this.workRootDir, 'host-tool-scratch', 'tmp'), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+      const binary = isRoot ? wrapperPath : '/usr/bin/sudo';
+      const args = isRoot ? [subcommand, targetUrl] : ['-n', wrapperPath, subcommand, targetUrl];
+      const res = await execFileAsync(binary, args, {
+        cwd: this.workRootDir,
+        env: cleanEnv,
+        timeout: timeoutMs,
+        windowsHide: true,
+      });
+      return {
+        stdout: String(res.stdout),
+        stderr: String(res.stderr),
+        simulatedPreview: false,
+      };
+    }
+
+    if (process.platform === 'win32') {
+      await fs.promises.mkdir(path.join(this.workRootDir, 'host-tool-scratch', 'tmp'), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const res = await execFileAsync(
+        'wsl.exe',
+        ['-d', 'ClaudeDeck-Debian13', '-u', 'root', '--', wrapperPath, subcommand, targetUrl],
+        {
+          cwd: this.workRootDir,
+          env: cleanEnv,
+          timeout: timeoutMs,
+          windowsHide: true,
+        },
+      );
+      return {
+        stdout: String(res.stdout),
+        stderr: String(res.stderr),
+        simulatedPreview: false,
+      };
+    }
+
+    throw new Error(
+      `Fail-closed: Cannot execute guest OAuth helper (${subcommand}) for profile "${params.safeProfileId}" because no active guest VM or namespace backend is available.`,
+    );
+  }
+
+  public async deliverGuestClaudeProtocolUrl(
+    profileId: ProfileIdOrObject,
+    claudeUrl: string,
+  ): Promise<DeliverGuestClaudeProtocolResult> {
+    const validatedClaudeUrl = assertValidClaudeProtocolUrl(claudeUrl);
+    const { safeProfileId, active, runtimeMode, profileStateDir } =
+      this.resolveTargetProfileContext(profileId);
+
+    const execRes = await this.execGuestOAuthDeliverHelper({
+      safeProfileId,
+      runtimeMode,
+      profileStateDir,
+      active,
+      subcommand: 'claude-uri',
+      targetUrl: validatedClaudeUrl,
+      timeoutMs: 20_000,
+    });
+
+    if (execRes.simulatedPreview) {
+      return {
+        ok: true,
+        detail: 'preview-sandbox: simulated claude:// protocol delivery.',
+      };
+    }
+
+    const candidateJsonLines = execRes.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('{') && line.endsWith('}'))
+      .reverse();
+
+    for (const candidateLine of candidateJsonLines) {
+      try {
+        const parsed = JSON.parse(candidateLine) as { ok?: unknown; detail?: unknown };
+        if (typeof parsed.ok !== 'boolean') {
+          continue;
+        }
+        const ok = parsed.ok;
+        const detail =
+          typeof parsed.detail === 'string' && parsed.detail.trim().length > 0
+            ? parsed.detail.trim()
+            : ok
+              ? 'Delivered claude:// URI to guest Claude Desktop.'
+              : 'Guest Claude Desktop failed to accept claude:// URI.';
+        return { ok, detail };
+      } catch {
+        // Try earlier candidate JSON line if present
+      }
+    }
+
+    return {
+      ok: false,
+      detail: 'Guest claude:// OAuth helper returned malformed non-JSON output.',
+    };
+  }
+
+  public async relayGuestLoopbackOAuthCallback(
+    profileId: ProfileIdOrObject,
+    input: GuestLoopbackOAuthRelayInput,
+  ): Promise<GuestLoopbackOAuthRelayResult> {
+    const parsedCallback = parseAndRewriteLoopbackOAuthCallbackUrl(input?.url ?? '');
+    const { relayUrl, rewrittenUrl } = parsedCallback;
+    const safeTargetLabel = `${parsedCallback.callbackOrigin}${parsedCallback.pathname}`;
+    const { safeProfileId, active, runtimeMode, profileStateDir } =
+      this.resolveTargetProfileContext(profileId);
+
+    const execRes = await this.execGuestOAuthDeliverHelper({
+      safeProfileId,
+      runtimeMode,
+      profileStateDir,
+      active,
+      subcommand: 'http-loopback',
+      targetUrl: relayUrl,
+      timeoutMs: 25_000,
+    });
+
+    if (execRes.simulatedPreview) {
+      return {
+        ok: true,
+        statusCode: 200,
+        contentType: 'text/plain; charset=utf-8',
+        bodyPreview: 'preview-sandbox: simulated loopback OAuth callback.',
+        redirectLocation: null,
+        rewrittenUrl,
+        deliveredClaudeProtocol: false,
+        detail: `preview-sandbox: simulated loopback OAuth callback to ${safeTargetLabel}.`,
+      };
+    }
+
+    const lastJsonLine = execRes.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .reverse()
+      .find((line) => line.startsWith('{') && line.endsWith('}'));
+
+    if (!lastJsonLine) {
+      throw new Error(
+        `Fail-closed: Guest OAuth loopback helper returned malformed non-JSON output for ${safeTargetLabel}.`,
+      );
+    }
+
+    const parsed = JSON.parse(lastJsonLine) as {
+      ok?: unknown;
+      statusCode?: unknown;
+      contentType?: unknown;
+      bodyPreview?: unknown;
+      redirectLocation?: unknown;
+      error?: unknown;
+    };
+
+    const statusCode =
+      typeof parsed.statusCode === 'number' && Number.isFinite(parsed.statusCode)
+        ? Math.floor(parsed.statusCode)
+        : null;
+    const contentType =
+      typeof parsed.contentType === 'string' && parsed.contentType.trim().length > 0
+        ? parsed.contentType.trim().slice(0, 256)
+        : null;
+    const bodyPreview =
+      typeof parsed.bodyPreview === 'string' ? parsed.bodyPreview.slice(0, 4096) : '';
+    const redirectLocation =
+      typeof parsed.redirectLocation === 'string' && parsed.redirectLocation.trim().length > 0
+        ? parsed.redirectLocation.trim()
+        : null;
+    const httpOk = Boolean(parsed.ok);
+    const chainedClaudeProtocolUrl =
+      redirectLocation && /^claude:\/\//i.test(redirectLocation) ? redirectLocation : null;
+
+    let deliveredClaudeProtocol = false;
+    let detail =
+      typeof parsed.error === 'string' && parsed.error.trim().length > 0
+        ? parsed.error.trim()
+        : httpOk
+          ? `Relayed loopback OAuth callback to ${safeTargetLabel} (HTTP ${statusCode ?? 200}).`
+          : `Loopback OAuth callback to ${safeTargetLabel} returned HTTP ${statusCode ?? 'error'}.`;
+
+    if (chainedClaudeProtocolUrl !== null) {
+      try {
+        const protocolResult = await this.deliverGuestClaudeProtocolUrl(
+          profileId,
+          chainedClaudeProtocolUrl,
+        );
+        deliveredClaudeProtocol = protocolResult.ok;
+        detail = `${detail} Chained claude:// redirect (${protocolResult.detail}).`;
+      } catch (err) {
+        deliveredClaudeProtocol = false;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        detail = `${detail} Chained claude:// redirect failed (${errMsg}).`;
+      }
+    }
+
+    const ok = chainedClaudeProtocolUrl !== null ? httpOk && deliveredClaudeProtocol : httpOk;
+
+    return {
+      ok,
+      statusCode,
+      contentType,
+      bodyPreview,
+      redirectLocation,
+      rewrittenUrl,
+      deliveredClaudeProtocol,
+      detail,
+    };
+  }
+
+  private snapshotGuestPtySession(
+    safeProfileId: string,
+    fallbackWorkspaceUser: string | null = null,
+  ): GuestTerminalSessionSnapshot {
+    const existing = this.guestPtySessions.get(safeProfileId);
+    if (existing && existing.running) {
+      return {
+        profileId: safeProfileId,
+        sessionId: existing.sessionId,
+        running: true,
+        cols: existing.cols,
+        rows: existing.rows,
+        workspaceUser: existing.workspaceUser,
+        bufferedOutput: existing.bufferedOutput,
+      };
+    }
+    const active = this.runtimes.get(safeProfileId);
+    const wsUser = fallbackWorkspaceUser ?? active?.info.appliedEnv.USER ?? null;
+    return {
+      profileId: safeProfileId,
+      sessionId: null,
+      running: false,
+      cols: existing?.cols ?? DEFAULT_GUEST_PTY_COLS,
+      rows: existing?.rows ?? DEFAULT_GUEST_PTY_ROWS,
+      workspaceUser: typeof wsUser === 'string' ? wsUser : null,
+      bufferedOutput: '',
+    };
+  }
+
+  private teardownGuestPtyForProfile(profileId: string): void {
+    const session = this.guestPtySessions.get(profileId);
+    if (!session) {
+      return;
+    }
+    this.guestPtySessions.delete(profileId);
+    session.running = false;
+    try {
+      session.handle.close();
+    } catch {
+      // Ignore best-effort PTY close errors during teardown
+    }
+    if (!session.exitNotified) {
+      session.exitNotified = true;
+      try {
+        session.onExit?.(null);
+      } catch {
+        // Never propagate subscriber callback errors during runtime teardown
+      }
+    }
+  }
+
+  private createPreviewSandboxPtyHandle(ctx: GuestPtySpawnContext): GuestPtyProcessHandle {
+    let closed = false;
+    let lineBuffer = '';
+    const userLabel = ctx.workspaceUser ?? 'cd_ws_preview';
+    const prompt = `\x1b[36m${userLabel}@claudedeck-preview\x1b[0m:\x1b[34m/workspace\x1b[0m$ `;
+
+    const emit = (text: string): void => {
+      if (!closed) {
+        ctx.onStdout(Buffer.from(text, 'utf8'));
+      }
+    };
+
+    queueMicrotask(() => {
+      emit(
+        `\x1b[2m[ClaudeDeck preview-sandbox isolated terminal — zero host shell access]\x1b[0m\r\n${prompt}`,
+      );
+    });
+
+    return {
+      writeInput: (data: Buffer): void => {
+        if (closed) return;
+        const text = data.toString('utf8');
+        for (const ch of text) {
+          if (closed) break;
+          if (ch === '\x03') {
+            lineBuffer = '';
+            emit(`^C\r\n${prompt}`);
+          } else if (ch === '\r' || ch === '\n') {
+            const cmd = lineBuffer.trim();
+            lineBuffer = '';
+            emit('\r\n');
+            if (cmd === 'exit' || cmd === 'logout') {
+              closed = true;
+              emit('logout\r\n');
+              ctx.onExit(0);
+              return;
+            }
+            if (cmd === 'clear') {
+              emit(`\x1b[2J\x1b[H${prompt}`);
+              continue;
+            }
+            if (cmd === 'pwd') {
+              emit('/workspace\r\n');
+            } else if (cmd === 'whoami') {
+              emit(`${userLabel}\r\n`);
+            } else if (cmd === 'claude --version' || cmd === 'claude -v') {
+              emit('Claude Code (preview-sandbox simulation)\r\n');
+            } else if (cmd.length > 0) {
+              emit(`[preview-sandbox] simulated command: ${cmd}\r\n`);
+            }
+            emit(prompt);
+          } else if (ch === '\x7f' || ch === '\b') {
+            if (lineBuffer.length > 0) {
+              lineBuffer = lineBuffer.slice(0, -1);
+              emit('\b \b');
+            }
+          } else if (ch >= ' ' || ch === '\t') {
+            lineBuffer += ch;
+            emit(ch);
+          }
+        }
+      },
+      resize: (): void => {
+        // No-op in preview-sandbox simulation
+      },
+      close: (): void => {
+        if (closed) return;
+        closed = true;
+        ctx.onExit(null);
+      },
+    };
+  }
+
+  private spawnChildProcessPtyHandle(
+    binary: string,
+    args: readonly string[],
+    spawnOptions: { cwd: string; env: Record<string, string> },
+    ctx: GuestPtySpawnContext,
+  ): GuestPtyProcessHandle {
+    const child = spawn(binary, [...args], {
+      cwd: spawnOptions.cwd,
+      env: spawnOptions.env,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    let closed = false;
+    let exited = false;
+    let sawStdout = false;
+    let stderrTail = '';
+    let killFallbackTimer: NodeJS.Timeout | null = null;
+
+    const finalizeExit = (code: number | null): void => {
+      if (exited) return;
+      exited = true;
+      closed = true;
+      if (killFallbackTimer !== null) {
+        clearTimeout(killFallbackTimer);
+        killFallbackTimer = null;
+      }
+      if (!sawStdout && code !== 0 && code !== null && stderrTail.trim().length > 0) {
+        const concise = extractConciseLimaStderr(stderrTail);
+        if (concise) {
+          ctx.onStdout(Buffer.from(`\r\n[claudedeck-pty] ${concise}\r\n`, 'utf8'));
+        }
+      }
+      ctx.onExit(code);
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      sawStdout = true;
+      ctx.onStdout(chunk);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2048);
+    });
+
+    child.once('error', () => {
+      finalizeExit(1);
+    });
+
+    child.once('close', (code) => {
+      finalizeExit(typeof code === 'number' ? code : null);
+    });
+
+    return {
+      writeInput: (data: Buffer): void => {
+        if (closed || !child.stdin.writable || data.byteLength === 0) {
+          return;
+        }
+        for (
+          let offset = 0;
+          offset < data.byteLength;
+          offset += GUEST_PTY_WRITE_FRAME_CHUNK_BYTES
+        ) {
+          const slice = data.subarray(
+            offset,
+            Math.min(data.byteLength, offset + GUEST_PTY_WRITE_FRAME_CHUNK_BYTES),
+          );
+          const frame = `${JSON.stringify({ t: 'd', b: slice.toString('base64') })}\n`;
+          child.stdin.write(frame);
+        }
+      },
+      resize: (cols: number, rows: number): void => {
+        if (closed || !child.stdin.writable) {
+          return;
+        }
+        const frame = `${JSON.stringify({ t: 'r', c: cols, r: rows })}\n`;
+        child.stdin.write(frame);
+      },
+      close: (): void => {
+        if (closed) return;
+        closed = true;
+        try {
+          if (child.stdin.writable) {
+            child.stdin.write('{"t":"x"}\n');
+            child.stdin.end();
+          }
+        } catch {
+          // Ignore broken pipe on shutdown
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill errors if already exited
+        }
+        if (!exited) {
+          killFallbackTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore
+            }
+          }, 1_500);
+          killFallbackTimer.unref?.();
+        }
+      },
+    };
+  }
+
+  private async spawnDefaultGuestPtyProcess(
+    ctx: GuestPtySpawnContext,
+    active: ActiveManagedRuntime | undefined,
+  ): Promise<GuestPtyProcessHandle> {
+    if (ctx.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: Embedded local guest PTY bridge is only supported for local-vm, local-container, or preview-sandbox runtimes.',
+      );
+    }
+
+    if (ctx.runtimeMode === 'preview-sandbox') {
+      return this.createPreviewSandboxPtyHandle(ctx);
+    }
+
+    const limactlBin = this.resolveLimactlBinary();
+    const vmName = active?.limaVmName ?? (this.autoExecLima ? this.limaVmName : null);
+    if (limactlBin && vmName && this.autoExecLima) {
+      const { rootDir, limaHome } = await this.resolveLimaDirectories();
+      const tz = active?.info.appliedEnv.TZ || 'UTC';
+      const locale = active?.info.appliedEnv.LANG || 'en_US.UTF-8';
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, tz, locale);
+      const spec = buildGuestPtyRelayLimaCommand({
+        vmName,
+        profileStateDir: ctx.profileStateDir,
+        cols: ctx.cols,
+        rows: ctx.rows,
+        limactlBinary: limactlBin,
+      });
+      return this.spawnChildProcessPtyHandle(
+        spec.binary,
+        spec.args,
+        { cwd: rootDir, env: limaEnv },
+        ctx,
+      );
+    }
+
+    const wrapperPath = `${ctx.profileStateDir.replace(/\\/g, '/').replace(/\/+$/, '')}/bin/claudedeck-pty-shell`;
+
+    if (process.platform === 'linux' && fs.existsSync(wrapperPath)) {
+      await fs.promises.mkdir(path.join(this.workRootDir, 'host-tool-scratch', 'tmp'), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const cleanEnv = this.buildCleanHostHelperEnv();
+      const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+      const binary = isRoot ? '/usr/bin/python3' : '/usr/bin/sudo';
+      const args = isRoot
+        ? [
+            '-u',
+            '-c',
+            GUEST_PTY_RELAY_PYTHON_SCRIPT,
+            String(ctx.cols),
+            String(ctx.rows),
+            wrapperPath,
+          ]
+        : [
+            '-n',
+            '/usr/bin/python3',
+            '-u',
+            '-c',
+            GUEST_PTY_RELAY_PYTHON_SCRIPT,
+            String(ctx.cols),
+            String(ctx.rows),
+            wrapperPath,
+          ];
+      return this.spawnChildProcessPtyHandle(
+        binary,
+        args,
+        { cwd: this.workRootDir, env: cleanEnv },
+        ctx,
+      );
+    }
+
+    if (process.platform === 'win32' && detectHostRuntimeCapabilities().hasWsl) {
+      await fs.promises.mkdir(path.join(this.workRootDir, 'host-tool-scratch', 'tmp'), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const cleanEnv = this.buildCleanHostHelperEnv();
+      return this.spawnChildProcessPtyHandle(
+        'wsl.exe',
+        [
+          '-d',
+          'ClaudeDeck-Debian13',
+          '-u',
+          'root',
+          '--',
+          '/usr/bin/python3',
+          '-u',
+          '-c',
+          GUEST_PTY_RELAY_PYTHON_SCRIPT,
+          String(ctx.cols),
+          String(ctx.rows),
+          wrapperPath,
+        ],
+        { cwd: this.workRootDir, env: cleanEnv },
+        ctx,
+      );
+    }
+
+    // Bundle-only dry-run mode (autoExecLima === false without hypervisor): use isolated in-memory preview shell
+    if (!this.autoExecLima && active?.info.status === 'running') {
+      return this.createPreviewSandboxPtyHandle(ctx);
+    }
+
+    throw new Error(
+      `Fail-closed: Cannot open guest terminal PTY for profile "${ctx.profileId}" because no active guest VM or namespace backend is available.`,
+    );
+  }
+
+  public async openGuestTerminalPty(
+    profileId: ProfileIdOrObject,
+    options?: OpenGuestTerminalPtyOptions,
+  ): Promise<GuestTerminalSessionSnapshot> {
+    const { safeProfileId, active, runtimeMode, profileStateDir, workspaceUser } =
+      this.resolveTargetProfileContext(profileId);
+    const cols = clampGuestPtyCols(options?.cols);
+    const rows = clampGuestPtyRows(options?.rows);
+
+    const existing = this.guestPtySessions.get(safeProfileId);
+    if (existing && existing.running) {
+      if (options?.onData !== undefined) {
+        existing.onData = options.onData;
+      }
+      if (options?.onExit !== undefined) {
+        existing.onExit = options.onExit;
+      }
+      if (
+        (options?.cols !== undefined && cols !== existing.cols) ||
+        (options?.rows !== undefined && rows !== existing.rows)
+      ) {
+        existing.cols = cols;
+        existing.rows = rows;
+        existing.handle.resize(cols, rows);
+      }
+      return this.snapshotGuestPtySession(safeProfileId, workspaceUser);
+    }
+
+    if (active && active.info.status !== 'running') {
+      throw new Error(
+        `Fail-closed: Cannot open guest terminal PTY because profile "${safeProfileId}" runtime status is "${active.info.status}".`,
+      );
+    }
+    if (!active && !this.ptySpawner) {
+      throw new Error(
+        `Fail-closed: Cannot open guest terminal PTY because profile "${safeProfileId}" runtime is not running.`,
+      );
+    }
+
+    const sessionId = `pty-${crypto.randomUUID()}`;
+    const decoder = new StringDecoder('utf8');
+    let sessionRef: ActiveGuestPtySession | null = null;
+    let prematureExitCode: number | null | undefined;
+    const preChunks: string[] = [];
+
+    const ingestDecodedText = (decoded: string): void => {
+      if (!decoded) return;
+      if (sessionRef) {
+        sessionRef.bufferedOutput = trimUtf8StringTail(
+          sessionRef.bufferedOutput + decoded,
+          MAX_GUEST_PTY_BUFFER_BYTES,
+        );
+        try {
+          sessionRef.onData?.(decoded);
+        } catch {
+          // Protect PTY stream loop against subscriber callback errors
+        }
+      } else {
+        preChunks.push(decoded);
+      }
+    };
+
+    const handleStdout = (chunk: Buffer | string): void => {
+      const decoded = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      ingestDecodedText(decoded);
+    };
+
+    const handleExit = (exitCode: number | null): void => {
+      const trailing = decoder.end();
+      if (trailing) {
+        ingestDecodedText(trailing);
+      }
+      if (!sessionRef) {
+        prematureExitCode = exitCode;
+        return;
+      }
+      if (this.guestPtySessions.get(safeProfileId) === sessionRef) {
+        this.guestPtySessions.delete(safeProfileId);
+      }
+      sessionRef.running = false;
+      if (!sessionRef.exitNotified) {
+        sessionRef.exitNotified = true;
+        try {
+          sessionRef.onExit?.(exitCode);
+        } catch {
+          // Ignore subscriber errors
+        }
+      }
+    };
+
+    const spawnCtx: GuestPtySpawnContext = {
+      profileId: safeProfileId,
+      sessionId,
+      cols,
+      rows,
+      workspaceUser,
+      profileStateDir,
+      runtimeMode,
+      onStdout: handleStdout,
+      onExit: handleExit,
+    };
+
+    const spawner = this.ptySpawner;
+    const handle = spawner
+      ? await spawner(spawnCtx)
+      : await this.spawnDefaultGuestPtyProcess(spawnCtx, active);
+
+    const bufferedInitial = trimUtf8StringTail(preChunks.join(''), MAX_GUEST_PTY_BUFFER_BYTES);
+    const createdSession: ActiveGuestPtySession = {
+      profileId: safeProfileId,
+      sessionId,
+      running: prematureExitCode === undefined,
+      cols,
+      rows,
+      workspaceUser,
+      bufferedOutput: bufferedInitial,
+      decoder,
+      handle,
+      onData: options?.onData,
+      onExit: options?.onExit,
+      exitNotified: false,
+    };
+    sessionRef = createdSession;
+
+    if (bufferedInitial.length > 0) {
+      try {
+        createdSession.onData?.(bufferedInitial);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+
+    if (prematureExitCode !== undefined) {
+      createdSession.exitNotified = true;
+      try {
+        createdSession.onExit?.(prematureExitCode);
+      } catch {
+        // Ignore subscriber errors
+      }
+      return {
+        profileId: safeProfileId,
+        sessionId: null,
+        running: false,
+        cols,
+        rows,
+        workspaceUser,
+        bufferedOutput: bufferedInitial,
+      };
+    }
+
+    this.guestPtySessions.set(safeProfileId, createdSession);
+    return this.snapshotGuestPtySession(safeProfileId, workspaceUser);
+  }
+
+  public writeGuestTerminalPty(
+    profileId: ProfileIdOrObject,
+    data: string,
+    sessionId?: string,
+  ): GuestTerminalSessionSnapshot {
+    const { safeProfileId } = this.resolveTargetProfileContext(profileId);
+    if (typeof data !== 'string') {
+      throw new Error('Guest terminal PTY input data must be a string.');
+    }
+    const session = this.guestPtySessions.get(safeProfileId);
+    if (!session || !session.running) {
+      throw new Error(`No running guest terminal PTY session for profile "${safeProfileId}".`);
+    }
+    if (sessionId !== undefined && sessionId !== session.sessionId) {
+      throw new Error(
+        `Guest terminal PTY sessionId mismatch for profile "${safeProfileId}" (expected "${session.sessionId}").`,
+      );
+    }
+    const encoded = Buffer.from(data, 'utf8');
+    if (encoded.byteLength > MAX_GUEST_PTY_SINGLE_WRITE_BYTES) {
+      throw new Error(
+        `Guest terminal PTY write exceeds maximum single-write size (${MAX_GUEST_PTY_SINGLE_WRITE_BYTES} bytes).`,
+      );
+    }
+    if (encoded.byteLength > 0) {
+      session.handle.writeInput(encoded);
+    }
+    return this.snapshotGuestPtySession(safeProfileId);
+  }
+
+  public resizeGuestTerminalPty(
+    profileId: ProfileIdOrObject,
+    cols: number,
+    rows: number,
+    sessionId?: string,
+  ): GuestTerminalSessionSnapshot {
+    const { safeProfileId, workspaceUser } = this.resolveTargetProfileContext(profileId);
+    const safeCols = clampGuestPtyCols(cols);
+    const safeRows = clampGuestPtyRows(rows);
+    const session = this.guestPtySessions.get(safeProfileId);
+    if (!session || !session.running) {
+      return {
+        profileId: safeProfileId,
+        sessionId: null,
+        running: false,
+        cols: safeCols,
+        rows: safeRows,
+        workspaceUser,
+        bufferedOutput: '',
+      };
+    }
+    if (sessionId !== undefined && sessionId !== session.sessionId) {
+      throw new Error(
+        `Guest terminal PTY sessionId mismatch for profile "${safeProfileId}" (expected "${session.sessionId}").`,
+      );
+    }
+    session.cols = safeCols;
+    session.rows = safeRows;
+    session.handle.resize(safeCols, safeRows);
+    return this.snapshotGuestPtySession(safeProfileId);
+  }
+
+  public closeGuestTerminalPty(
+    profileId: ProfileIdOrObject,
+    sessionId?: string,
+  ): GuestTerminalSessionSnapshot {
+    const { safeProfileId, workspaceUser } = this.resolveTargetProfileContext(profileId);
+    const session = this.guestPtySessions.get(safeProfileId);
+    if (!session) {
+      return this.snapshotGuestPtySession(safeProfileId, workspaceUser);
+    }
+    if (sessionId !== undefined && session.running && sessionId !== session.sessionId) {
+      return this.snapshotGuestPtySession(safeProfileId, workspaceUser);
+    }
+    const lastCols = session.cols;
+    const lastRows = session.rows;
+    this.teardownGuestPtyForProfile(safeProfileId);
+    return {
+      profileId: safeProfileId,
+      sessionId: null,
+      running: false,
+      cols: lastCols,
+      rows: lastRows,
+      workspaceUser,
+      bufferedOutput: '',
+    };
+  }
+
+  public getGuestTerminalPtyStatus(
+    profileId: ProfileIdOrObject,
+  ): GuestTerminalSessionSnapshot {
+    const { safeProfileId, workspaceUser } = this.resolveTargetProfileContext(profileId);
+    return this.snapshotGuestPtySession(safeProfileId, workspaceUser);
+  }
 }
+
+export { ProfileRuntimeManager as RuntimeManager };

@@ -17,8 +17,10 @@ import {
   Check,
   ClipboardPaste,
   Copy,
+  Download,
   Eraser,
   Languages,
+  Search,
   Send,
   Settings2,
   Sparkles,
@@ -39,6 +41,22 @@ import { copyConsoleTextToClipboard } from '../bridge/clipboard.js';
 import { getBridgeApi } from '../bridge/mock-bridge.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 import { ModalDialog } from './ModalDialog.js';
+
+export function formatBridgeErrorMessage(err: unknown, fallback = 'Unknown error'): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : err === null || err === undefined
+        ? ''
+        : String(err);
+  const stripped = raw
+    .replace(/^(?:Error:\s*)*Error invoking remote method ['"][^'"]+['"]:\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || fallback;
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
 
 export interface TranslationDrawerProps {
   profileId: string;
@@ -61,6 +79,8 @@ export interface TranslationDrawerProps {
   compact?: boolean;
   /** Allow opening the full Translation Engine & Quota Settings modal (default true in console, false in popout/companion). */
   allowSettingsModal?: boolean;
+  /** Optional callback notifying parent whenever the internal Settings ModalDialog opens or closes. */
+  onSettingsModalOpenChange?: (open: boolean) => void;
 }
 
 export interface TranslatorCompanionViewProps {
@@ -449,6 +469,7 @@ export const TranslationDrawer = memo(function TranslationDrawer({
   onAlignSplit,
   compact = false,
   allowSettingsModal = true,
+  onSettingsModalOpenChange,
 }: TranslationDrawerProps) {
   const { t } = useUiLanguage();
   const safeApi = useMemo(() => api as Partial<ClaudeDeckBridgeApi>, [api]);
@@ -466,6 +487,8 @@ export const TranslationDrawer = memo(function TranslationDrawer({
   const [feedback, setFeedback] = useState<string>('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [exportingHistory, setExportingHistory] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -482,6 +505,20 @@ export const TranslationDrawer = memo(function TranslationDrawer({
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamListRef = useRef<HTMLDivElement | null>(null);
+  const onSettingsModalOpenChangeRef = useRef(onSettingsModalOpenChange);
+  onSettingsModalOpenChangeRef.current = onSettingsModalOpenChange;
+
+  const effectiveSettingsModalOpen = Boolean(allowSettingsModal && settingsOpen);
+
+  useEffect(() => {
+    onSettingsModalOpenChangeRef.current?.(effectiveSettingsModalOpen);
+  }, [effectiveSettingsModalOpen]);
+
+  useEffect(() => {
+    return () => {
+      onSettingsModalOpenChangeRef.current?.(false);
+    };
+  }, []);
 
   const composerId = useId();
   const engineSelectId = useId();
@@ -559,7 +596,7 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         if (reqId !== reqSeqRef.current || options?.silent) {
           return;
         }
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setErrorBanner(formatBridgeErrorMessage(err, 'Failed to load translation state'));
       }
     },
     [api, profileId, safeApi.getProfileTranslationStream, safeApi.getTranslationState],
@@ -567,6 +604,7 @@ export const TranslationDrawer = memo(function TranslationDrawer({
 
   useEffect(() => {
     setStagedPreview(null);
+    setSearchQuery('');
     livePreviewSeqRef.current += 1;
     setLivePreview(null);
     void refreshData({ silent: false });
@@ -629,20 +667,33 @@ export const TranslationDrawer = memo(function TranslationDrawer({
     };
   }, [api, refreshData]);
 
-  const displayedBlocks = useMemo(
+  const baseBlocks = useMemo(
     () => (outputOnlyMode ? blocks.filter((b) => b.direction === 'output') : blocks),
     [blocks, outputOnlyMode],
   );
 
-  // Keep scrollable stream pinned near bottom when new blocks stream in
+  const displayedBlocks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) {
+      return baseBlocks;
+    }
+    return baseBlocks.filter(
+      (b) =>
+        b.translatedText.toLowerCase().includes(q) ||
+        b.originalText.toLowerCase().includes(q),
+    );
+  }, [baseBlocks, searchQuery]);
+
+  // Keep scrollable stream pinned near bottom when new blocks stream in (unless actively filtering)
   useEffect(() => {
+    if (searchQuery.trim().length > 0) return;
     const el = streamListRef.current;
     if (!el || displayedBlocks.length === 0) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom < 140) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [displayedBlocks]);
+  }, [displayedBlocks, searchQuery]);
 
   const { settings, secretPresence, coreInfo, usage } = translationState;
 
@@ -768,7 +819,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
           try {
             await deliverOrCopyEnglish(rawText, false);
           } catch (err) {
-            setErrorBanner(err instanceof Error ? err.message : String(err));
+            setErrorBanner(
+              formatBridgeErrorMessage(err, t('发送英文提示词失败', 'Failed to send English prompt')),
+            );
           }
           return;
         }
@@ -785,7 +838,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
           await deliverOrCopyEnglish(nextEnglish, true);
           await refreshData({ silent: true });
         } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : String(err));
+          setErrorBanner(
+            formatBridgeErrorMessage(err, t('中译英失败', 'Failed to translate input')),
+          );
         } finally {
           setBusyAction(null);
         }
@@ -802,7 +857,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         try {
           await deliverOrCopyEnglish(rawText, false);
         } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : String(err));
+          setErrorBanner(
+            formatBridgeErrorMessage(err, t('发送英文提示词失败', 'Failed to send English prompt')),
+          );
         }
         return;
       }
@@ -835,7 +892,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         }
         await refreshData({ silent: true });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setErrorBanner(
+          formatBridgeErrorMessage(err, t('中译英失败', 'Failed to translate input')),
+        );
       } finally {
         setBusyAction(null);
       }
@@ -886,7 +945,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         announceFeedback(t('已译为中文并加入记录流', 'Translated to Chinese in stream'));
         await refreshData({ silent: true });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setErrorBanner(
+          formatBridgeErrorMessage(err, t('英译中失败', 'Failed to translate output')),
+        );
       } finally {
         setBusyAction(null);
       }
@@ -919,7 +980,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         ),
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(
+        formatBridgeErrorMessage(err, t('抓取选中内容失败', 'Failed to capture selection')),
+      );
     }
   }, [announceFeedback, busyAction, onCaptureVncSelection, t]);
 
@@ -934,11 +997,45 @@ export const TranslationDrawer = memo(function TranslationDrawer({
       setBlocks([]);
       announceFeedback(t('已清空当前环境翻译记录', 'Cleared profile translation stream'));
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(
+        formatBridgeErrorMessage(err, t('清空翻译记录失败', 'Failed to clear translation stream')),
+      );
     } finally {
       setBusyAction(null);
     }
   }, [announceFeedback, busyAction, profileId, safeApi, t]);
+
+  const handleExportHistory = useCallback(async () => {
+    if (exportingHistory || typeof safeApi.exportTranslationHistory !== 'function') {
+      return;
+    }
+    setExportingHistory(true);
+    setErrorBanner(null);
+    try {
+      const res = await safeApi.exportTranslationHistory({
+        profileId,
+        query: searchQuery,
+        format: 'markdown',
+        saveToDisk: true,
+      });
+      if (res.saved) {
+        announceFeedback(
+          t(
+            `已导出 ${res.matchedCount} 条双语记录 (Markdown)`,
+            `Exported ${res.matchedCount} bilingual entries (Markdown)`,
+          ),
+        );
+      } else {
+        announceFeedback(t('已取消导出保存', 'Export cancelled'));
+      }
+    } catch (err) {
+      setErrorBanner(
+        formatBridgeErrorMessage(err, t('导出翻译记录失败', 'Failed to export history')),
+      );
+    } finally {
+      setExportingHistory(false);
+    }
+  }, [announceFeedback, exportingHistory, profileId, safeApi, searchQuery, t]);
 
   const handleCopyBlock = useCallback(
     async (block: TranslatedStreamBlock) => {
@@ -956,7 +1053,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
         }, 2000);
         announceFeedback(t('已复制译文', 'Copied translation'));
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setErrorBanner(
+          formatBridgeErrorMessage(err, t('复制译文失败', 'Failed to copy translation')),
+        );
       }
     },
     [announceFeedback, t],
@@ -1059,7 +1158,9 @@ export const TranslationDrawer = memo(function TranslationDrawer({
       setSettingsOpen(false);
       announceFeedback(t('已保存翻译引擎与额度配置', 'Saved translation engine & quota settings'));
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : String(err));
+      setSettingsError(
+        formatBridgeErrorMessage(err, t('保存翻译设置失败', 'Failed to save translation settings')),
+      );
     } finally {
       setSavingSettings(false);
     }
@@ -1206,7 +1307,7 @@ export const TranslationDrawer = memo(function TranslationDrawer({
             <button
               type="button"
               className="btn btn--sm"
-              disabled={displayedBlocks.length === 0 || busyAction === 'clear'}
+              disabled={baseBlocks.length === 0 || busyAction === 'clear'}
               onClick={() => void handleClearStream()}
               title={t('清空译文记录', 'Clear output translations')}
               aria-label={t('清空译文记录', 'Clear output translations')}
@@ -1289,6 +1390,72 @@ export const TranslationDrawer = memo(function TranslationDrawer({
           {feedback}
         </div>
       ) : null}
+
+      {/* Sleek Compact Persistent History Search & 1-Click Markdown Export Subbar */}
+      <div
+        className="translation-drawer__searchbar"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.35rem',
+        }}
+      >
+        <div
+          style={{
+            position: 'relative',
+            display: 'flex',
+            alignItems: 'center',
+            flex: 1,
+            minInlineSize: 0,
+          }}
+        >
+          <Search
+            size={12}
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              insetInlineStart: '0.5rem',
+              color: 'var(--text-muted)',
+              pointerEvents: 'none',
+            }}
+          />
+          <input
+            type="search"
+            className="input input--compact"
+            data-testid="translation-history-search-input"
+            aria-label={t('搜索译文/原文…', 'Search translations…')}
+            placeholder={t('搜索译文/原文…', 'Search translations…')}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            style={{
+              inlineSize: '100%',
+              paddingInlineStart: '1.55rem',
+              fontSize: '0.76rem',
+              blockSize: '1.75rem',
+            }}
+          />
+        </div>
+        {searchQuery.trim() ? (
+          <span className="badge mono" style={{ flexShrink: 0, fontSize: '0.68rem' }}>
+            {displayedBlocks.length}/{baseBlocks.length}
+          </span>
+        ) : null}
+        <button
+          type="button"
+          className="btn btn--sm"
+          data-testid="translation-export-history-btn"
+          disabled={exportingHistory || typeof safeApi.exportTranslationHistory !== 'function'}
+          onClick={() => void handleExportHistory()}
+          title={t(
+            '将当前环境的持久化双语对照记录一键导出为 Markdown 文件',
+            'Export persistent bilingual translation history as Markdown',
+          )}
+          style={{ flexShrink: 0 }}
+        >
+          <Download size={11} aria-hidden="true" />
+          {exportingHistory ? t('导出中…', '…') : t('导出', 'Export')}
+        </button>
+      </div>
 
       {/* Bidirectional Quick Composer (omitted in minimalist output-only mode) */}
       {!outputOnlyMode ? (
@@ -1573,7 +1740,14 @@ export const TranslationDrawer = memo(function TranslationDrawer({
               marginBlock: outputOnlyMode ? 'auto' : 0,
             }}
           >
-            {outputOnlyMode ? (
+            {baseBlocks.length > 0 && searchQuery.trim() ? (
+              <span>
+                {t(
+                  `未找到匹配「${searchQuery.trim()}」的译文或原文记录。`,
+                  `No translation entries matching "${searchQuery.trim()}".`,
+                )}
+              </span>
+            ) : outputOnlyMode ? (
               <>
                 <strong style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', fontWeight: 600 }}>
                   {t('等待模型对话输出', 'Waiting for Model Output')}

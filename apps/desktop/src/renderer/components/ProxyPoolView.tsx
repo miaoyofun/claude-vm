@@ -15,9 +15,11 @@ import {
   ArrowUpDown,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   FileText,
+  Globe,
   Link2,
   Lock,
   Plus,
@@ -175,6 +177,31 @@ function formatPreviewProtocol(line: ParsedAutoProxyLine): string {
   return PROTOCOL_DISPLAY_LABELS[line.protocol];
 }
 
+const AUTO_REFRESH_INTERVAL_OPTIONS = [
+  { minutes: 0, zh: '手动刷新 (0)', en: 'Manual (0)' },
+  { minutes: 60, zh: '每 1 小时 (60)', en: 'Every 1h (60)' },
+  { minutes: 360, zh: '每 6 小时 (360)', en: 'Every 6h (360)' },
+  { minutes: 720, zh: '每 12 小时 (720)', en: 'Every 12h (720)' },
+  { minutes: 1440, zh: '每 24 小时 (1440)', en: 'Every 24h (1440)' },
+] as const;
+
+function formatSubscriptionBytesGb(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 GB';
+  }
+  const gb = bytes / (1024 * 1024 * 1024);
+  return gb >= 10 ? `${gb.toFixed(1)} GB` : `${gb.toFixed(2)} GB`;
+}
+
+function formatSubscriptionExpireDate(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  const d = new Date(parsed);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 type ProxyNodeHealthFilter = 'ALL' | 'HEALTHY' | 'FAILED' | 'UNPROBED';
 
 function isChainHopSkippedNode(node: { lastError: string | null }): boolean {
@@ -262,6 +289,7 @@ export function ProxyPoolView({
   const [deletingChainIds, setDeletingChainIds] = useState<Set<string>>(() => new Set());
   const [deletingSourceIds, setDeletingSourceIds] = useState<Set<string>>(() => new Set());
   const [refreshingSourceId, setRefreshingSourceId] = useState<string | null>(null);
+  const [updatingSourceIds, setUpdatingSourceIds] = useState<Set<string>>(() => new Set());
 
   // Instant node search, protocol filter pills, health filter pills, & latency sort state
   const [nodeSearchQuery, setNodeSearchQuery] = useState('');
@@ -284,6 +312,7 @@ export function ProxyPoolView({
   const deletingChainIdsRef = useRef<Set<string>>(new Set());
   const deletingSourceIdsRef = useRef<Set<string>>(new Set());
   const refreshingSourceIdRef = useRef<string | null>(null);
+  const updatingSourceIdsRef = useRef<Set<string>>(new Set());
   const proxySearchInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -964,6 +993,14 @@ export function ProxyPoolView({
     try {
       const res = await api.refreshProxySource(source.id);
       onProxiesUpdated(res.snapshot);
+      const preservedSuffixZh =
+        typeof res.preservedBindingsCount === 'number'
+          ? ` · 已保护绑定 ${res.preservedBindingsCount} 项`
+          : '';
+      const preservedSuffixEn =
+        typeof res.preservedBindingsCount === 'number'
+          ? ` · ${res.preservedBindingsCount} binding(s) preserved`
+          : '';
       const warningSuffixZh =
         res.warnings.length > 0 ? ` · 警告：${res.warnings.join('；')}` : '';
       const warningSuffixEn =
@@ -971,8 +1008,8 @@ export function ProxyPoolView({
       setViewInfoTone('ok');
       setViewInfo(
         t(
-          `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${warningSuffixZh}`,
-          `Subscription refreshed (${source.name}): +${res.addedCount} added / ${res.updatedCount} updated / -${res.removedCount} removed${warningSuffixEn}`,
+          `订阅已刷新（${source.name}）：新增 ${res.addedCount} / 更新 ${res.updatedCount} / 移除 ${res.removedCount} 个节点${preservedSuffixZh}${warningSuffixZh}`,
+          `Subscription refreshed (${source.name}): +${res.addedCount} added / ${res.updatedCount} updated / -${res.removedCount} removed${preservedSuffixEn}${warningSuffixEn}`,
         ),
       );
     } catch (err) {
@@ -980,6 +1017,48 @@ export function ProxyPoolView({
     } finally {
       refreshingSourceIdRef.current = null;
       setRefreshingSourceId(null);
+    }
+  };
+
+  const handleUpdateSourceAutoRefresh = async (source: ProxySource, autoRefreshMinutes: number) => {
+    if (updatingSourceIdsRef.current.has(source.id) || deletingSourceIdsRef.current.has(source.id)) {
+      return;
+    }
+    if (typeof api.updateProxySource !== 'function') {
+      setViewError('Current bridge does not expose updateProxySource.');
+      return;
+    }
+    updatingSourceIdsRef.current.add(source.id);
+    setUpdatingSourceIds((prev) => new Set(prev).add(source.id));
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const next = await api.updateProxySource({
+        sourceId: source.id,
+        autoRefreshMinutes,
+      });
+      onProxiesUpdated(next);
+      setViewInfoTone('ok');
+      setViewInfo(
+        autoRefreshMinutes === 0
+          ? t(
+              `已将订阅「${source.name}」设为手动刷新。`,
+              `Set subscription "${source.name}" to manual refresh.`,
+            )
+          : t(
+              `已设置订阅「${source.name}」每 ${autoRefreshMinutes} 分钟自动刷新。`,
+              `Scheduled auto-refresh for "${source.name}" every ${autoRefreshMinutes} minutes.`,
+            ),
+      );
+    } catch (err) {
+      setViewError(formatBridgeErrorMessage(err));
+    } finally {
+      updatingSourceIdsRef.current.delete(source.id);
+      setUpdatingSourceIds((prev) => {
+        const next = new Set(prev);
+        next.delete(source.id);
+        return next;
+      });
     }
   };
 
@@ -1039,7 +1118,9 @@ export function ProxyPoolView({
         node.protocol.toLowerCase().includes(q) ||
         PROTOCOL_DISPLAY_LABELS[node.protocol].toLowerCase().includes(q) ||
         String(node.port).includes(q) ||
-        endpoint.includes(q)
+        endpoint.includes(q) ||
+        Boolean(node.verifiedCountryCode && node.verifiedCountryCode.toLowerCase().includes(q)) ||
+        Boolean(node.verifiedTimezone && node.verifiedTimezone.toLowerCase().includes(q))
       );
     });
     if (!sortByLatency) return filtered;
@@ -1107,12 +1188,6 @@ export function ProxyPoolView({
               </>
             )}
           </h1>
-          <p className="page-subtitle">
-            {t(
-              '粘贴或拖入代理 IP 列表自动识别，支持 Webshare、SOCKS5 / HTTP / HTTPS / SSH、VLESS 与 Clash / Surge',
-              'Paste or drop proxy lists for instant auto-detection: Webshare, SOCKS5 / HTTP / HTTPS / SSH, VLESS, Clash, and Surge',
-            )}
-          </p>
         </div>
         <div className="toolbar-group">
           <button
@@ -1597,41 +1672,150 @@ export function ProxyPoolView({
               aria-label={t('代理来源分组', 'Proxy Sources')}
             >
               {proxiesState.sources.map((src) => {
-                const isSubscription = src.kind === 'subscription-url' && Boolean(src.secretRefId);
+                const isSubscriptionKind = src.kind === 'subscription-url';
+                const isSubscription = isSubscriptionKind && Boolean(src.secretRefId);
                 const isRefreshing = refreshingSourceId === src.id;
                 const isDeleting = deletingSourceIds.has(src.id);
+                const isUpdatingSource = updatingSourceIds.has(src.id);
+                const currentAutoRefresh = src.autoRefreshMinutes ?? 0;
+                const hasPresetInterval = AUTO_REFRESH_INTERVAL_OPTIONS.some(
+                  (opt) => opt.minutes === currentAutoRefresh,
+                );
+                const quota = isSubscriptionKind ? (src.subscriptionQuota ?? null) : null;
+                const usedBytes = quota
+                  ? (quota.uploadBytes ?? 0) + (quota.downloadBytes ?? 0)
+                  : 0;
+                const totalBytes = quota?.totalBytes ?? null;
+                const usedPercent =
+                  totalBytes && totalBytes > 0
+                    ? Math.max(0, Math.min(100, Math.round((usedBytes / totalBytes) * 1000) / 10))
+                    : 0;
+                const quotaTone =
+                  usedPercent >= 90 ? 'err' : usedPercent >= 75 ? 'warn' : 'ok';
+                const expireDateStr = quota
+                  ? formatSubscriptionExpireDate(quota.expireAt)
+                  : null;
+
                 return (
-                  <div key={src.id} className="proxy-source-card">
-                    <div className="badge-row">
-                      <Server size={12} aria-hidden="true" />
-                      <span className="proxy-source-card__name">{src.name}</span>
-                      <span className="badge mono">{src.nodeCount}</span>
-                    </div>
-                    <div className="toolbar-group">
-                      {isSubscription ? (
+                  <div
+                    key={src.id}
+                    className={
+                      isSubscriptionKind
+                        ? 'proxy-source-card proxy-source-card--subscription'
+                        : 'proxy-source-card'
+                    }
+                    data-testid={`proxy-source-card-${src.id}`}
+                  >
+                    <div className="proxy-source-card__top">
+                      <div className="badge-row">
+                        <Server size={12} aria-hidden="true" />
+                        <span className="proxy-source-card__name">{src.name}</span>
+                        <span className="badge mono">{src.nodeCount}</span>
+                        {src.lastRefreshError ? (
+                          <span
+                            className="badge badge--warn"
+                            data-testid={`source-refresh-error-${src.id}`}
+                            title={src.lastRefreshError}
+                          >
+                            <AlertTriangle size={11} aria-hidden="true" />
+                            {t('刷新异常', 'Refresh Warning')}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="toolbar-group">
+                        {isSubscriptionKind ? (
+                          <label className="proxy-source-card__autorefresh">
+                            <Clock size={11} aria-hidden="true" />
+                            <span className="sr-only">
+                              {t(`自动刷新 ${src.name}`, `Auto-refresh ${src.name}`)}
+                            </span>
+                            <select
+                              aria-label={t(`自动刷新 ${src.name}`, `Auto-refresh ${src.name}`)}
+                              data-testid={`source-autorefresh-select-${src.id}`}
+                              className="select select--compact proxy-source-card__select"
+                              value={String(currentAutoRefresh)}
+                              disabled={isUpdatingSource || isDeleting || isRefreshing}
+                              onChange={(e) =>
+                                void handleUpdateSourceAutoRefresh(
+                                  src,
+                                  Number.parseInt(e.target.value, 10),
+                                )
+                              }
+                            >
+                              {AUTO_REFRESH_INTERVAL_OPTIONS.map((opt) => (
+                                <option key={opt.minutes} value={String(opt.minutes)}>
+                                  {isEn ? opt.en : opt.zh}
+                                </option>
+                              ))}
+                              {!hasPresetInterval ? (
+                                <option value={String(currentAutoRefresh)}>
+                                  {t(
+                                    `每 ${currentAutoRefresh} 分钟 (${currentAutoRefresh})`,
+                                    `Every ${currentAutoRefresh}m (${currentAutoRefresh})`,
+                                  )}
+                                </option>
+                              ) : null}
+                            </select>
+                          </label>
+                        ) : null}
+                        {isSubscription ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            disabled={refreshingSourceId !== null || isDeleting}
+                            onClick={() => void handleRefreshSource(src)}
+                          >
+                            <RefreshCw size={11} aria-hidden="true" />
+                            {isRefreshing
+                              ? t('刷新中...', 'Refreshing...')
+                              : t('刷新订阅', 'Refresh')}
+                            <span className="sr-only"> {src.name}</span>
+                          </button>
+                        ) : null}
                         <button
                           type="button"
-                          className="btn btn--sm"
-                          disabled={refreshingSourceId !== null || isDeleting}
-                          onClick={() => void handleRefreshSource(src)}
+                          className="btn btn--sm btn--danger"
+                          aria-label={`Delete proxy source ${src.name}`}
+                          disabled={isDeleting || isRefreshing}
+                          onClick={() => void handleDeleteSource(src.id)}
                         >
-                          <RefreshCw size={11} aria-hidden="true" />
-                          {isRefreshing
-                            ? t('刷新中...', 'Refreshing...')
-                            : t('刷新订阅', 'Refresh')}
-                          <span className="sr-only"> {src.name}</span>
+                          <Trash2 size={11} aria-hidden="true" />
                         </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn btn--sm btn--danger"
-                        aria-label={`Delete proxy source ${src.name}`}
-                        disabled={isDeleting || isRefreshing}
-                        onClick={() => void handleDeleteSource(src.id)}
-                      >
-                        <Trash2 size={11} aria-hidden="true" />
-                      </button>
+                      </div>
                     </div>
+
+                    {quota ? (
+                      <div
+                        className="proxy-source-card__quota"
+                        data-testid={`source-quota-bar-${src.id}`}
+                      >
+                        <div className="proxy-source-card__quota-meta mono">
+                          <span>
+                            {t(
+                              `已用 ${formatSubscriptionBytesGb(usedBytes)} / 总计 ${totalBytes !== null ? formatSubscriptionBytesGb(totalBytes) : '--'}`,
+                              `Used ${formatSubscriptionBytesGb(usedBytes)} / Total ${totalBytes !== null ? formatSubscriptionBytesGb(totalBytes) : '--'}`,
+                            )}
+                          </span>
+                          {expireDateStr ? (
+                            <span>
+                              {t(`到期 ${expireDateStr}`, `Expires ${expireDateStr}`)}
+                            </span>
+                          ) : null}
+                        </div>
+                        <progress
+                          className={`cd-progress cd-progress--${quotaTone}`}
+                          max={100}
+                          value={usedPercent}
+                          aria-label={`${src.name} subscription traffic usage ${usedPercent}%`}
+                        />
+                      </div>
+                    ) : null}
+
+                    {src.lastRefreshError ? (
+                      <span className="proxy-source-card__err-detail mono">
+                        {src.lastRefreshError}
+                      </span>
+                    ) : null}
                   </div>
                 );
               })}
@@ -1928,7 +2112,29 @@ export function ProxyPoolView({
               ) : (
                 visibleProxyNodes.map((node) => (
                   <tr key={node.id}>
-                    <th scope="row">{node.name}</th>
+                    <th scope="row">
+                      <div className="cell-stack" style={{ gap: '0.25rem' }}>
+                        <span>{node.name}</span>
+                        {node.verifiedCountryCode || node.verifiedTimezone ? (
+                          <div className="badge-row">
+                            <span
+                              className="badge badge--ok mono"
+                              data-testid={`node-verified-geo-${node.id}`}
+                              title={
+                                node.verifiedExitIp
+                                  ? `Verified Exit IP: ${node.verifiedExitIp}`
+                                  : undefined
+                              }
+                            >
+                              <Globe size={10} aria-hidden="true" />
+                              {[node.verifiedCountryCode, node.verifiedTimezone]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    </th>
                     <td data-label={t('协议', 'Protocol')}>
                       <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
                     </td>

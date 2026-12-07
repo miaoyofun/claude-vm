@@ -306,6 +306,7 @@ export function redactHomeDirForDisplay(filePath: string, homeDir = os.homedir()
   const winUsersPrefixRe = new RegExp(`^[A-Za-z]:\\\\${'Users'}\\\\[^\\\\]+(?=\\\\|$)`, 'i');
   out = out.replace(macUsersPrefixRe, '~');
   out = out.replace(winUsersPrefixRe, '~');
+  out = out.replace(/(^|[\s"']|file:\/\/)\/home\/[^/\s"']+(?=\/|$|[\s"'])/g, '$1~');
   return out;
 }
 

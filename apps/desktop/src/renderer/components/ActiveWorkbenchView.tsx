@@ -1,68 +1,77 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AppWindow,
+  Archive,
+  ArrowLeft,
   ArrowUp,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  DownloadCloud,
   FileCode2,
   Folder,
+  FolderArchive,
   FolderLock,
   Globe,
+  History,
   Languages,
   Monitor,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
-  ShieldCheck,
   Square,
-  Terminal,
+  Trash2,
   XCircle,
 } from 'lucide-react';
-import type {
-  ClaudeDeckBridgeApi,
-  IsolatedWindowInfo,
-  IsolatedWindowTarget,
-  JailedMountDirEntry,
-  JailedMountFilePreview,
-  Profile,
-  ProfileDiagnosticsReport,
-  RuntimeInstanceInfo,
-  WorkbenchSurface,
+import {
+  resolveEffectiveDisplayScale,
+  type ClaudeDeckBridgeApi,
+  type EmbeddedBrowserStateSnapshot,
+  type GuestPackageInfoResult,
+  type IsolatedWindowInfo,
+  type IsolatedWindowTarget,
+  type JailedMountDirEntry,
+  type JailedMountFilePreview,
+  type Profile,
+  type ProfileDiagnosticsReport,
+  type ProfileSnapshotEntry,
+  type RuntimeInstanceInfo,
+  type WorkbenchSurface,
+  type WorkbenchViewId,
 } from '@claudedeck/shared';
 import {
   ClipboardUnavailableError,
   copyConsoleTextToClipboard,
 } from '../bridge/clipboard.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
-import { TranslationDrawer } from './TranslationDrawer.js';
+import { EmbeddedBrowserView } from './EmbeddedBrowserView.js';
+import { EmbeddedTerminalView } from './EmbeddedTerminalView.js';
+import { TranslationDrawer, formatBridgeErrorMessage } from './TranslationDrawer.js';
 import { VncCanvasViewer } from './VncCanvasViewer.js';
+import { GuestFileOutboxDrawer } from './VncPopoutView.js';
 
 export interface ActiveWorkbenchViewProps {
   profiles: readonly Profile[];
   selectedProfileId: string | null;
   busyProfileIds?: ReadonlySet<string>;
   api: ClaudeDeckBridgeApi;
+  activeView?: WorkbenchViewId;
+  isSectionActive?: boolean;
+  layoutShiftKey?: string | number | boolean;
+  hasModalOverlay?: boolean;
+  embeddedBrowserState?: EmbeddedBrowserStateSnapshot | null;
+  onEmbeddedBrowserStateChange?: (snapshot: EmbeddedBrowserStateSnapshot) => void;
+  onSelectView?: (view: WorkbenchViewId) => void;
+  onBackToProfiles?: () => void;
   onSelectProfileId: (profileId: string) => void;
   onLaunchProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onStateChanged?: () => Promise<void> | void;
 }
-
-const SURFACE_TABS: ReadonlyArray<{
-  id: WorkbenchSurface;
-  zh: string;
-  en: string;
-  enLabel: string;
-}> = [
-  { id: 'claude-desktop', zh: 'Claude Desktop', en: 'Isolated GUI', enLabel: 'Claude Desktop' },
-  { id: 'auth-browser', zh: '独立授权浏览器', en: 'Auth Browser', enLabel: 'Auth Browser' },
-  { id: 'claude-code', zh: 'Claude Code 终端', en: 'Clean-Room CLI', enLabel: 'Claude Code CLI' },
-  { id: 'project-files', zh: '项目挂载隧道', en: 'Project Mounts', enLabel: 'Project Mounts' },
-  { id: 'diagnostics', zh: '安全与指纹自检', en: 'Security Audit', enLabel: 'Security Audit' },
-];
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -85,6 +94,8 @@ function sanitizeUrlOriginOnly(rawUrl: string): string | null {
 }
 
 const BEARER_TOKEN_REGEX = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
+const DIAGNOSTIC_SENSITIVE_URL_PARAM_REGEX =
+  /((?:#|[?&])(?:[a-z0-9_.-]*[_-])?(?:code|state|token|auth|pass(?:word|wd)?|secret|key|session|cred(?:ential)?s?|sig(?:nature)?|nonce|verifier|assertion|ticket|otp|access_token|refresh_token|id_token|client_secret|api_key)=)[^&#\s'")\]]*/gi;
 const GENERIC_HOST_HOME_PATH_REGEX =
   /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\s\\'",;)}\]]+(?:[\\/][^\s'",;)}\]]*)*/gi;
 
@@ -119,8 +130,6 @@ function deriveSensitivePathPrefixes(rawPath: string): string[] {
     results.add(homeMatch[0]);
   }
 
-  // Derive ancestor directories (e.g. runtimes/<id> -> runtimes -> dataDir -> userData)
-  // while keeping at least 2 path segments so broad roots ("/", "/Users", "C:\Users") are never added.
   const parts = trimmed.split(sep).filter((segment) => segment.length > 0);
   const minParts = isWindows ? 3 : 2;
   let currentParts = parts;
@@ -141,16 +150,14 @@ export function sanitizeDiagnosticText(
 ): string | null {
   if (!raw) return null;
   let cleaned = raw
-    .replace(/([?&](?:token|auth|password|secret|key|credential)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@')
+    .replace(DIAGNOSTIC_SENSITIVE_URL_PARAM_REGEX, '$1[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s?#@]+@/gi, '$1[REDACTED]@')
     .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]');
 
   const sortedSubstrings = Array.from(
     new Set(sensitiveSubstrings.filter((sub) => sub && sub.length >= 2)),
   ).sort((a, b) => b.length - a.length);
 
-  // Scrub whitespace-containing host paths first (with contiguous non-whitespace file tail)
-  // so spaces such as "Application Support" do not truncate generic home-path scrubbing.
   for (const sub of sortedSubstrings) {
     if (/\s/.test(sub)) {
       const pattern = new RegExp(`${escapeRegExp(sub)}(?:[\\\\/][^\\s'",;)}\\]]*)*`, 'g');
@@ -158,11 +165,8 @@ export function sanitizeDiagnosticText(
     }
   }
 
-  // Scrub generic host home paths (/Users/..., /home/..., C:\Users\...) before shorter home
-  // prefixes can strip only "/Users/<name>" and leave sensitive suffixes like "/Library/.../.vault.key".
   cleaned = cleaned.replace(GENERIC_HOST_HOME_PATH_REGEX, '[REDACTED_HOST_PATH]');
 
-  // Finally scrub remaining exact sensitive substrings longest-first.
   for (const sub of sortedSubstrings) {
     cleaned = cleaned.split(sub).join('[REDACTED]');
   }
@@ -268,10 +272,6 @@ export interface RedactedDiagnosticSnapshot {
   }>;
 }
 
-/**
- * Builds an allowlist-only operational diagnostic JSON snapshot of the active profile.
- * Strictly strips all secrets, `vncWsToken`/`vncAuthToken`, raw `hostPath`s, and `bundleDir` host paths.
- */
 export function buildRedactedDiagnosticSnapshot(
   profile: Profile,
   runtimeInfo: RuntimeInstanceInfo | null,
@@ -412,166 +412,607 @@ export function buildRedactedDiagnosticSnapshot(
   };
 }
 
-interface IsolatedWindowControlBarProps {
+interface SnapshotsAndGuestUpdaterPanelProps {
   profile: Profile;
-  windowInfo: IsolatedWindowInfo | null;
-  busy: boolean;
-  isBusy?: boolean;
-  error: string | null;
-  onOpen: (target: IsolatedWindowTarget) => void;
-  onClose: () => void;
+  api: Partial<ClaudeDeckBridgeApi>;
+  isProfileBusy: boolean;
+  onStateChanged?: () => Promise<void> | void;
 }
 
-function IsolatedWindowControlBar({
+function formatSnapshotTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString([], {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function SnapshotsAndGuestUpdaterPanel({
   profile,
-  windowInfo,
-  busy,
-  isBusy = false,
-  error,
-  onOpen,
-  onClose,
-}: IsolatedWindowControlBarProps) {
-  const { isEn, t } = useUiLanguage();
-  const controlsDisabled = busy || isBusy;
+  api,
+  isProfileBusy,
+  onStateChanged,
+}: SnapshotsAndGuestUpdaterPanelProps) {
+  const { t } = useUiLanguage();
+  const canManageSnapshots = typeof api.manageProfileSnapshots === 'function';
+  const canCheckPkg = typeof api.getGuestPackageInfo === 'function';
+  const canUpgradePkg = typeof api.upgradeGuestPackages === 'function';
+
+  const [snapshots, setSnapshots] = useState<ProfileSnapshotEntry[]>([]);
+  const [snapshotLabel, setSnapshotLabel] = useState('');
+  const [snapshotBusy, setSnapshotBusy] = useState<string | null>(null);
+  const [snapshotFeedback, setSnapshotFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const [pkgInfo, setPkgInfo] = useState<GuestPackageInfoResult | null>(null);
+  const [upgradeClaudeDesktop, setUpgradeClaudeDesktop] = useState(true);
+  const [upgradeClaudeCode, setUpgradeClaudeCode] = useState(true);
+  const [pkgBusy, setPkgBusy] = useState<'check' | 'upgrade' | null>(null);
+  const [pkgFeedback, setPkgFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const snapReqSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  const profileIdRef = useRef(profile.id);
+  profileIdRef.current = profile.id;
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      snapReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadSnapshots = useCallback(
+    async (silent = false) => {
+      if (!canManageSnapshots) return;
+      const targetProfileId = profile.id;
+      const reqId = ++snapReqSeqRef.current;
+      if (!silent) {
+        setSnapshotBusy('list');
+      }
+      try {
+        const res = await api.manageProfileSnapshots!({
+          action: 'list',
+          profileId: targetProfileId,
+        });
+        if (
+          unmountedRef.current ||
+          profileIdRef.current !== targetProfileId ||
+          reqId !== snapReqSeqRef.current
+        ) {
+          return;
+        }
+        setSnapshots(res.snapshots);
+      } catch (err) {
+        if (
+          unmountedRef.current ||
+          profileIdRef.current !== targetProfileId ||
+          reqId !== snapReqSeqRef.current ||
+          silent
+        ) {
+          return;
+        }
+        const msg = formatBridgeErrorMessage(err, 'Failed to list checkpoints');
+        setSnapshotFeedback({ tone: 'err', text: msg });
+      } finally {
+        if (
+          !unmountedRef.current &&
+          profileIdRef.current === targetProfileId &&
+          reqId === snapReqSeqRef.current &&
+          !silent
+        ) {
+          setSnapshotBusy(null);
+        }
+      }
+    },
+    [api, canManageSnapshots, profile.id],
+  );
+
+  useEffect(() => {
+    snapReqSeqRef.current += 1;
+    setSnapshots([]);
+    setSnapshotBusy(null);
+    setSnapshotFeedback(null);
+    setPkgInfo(null);
+    setPkgBusy(null);
+    setPkgFeedback(null);
+    void loadSnapshots(true);
+  }, [profile.id, loadSnapshots]);
+
+  const isStopped = profile.status === 'stopped';
+
+  const handleCreateSnapshot = async () => {
+    if (!canManageSnapshots || !isStopped || snapshotBusy !== null || isProfileBusy) return;
+    const targetProfileId = profile.id;
+    setSnapshotBusy('create');
+    setSnapshotFeedback(null);
+    try {
+      const labelToUse = snapshotLabel.trim() || 'Manual Checkpoint';
+      const res = await api.manageProfileSnapshots!({
+        action: 'create',
+        profileId: targetProfileId,
+        label: labelToUse,
+      });
+      if (unmountedRef.current || profileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setSnapshots(res.snapshots);
+      setSnapshotLabel('');
+      setSnapshotFeedback({
+        tone: 'ok',
+        text: res.detail || t(`已创建环境快照「${labelToUse}」`, `Created checkpoint "${labelToUse}"`),
+      });
+      await Promise.resolve(onStateChanged?.()).catch(() => undefined);
+    } catch (err) {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotFeedback({
+          tone: 'err',
+          text: formatBridgeErrorMessage(err, t('创建快照失败', 'Failed to create checkpoint')),
+        });
+      }
+    } finally {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotBusy(null);
+      }
+    }
+  };
+
+  const handleRestoreSnapshot = async (snap: ProfileSnapshotEntry) => {
+    if (!canManageSnapshots || !isStopped || snapshotBusy !== null || isProfileBusy) return;
+    const targetProfileId = profile.id;
+    setSnapshotBusy(`restore:${snap.snapshotId}`);
+    setSnapshotFeedback(null);
+    try {
+      const res = await api.manageProfileSnapshots!({
+        action: 'restore',
+        profileId: targetProfileId,
+        snapshotId: snap.snapshotId,
+      });
+      if (unmountedRef.current || profileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setSnapshots(res.snapshots);
+      setSnapshotFeedback({
+        tone: 'ok',
+        text:
+          res.detail ||
+          t(`已回滚至快照「${snap.label}」`, `Restored checkpoint "${snap.label}"`),
+      });
+      await Promise.resolve(onStateChanged?.()).catch(() => undefined);
+    } catch (err) {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotFeedback({
+          tone: 'err',
+          text: formatBridgeErrorMessage(err, t('回滚快照失败', 'Failed to restore checkpoint')),
+        });
+      }
+    } finally {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotBusy(null);
+      }
+    }
+  };
+
+  const handleDeleteSnapshot = async (snap: ProfileSnapshotEntry) => {
+    if (!canManageSnapshots || snapshotBusy !== null || isProfileBusy) return;
+    const targetProfileId = profile.id;
+    setSnapshotBusy(`delete:${snap.snapshotId}`);
+    setSnapshotFeedback(null);
+    try {
+      const res = await api.manageProfileSnapshots!({
+        action: 'delete',
+        profileId: targetProfileId,
+        snapshotId: snap.snapshotId,
+      });
+      if (unmountedRef.current || profileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setSnapshots(res.snapshots);
+      setSnapshotFeedback({
+        tone: 'ok',
+        text: res.detail || t(`已删除快照「${snap.label}」`, `Deleted checkpoint "${snap.label}"`),
+      });
+    } catch (err) {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotFeedback({
+          tone: 'err',
+          text: formatBridgeErrorMessage(err, t('删除快照失败', 'Failed to delete checkpoint')),
+        });
+      }
+    } finally {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setSnapshotBusy(null);
+      }
+    }
+  };
+
+  const handleCheckGuestPackages = async () => {
+    if (!canCheckPkg || pkgBusy !== null) return;
+    const targetProfileId = profile.id;
+    setPkgBusy('check');
+    setPkgFeedback(null);
+    try {
+      const info = await api.getGuestPackageInfo!({
+        proxyProfileId: targetProfileId,
+        checkRemoteLatest: true,
+      });
+      if (unmountedRef.current || profileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setPkgInfo(info);
+    } catch (err) {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setPkgFeedback({
+          tone: 'err',
+          text: formatBridgeErrorMessage(err, t('检测版本失败', 'Failed to check versions')),
+        });
+      }
+    } finally {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setPkgBusy(null);
+      }
+    }
+  };
+
+  const handleUpgradeGuestPackages = async () => {
+    if (
+      !canUpgradePkg ||
+      pkgBusy !== null ||
+      (!upgradeClaudeDesktop && !upgradeClaudeCode)
+    ) {
+      return;
+    }
+    const targetProfileId = profile.id;
+    setPkgBusy('upgrade');
+    setPkgFeedback(null);
+    try {
+      const res = await api.upgradeGuestPackages!({
+        proxyProfileId: targetProfileId,
+        upgradeClaudeDesktop,
+        upgradeClaudeCode,
+      });
+      if (unmountedRef.current || profileIdRef.current !== targetProfileId) {
+        return;
+      }
+      setPkgFeedback({
+        tone: res.ok ? 'ok' : 'err',
+        text:
+          res.detail ||
+          t(
+            `更新完成 · Desktop: ${res.claudeDesktopVersion ?? '--'} · Code: ${res.claudeCodeVersion ?? '--'}`,
+            `Upgrade complete · Desktop: ${res.claudeDesktopVersion ?? '--'} · Code: ${res.claudeCodeVersion ?? '--'}`,
+          ),
+      });
+      if (canCheckPkg) {
+        const refreshed = await api
+          .getGuestPackageInfo!({
+            proxyProfileId: targetProfileId,
+            checkRemoteLatest: false,
+          })
+          .catch(() => null);
+        if (refreshed && !unmountedRef.current && profileIdRef.current === targetProfileId) {
+          setPkgInfo(refreshed);
+        }
+      }
+    } catch (err) {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setPkgFeedback({
+          tone: 'err',
+          text: formatBridgeErrorMessage(err, t('更新组件失败', 'Failed to upgrade packages')),
+        });
+      }
+    } finally {
+      if (!unmountedRef.current && profileIdRef.current === targetProfileId) {
+        setPkgBusy(null);
+      }
+    }
+  };
+
+  if (!canManageSnapshots && !canCheckPkg && !canUpgradePkg) {
+    return null;
+  }
+
   return (
-    <div className="isolated-window-bar" aria-label="Isolated Anti-Detect Window Controls">
-      <div className="card__header">
+    <div
+      className="card"
+      data-testid="workbench-snapshots-updater-panel"
+      aria-label={t('快照与升级面板 (Snapshots & Guest Updater)', 'Snapshots & Guest Updater')}
+      style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
+    >
+      <div className="card__header" style={{ flexWrap: 'wrap', gap: '0.45rem' }}>
         <div className="badge-row">
-          <AppWindow size={15} aria-hidden="true" />
+          <Archive size={15} aria-hidden="true" />
           <strong className="card__title">
-            {isEn ? (
-              'Isolated Anti-Detect Window'
-            ) : (
-              <>
-                独立反关联隔离窗口<span className="sr-only"> (Isolated Anti-Detect Window)</span>
-              </>
-            )}
+            {t('快照与升级 · 环境状态检查点与代理内组件热更新', 'Snapshots & Guest Package Updater')}
           </strong>
-          {windowInfo ? (
-            <span className="badge badge--ok">
-              {t(`● 窗口已打开 (#${windowInfo.windowId})`, `● Window Open (#${windowInfo.windowId})`)}
-            </span>
-          ) : (
-            <span className="badge">{t('待命', 'Standby')}</span>
-          )}
         </div>
-        <span className="badge mono">
-          {t(
-            `代理: 127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
-            `Proxy: 127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
-          )}
+        <span className="badge badge--cyan">
+          {t('全程遵循专属代理出口 · 零宿主机直连泄露', 'Proxy-Routed · Zero Direct Leak')}
         </span>
       </div>
 
-      <div className="toolbar-group">
-        <button
-          type="button"
-          className="btn btn--sm btn--primary"
-          disabled={controlsDisabled}
-          onClick={() => onOpen('claude-web')}
-        >
-          <AppWindow size={13} aria-hidden="true" />
-          {t('打开 Claude.ai 独立隔离窗口', 'Open Claude.ai Window')}
-        </button>
-        <button
-          type="button"
-          className="btn btn--sm"
-          disabled={controlsDisabled}
-          onClick={() => onOpen('ip-check')}
-        >
-          <Globe size={13} aria-hidden="true" />
-          {isEn ? (
-            'Verify Exit IP'
-          ) : (
-            <>
-              出口 IP 核验<span className="sr-only"> (ip.sb)</span>
-            </>
-          )}
-        </button>
-        <button
-          type="button"
-          className="btn btn--sm"
-          disabled={controlsDisabled}
-          onClick={() => onOpen('self-test')}
-        >
-          <ShieldCheck size={13} aria-hidden="true" />
-          {isEn ? (
-            'Fingerprint Self-Test'
-          ) : (
-            <>
-              离线指纹自检页<span className="sr-only"> / TZ / WebRTC 自检页</span>
-            </>
-          )}
-        </button>
-        <button
-          type="button"
-          className="btn btn--sm btn--danger"
-          disabled={controlsDisabled || !windowInfo}
-          onClick={onClose}
-        >
-          <XCircle size={13} aria-hidden="true" />
-          {t('关闭独立窗口', 'Close Window')}
-        </button>
-      </div>
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+          gap: '0.75rem',
+        }}
+      >
+        {canManageSnapshots ? (
+          <div className="card card--inset" style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+            <div className="card__header">
+              <div className="badge-row">
+                <History size={14} aria-hidden="true" />
+                <strong className="card__title">{t('环境快照', 'Profile Checkpoints')}</strong>
+                <span className="badge mono">{snapshots.length}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={snapshotBusy !== null}
+                onClick={() => void loadSnapshots(false)}
+              >
+                <RefreshCw size={11} aria-hidden="true" />
+                {t('刷新', 'Refresh')}
+              </button>
+            </div>
 
-      {error ? (
-        <div role="alert" className="alert alert--error">
-          <AlertTriangle size={15} aria-hidden="true" />
-          <span>{error}</span>
-        </div>
-      ) : null}
-
-      {windowInfo ? (
-        <div
-          className="telemetry-strip"
-          role="status"
-          aria-label="Isolated Window Live Telemetry"
-        >
-          <span className="badge badge--cyan mono">
-            {t(`分区: ${windowInfo.partition}`, `Partition: ${windowInfo.partition}`)}
-            {!isEn ? <span className="sr-only"> (Partition: {windowInfo.partition})</span> : null}
-          </span>
-          <span className="badge badge--ok mono">
-            {t(`时区: ${windowInfo.appliedTz}`, `TZ: ${windowInfo.appliedTz}`)}
-            {!isEn ? <span className="sr-only"> (TZ: {windowInfo.appliedTz})</span> : null}
-          </span>
-          <span className="badge badge--cyan mono">
-            {t(`语言: ${windowInfo.appliedLocale}`, `Locale: ${windowInfo.appliedLocale}`)}
-            {!isEn ? <span className="sr-only"> (Locale: {windowInfo.appliedLocale})</span> : null}
-          </span>
-          <span className={windowInfo.cdpOverridesApplied ? 'badge badge--ok' : 'badge badge--warn'}>
-            {windowInfo.cdpOverridesApplied
-              ? t('CDP 覆盖: 已激活', 'CDP Overrides: Active')
-              : t('CDP 覆盖: 未激活', 'CDP Overrides: Inactive')}
-            {!isEn ? (
-              <span className="sr-only">
-                {' '}
-                (CDP Overrides: {windowInfo.cdpOverridesApplied ? 'Active' : 'Inactive'})
+            {!isStopped ? (
+              <div
+                role="status"
+                className="alert alert--warn"
+                data-testid="snapshot-stop-required-hint"
+                style={{ padding: '0.45rem 0.6rem', fontSize: '0.78rem' }}
+              >
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>
+                  {t(
+                    '当前实例正在运行或启停中：创建快照或回滚前请先停止运行环境，以确保会话与磁盘状态一致性。',
+                    'Runtime must be stopped before creating or restoring a checkpoint to ensure clean state.',
+                  )}
+                </span>
+              </div>
+            ) : (
+              <span className="field__hint">
+                {t(
+                  '实例已停止，可安全创建登录态/工作区检查点快照或一键回滚。',
+                  'Profile runtime is stopped; safe to create or restore checkpoints.',
+                )}
               </span>
-            ) : null}
-          </span>
-          <span className="badge mono">
-            {t(`代理端口: :${windowInfo.proxyPort}`, `Proxy Port: :${windowInfo.proxyPort}`)}
-            {!isEn ? <span className="sr-only"> (Proxy Port: :{windowInfo.proxyPort})</span> : null}
-          </span>
-          <span className="badge mono">
-            {t(
-              `视口: ${windowInfo.screenWidth}×${windowInfo.screenHeight}`,
-              `Viewport: ${windowInfo.screenWidth}×${windowInfo.screenHeight}`,
             )}
-            {!isEn ? (
-              <span className="sr-only">
-                {' '}
-                (Viewport: {windowInfo.screenWidth}×{windowInfo.screenHeight})
-              </span>
+
+            <div className="toolbar-group" style={{ flexWrap: 'nowrap', gap: '0.4rem' }}>
+              <input
+                type="text"
+                className="input"
+                maxLength={120}
+                aria-label={t('快照标签', 'Checkpoint label')}
+                placeholder={t('快照备注（如 OAuth 已登录基线）...', 'Checkpoint label...')}
+                value={snapshotLabel}
+                disabled={!isStopped || snapshotBusy !== null || isProfileBusy}
+                onChange={(e) => setSnapshotLabel(e.target.value)}
+                style={{ flex: 1, minInlineSize: 0 }}
+              />
+              <button
+                type="button"
+                className="btn btn--sm btn--primary"
+                data-testid="snapshot-create-btn"
+                disabled={!isStopped || snapshotBusy !== null || isProfileBusy}
+                onClick={() => void handleCreateSnapshot()}
+              >
+                <Plus size={12} aria-hidden="true" />
+                {snapshotBusy === 'create'
+                  ? t('创建中…', 'Creating…')
+                  : t('创建快照', 'Create Snapshot')}
+              </button>
+            </div>
+
+            {snapshotFeedback ? (
+              <div
+                role={snapshotFeedback.tone === 'err' ? 'alert' : 'status'}
+                className={snapshotFeedback.tone === 'err' ? 'alert alert--error' : 'alert alert--ok'}
+                style={{ padding: '0.4rem 0.6rem', fontSize: '0.78rem' }}
+              >
+                <span>{snapshotFeedback.text}</span>
+              </div>
             ) : null}
-          </span>
-          <span className="badge mono" title={windowInfo.currentUrl}>
-            URL: {windowInfo.currentUrl.slice(0, 44)}
-            {windowInfo.currentUrl.length > 44 ? '…' : ''}
-          </span>
-        </div>
-      ) : null}
+
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.35rem',
+                maxBlockSize: '190px',
+                overflowY: 'auto',
+              }}
+            >
+              {snapshots.length === 0 ? (
+                <span className="field__hint">
+                  {t('暂无快照检查点。', 'No checkpoints saved yet.')}
+                </span>
+              ) : (
+                snapshots.map((snap) => (
+                  <div
+                    key={snap.snapshotId}
+                    className="check-row"
+                    data-testid="snapshot-entry-row"
+                    style={{ padding: '0.4rem 0.55rem', gap: '0.45rem', flexWrap: 'wrap' }}
+                  >
+                    <div className="cell-stack" style={{ gap: '0.15rem', minInlineSize: 0, flex: 1 }}>
+                      <div className="badge-row">
+                        <strong style={{ fontSize: '0.8rem' }}>{snap.label}</strong>
+                        <span className="badge mono">{formatBytes(snap.sizeBytes)}</span>
+                      </div>
+                      <span className="field__hint mono" style={{ fontSize: '0.72rem' }}>
+                        {formatSnapshotTime(snap.createdAt)} · {snap.snapshotId.slice(0, 12)}
+                      </span>
+                    </div>
+                    <div className="toolbar-group" style={{ gap: '0.3rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        disabled={!isStopped || snapshotBusy !== null || isProfileBusy}
+                        onClick={() => void handleRestoreSnapshot(snap)}
+                        title={
+                          !isStopped
+                            ? t('请先停止实例再回滚快照', 'Stop runtime before restoring')
+                            : t('回滚到此快照', 'Restore this checkpoint')
+                        }
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        {t('回滚', 'Restore')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--danger"
+                        disabled={snapshotBusy !== null || isProfileBusy}
+                        onClick={() => void handleDeleteSnapshot(snap)}
+                      >
+                        <Trash2 size={11} aria-hidden="true" />
+                        {t('删除', 'Delete')}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {canCheckPkg || canUpgradePkg ? (
+          <div className="card card--inset" style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+            <div className="card__header">
+              <div className="badge-row">
+                <DownloadCloud size={14} aria-hidden="true" />
+                <strong className="card__title">{t('VM 组件更新', 'VM Package Updater')}</strong>
+                {pkgInfo ? (
+                  <span className={pkgInfo.proxyRouted ? 'badge badge--ok' : 'badge'}>
+                    {pkgInfo.proxyRouted
+                      ? t('经代理由出口探测', 'Proxy-Routed')
+                      : pkgInfo.vmStatus}
+                  </span>
+                ) : null}
+              </div>
+              {canCheckPkg ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  data-testid="guest-pkg-check-btn"
+                  disabled={pkgBusy !== null}
+                  onClick={() => void handleCheckGuestPackages()}
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  {pkgBusy === 'check'
+                    ? t('检测中…', 'Checking…')
+                    : t('检测版本', 'Check Versions')}
+                </button>
+              ) : null}
+            </div>
+
+            <div className="kv-list">
+              <div className="kv-item">
+                <span className="kv-item__key">Claude Desktop</span>
+                <span className="kv-item__val mono">
+                  {pkgInfo
+                    ? (pkgInfo.claudeDesktopInstalledVersion ?? t('未安装', 'Not installed'))
+                    : t('待点击「检测版本」', 'Click Check Versions')}
+                </span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-item__key">Claude Code CLI</span>
+                <span className="kv-item__val mono">
+                  {pkgInfo
+                    ? `${pkgInfo.claudeCodeInstalledVersion ?? t('未安装', 'Not installed')}${
+                        pkgInfo.claudeCodeLatestVersion
+                          ? ` (${t('最新', 'latest')}: ${pkgInfo.claudeCodeLatestVersion})`
+                          : ''
+                      }`
+                    : t('待点击「检测版本」', 'Click Check Versions')}
+                </span>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.45rem',
+              }}
+            >
+              <div className="badge-row" style={{ gap: '0.5rem' }}>
+                <label className="badge" style={{ cursor: 'pointer', gap: '0.3rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={upgradeClaudeDesktop}
+                    disabled={pkgBusy !== null}
+                    onChange={(e) => setUpgradeClaudeDesktop(e.target.checked)}
+                  />
+                  Claude Desktop
+                </label>
+                <label className="badge" style={{ cursor: 'pointer', gap: '0.3rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={upgradeClaudeCode}
+                    disabled={pkgBusy !== null}
+                    onChange={(e) => setUpgradeClaudeCode(e.target.checked)}
+                  />
+                  Claude Code
+                </label>
+              </div>
+
+              {canUpgradePkg ? (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  data-testid="guest-pkg-upgrade-btn"
+                  disabled={
+                    pkgBusy !== null || (!upgradeClaudeDesktop && !upgradeClaudeCode)
+                  }
+                  onClick={() => void handleUpgradeGuestPackages()}
+                >
+                  <DownloadCloud size={12} aria-hidden="true" />
+                  {pkgBusy === 'upgrade'
+                    ? t('经代理更新中…', 'Upgrading via Proxy…')
+                    : t('经代理一键更新', 'Upgrade via Proxy')}
+                </button>
+              ) : null}
+            </div>
+
+            <span className="field__hint">
+              {t(
+                '升级流量强制经过当前环境绑定的专属代理隧道下载并校验，杜绝宿主机直连 IP 暴露。',
+                'Downloads and upgrades strictly through this profile bound proxy tunnel.',
+              )}
+            </span>
+
+            {pkgFeedback ? (
+              <div
+                role={pkgFeedback.tone === 'err' ? 'alert' : 'status'}
+                className={pkgFeedback.tone === 'err' ? 'alert alert--error' : 'alert alert--ok'}
+                style={{ padding: '0.4rem 0.6rem', fontSize: '0.78rem' }}
+              >
+                <span>{pkgFeedback.text}</span>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -581,7 +1022,13 @@ export function ActiveWorkbenchView({
   selectedProfileId,
   busyProfileIds,
   api,
-  onSelectProfileId,
+  activeView,
+  isSectionActive = true,
+  layoutShiftKey,
+  hasModalOverlay = false,
+  embeddedBrowserState = null,
+  onEmbeddedBrowserStateChange,
+  onBackToProfiles,
   onLaunchProfile,
   onStopProfile,
   onStateChanged,
@@ -594,24 +1041,25 @@ export function ActiveWorkbenchView({
     profiles[0] ??
     null;
 
-  const [activeSurface, setActiveSurface] = useState<WorkbenchSurface>('claude-desktop');
+  const [internalView] = useState<WorkbenchViewId>('overview');
+  const effectiveView: WorkbenchViewId = activeView ?? internalView;
+
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInstanceInfo | null>(null);
   const [diagnostics, setDiagnostics] = useState<ProfileDiagnosticsReport | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagCopyFeedback, setDiagCopyFeedback] = useState('');
   const [diagCopied, setDiagCopied] = useState(false);
-  const [copiedLaunchCmd, setCopiedLaunchCmd] = useState(false);
-  const [openingTerminalProfileId, setOpeningTerminalProfileId] = useState<string | null>(null);
-  const [terminalFeedback, setTerminalFeedback] = useState<{
-    profileId: string;
-    tone: 'ok' | 'error';
-    message: string;
-    launcherPath: string | null;
-  } | null>(null);
   const [headerTranslatorOpen, setHeaderTranslatorOpen] = useState(false);
-  const [authBrowserTranslatorOpen, setAuthBrowserTranslatorOpen] = useState(true);
+  const [headerTranslatorSettingsOpen, setHeaderTranslatorSettingsOpen] = useState(false);
+  const [guestOutboxOpen, setGuestOutboxOpen] = useState(false);
 
-  // Isolated Anti-Detect Window state (scoped per profile ID so switching profiles never leaks state or freezes controls)
+  const safeApi = api as Partial<ClaudeDeckBridgeApi>;
+  const canUseGuestOutbox = typeof safeApi.listGuestFiles === 'function';
+  const canUseSnapshotsOrUpdater =
+    typeof safeApi.manageProfileSnapshots === 'function' ||
+    typeof safeApi.getGuestPackageInfo === 'function' ||
+    typeof safeApi.upgradeGuestPackages === 'function';
+
   const [isolatedWindowInfo, setIsolatedWindowInfo] = useState<IsolatedWindowInfo | null>(null);
   const [busyWindowProfileIds, setBusyWindowProfileIds] = useState<Set<string>>(() => new Set());
   const [windowError, setWindowError] = useState<{ profileId: string; message: string } | null>(
@@ -630,18 +1078,14 @@ export function ActiveWorkbenchView({
   const [copiedGuestPath, setCopiedGuestPath] = useState(false);
   const [copiedFileContent, setCopiedFileContent] = useState(false);
 
-  const baseTabId = useId();
-  const profileTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const surfaceTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const snapshotsSectionRef = useRef<HTMLDivElement | null>(null);
   const telemetryReqSeqRef = useRef(0);
   const dirReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
   const busyWindowProfileIdsRef = useRef<Set<string>>(new Set());
-  const openingTerminalIdsRef = useRef<Set<string>>(new Set());
   const prevProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const activeProfileIdRef = useRef<string | null>(activeProfile?.id ?? null);
   const diagCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cmdCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const guestPathCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileContentCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDiagAnnounceRef = useRef('');
@@ -652,13 +1096,6 @@ export function ActiveWorkbenchView({
     if (diagCopyTimerRef.current !== null) {
       globalThis.clearTimeout(diagCopyTimerRef.current);
       diagCopyTimerRef.current = null;
-    }
-  };
-
-  const clearCmdCopyTimer = () => {
-    if (cmdCopyTimerRef.current !== null) {
-      globalThis.clearTimeout(cmdCopyTimerRef.current);
-      cmdCopyTimerRef.current = null;
     }
   };
 
@@ -713,7 +1150,6 @@ export function ActiveWorkbenchView({
       fileReqSeqRef.current += 1;
       activeProfileIdRef.current = null;
       clearDiagCopyTimer();
-      clearCmdCopyTimer();
       clearGuestPathCopyTimer();
       clearFileContentCopyTimer();
     };
@@ -769,11 +1205,9 @@ export function ActiveWorkbenchView({
       setDiagnostics(null);
       setIsolatedWindowInfo(null);
       setWindowError(null);
-      setTerminalFeedback(null);
+      setGuestOutboxOpen(false);
       clearDiagCopyTimer();
-      clearCmdCopyTimer();
       setDiagCopied(false);
-      setCopiedLaunchCmd(false);
       setDiagCopyFeedback('');
     }
 
@@ -784,6 +1218,37 @@ export function ActiveWorkbenchView({
     void refreshTelemetry(activeProfile.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProfile?.id, activeProfile?.status]);
+
+  // Auto-close floating Guest File Outbox overlay whenever leaving claude-desktop or hiding workbench section
+  useEffect(() => {
+    if (!isSectionActive || effectiveView !== 'claude-desktop') {
+      setGuestOutboxOpen(false);
+    }
+  }, [effectiveView, isSectionActive]);
+
+  // Notify backend runtime surface tracker on view changes when running and section is active
+  useEffect(() => {
+    if (!isSectionActive) return;
+    if (!activeProfile || activeProfile.status !== 'running') return;
+    if (typeof api.openWorkbenchSurface !== 'function') return;
+    const mappedSurface: WorkbenchSurface =
+      effectiveView === 'browser'
+        ? 'auth-browser'
+        : effectiveView === 'claude-code'
+          ? 'claude-code'
+          : effectiveView === 'overview'
+            ? 'diagnostics'
+            : 'claude-desktop';
+    const targetId = activeProfile.id;
+    void api
+      .openWorkbenchSurface(targetId, mappedSurface)
+      .then((updatedRt) => {
+        if (activeProfileIdRef.current === targetId) {
+          setRuntimeInfo(updatedRt);
+        }
+      })
+      .catch(() => undefined);
+  }, [activeProfile, api, effectiveView, isSectionActive]);
 
   useEffect(() => {
     const subscribe = (
@@ -848,7 +1313,10 @@ export function ActiveWorkbenchView({
       if (activeProfileIdRef.current === targetProfileId) {
         setWindowError({
           profileId: targetProfileId,
-          message: err instanceof Error ? err.message : String(err),
+          message: formatBridgeErrorMessage(
+            err,
+            t('打开独立窗口失败', 'Failed to open isolated window'),
+          ),
         });
       }
       void Promise.resolve(onStateChanged?.()).catch(() => undefined);
@@ -883,7 +1351,10 @@ export function ActiveWorkbenchView({
       if (activeProfileIdRef.current === targetProfileId) {
         setWindowError({
           profileId: targetProfileId,
-          message: err instanceof Error ? err.message : String(err),
+          message: formatBridgeErrorMessage(
+            err,
+            t('关闭独立窗口失败', 'Failed to close isolated window'),
+          ),
         });
       }
     } finally {
@@ -896,7 +1367,10 @@ export function ActiveWorkbenchView({
     try {
       await api.openVncPopoutWindow(profileId);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = formatBridgeErrorMessage(
+        err,
+        t('无法打开窗口', 'Unable to open window'),
+      );
       if (activeProfileIdRef.current === profileId) {
         setWindowError({
           profileId,
@@ -944,7 +1418,9 @@ export function ActiveWorkbenchView({
       setDirEntries(entries);
     } catch (err) {
       if (reqId === dirReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
-        setExplorerError(err instanceof Error ? err.message : String(err));
+        setExplorerError(
+          formatBridgeErrorMessage(err, t('读取目录失败', 'Failed to read directory')),
+        );
         setDirEntries([]);
       }
     } finally {
@@ -979,7 +1455,7 @@ export function ActiveWorkbenchView({
       setFilePreview(preview);
     } catch (err) {
       if (reqId === fileReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
-        setExplorerError(err instanceof Error ? err.message : String(err));
+        setExplorerError(formatBridgeErrorMessage(err, t('读取文件失败', 'Failed to read file')));
       }
     } finally {
       if (reqId === fileReqSeqRef.current && activeProfileIdRef.current === targetProfileId) {
@@ -988,74 +1464,7 @@ export function ActiveWorkbenchView({
     }
   };
 
-  const handleActivateSurface = async (surface: WorkbenchSurface) => {
-    setActiveSurface(surface);
-    if (activeProfile && activeProfile.status === 'running') {
-      const targetProfileId = activeProfile.id;
-      try {
-        const updatedRt = await api.openWorkbenchSurface(targetProfileId, surface);
-        if (activeProfileIdRef.current === targetProfileId) {
-          setRuntimeInfo(updatedRt);
-        }
-      } catch {
-        // Non-fatal
-      }
-    }
-  };
-
-  // Selection-follows-focus roving keyboard handler per Modern Web Guidance
-  const handleProfileTabsKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (runningProfiles.length === 0) return;
-    const currentIdx = Math.max(
-      0,
-      runningProfiles.findIndex((p) => p.id === activeProfile?.id),
-    );
-    let nextIdx = currentIdx;
-    if (e.key === 'ArrowRight') {
-      nextIdx = (currentIdx + 1) % runningProfiles.length;
-    } else if (e.key === 'ArrowLeft') {
-      nextIdx = (currentIdx - 1 + runningProfiles.length) % runningProfiles.length;
-    } else if (e.key === 'Home') {
-      nextIdx = 0;
-    } else if (e.key === 'End') {
-      nextIdx = runningProfiles.length - 1;
-    } else {
-      return;
-    }
-    e.preventDefault();
-    const target = runningProfiles[nextIdx];
-    if (target) {
-      onSelectProfileId(target.id);
-      profileTabRefs.current[nextIdx]?.focus();
-    }
-  };
-
-  const handleSurfaceTabsKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const currentIdx = Math.max(
-      0,
-      SURFACE_TABS.findIndex((t) => t.id === activeSurface),
-    );
-    let nextIdx = currentIdx;
-    if (e.key === 'ArrowRight') {
-      nextIdx = (currentIdx + 1) % SURFACE_TABS.length;
-    } else if (e.key === 'ArrowLeft') {
-      nextIdx = (currentIdx - 1 + SURFACE_TABS.length) % SURFACE_TABS.length;
-    } else if (e.key === 'Home') {
-      nextIdx = 0;
-    } else if (e.key === 'End') {
-      nextIdx = SURFACE_TABS.length - 1;
-    } else {
-      return;
-    }
-    e.preventDefault();
-    const nextTab = SURFACE_TABS[nextIdx];
-    if (nextTab) {
-      void handleActivateSurface(nextTab.id);
-      surfaceTabRefs.current[nextIdx]?.focus();
-    }
-  };
-
-  if (runningProfiles.length === 0 && !activeProfile) {
+  if (!activeProfile) {
     return (
       <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
         <header className="page-header">
@@ -1069,12 +1478,6 @@ export function ActiveWorkbenchView({
                 </>
               )}
             </h1>
-            <p className="page-subtitle">
-              {t(
-                '并行运行多个完全隔离的 Claude Desktop、独立授权浏览器与终端会话',
-                'Run multiple isolated Claude Desktop, Auth Browser, and CLI sessions in parallel',
-              )}
-            </p>
           </div>
         </header>
         <div role="status" className="empty-state">
@@ -1083,118 +1486,58 @@ export function ActiveWorkbenchView({
           </div>
           <h2 className="empty-state__title">
             {isEn ? (
-              'No Running Workbenches'
+              'No Isolated Profiles Yet'
             ) : (
               <>
-                暂无运行中的隔离环境<span className="sr-only"> (0 Running Workbenches)</span>
+                暂无隔离环境<span className="sr-only"> (0 Isolated Profiles)</span>
               </>
             )}
           </h2>
-          <p className="empty-state__desc">
-            {t(
-              '前往「环境管理」启动任一环境，通过出口 IP 与时区安全预检后即可进入隔离工作台。',
-              'Launch any profile from Profiles after egress IP & timezone verification to open its workbench.',
-            )}
-          </p>
+          {onBackToProfiles ? (
+            <button
+              type="button"
+              className="btn btn--primary"
+              data-testid="workbench-empty-back-btn"
+              onClick={onBackToProfiles}
+            >
+              <ArrowLeft size={14} aria-hidden="true" />
+              {t('返回环境管理', 'Back to Profiles')}
+            </button>
+          ) : null}
         </div>
       </section>
     );
   }
 
   const breadcrumbSegments = explorerRelPath ? explorerRelPath.split('/').filter(Boolean) : [];
-  const isActiveBusy = activeProfile ? Boolean(busyProfileIds?.has(activeProfile.id)) : false;
+  const isActiveBusy = Boolean(busyProfileIds?.has(activeProfile.id));
   const activeRuntimeInfo =
-    activeProfile && runtimeInfo && runtimeInfo.profileId === activeProfile.id ? runtimeInfo : null;
+    runtimeInfo && runtimeInfo.profileId === activeProfile.id ? runtimeInfo : null;
   const activeDiagnostics =
-    activeProfile && diagnostics && diagnostics.profile.id === activeProfile.id
-      ? diagnostics
-      : null;
+    diagnostics && diagnostics.profile.id === activeProfile.id ? diagnostics : null;
   const activeIsolatedWindowInfo =
-    activeProfile && isolatedWindowInfo && isolatedWindowInfo.profileId === activeProfile.id
+    isolatedWindowInfo && isolatedWindowInfo.profileId === activeProfile.id
       ? isolatedWindowInfo
       : null;
   const activeWindowError =
-    activeProfile && windowError && windowError.profileId === activeProfile.id
-      ? windowError.message
-      : null;
-  const activeTerminalFeedback =
-    activeProfile && terminalFeedback && terminalFeedback.profileId === activeProfile.id
-      ? terminalFeedback
-      : null;
-  const isActiveWindowBusy = activeProfile
-    ? busyWindowProfileIds.has(activeProfile.id)
-    : false;
-  const activeProfileIsRunning = Boolean(
-    activeProfile && runningProfiles.some((p) => p.id === activeProfile.id),
-  );
-  const profilePanelId = `${baseTabId}-prof-panel`;
+    windowError && windowError.profileId === activeProfile.id ? windowError.message : null;
+  const isActiveWindowBusy = busyWindowProfileIds.has(activeProfile.id);
 
-  const handleOpenHostTerminal = async () => {
-    if (!activeProfile) return;
-    const targetProfile = activeProfile;
-    const targetProfileId = targetProfile.id;
-    if (openingTerminalIdsRef.current.has(targetProfileId)) return;
-
-    const sensitiveTokens: string[] = [];
-    for (const m of targetProfile.authorizedMounts) {
-      if (m.hostPath) {
-        sensitiveTokens.push(...deriveSensitivePathPrefixes(m.hostPath));
-      }
+  const currentSensitiveTokens: string[] = [];
+  for (const m of activeProfile.authorizedMounts) {
+    if (m.hostPath) {
+      currentSensitiveTokens.push(...deriveSensitivePathPrefixes(m.hostPath));
     }
-    if (activeRuntimeInfo?.vncWsToken) {
-      sensitiveTokens.push(activeRuntimeInfo.vncWsToken);
-    }
-    if (activeRuntimeInfo?.vncAuthPassword) {
-      sensitiveTokens.push(activeRuntimeInfo.vncAuthPassword);
-    }
-    if (activeRuntimeInfo?.bundleDir) {
-      sensitiveTokens.push(...deriveSensitivePathPrefixes(activeRuntimeInfo.bundleDir));
-    }
-
-    if (typeof api.openHostTerminal !== 'function') {
-      setTerminalFeedback({
-        profileId: targetProfileId,
-        tone: 'error',
-        message: 'Current Electron bridge does not expose openHostTerminal.',
-        launcherPath: null,
-      });
-      return;
-    }
-
-    openingTerminalIdsRef.current.add(targetProfileId);
-    setOpeningTerminalProfileId(targetProfileId);
-    setTerminalFeedback((prev) => (prev?.profileId === targetProfileId ? null : prev));
-    try {
-      const res = await api.openHostTerminal(targetProfileId);
-      if (activeProfileIdRef.current === targetProfileId) {
-        setTerminalFeedback({
-          profileId: targetProfileId,
-          tone: 'ok',
-          message: t(
-            '已在宿主机终端启动净室 Claude Code 会话',
-            'Launched clean-room Claude Code session in host terminal',
-          ),
-          launcherPath: res.launcherPath ? redactHostHomeForDisplay(res.launcherPath) : null,
-        });
-      }
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const sanitizedMsg =
-        sanitizeDiagnosticText(rawMsg, sensitiveTokens) ??
-        t('无法打开宿主机终端', 'Failed to open host terminal');
-      if (activeProfileIdRef.current === targetProfileId) {
-        setTerminalFeedback({
-          profileId: targetProfileId,
-          tone: 'error',
-          message: sanitizedMsg,
-          launcherPath: null,
-        });
-      }
-    } finally {
-      openingTerminalIdsRef.current.delete(targetProfileId);
-      setOpeningTerminalProfileId((prev) => (prev === targetProfileId ? null : prev));
-    }
-  };
+  }
+  if (activeRuntimeInfo?.vncWsToken) {
+    currentSensitiveTokens.push(activeRuntimeInfo.vncWsToken);
+  }
+  if (activeRuntimeInfo?.vncAuthPassword) {
+    currentSensitiveTokens.push(activeRuntimeInfo.vncAuthPassword);
+  }
+  if (activeRuntimeInfo?.bundleDir) {
+    currentSensitiveTokens.push(...deriveSensitivePathPrefixes(activeRuntimeInfo.bundleDir));
+  }
 
   const handleCopyGuestPath = async (guestPath: string) => {
     try {
@@ -1210,9 +1553,7 @@ export function ActiveWorkbenchView({
       setExplorerError(
         err instanceof ClipboardUnavailableError
           ? t('剪贴板不可用，无法复制容器路径', 'Clipboard API unavailable; cannot copy guest path')
-          : err instanceof Error
-            ? err.message
-            : String(err),
+          : formatBridgeErrorMessage(err, t('复制容器路径失败', 'Failed to copy guest path')),
       );
     }
   };
@@ -1231,15 +1572,12 @@ export function ActiveWorkbenchView({
       setExplorerError(
         err instanceof ClipboardUnavailableError
           ? t('剪贴板不可用，无法复制文件内容', 'Clipboard API unavailable; cannot copy file content')
-          : err instanceof Error
-            ? err.message
-            : String(err),
+          : formatBridgeErrorMessage(err, t('复制文件内容失败', 'Failed to copy file content')),
       );
     }
   };
 
   const handleCopyRedactedDiagnostics = async () => {
-    if (!activeProfile) return;
     const snapshot = buildRedactedDiagnosticSnapshot(
       activeProfile,
       activeRuntimeInfo,
@@ -1267,41 +1605,11 @@ export function ActiveWorkbenchView({
         );
         return;
       }
+      const reason = formatBridgeErrorMessage(err);
       announceDiagCopyFeedback(
         t(
-          `复制脱敏诊断 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
-          `Failed to copy diagnostic JSON: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-        false,
-      );
-    }
-  };
-
-  const handleCopyClaudeCodeCmd = async (cmd: string) => {
-    try {
-      await copyConsoleTextToClipboard(cmd);
-      clearCmdCopyTimer();
-      setCopiedLaunchCmd(true);
-      cmdCopyTimerRef.current = globalThis.setTimeout(() => {
-        cmdCopyTimerRef.current = null;
-        setCopiedLaunchCmd(false);
-      }, 2500);
-    } catch (err) {
-      setCopiedLaunchCmd(false);
-      if (err instanceof ClipboardUnavailableError) {
-        announceDiagCopyFeedback(
-          t(
-            '剪贴板 API 不可用，请手动复制启动命令',
-            'Clipboard API unavailable; please copy launch command manually',
-          ),
-          false,
-        );
-        return;
-      }
-      announceDiagCopyFeedback(
-        t(
-          `复制启动命令失败：${err instanceof Error ? err.message : String(err)}`,
-          `Failed to copy launch command: ${err instanceof Error ? err.message : String(err)}`,
+          `复制脱敏诊断 JSON 失败：${reason}`,
+          `Failed to copy diagnostic JSON: ${reason}`,
         ),
         false,
       );
@@ -1320,1081 +1628,888 @@ export function ActiveWorkbenchView({
         ? `/workspace/projects/${selectedMountAlias}/${explorerRelPath}`
         : `/workspace/projects/${selectedMountAlias}`))
     : '';
-  const isTranslatorToggleActive =
-    activeSurface === 'claude-code'
-      ? true
-      : activeSurface === 'auth-browser'
-        ? authBrowserTranslatorOpen
-        : headerTranslatorOpen;
+  const effectiveScale = resolveEffectiveDisplayScale(activeProfile.fingerprint.display);
+  const isBrowserPaneVisible = Boolean(isSectionActive && effectiveView === 'browser');
+  const isTerminalPaneVisible = Boolean(isSectionActive && effectiveView === 'claude-code');
+  const effectiveHasOverlay = Boolean(
+    hasModalOverlay || guestOutboxOpen || headerTranslatorSettingsOpen,
+  );
 
   return (
-    <section aria-labelledby="wb-heading" className="cell-stack" style={{ gap: '1rem' }}>
-      <header className="page-header">
-        <div>
-          <h1 id="wb-heading" className="page-title">
-            {isEn ? (
-              'Active Workbenches'
-            ) : (
-              <>
-                隔离工作台<span className="sr-only"> · Active Multi-Profile Workbench</span>
-              </>
-            )}
-          </h1>
-          <p className="page-subtitle">
-            {t(
-              '每个标签页对应独立隔离实例，互不共享 Cookie、机器码与宿主机环境变量',
-              'Each tab runs a fully isolated instance with separate cookies, hardware IDs, and sanitized env',
-            )}
-          </p>
-        </div>
-        {activeProfile ? (
-          <div className="toolbar-group">
-            <button
-              type="button"
-              className="btn btn--sm"
-              data-testid="workbench-translation-toggle-btn"
-              aria-pressed={isTranslatorToggleActive}
-              onClick={() => {
-                if (activeSurface === 'claude-code') {
-                  return;
-                }
-                if (activeSurface === 'auth-browser') {
-                  setAuthBrowserTranslatorOpen((prev) => !prev);
-                } else {
-                  setHeaderTranslatorOpen((prev) => !prev);
-                }
-              }}
-            >
-              <Languages size={13} aria-hidden="true" />
-              {isEn ? (
-                'I/O Translator'
-              ) : (
-                <>
-                  双向翻译助手<span className="sr-only"> (I/O Translator)</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              className="btn btn--sm"
-              onClick={() => void handleCopyRedactedDiagnostics()}
-            >
-              {diagCopied ? (
-                <Check size={13} aria-hidden="true" />
-              ) : (
-                <Copy size={13} aria-hidden="true" />
-              )}
-              {t('复制脱敏诊断 JSON', 'Copy Redacted JSON')}
-            </button>
-            <span
-              className="diag-copy-status field__hint"
-              role="status"
-              aria-live="polite"
-              data-testid="workbench-diag-copy-status"
-            >
-              {diagCopyFeedback}
-            </span>
-            <button
-              type="button"
-              className="btn btn--sm"
-              disabled={loadingDiag}
-              onClick={() => void refreshTelemetry(activeProfile.id)}
-            >
-              <RefreshCw size={13} aria-hidden="true" />
-              {isEn ? (
-                'Refresh Telemetry'
-              ) : (
-                <>
-                  刷新自检<span className="sr-only"> (Refresh Telemetry)</span>
-                </>
-              )}
-            </button>
-            {activeProfile.status === 'running' ? (
-              <button
-                type="button"
-                className="btn btn--sm btn--danger"
-                disabled={isActiveBusy}
-                onClick={() => onStopProfile(activeProfile.id)}
-              >
-                <Square size={12} aria-hidden="true" />
-                {isEn ? (
-                  'Stop Runtime'
-                ) : (
-                  <>
-                    停止实例<span className="sr-only"> (Stop Runtime)</span>
-                  </>
-                )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn--sm btn--success"
-                disabled={isActiveBusy}
-                onClick={() => onLaunchProfile(activeProfile.id)}
-              >
-                <Play size={12} aria-hidden="true" />
-                {isEn ? (
-                  'Launch Runtime'
-                ) : (
-                  <>
-                    启动实例<span className="sr-only"> (Launch Runtime)</span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        ) : null}
-      </header>
-
-      {/* Top Running Profile Switcher Tablist */}
-      {runningProfiles.length > 0 ? (
-        <div
-          role="tablist"
-          aria-label="Running Isolated Profiles"
-          className="tablist"
-          onKeyDown={handleProfileTabsKeyDown}
-        >
-          {runningProfiles.map((prof, idx) => {
-            const selected = prof.id === activeProfile?.id;
-            return (
-              <button
-                key={prof.id}
-                ref={(el) => {
-                  profileTabRefs.current[idx] = el;
-                }}
-                type="button"
-                role="tab"
-                id={`${baseTabId}-prof-${prof.id}`}
-                aria-controls={profilePanelId}
-                aria-selected={selected}
-                tabIndex={selected || (!activeProfileIsRunning && idx === 0) ? 0 : -1}
-                onClick={() => onSelectProfileId(prof.id)}
-              >
-                <span
-                  className="accent-dot"
-                  style={{ backgroundColor: prof.accentColor }}
-                />
-                <span>{prof.name}</span>
-                <span className="badge badge--ok mono">
-                  {prof.geo.resolvedCountryCode ?? 'IP'} · :{prof.proxy.dedicatedMixedPort}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+    <section
+      aria-label={t('隔离工作台主视口', 'Isolated Workbench Main Viewport')}
+      className="wb-keepalive-host"
+      data-testid="active-workbench-host"
+    >
+      {/* Floating Guest File Outbox Overlay Drawer (never shifts VNC / Browser / Terminal stage) */}
+      {canUseGuestOutbox && guestOutboxOpen ? (
+        <GuestFileOutboxDrawer
+          open={guestOutboxOpen}
+          profileId={activeProfile.id}
+          profileName={activeProfile.name}
+          api={safeApi}
+          overlayMode={true}
+          onClose={() => setGuestOutboxOpen(false)}
+        />
       ) : null}
 
-      {activeProfile ? (
-        <div
-          id={activeProfileIsRunning ? profilePanelId : undefined}
-          role={activeProfileIsRunning ? 'tabpanel' : undefined}
-          aria-labelledby={
-            activeProfileIsRunning ? `${baseTabId}-prof-${activeProfile.id}` : undefined
-          }
-        >
-          {/* Header-toggled Translation Drawer when on non-auth-browser / non-claude-code surfaces */}
-          {headerTranslatorOpen &&
-          activeSurface !== 'auth-browser' &&
-          activeSurface !== 'claude-code' ? (
-            <div style={{ marginBlockEnd: '0.75rem' }}>
-              <TranslationDrawer
-                profileId={activeProfile.id}
-                profileName={activeProfile.name}
-                surface="isolated-web"
-                api={api}
-                allowSettingsModal={true}
+      {/* =====================================================================
+          Keep-Alive Pane 1: 工作台总览 ('overview')
+          ===================================================================== */}
+      <div
+        className={
+          effectiveView === 'overview'
+            ? 'wb-keepalive-pane wb-keepalive-pane--active wb-keepalive-pane--scroll'
+            : 'wb-keepalive-pane wb-keepalive-pane--hidden'
+        }
+        data-testid="wb-pane-overview"
+        aria-hidden={effectiveView !== 'overview'}
+      >
+        <div className="wb-overview-stack">
+          {/* 1. Environment Summary Header + Quick Actions */}
+          <header className="page-header wb-overview-header">
+            <div className="cell-stack" style={{ gap: '0.25rem' }}>
+              <div className="badge-row">
+                <span
+                  className="accent-dot"
+                  style={{ backgroundColor: activeProfile.accentColor }}
+                  aria-hidden="true"
+                />
+                <h1 id="wb-heading" className="page-title">
+                  {activeProfile.name}
+                </h1>
+                <span className="badge mono">{activeProfile.fingerprint.hostname}</span>
+                <span
+                  className={
+                    activeProfile.status === 'running'
+                      ? 'badge badge--ok'
+                      : activeProfile.status === 'verifying_egress' ||
+                          activeProfile.status === 'provisioning'
+                        ? 'badge badge--cyan'
+                        : activeProfile.status === 'stopping'
+                          ? 'badge badge--warn'
+                          : activeProfile.status === 'error'
+                            ? 'badge badge--err'
+                            : 'badge'
+                  }
+                >
+                  {activeProfile.status === 'running'
+                    ? t('运行中', 'Running')
+                    : activeProfile.status === 'verifying_egress'
+                      ? t('核验中', 'Verifying')
+                      : activeProfile.status === 'provisioning'
+                        ? t('启动中', 'Starting')
+                        : activeProfile.status === 'stopping'
+                          ? t('停止中', 'Stopping')
+                          : activeProfile.status === 'error'
+                            ? t('异常', 'Error')
+                            : t('已停止', 'Stopped')}
+                </span>
+                <span className="badge mono">{activeProfile.runtimeMode}</span>
+              </div>
+            </div>
+
+            <div className="toolbar-group">
+              {canUseGuestOutbox ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  data-testid="workbench-guest-outbox-btn"
+                  aria-pressed={guestOutboxOpen}
+                  onClick={() => setGuestOutboxOpen((prev) => !prev)}
+                >
+                  <FolderArchive size={13} aria-hidden="true" />
+                  {t('文件箱', 'File Outbox')}
+                </button>
+              ) : null}
+
+              {canUseSnapshotsOrUpdater ? (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  data-testid="workbench-snapshots-updater-btn"
+                  onClick={() => {
+                    if (
+                      snapshotsSectionRef.current &&
+                      typeof snapshotsSectionRef.current.scrollIntoView === 'function'
+                    ) {
+                      snapshotsSectionRef.current.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'nearest',
+                      });
+                    }
+                  }}
+                >
+                  <Archive size={13} aria-hidden="true" />
+                  {t('快照与升级', 'Snapshots & Updates')}
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                className="btn btn--sm"
+                data-testid="workbench-translation-toggle-btn"
+                aria-pressed={headerTranslatorOpen}
+                onClick={() => setHeaderTranslatorOpen((prev) => !prev)}
+              >
+                <Languages size={13} aria-hidden="true" />
+                {isEn ? (
+                  'I/O Translator'
+                ) : (
+                  <>
+                    双向翻译助手<span className="sr-only"> (I/O Translator)</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => void handleCopyRedactedDiagnostics()}
+              >
+                {diagCopied ? (
+                  <Check size={13} aria-hidden="true" />
+                ) : (
+                  <Copy size={13} aria-hidden="true" />
+                )}
+                {t('复制脱敏诊断 JSON', 'Copy Redacted JSON')}
+              </button>
+
+              <span
+                className="diag-copy-status field__hint"
+                role="status"
+                aria-live="polite"
+                data-testid="workbench-diag-copy-status"
+              >
+                {diagCopyFeedback}
+              </span>
+
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={loadingDiag}
+                onClick={() => void refreshTelemetry(activeProfile.id)}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                {isEn ? (
+                  'Refresh Telemetry'
+                ) : (
+                  <>
+                    刷新自检<span className="sr-only"> (Refresh Telemetry)</span>
+                  </>
+                )}
+              </button>
+
+              {activeProfile.status === 'running' ? (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--danger"
+                  disabled={isActiveBusy}
+                  onClick={() => onStopProfile(activeProfile.id)}
+                >
+                  <Square size={12} aria-hidden="true" />
+                  {isEn ? (
+                    'Stop Runtime'
+                  ) : (
+                    <>
+                      停止实例<span className="sr-only"> (Stop Runtime)</span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--success"
+                  disabled={isActiveBusy}
+                  onClick={() => onLaunchProfile(activeProfile.id)}
+                >
+                  <Play size={12} aria-hidden="true" />
+                  {isEn ? (
+                    'Launch Runtime'
+                  ) : (
+                    <>
+                      启动实例<span className="sr-only"> (Launch Runtime)</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </header>
+
+          {headerTranslatorOpen ? (
+            <TranslationDrawer
+              profileId={activeProfile.id}
+              profileName={activeProfile.name}
+              surface="isolated-web"
+              api={api}
+              allowSettingsModal={true}
+              onSettingsModalOpenChange={setHeaderTranslatorSettingsOpen}
+            />
+          ) : null}
+
+          {/* 2. 4-Metric Isolation Card */}
+          <div className="grid-4" data-testid="workbench-overview-metrics">
+            <div className="kv-item">
+              <span className="kv-item__key">{t('虚拟显示器', 'Virtual Display')}</span>
+              <span className="kv-item__val">
+                {activeProfile.fingerprint.display.screenWidth}×
+                {activeProfile.fingerprint.display.screenHeight} @{effectiveScale}x
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">{t('出口 IP 与国家', 'Exit IP & Country')}</span>
+              <span className="kv-item__val">
+                {activeProfile.geo.resolvedExitIp ?? t('待核验', 'Pending')} (
+                {activeProfile.geo.resolvedCountryCode ?? '--'}) · :
+                {activeProfile.proxy.dedicatedMixedPort}
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">{t('锁定时区 (TZ)', 'Locked Guest TZ')}</span>
+              <span className="kv-item__val">
+                {activeRuntimeInfo?.appliedEnv.TZ ??
+                  activeProfile.geo.resolvedTimezone ??
+                  t('未核验', 'Unverified')}
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-item__key">
+                {t('统一隔离账户 (WORKSPACE_USER)', 'Isolated Account (WORKSPACE_USER)')}
+              </span>
+              <span
+                className="kv-item__val"
+                title={`${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome}) · ${activeRuntimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}`}
+              >
+                {activeProfile.fingerprint.guestUsers.workspaceUser} ·{' '}
+                {activeRuntimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}
+              </span>
+            </div>
+          </div>
+
+          {/* 3. Jailed Project Mounts & Read-Only Sandbox Explorer */}
+          <div className="card" data-testid="workbench-overview-mounts">
+            <div className="card__header">
+              <div>
+                <h2 className="card__title">
+                  <FolderLock size={15} aria-hidden="true" />{' '}
+                  {isEn ? (
+                    'Project Mounts'
+                  ) : (
+                    <>
+                      项目挂载
+                      <span className="sr-only"> (Jailed Mounts &amp; Explorer)</span>
+                    </>
+                  )}
+                </h2>
+              </div>
+              {activeProfile.runtimeMode === 'remote-vps' ? (
+                <span
+                  className={
+                    activeRuntimeInfo?.tunnelConnected ? 'badge badge--ok' : 'badge badge--warn'
+                  }
+                >
+                  {t(
+                    `WSS 证书固定隧道: ${activeRuntimeInfo?.tunnelConnected ? '已连接' : '待命'}`,
+                    `WSS Cert-Pinned Tunnel: ${activeRuntimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}`,
+                  )}
+                </span>
+              ) : null}
+            </div>
+
+            {activeProfile.authorizedMounts.length === 0 ? (
+              <span className="field__hint">
+                {t('未挂载宿主机目录', 'No host directories mounted')}
+              </span>
+            ) : (
+              <>
+                <div className="cell-stack">
+                  {activeProfile.authorizedMounts.map((m) => {
+                    const isActiveMount = selectedMountAlias === m.guestAlias;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={
+                          isActiveMount
+                            ? 'check-row mount-row-btn mount-row-btn--active'
+                            : 'check-row mount-row-btn'
+                        }
+                        aria-pressed={isActiveMount}
+                        onClick={() => void loadJailedDirectory(m.guestAlias, '')}
+                      >
+                        <div className="cell-stack" style={{ textAlign: 'start' }}>
+                          <span className="badge badge--cyan mono">
+                            /workspace/projects/{m.guestAlias}
+                          </span>
+                        </div>
+                        <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
+                          {m.readOnly
+                            ? t('只读 (RO)', 'READ-ONLY')
+                            : t('读写 (RW)', 'READ-WRITE')}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedMountAlias ? (
+                  <div className="file-explorer" aria-label="Jailed Project File Explorer">
+                    <div className="file-explorer__header">
+                      <div className="toolbar-group">
+                        {explorerRelPath !== '' ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            data-testid="explorer-parent-dir-btn"
+                            onClick={() =>
+                              void loadJailedDirectory(selectedMountAlias, parentExplorerRelPath)
+                            }
+                          >
+                            <ArrowUp size={12} aria-hidden="true" />
+                            {isEn ? (
+                              'Up (..)'
+                            ) : (
+                              <>
+                                返回上级 (..)<span className="sr-only"> (Up ..)</span>
+                              </>
+                            )}
+                          </button>
+                        ) : null}
+                        <nav aria-label="Jailed mount breadcrumbs" className="breadcrumbs">
+                          <button
+                            type="button"
+                            className="breadcrumb-btn mono"
+                            onClick={() => void loadJailedDirectory(selectedMountAlias, '')}
+                          >
+                            /workspace/projects/{selectedMountAlias}
+                          </button>
+                          {breadcrumbSegments.map((seg, idx) => {
+                            const nextPath = breadcrumbSegments.slice(0, idx + 1).join('/');
+                            return (
+                              <span key={nextPath} className="badge-row">
+                                <ChevronRight size={12} aria-hidden="true" />
+                                <button
+                                  type="button"
+                                  className="breadcrumb-btn mono"
+                                  onClick={() =>
+                                    void loadJailedDirectory(selectedMountAlias, nextPath)
+                                  }
+                                >
+                                  {seg}
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </nav>
+                      </div>
+                      <div className="toolbar-group">
+                        <input
+                          type="search"
+                          className="input input--compact"
+                          data-testid="explorer-filter-input"
+                          aria-label={t('搜索文件名', 'Filter files')}
+                          placeholder={t('搜索文件名...', 'Filter files...')}
+                          value={explorerFilterQuery}
+                          onChange={(e) => setExplorerFilterQuery(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          data-testid="explorer-copy-guest-path-btn"
+                          onClick={() => void handleCopyGuestPath(activeExplorerGuestPath)}
+                        >
+                          {copiedGuestPath ? (
+                            <>
+                              <Check size={12} aria-hidden="true" />
+                              {t('已复制路径', 'Copied Path')}
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={12} aria-hidden="true" />
+                              {isEn ? (
+                                'Copy Guest Path'
+                              ) : (
+                                <>
+                                  复制容器路径<span className="sr-only"> (Copy Guest Path)</span>
+                                </>
+                              )}
+                            </>
+                          )}
+                        </button>
+                        <span className="sr-only">
+                          Host path redacted · Jailed read-only explorer
+                        </span>
+                      </div>
+                    </div>
+
+                    {explorerError ? (
+                      <div role="alert" className="alert alert--error">
+                        <AlertTriangle size={15} aria-hidden="true" />
+                        <span>{explorerError}</span>
+                      </div>
+                    ) : null}
+
+                    <div className="file-explorer__layout">
+                      <div className="file-explorer__list" aria-label="Directory entries">
+                        {loadingDir ? (
+                          <span className="field__hint">
+                            {t('正在读取目录...', 'Loading directory...')}
+                          </span>
+                        ) : dirEntries.length === 0 ? (
+                          <span className="field__hint">
+                            {t('目录为空', 'Empty directory')}
+                          </span>
+                        ) : filteredDirEntries.length === 0 ? (
+                          <span className="field__hint">
+                            {t('无匹配文件', 'No matching files')}
+                          </span>
+                        ) : (
+                          filteredDirEntries.map((entry) => {
+                            const isSelectedFile = filePreview?.guestPath === entry.guestPath;
+                            return (
+                              <button
+                                key={entry.guestPath}
+                                type="button"
+                                className={
+                                  isSelectedFile
+                                    ? 'explorer-entry explorer-entry--active'
+                                    : 'explorer-entry'
+                                }
+                                onClick={() => {
+                                  if (entry.kind === 'dir') {
+                                    const nextRel = explorerRelPath
+                                      ? `${explorerRelPath}/${entry.name}`
+                                      : entry.name;
+                                    void loadJailedDirectory(selectedMountAlias, nextRel);
+                                  } else {
+                                    void handleOpenJailedFile(entry);
+                                  }
+                                }}
+                              >
+                                <span className="badge-row">
+                                  {entry.kind === 'dir' ? (
+                                    <Folder
+                                      size={14}
+                                      style={{ color: 'var(--accent-cyan)' }}
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <FileCode2
+                                      size={14}
+                                      style={{ color: 'var(--text-muted)' }}
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span className="mono">{entry.name}</span>
+                                </span>
+                                <span className="badge mono">
+                                  {entry.kind === 'dir' ? 'DIR' : formatBytes(entry.size)}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <div className="file-explorer__preview" aria-label="Jailed file preview">
+                        {loadingFile ? (
+                          <span className="field__hint">
+                            {t('正在加载文件只读预览...', 'Loading read-only preview...')}
+                          </span>
+                        ) : filePreview ? (
+                          <div className="cell-stack" style={{ gap: '0.5rem' }}>
+                            <div className="card__header">
+                              <span className="badge badge--cyan mono">
+                                {filePreview.guestPath}
+                              </span>
+                              <div className="badge-row">
+                                <span className="badge mono">
+                                  {formatBytes(filePreview.size)}
+                                </span>
+                                {filePreview.truncated ? (
+                                  <span className="badge badge--warn">
+                                    {isEn ? (
+                                      'TRUNCATED'
+                                    ) : (
+                                      <>
+                                        已截断<span className="sr-only">TRUNCATED</span>
+                                      </>
+                                    )}
+                                  </span>
+                                ) : null}
+                                {filePreview.isBinary ? (
+                                  <span className="badge badge--warn">
+                                    {isEn ? (
+                                      'BINARY'
+                                    ) : (
+                                      <>
+                                        二进制<span className="sr-only">BINARY</span>
+                                      </>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="badge badge--ok">
+                                      {isEn ? (
+                                        'UTF-8 TEXT'
+                                      ) : (
+                                        <>
+                                          UTF-8 文本<span className="sr-only">UTF-8 TEXT</span>
+                                        </>
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn btn--sm"
+                                      data-testid="explorer-copy-file-content-btn"
+                                      onClick={() =>
+                                        void handleCopyPreviewContent(
+                                          filePreview.textContent ?? '',
+                                        )
+                                      }
+                                    >
+                                      {copiedFileContent ? (
+                                        <>
+                                          <Check size={12} aria-hidden="true" />
+                                          {t('已复制', 'Copied')}
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy size={12} aria-hidden="true" />
+                                          {isEn ? (
+                                            'Copy Content'
+                                          ) : (
+                                            <>
+                                              复制内容
+                                              <span className="sr-only"> (Copy Content)</span>
+                                            </>
+                                          )}
+                                        </>
+                                      )}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                            {filePreview.isBinary ? (
+                              <div className="alert alert--info">
+                                <span>
+                                  {t(
+                                    `二进制文件不支持纯文本预览 (Binary payload — ${formatBytes(filePreview.size)})。`,
+                                    `Binary payload cannot be previewed as plain text (${formatBytes(filePreview.size)}).`,
+                                  )}
+                                </span>
+                              </div>
+                            ) : (
+                              <pre className="code-pre">{filePreview.textContent ?? ''}</pre>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="field__hint">
+                            {t('选择左侧文件预览', 'Select a file to preview')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+
+          {/* 4. Snapshots & Guest Package Updater */}
+          {canUseSnapshotsOrUpdater ? (
+            <div ref={snapshotsSectionRef}>
+              <SnapshotsAndGuestUpdaterPanel
+                key={activeProfile.id}
+                profile={activeProfile}
+                api={safeApi}
+                isProfileBusy={isActiveBusy}
+                onStateChanged={onStateChanged}
               />
             </div>
           ) : null}
 
-          {/* Workbench Surface Sub-Tabs */}
-          <div
-            role="tablist"
-            aria-label="Workbench Isolated Surfaces"
-            className="tablist"
-            onKeyDown={handleSurfaceTabsKeyDown}
-          >
-            {SURFACE_TABS.map((surf, idx) => {
-              const selected = activeSurface === surf.id;
-              return (
-                <button
-                  key={surf.id}
-                  ref={(el) => {
-                    surfaceTabRefs.current[idx] = el;
-                  }}
-                  type="button"
-                  role="tab"
-                  id={`${baseTabId}-surf-${surf.id}`}
-                  aria-controls={`${baseTabId}-surf-panel-${surf.id}`}
-                  aria-selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  onClick={() => void handleActivateSurface(surf.id)}
-                >
-                  <span>{isEn ? surf.enLabel : surf.zh}</span>
-                  {!isEn ? <span className="sr-only"> ({surf.en})</span> : null}
-                </button>
-              );
-            })}
-          </div>
+          {/* 5. Security Preflight Checks & Redacted Hardware/Env Diagnostics */}
+          <div className="card" data-testid="workbench-overview-diagnostics">
+            <div className="card__header">
+              <h2 className="card__title">
+                {isEn ? (
+                  '5-Point Security Diagnostics & Clean-Room Env'
+                ) : (
+                  <>
+                    五项强制安全基线与净室环境变量审计
+                    <span className="sr-only"> (5-Point Security Diagnostics)</span>
+                  </>
+                )}
+              </h2>
+              <span className="badge badge--cyan">
+                {t('预检与实时不变量', 'Preflight & Live Invariants')}
+              </span>
+            </div>
 
-          {/* Panel 1: Claude Desktop */}
-          <div
-            id={`${baseTabId}-surf-panel-claude-desktop`}
-            role="tabpanel"
-            aria-labelledby={`${baseTabId}-surf-claude-desktop`}
-            hidden={activeSurface !== 'claude-desktop'}
-          >
-            <div className="tabpanel-body">
-              <div className="card__header">
-                <div>
-                  <h2 className="card__title">
-                    {t(
-                      `Claude Desktop 隔离图形桌面 (${activeProfile.fingerprint.hostname})`,
-                      `Claude Desktop Isolated GUI (${activeProfile.fingerprint.hostname})`,
-                    )}
-                  </h2>
-                  <span className="field__hint">
-                    {t(
-                      `运行于独立普通账户 ${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome})，与授权浏览器账户物理分离`,
-                      `Runs under isolated guest account ${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome}), separated from browser user`,
-                    )}
-                  </span>
-                </div>
-                <span className="badge badge--ok">
-                  {activeRuntimeInfo?.vncWsEndpoint ??
-                    activeRuntimeInfo?.vncEndpoint ??
-                    t(
-                      '隔离 Xvnc / Wayland 合成器就绪',
-                      'Isolated Xvnc / Wayland Compositor Ready',
-                    )}
-                </span>
+            {activeDiagnostics ? (
+              <div className="cell-stack">
+                {activeDiagnostics.securityChecks.map((chk) => (
+                  <div key={chk.id} className="check-row">
+                    <div className="cell-stack">
+                      <div className="badge-row">
+                        {chk.passed ? (
+                          <CheckCircle2
+                            size={15}
+                            style={{ color: 'var(--status-ok)' }}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ShieldAlert
+                            size={15}
+                            style={{ color: 'var(--status-warn)' }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <strong>{chk.label}</strong>
+                        <span className="badge mono">{chk.id}</span>
+                      </div>
+                      <span className="field__hint">{chk.detail}</span>
+                    </div>
+                    <span className={chk.passed ? 'badge badge--ok' : 'badge badge--warn'}>
+                      {chk.passed
+                        ? t('通过 (PASS)', 'PASS')
+                        : t('待处理 / 已阻断', 'PENDING / BLOCKED')}
+                    </span>
+                  </div>
+                ))}
               </div>
+            ) : null}
 
-              <IsolatedWindowControlBar
-                profile={activeProfile}
-                windowInfo={activeIsolatedWindowInfo}
-                busy={isActiveWindowBusy}
-                isBusy={isActiveBusy}
-                error={activeWindowError}
-                onOpen={(target) => void handleOpenIsolatedWindow(target)}
-                onClose={() => void handleCloseIsolatedWindow()}
-              />
-
-              <div className="grid-4">
-                <div className="kv-item">
-                  <span className="kv-item__key">{t('虚拟显示器', 'Virtual Display')}</span>
-                  <span className="kv-item__val">
-                    {activeProfile.fingerprint.display.screenWidth}×
-                    {activeProfile.fingerprint.display.screenHeight} @
-                    {activeProfile.fingerprint.display.customConfigured
-                      ? activeProfile.fingerprint.display.pixelRatio
-                      : activeProfile.fingerprint.display.screenWidth >= 2000
-                        ? 2
-                        : activeProfile.fingerprint.display.pixelRatio}
-                    x
-                  </span>
-                </div>
-                <div className="kv-item">
-                  <span className="kv-item__key">{t('出口 IP 与国家', 'Exit IP & Country')}</span>
-                  <span className="kv-item__val">
-                    {activeProfile.geo.resolvedExitIp ?? t('待核验', 'Pending')} (
-                    {activeProfile.geo.resolvedCountryCode ?? '--'})
-                  </span>
-                </div>
-                <div className="kv-item">
-                  <span className="kv-item__key">{t('锁定时区 (TZ)', 'Locked Guest TZ')}</span>
-                  <span className="kv-item__val">
-                    {activeRuntimeInfo?.appliedEnv.TZ ??
-                      activeProfile.geo.resolvedTimezone ??
-                      t('未核验', 'Unverified')}
-                  </span>
-                </div>
-                <div className="kv-item">
-                  <span className="kv-item__key">
-                    {t('锁定语言 (Locale)', 'Locked Guest Locale')}
-                  </span>
-                  <span className="kv-item__val">
-                    {activeRuntimeInfo?.appliedEnv.LANG ?? activeProfile.geo.resolvedLocale}
-                  </span>
-                </div>
+            {activeRuntimeInfo && Object.keys(activeRuntimeInfo.appliedEnv).length > 0 ? (
+              <div className="kv-list" data-testid="workbench-applied-env-list">
+                {Object.entries(activeRuntimeInfo.appliedEnv).map(([k, v]) => (
+                  <div key={k} className="kv-item">
+                    <span className="kv-item__key">{k}</span>
+                    <span className="kv-item__val" title={v}>
+                      {v}
+                    </span>
+                  </div>
+                ))}
               </div>
+            ) : (
+              <p className="field__hint" style={{ margin: 0 }}>
+                {t(
+                  '启动该隔离环境后将在此处实时展示注入容器的净室环境变量快照 (appliedEnv)。',
+                  'Start this isolated profile to inspect the live sanitized guest environment snapshot (appliedEnv).',
+                )}
+              </p>
+            )}
 
-              <VncCanvasViewer
-                key={activeProfile.id}
-                profileId={activeProfile.id}
-                endpoint={activeRuntimeInfo?.vncEndpoint ?? null}
-                wsEndpoint={activeRuntimeInfo?.vncWsEndpoint ?? null}
-                wsToken={activeRuntimeInfo?.vncWsToken ?? null}
-                autoVncPassword={activeRuntimeInfo?.vncAuthPassword ?? null}
-                hostname={activeProfile.fingerprint.hostname}
-                profileName={activeProfile.name}
-                runtimeMode={activeProfile.runtimeMode}
-                screenWidth={activeProfile.fingerprint.display.screenWidth}
-                screenHeight={activeProfile.fingerprint.display.screenHeight}
-                isRunning={activeProfile.status === 'running'}
-                compactManagedControls={Boolean(activeRuntimeInfo?.vncWsEndpoint)}
-                onOpenPopout={
-                  activeRuntimeInfo?.vncWsEndpoint
-                    ? () => handleOpenVncPopout(activeProfile.id)
-                    : undefined
-                }
-              />
-
-              <details className="workbench-telemetry-details">
-                <summary className="workbench-telemetry-summary">
-                  {t('查看底层隔离硬件身份摘要', 'View Isolated Guest Hardware Summary')}
-                </summary>
+            <details className="workbench-telemetry-details">
+              <summary className="workbench-telemetry-summary">
+                {t(
+                  '查看底层隔离硬件身份摘要与外部独立窗口控制',
+                  'View Isolated Guest Hardware Summary & External Window Controls',
+                )}
+              </summary>
+              <div className="cell-stack" style={{ gap: '0.65rem' }}>
                 <pre className="code-pre">
                   {[
                     `# Isolated Guest Desktop Session (${activeProfile.runtimeMode})`,
                     `Host Machine-ID : ${activeProfile.fingerprint.machineId}`,
                     `SMBIOS Hardware : ${activeProfile.fingerprint.smbios.vendor} ${activeProfile.fingerprint.smbios.productModel} (SN: ${activeProfile.fingerprint.smbios.systemSerial})`,
                     `USB Audio Sink  : ${activeProfile.fingerprint.audioDevice.description} (${activeProfile.fingerprint.audioDevice.sinkName})`,
+                    `Workspace User  : ${activeProfile.fingerprint.guestUsers.workspaceUser} (${activeProfile.fingerprint.guestUsers.workspaceHome})`,
                     `Active Surfaces : ${activeRuntimeInfo?.activeSurfaces.join(', ') || 'claude-desktop'}`,
+                    ...(activeRuntimeInfo?.bundleDir
+                      ? [
+                          `Firewall Config : ${redactHostHomeForDisplay(activeRuntimeInfo.bundleDir)}/nftables.conf`,
+                        ]
+                      : []),
                   ].join('\n')}
                 </pre>
-              </details>
-            </div>
-          </div>
 
-          {/* Panel 2: Dedicated Auth Browser */}
-          <div
-            id={`${baseTabId}-surf-panel-auth-browser`}
-            role="tabpanel"
-            aria-labelledby={`${baseTabId}-surf-auth-browser`}
-            hidden={activeSurface !== 'auth-browser'}
-          >
-            <div className="tabpanel-body">
-              <div className="card__header">
-                <div>
-                  <h2 className="card__title">
-                    <Globe size={15} aria-hidden="true" />{' '}
-                    {isEn ? (
-                      'Isolated Auth Browser'
-                    ) : (
-                      <>
-                        独立授权浏览器
-                        <span className="sr-only"> · Isolated OAuth &amp; Web Session Browser</span>
-                      </>
-                    )}
-                  </h2>
-                  <span className="field__hint">
-                    {t(
-                      `使用独立 Linux 用户 ${activeProfile.fingerprint.guestUsers.browserUser} (${activeProfile.fingerprint.guestUsers.browserHome}) 运行，阻断 WebRTC 非代理 UDP 与语言/时区指纹穿透`,
-                      `Runs under separate Linux user ${activeProfile.fingerprint.guestUsers.browserUser} (${activeProfile.fingerprint.guestUsers.browserHome}), blocking WebRTC UDP and locale/timezone leaks`,
-                    )}
-                  </span>
-                </div>
                 <div className="toolbar-group">
                   <button
                     type="button"
                     className="btn btn--sm"
-                    data-testid="auth-browser-translation-toggle-btn"
-                    aria-pressed={authBrowserTranslatorOpen}
-                    onClick={() => setAuthBrowserTranslatorOpen((prev) => !prev)}
+                    disabled={isActiveWindowBusy || isActiveBusy}
+                    onClick={() => void handleOpenIsolatedWindow('claude-web')}
                   >
-                    <Languages size={13} aria-hidden="true" />
-                    {t('双向翻译助手', 'I/O Translator')}
+                    <AppWindow size={13} aria-hidden="true" />
+                    {t('打开 Claude.ai 独立隔离窗口', 'Open Claude.ai Window')}
                   </button>
-                  <span className="badge badge--cyan">
-                    Lang: {activeProfile.geo.resolvedBrowserLang}
-                  </span>
-                </div>
-              </div>
-
-              <IsolatedWindowControlBar
-                profile={activeProfile}
-                windowInfo={activeIsolatedWindowInfo}
-                busy={isActiveWindowBusy}
-                isBusy={isActiveBusy}
-                error={activeWindowError}
-                onOpen={(target) => void handleOpenIsolatedWindow(target)}
-                onClose={() => void handleCloseIsolatedWindow()}
-              />
-
-              {activeSurface === 'auth-browser' && authBrowserTranslatorOpen ? (
-                <TranslationDrawer
-                  profileId={activeProfile.id}
-                  profileName={activeProfile.name}
-                  surface="isolated-web"
-                  api={api}
-                  allowSettingsModal={true}
-                />
-              ) : null}
-
-              <pre className="code-pre">
-                {[
-                  `chromium \\`,
-                  `  --user-data-dir=${activeProfile.fingerprint.guestUsers.browserHome}/.config/chromium \\`,
-                  `  --proxy-server=socks5://127.0.0.1:${activeProfile.proxy.dedicatedMixedPort} \\`,
-                  `  --lang=${activeProfile.geo.resolvedBrowserLang} \\`,
-                  `  --window-size=${activeProfile.fingerprint.display.windowWidth},${activeProfile.fingerprint.display.windowHeight} \\`,
-                  `  --force-webrtc-ip-handling-policy=disable_non_proxied_udp \\`,
-                  `  --enforce-webrtc-ip-permission-check \\`,
-                  activeProfile.fingerprint.browserPolicy.canvas === 'block-readback'
-                    ? `  --disable-reading-from-canvas \\`
-                    : `  # canvas: native \\`,
-                  activeProfile.fingerprint.browserPolicy.webgl === 'disabled'
-                    ? `  --disable-webgl --disable-3d-apis`
-                    : `  --use-gl=angle # graphicsBackend=${activeProfile.fingerprint.browserPolicy.graphicsBackend}`,
-                ].join('\n')}
-              </pre>
-            </div>
-          </div>
-
-          {/* Panel 3: Claude Code Clean-Room CLI */}
-          <div
-            id={`${baseTabId}-surf-panel-claude-code`}
-            role="tabpanel"
-            aria-labelledby={`${baseTabId}-surf-claude-code`}
-            hidden={activeSurface !== 'claude-code'}
-          >
-            <div className="tabpanel-body">
-              <div className="card__header">
-                <div>
-                  <h2 className="card__title">
-                    <Terminal size={15} aria-hidden="true" />{' '}
-                    {isEn ? (
-                      'Claude Code Clean-Room CLI'
-                    ) : (
-                      <>
-                        Claude Code 净室终端环境
-                        <span className="sr-only"> (Clean-Room Guest Environment)</span>
-                      </>
-                    )}
-                  </h2>
-                  <span className="field__hint">
-                    {t(
-                      '完全从空对象构造环境变量，零继承宿主机 process.env（ANTHROPIC_*、SSH_*、$HOME 全部剥离）',
-                      'Constructed from a clean empty object with zero host process.env inheritance (ANTHROPIC_*, SSH_*, $HOME stripped)',
-                    )}
-                  </span>
-                </div>
-                <span className="badge mono">
-                  {t(
-                    `会话: ${activeRuntimeInfo?.codeSessionId ?? '待命'}`,
-                    `Session: ${activeRuntimeInfo?.codeSessionId ?? 'Standby'}`,
-                  )}
-                </span>
-              </div>
-
-              {activeRuntimeInfo?.claudeCodeLaunchCmd ? (
-                <div className="cell-stack" style={{ gap: '0.45rem' }}>
-                  <div className="card__header">
-                    <span className="field__hint">
-                      {t(
-                        '在宿主机终端运行下方命令，即可直接进入该环境的独立 netns 与 /workspace/projects 净室 Claude Code CLI：',
-                        'Run the command below in a host terminal to enter this profile isolated netns and /workspace/projects clean-room Claude Code CLI:',
-                      )}
-                    </span>
-                    <div className="toolbar-group">
-                      {activeProfile.runtimeMode !== 'remote-vps' &&
-                      activeProfile.runtimeMode !== 'preview-sandbox' ? (
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--primary"
-                          data-testid="open-host-terminal-btn"
-                          disabled={
-                            openingTerminalProfileId === activeProfile.id ||
-                            isActiveBusy ||
-                            activeProfile.status !== 'running'
-                          }
-                          onClick={() => void handleOpenHostTerminal()}
-                        >
-                          <Terminal size={12} aria-hidden="true" />
-                          {openingTerminalProfileId === activeProfile.id ? (
-                            t('启动中...', 'Opening...')
-                          ) : isEn ? (
-                            'Open in Terminal'
-                          ) : (
-                            <>
-                              在终端打开<span className="sr-only"> (Open in Terminal)</span>
-                            </>
-                          )}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn btn--sm"
-                        data-testid="copy-claude-code-cmd-btn"
-                        onClick={() =>
-                          void handleCopyClaudeCodeCmd(activeRuntimeInfo.claudeCodeLaunchCmd!)
-                        }
-                      >
-                        {copiedLaunchCmd ? (
-                          <>
-                            <Check size={12} aria-hidden="true" />
-                            {t('已复制', 'Copied')}
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={12} aria-hidden="true" />
-                            {isEn ? (
-                              'Copy'
-                            ) : (
-                              <>
-                                复制命令<span className="sr-only"> (Copy)</span>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                  <pre className="code-pre">{activeRuntimeInfo.claudeCodeLaunchCmd}</pre>
-                </div>
-              ) : activeProfile.runtimeMode !== 'remote-vps' &&
-                activeProfile.runtimeMode !== 'preview-sandbox' ? (
-                <div className="toolbar-group">
                   <button
                     type="button"
-                    className="btn btn--sm btn--primary"
-                    data-testid="open-host-terminal-btn"
-                    disabled={
-                      openingTerminalProfileId === activeProfile.id ||
-                      isActiveBusy ||
-                      activeProfile.status !== 'running'
-                    }
-                    onClick={() => void handleOpenHostTerminal()}
+                    className="btn btn--sm"
+                    disabled={isActiveWindowBusy || isActiveBusy}
+                    onClick={() => void handleOpenIsolatedWindow('ip-check')}
                   >
-                    <Terminal size={12} aria-hidden="true" />
-                    {openingTerminalProfileId === activeProfile.id ? (
-                      t('启动中...', 'Opening...')
-                    ) : isEn ? (
-                      'Open in Terminal'
-                    ) : (
-                      <>
-                        在终端打开<span className="sr-only"> (Open in Terminal)</span>
-                      </>
-                    )}
+                    <Globe size={13} aria-hidden="true" />
+                    {t('出口 IP 核验', 'Verify Exit IP')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--danger"
+                    disabled={isActiveWindowBusy || isActiveBusy || !activeIsolatedWindowInfo}
+                    onClick={() => void handleCloseIsolatedWindow()}
+                  >
+                    <XCircle size={13} aria-hidden="true" />
+                    {t('关闭独立窗口', 'Close Window')}
                   </button>
                 </div>
-              ) : null}
 
-              {activeTerminalFeedback ? (
-                <div
-                  role={activeTerminalFeedback.tone === 'error' ? 'alert' : 'status'}
-                  data-testid="host-terminal-feedback"
-                  className={
-                    activeTerminalFeedback.tone === 'error'
-                      ? 'alert alert--error'
-                      : 'alert alert--ok'
-                  }
-                >
-                  {activeTerminalFeedback.tone === 'error' ? (
+                {activeWindowError ? (
+                  <div role="alert" className="alert alert--error">
                     <AlertTriangle size={15} aria-hidden="true" />
-                  ) : (
-                    <CheckCircle2 size={15} aria-hidden="true" />
-                  )}
-                  <span>
-                    {activeTerminalFeedback.message}
-                    {activeTerminalFeedback.launcherPath ? (
-                      <>
-                        {' · '}
-                        <code className="mono">{activeTerminalFeedback.launcherPath}</code>
-                      </>
-                    ) : null}
-                  </span>
-                </div>
-              ) : null}
-
-              {activeRuntimeInfo && Object.keys(activeRuntimeInfo.appliedEnv).length > 0 ? (
-                <div className="kv-list">
-                  {Object.entries(activeRuntimeInfo.appliedEnv).map(([k, v]) => (
-                    <div key={k} className="kv-item">
-                      <span className="kv-item__key">{k}</span>
-                      <span className="kv-item__val" title={v}>
-                        {v}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="field__hint" style={{ margin: 0 }}>
-                  {t(
-                    '启动该隔离环境后将在此处实时展示注入容器的净室环境变量快照 (appliedEnv)。',
-                    'Start this isolated profile to inspect the live sanitized guest environment snapshot (appliedEnv).',
-                  )}
-                </p>
-              )}
-
-              {activeSurface === 'claude-code' ? (
-                <div className="cell-stack" style={{ gap: '0.5rem' }}>
-                  <div className="translation-preview-hint" role="note">
-                    {t(
-                      '交互式 TUI 保持零标准输出注入（保护 ANSI 光标与 diff 布局）；可在此编写中文提示词转英文，或粘贴终端英文输出按段落译为中文',
-                      'Interactive TUI keeps zero stdout injection (preserving ANSI cursor & diff layout); compose Chinese prompts to English here, or paste English CLI output for paragraph-level Chinese translation.',
-                    )}
+                    <span>{activeWindowError}</span>
                   </div>
-                  <TranslationDrawer
-                    profileId={activeProfile.id}
-                    profileName={activeProfile.name}
-                    surface="claude-code"
-                    api={api}
-                    allowSettingsModal={true}
-                  />
-                </div>
-              ) : null}
-            </div>
-          </div>
+                ) : null}
 
-          {/* Panel 4: Project Mounts & Jailed Project File Explorer */}
-          <div
-            id={`${baseTabId}-surf-panel-project-files`}
-            role="tabpanel"
-            aria-labelledby={`${baseTabId}-surf-project-files`}
-            hidden={activeSurface !== 'project-files'}
-          >
-            <div className="tabpanel-body">
-              <div className="card__header">
-                <div>
-                  <h2 className="card__title">
-                    <FolderLock size={15} aria-hidden="true" />{' '}
-                    {isEn ? (
-                      'Jailed Project Mounts & Explorer'
-                    ) : (
-                      <>
-                        白名单项目隧道与沙箱文件浏览器
-                        <span className="sr-only"> (Jailed Mounts &amp; Explorer)</span>
-                      </>
-                    )}
-                  </h2>
-                  <span className="field__hint">
-                    {t(
-                      '点击下方任一已授权挂载目录，即可通过只读沙箱通道浏览 /workspace/projects/<alias> 内文件',
-                      'Click any authorized mount below to browse /workspace/projects/<alias> read-only',
-                    )}
-                  </span>
-                </div>
-                {activeProfile.runtimeMode === 'remote-vps' ? (
-                  <span
-                    className={
-                      activeRuntimeInfo?.tunnelConnected ? 'badge badge--ok' : 'badge badge--warn'
-                    }
+                {activeIsolatedWindowInfo ? (
+                  <div
+                    className="telemetry-strip"
+                    role="status"
+                    aria-label="Isolated Window Live Telemetry"
                   >
-                    {t(
-                      `WSS 证书固定隧道: ${activeRuntimeInfo?.tunnelConnected ? '已连接' : '待命'}`,
-                      `WSS Cert-Pinned Tunnel: ${activeRuntimeInfo?.tunnelConnected ? 'CONNECTED' : 'STANDBY'}`,
-                    )}
-                  </span>
+                    <span className="badge badge--cyan mono">
+                      Partition: {activeIsolatedWindowInfo.partition}
+                    </span>
+                    <span className="badge badge--ok mono">
+                      TZ: {activeIsolatedWindowInfo.appliedTz}
+                    </span>
+                    <span className="badge badge--cyan mono">
+                      Locale: {activeIsolatedWindowInfo.appliedLocale}
+                    </span>
+                    <span
+                      className={
+                        activeIsolatedWindowInfo.cdpOverridesApplied
+                          ? 'badge badge--ok'
+                          : 'badge badge--warn'
+                      }
+                    >
+                      CDP Overrides:{' '}
+                      {activeIsolatedWindowInfo.cdpOverridesApplied ? 'Active' : 'Inactive'}
+                    </span>
+                    <span className="badge mono">
+                      Proxy Port: :{activeIsolatedWindowInfo.proxyPort}
+                    </span>
+                  </div>
                 ) : null}
               </div>
-
-              {activeProfile.authorizedMounts.length === 0 ? (
-                <div className="alert alert--info">
-                  <ShieldCheck size={16} aria-hidden="true" />
-                  <span>
-                    {t(
-                      '当前环境未挂载任何宿主机目录（Strict Zero-Mount 模式，宿主机文件系统 100% 不可见）。',
-                      'No host directories mounted (Strict Zero-Mount mode; host filesystem is completely invisible).',
-                    )}
-                  </span>
-                </div>
-              ) : (
-                <>
-                  <div className="cell-stack">
-                    {activeProfile.authorizedMounts.map((m) => {
-                      const isActiveMount = selectedMountAlias === m.guestAlias;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={
-                            isActiveMount
-                              ? 'check-row mount-row-btn mount-row-btn--active'
-                              : 'check-row mount-row-btn'
-                          }
-                          aria-pressed={isActiveMount}
-                          onClick={() => void loadJailedDirectory(m.guestAlias, '')}
-                        >
-                          <div className="cell-stack" style={{ textAlign: 'start' }}>
-                            <span className="badge badge--cyan mono">
-                              /workspace/projects/{m.guestAlias}
-                            </span>
-                            <span className="field__hint">
-                              {t(
-                                '点击浏览沙箱项目文件',
-                                'Click to open jailed read-only file explorer',
-                              )}
-                            </span>
-                          </div>
-                          <span className={m.readOnly ? 'badge badge--warn' : 'badge badge--ok'}>
-                            {m.readOnly
-                              ? t('只读 (RO)', 'READ-ONLY')
-                              : t('读写 (RW)', 'READ-WRITE')}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Jailed Project File Explorer */}
-                  {selectedMountAlias ? (
-                    <div
-                      className="file-explorer"
-                      aria-label="Jailed Project File Explorer"
-                    >
-                      <div className="file-explorer__header">
-                        <div className="toolbar-group">
-                          {explorerRelPath !== '' ? (
-                            <button
-                              type="button"
-                              className="btn btn--sm"
-                              data-testid="explorer-parent-dir-btn"
-                              onClick={() =>
-                                void loadJailedDirectory(selectedMountAlias, parentExplorerRelPath)
-                              }
-                            >
-                              <ArrowUp size={12} aria-hidden="true" />
-                              {isEn ? (
-                                'Up (..)'
-                              ) : (
-                                <>
-                                  返回上级 (..)<span className="sr-only"> (Up ..)</span>
-                                </>
-                              )}
-                            </button>
-                          ) : null}
-                          <nav aria-label="Jailed mount breadcrumbs" className="breadcrumbs">
-                            <button
-                              type="button"
-                              className="breadcrumb-btn mono"
-                              onClick={() => void loadJailedDirectory(selectedMountAlias, '')}
-                            >
-                              /workspace/projects/{selectedMountAlias}
-                            </button>
-                            {breadcrumbSegments.map((seg, idx) => {
-                              const nextPath = breadcrumbSegments.slice(0, idx + 1).join('/');
-                              return (
-                                <span key={nextPath} className="badge-row">
-                                  <ChevronRight size={12} aria-hidden="true" />
-                                  <button
-                                    type="button"
-                                    className="breadcrumb-btn mono"
-                                    onClick={() =>
-                                      void loadJailedDirectory(selectedMountAlias, nextPath)
-                                    }
-                                  >
-                                    {seg}
-                                  </button>
-                                </span>
-                              );
-                            })}
-                          </nav>
-                        </div>
-                        <div className="toolbar-group">
-                          <input
-                            type="search"
-                            className="input input--compact"
-                            data-testid="explorer-filter-input"
-                            aria-label={t('搜索文件名', 'Filter files')}
-                            placeholder={t('搜索文件名...', 'Filter files...')}
-                            value={explorerFilterQuery}
-                            onChange={(e) => setExplorerFilterQuery(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn--sm"
-                            data-testid="explorer-copy-guest-path-btn"
-                            onClick={() => void handleCopyGuestPath(activeExplorerGuestPath)}
-                          >
-                            {copiedGuestPath ? (
-                              <>
-                                <Check size={12} aria-hidden="true" />
-                                {t('已复制路径', 'Copied Path')}
-                              </>
-                            ) : (
-                              <>
-                                <Copy size={12} aria-hidden="true" />
-                                {isEn ? (
-                                  'Copy Guest Path'
-                                ) : (
-                                  <>
-                                    复制容器路径<span className="sr-only"> (Copy Guest Path)</span>
-                                  </>
-                                )}
-                              </>
-                            )}
-                          </button>
-                          <span className="badge badge--ok">
-                            <ShieldCheck size={11} aria-hidden="true" />{' '}
-                            {isEn ? (
-                              'Host path redacted · Jailed read-only explorer'
-                            ) : (
-                              <>
-                                宿主机路径已脱敏 · 沙箱只读浏览
-                                <span className="sr-only">
-                                  Host path redacted · Jailed read-only explorer
-                                </span>
-                              </>
-                            )}
-                          </span>
-                        </div>
-                      </div>
-
-                      {explorerError ? (
-                        <div role="alert" className="alert alert--error">
-                          <AlertTriangle size={15} aria-hidden="true" />
-                          <span>{explorerError}</span>
-                        </div>
-                      ) : null}
-
-                      <div className="file-explorer__layout">
-                        <div className="file-explorer__list" aria-label="Directory entries">
-                          {loadingDir ? (
-                            <span className="field__hint">
-                              {t('正在读取目录...', 'Loading directory...')}
-                            </span>
-                          ) : dirEntries.length === 0 ? (
-                            <span className="field__hint">
-                              {t('目录为空', 'Empty directory')}
-                            </span>
-                          ) : filteredDirEntries.length === 0 ? (
-                            <span className="field__hint">
-                              {t('无匹配文件', 'No matching files')}
-                            </span>
-                          ) : (
-                            filteredDirEntries.map((entry) => {
-                              const isSelectedFile =
-                                filePreview?.guestPath === entry.guestPath;
-                              return (
-                                <button
-                                  key={entry.guestPath}
-                                  type="button"
-                                  className={
-                                    isSelectedFile
-                                      ? 'explorer-entry explorer-entry--active'
-                                      : 'explorer-entry'
-                                  }
-                                  onClick={() => {
-                                    if (entry.kind === 'dir') {
-                                      const nextRel = explorerRelPath
-                                        ? `${explorerRelPath}/${entry.name}`
-                                        : entry.name;
-                                      void loadJailedDirectory(selectedMountAlias, nextRel);
-                                    } else {
-                                      void handleOpenJailedFile(entry);
-                                    }
-                                  }}
-                                >
-                                  <span className="badge-row">
-                                    {entry.kind === 'dir' ? (
-                                      <Folder
-                                        size={14}
-                                        style={{ color: 'var(--accent-cyan)' }}
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <FileCode2
-                                        size={14}
-                                        style={{ color: 'var(--text-muted)' }}
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <span className="mono">{entry.name}</span>
-                                  </span>
-                                  <span className="badge mono">
-                                    {entry.kind === 'dir' ? 'DIR' : formatBytes(entry.size)}
-                                  </span>
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-
-                        <div className="file-explorer__preview" aria-label="Jailed file preview">
-                          {loadingFile ? (
-                            <span className="field__hint">
-                              {t('正在加载文件只读预览...', 'Loading read-only preview...')}
-                            </span>
-                          ) : filePreview ? (
-                            <div className="cell-stack" style={{ gap: '0.5rem' }}>
-                              <div className="card__header">
-                                <span className="badge badge--cyan mono">
-                                  {filePreview.guestPath}
-                                </span>
-                                <div className="badge-row">
-                                  <span className="badge mono">
-                                    {formatBytes(filePreview.size)}
-                                  </span>
-                                  {filePreview.truncated ? (
-                                    <span className="badge badge--warn">
-                                      {isEn ? (
-                                        'TRUNCATED'
-                                      ) : (
-                                        <>
-                                          已截断<span className="sr-only">TRUNCATED</span>
-                                        </>
-                                      )}
-                                    </span>
-                                  ) : null}
-                                  {filePreview.isBinary ? (
-                                    <span className="badge badge--warn">
-                                      {isEn ? (
-                                        'BINARY'
-                                      ) : (
-                                        <>
-                                          二进制<span className="sr-only">BINARY</span>
-                                        </>
-                                      )}
-                                    </span>
-                                  ) : (
-                                    <>
-                                      <span className="badge badge--ok">
-                                        {isEn ? (
-                                          'UTF-8 TEXT'
-                                        ) : (
-                                          <>
-                                            UTF-8 文本<span className="sr-only">UTF-8 TEXT</span>
-                                          </>
-                                        )}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        className="btn btn--sm"
-                                        data-testid="explorer-copy-file-content-btn"
-                                        onClick={() =>
-                                          void handleCopyPreviewContent(
-                                            filePreview.textContent ?? '',
-                                          )
-                                        }
-                                      >
-                                        {copiedFileContent ? (
-                                          <>
-                                            <Check size={12} aria-hidden="true" />
-                                            {t('已复制', 'Copied')}
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Copy size={12} aria-hidden="true" />
-                                            {isEn ? (
-                                              'Copy Content'
-                                            ) : (
-                                              <>
-                                                复制内容
-                                                <span className="sr-only"> (Copy Content)</span>
-                                              </>
-                                            )}
-                                          </>
-                                        )}
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                              <span className="field__hint">
-                                {t(
-                                  '宿主机路径已脱敏 · 沙箱只读浏览',
-                                  'Host path redacted · Jailed read-only explorer',
-                                )}
-                              </span>
-                              {filePreview.isBinary ? (
-                                <div className="alert alert--info">
-                                  <span>
-                                    {t(
-                                      `二进制文件不支持纯文本预览 (Binary payload — ${formatBytes(filePreview.size)})。`,
-                                      `Binary payload cannot be previewed as plain text (${formatBytes(filePreview.size)}).`,
-                                    )}
-                                  </span>
-                                </div>
-                              ) : (
-                                <pre className="code-pre">{filePreview.textContent ?? ''}</pre>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="field__hint">
-                              {t(
-                                '点击左侧任一文件即可在此只读预览内容（宿主机真实路径已完全脱敏）。',
-                                'Select any file on the left for read-only preview (host paths are fully redacted).',
-                              )}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-                </>
-              )}
-
-              {activeRuntimeInfo?.bundleDir ? (
-                <pre className="code-pre">
-                  {(() => {
-                    const safeBundleDir = redactHostHomeForDisplay(activeRuntimeInfo.bundleDir);
-                    return [
-                      `# Materialized Isolation Bundle Artifacts`,
-                      `${safeBundleDir}/nftables.conf        #inet policy drop (IPv4 + IPv6 fail-closed)`,
-                      `${safeBundleDir}/lima-base.yaml       #Debian 13 VM spec (mounts: authorized projects only)`,
-                      `${safeBundleDir}/guest-env.json       #Clean-room TZ + ${activeProfile.geo.resolvedLocale} snapshot`,
-                      `${safeBundleDir}/chromium-flags.json  #WebRTC/Canvas/WebGL/Locale flags`,
-                      `${safeBundleDir}/launch-manifest.json #Claude Desktop & Claude Code entrypoint`,
-                    ].join('\n');
-                  })()}
-                </pre>
-              ) : null}
-            </div>
-          </div>
-
-          {/* Panel 5: 5-Point Security & Fingerprint Audit */}
-          <div
-            id={`${baseTabId}-surf-panel-diagnostics`}
-            role="tabpanel"
-            aria-labelledby={`${baseTabId}-surf-diagnostics`}
-            hidden={activeSurface !== 'diagnostics'}
-          >
-            <div className="tabpanel-body">
-              <div className="card__header">
-                <h2 className="card__title">
-                  {isEn ? (
-                    '5-Point Security Diagnostics'
-                  ) : (
-                    <>
-                      五项强制安全基线实时审计
-                      <span className="sr-only"> (5-Point Security Diagnostics)</span>
-                    </>
-                  )}
-                </h2>
-                <span className="badge badge--cyan">
-                  {t('预检与实时不变量', 'Preflight & Live Invariants')}
-                </span>
-              </div>
-
-              {activeDiagnostics ? (
-                <div className="cell-stack">
-                  {activeDiagnostics.securityChecks.map((chk) => (
-                    <div key={chk.id} className="check-row">
-                      <div className="cell-stack">
-                        <div className="badge-row">
-                          {chk.passed ? (
-                            <CheckCircle2
-                              size={15}
-                              style={{ color: 'var(--status-ok)' }}
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <ShieldAlert
-                              size={15}
-                              style={{ color: 'var(--status-warn)' }}
-                              aria-hidden="true"
-                            />
-                          )}
-                          <strong>{chk.label}</strong>
-                          <span className="badge mono">{chk.id}</span>
-                        </div>
-                        <span className="field__hint">{chk.detail}</span>
-                      </div>
-                      <span className={chk.passed ? 'badge badge--ok' : 'badge badge--warn'}>
-                        {chk.passed
-                          ? t('通过 (PASS)', 'PASS')
-                          : t('待处理 / 已阻断', 'PENDING / BLOCKED')}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
+            </details>
           </div>
         </div>
-      ) : null}
+      </div>
+
+      {/* =====================================================================
+          Keep-Alive Pane 2: 浏览器 ('browser')
+          ===================================================================== */}
+      <div
+        className={
+          effectiveView === 'browser'
+            ? 'wb-keepalive-pane wb-keepalive-pane--active wb-keepalive-pane--bleed'
+            : 'wb-keepalive-pane wb-keepalive-pane--hidden'
+        }
+        data-testid="wb-pane-browser"
+        aria-hidden={effectiveView !== 'browser'}
+      >
+        <EmbeddedBrowserView
+          key={activeProfile.id}
+          profile={activeProfile}
+          api={api}
+          isVisible={isBrowserPaneVisible}
+          hasModalOverlay={effectiveHasOverlay}
+          layoutShiftKey={layoutShiftKey}
+          browserState={embeddedBrowserState}
+          isProfileBusy={isActiveBusy}
+          onBrowserStateChange={onEmbeddedBrowserStateChange}
+          onOpenIsolatedWindow={(target) => void handleOpenIsolatedWindow(target)}
+          onLaunchProfile={() => onLaunchProfile(activeProfile.id)}
+        />
+      </div>
+
+      {/* =====================================================================
+          Keep-Alive Pane 3: Claude Desktop ('claude-desktop') — Streamlined VNC
+          ===================================================================== */}
+      <div
+        className={
+          effectiveView === 'claude-desktop'
+            ? 'wb-keepalive-pane wb-keepalive-pane--active wb-keepalive-pane--bleed'
+            : 'wb-keepalive-pane wb-keepalive-pane--hidden'
+        }
+        data-testid="wb-pane-claude-desktop"
+        aria-hidden={effectiveView !== 'claude-desktop'}
+      >
+        <VncCanvasViewer
+          key={activeProfile.id}
+          profileId={activeProfile.id}
+          endpoint={activeRuntimeInfo?.vncEndpoint ?? null}
+          wsEndpoint={activeRuntimeInfo?.vncWsEndpoint ?? null}
+          wsToken={activeRuntimeInfo?.vncWsToken ?? null}
+          autoVncPassword={activeRuntimeInfo?.vncAuthPassword ?? null}
+          hostname={activeProfile.fingerprint.hostname}
+          profileName={activeProfile.name}
+          runtimeMode={activeProfile.runtimeMode}
+          screenWidth={activeProfile.fingerprint.display.screenWidth}
+          screenHeight={activeProfile.fingerprint.display.screenHeight}
+          pixelRatio={effectiveScale}
+          api={api}
+          isRunning={activeProfile.status === 'running'}
+          autoConnect={true}
+          compactManagedControls={true}
+          streamlinedWorkbenchMode={true}
+          onLaunchRuntime={
+            activeProfile.status !== 'running' && !isActiveBusy
+              ? () => onLaunchProfile(activeProfile.id)
+              : undefined
+          }
+          extraToolbarActions={
+            canUseGuestOutbox ? (
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="vnc-toolbar-guest-outbox-btn"
+                aria-pressed={guestOutboxOpen}
+                onClick={() => setGuestOutboxOpen((prev) => !prev)}
+                title={t('展开/收起虚拟机文件箱', 'Toggle Guest File Outbox')}
+              >
+                <FolderArchive size={11} aria-hidden="true" />{' '}
+                {t('文件箱', 'File Outbox')}
+              </button>
+            ) : null
+          }
+          onOpenPopout={
+            activeProfile.status === 'running'
+              ? () => handleOpenVncPopout(activeProfile.id)
+              : undefined
+          }
+        />
+      </div>
+
+      {/* =====================================================================
+          Keep-Alive Pane 4: Claude Code 终端 ('claude-code')
+          ===================================================================== */}
+      <div
+        className={
+          effectiveView === 'claude-code'
+            ? 'wb-keepalive-pane wb-keepalive-pane--active wb-keepalive-pane--bleed'
+            : 'wb-keepalive-pane wb-keepalive-pane--hidden'
+        }
+        data-testid="wb-pane-claude-code"
+        aria-hidden={effectiveView !== 'claude-code'}
+      >
+        <EmbeddedTerminalView
+          key={activeProfile.id}
+          profile={activeProfile}
+          runtimeInfo={activeRuntimeInfo}
+          api={api}
+          isVisible={isTerminalPaneVisible}
+          isProfileBusy={isActiveBusy}
+          onLaunchProfile={onLaunchProfile}
+          redactHostPath={redactHostHomeForDisplay}
+          sanitizeErrorText={(raw) =>
+            sanitizeDiagnosticText(raw, currentSensitiveTokens) ?? raw
+          }
+        />
+      </div>
     </section>
   );
 }

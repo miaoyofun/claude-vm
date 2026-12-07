@@ -63,11 +63,21 @@ export interface RfbCopyRect {
   height: number;
 }
 
+export interface RfbDesktopResizeInfo {
+  width: number;
+  height: number;
+  screenId: number;
+  flags: number;
+  reason: number;
+  statusCode: number;
+}
+
 export interface RfbClientCallbacks {
   send: (data: Uint8Array) => void;
   vncPassword?: string;
   onFramebufferInit?: (init: RfbFramebufferInit) => void;
-  onDesktopResize?: (width: number, height: number) => void;
+  onDesktopResize?: (width: number, height: number, info?: RfbDesktopResizeInfo) => void;
+  onExtendedDesktopSize?: (info: RfbDesktopResizeInfo) => void;
   onRawRect?: (rect: RfbRawRect) => void;
   onCopyRect?: (rect: RfbCopyRect) => void;
   onBell?: () => void;
@@ -82,7 +92,13 @@ export const RFB_ENCODING_RAW = 0;
 export const RFB_ENCODING_COPY_RECT = 1;
 export const RFB_ENCODING_HEXTILE = 5;
 export const RFB_ENCODING_DESKTOP_SIZE = -223;
+export const RFB_ENCODING_EXTENDED_DESKTOP_SIZE = -308; // 0xFFFFFECC
 export const RFB_ENCODING_EXTENDED_CLIPBOARD = -1063131698; // 0xC0A1E5CE
+export const RFB_CLIENT_SET_DESKTOP_SIZE = 251;
+export const MIN_SET_DESKTOP_WIDTH = 640;
+export const MAX_SET_DESKTOP_WIDTH = 3840;
+export const MIN_SET_DESKTOP_HEIGHT = 480;
+export const MAX_SET_DESKTOP_HEIGHT = 2400;
 export const RFB_HEXTILE_RAW = 1;
 export const RFB_HEXTILE_BACKGROUND_SPECIFIED = 2;
 export const RFB_HEXTILE_FOREGROUND_SPECIFIED = 4;
@@ -112,6 +128,7 @@ export const RETAINED_HIGH_WATER_BYTES = 40 * 1024 * 1024; // 40 MiB (retains fu
 const SHRINK_TARGET_CAPACITY = 1024 * 1024; // 1 MiB
 const SHRINK_REMAINING_MAX = 128 * 1024;
 const EMPTY_UPDATE_RETRY_DELAY_MS = 50;
+const DESKTOP_SIZE_REQUEST_DEDUPE_MS = 150;
 const ZLIB_STREAM_PUMP_CHUNK_BYTES = 8192;
 
 const IS_LITTLE_ENDIAN = (() => {
@@ -568,10 +585,21 @@ export function encodeSetPixelFormat32Rgba(): Uint8Array {
   return out;
 }
 
+export const DEFAULT_RFB_ENCODINGS: readonly number[] = [
+  RFB_ENCODING_COPY_RECT,
+  RFB_ENCODING_HEXTILE,
+  RFB_ENCODING_RAW,
+  RFB_ENCODING_DESKTOP_SIZE,
+  RFB_ENCODING_EXTENDED_DESKTOP_SIZE,
+  RFB_ENCODING_EXTENDED_CLIPBOARD,
+];
+
 /**
  * RFC 6143 §7.5.2 SetEncodings.
  */
-export function encodeSetEncodings(encodings: readonly number[]): Uint8Array {
+export function encodeSetEncodings(
+  encodings: readonly number[] = DEFAULT_RFB_ENCODINGS,
+): Uint8Array {
   const count = Math.min(encodings.length, 0xffff);
   const out = new Uint8Array(4 + count * 4);
   const view = new DataView(out.buffer);
@@ -581,6 +609,51 @@ export function encodeSetEncodings(encodings: readonly number[]): Uint8Array {
   for (let i = 0; i < count; i += 1) {
     view.setInt32(4 + i * 4, encodings[i]!, false);
   }
+  return out;
+}
+
+function clampEvenDimension(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) {
+    return value === Infinity ? max : min;
+  }
+  const bounded = Math.min(max, Math.max(min, Math.round(value)));
+  return Math.max(min, bounded & ~1);
+}
+
+export function clampDesktopSize(
+  width: number,
+  height: number,
+): { width: number; height: number } {
+  return {
+    width: clampEvenDimension(width, MIN_SET_DESKTOP_WIDTH, MAX_SET_DESKTOP_WIDTH),
+    height: clampEvenDimension(height, MIN_SET_DESKTOP_HEIGHT, MAX_SET_DESKTOP_HEIGHT),
+  };
+}
+
+/**
+ * RFC 6143 / ExtendedDesktopSize Client->Server SetDesktopSize (type 251, 24 bytes for 1 screen).
+ */
+export function encodeSetDesktopSize(
+  width: number,
+  height: number,
+  screenId = 0,
+  flags = 0,
+): Uint8Array {
+  const clamped = clampDesktopSize(width, height);
+  const out = new Uint8Array(24);
+  const view = new DataView(out.buffer);
+  out[0] = RFB_CLIENT_SET_DESKTOP_SIZE; // 251
+  out[1] = 0; // padding
+  view.setUint16(2, clamped.width, false);
+  view.setUint16(4, clamped.height, false);
+  out[6] = 1; // number-of-screens = 1
+  out[7] = 0; // padding
+  view.setUint32(8, screenId >>> 0, false);
+  view.setUint16(12, 0, false); // x-position = 0
+  view.setUint16(14, 0, false); // y-position = 0
+  view.setUint16(16, clamped.width, false);
+  view.setUint16(18, clamped.height, false);
+  view.setUint32(20, flags >>> 0, false);
   return out;
 }
 
@@ -957,6 +1030,10 @@ export class RfbClient {
   private serverExtClipboardSupported = false;
   private serverExtClipboardFlags = 0;
   private serverExtClipboardMaxUtf8 = 0;
+  private serverExtDesktopSizeSupported = false;
+  private primaryScreenId = 0;
+  private primaryScreenFlags = 0;
+  private lastDesktopSizeRequest: { width: number; height: number; sentAtMs: number } | null = null;
   private localClipboardText: string | null = null;
   private skipIncomingBytes = 0;
   private serverCutTextSeq = 0;
@@ -976,6 +1053,10 @@ export class RfbClient {
 
   public supportsExtendedClipboard(): boolean {
     return this.serverExtClipboardSupported;
+  }
+
+  public get supportsExtendedDesktopSize(): boolean {
+    return this.serverExtDesktopSizeSupported;
   }
 
   public getFramebufferSize(): { width: number; height: number } {
@@ -1044,6 +1125,41 @@ export class RfbClient {
     });
   }
 
+  public requestDesktopSize(width: number, height: number): boolean {
+    if (this.state !== 'connected' || !this.serverExtDesktopSizeSupported) {
+      return false;
+    }
+    const clamped = clampDesktopSize(width, height);
+    if (clamped.width === this.framebufferWidth && clamped.height === this.framebufferHeight) {
+      return false;
+    }
+    const now = Date.now();
+    if (
+      this.lastDesktopSizeRequest !== null &&
+      this.lastDesktopSizeRequest.width === clamped.width &&
+      this.lastDesktopSizeRequest.height === clamped.height &&
+      now - this.lastDesktopSizeRequest.sentAtMs < DESKTOP_SIZE_REQUEST_DEDUPE_MS
+    ) {
+      return false;
+    }
+    this.lastDesktopSizeRequest = {
+      width: clamped.width,
+      height: clamped.height,
+      sentAtMs: now,
+    };
+    this.invokeCallback(() => {
+      this.callbacks.send(
+        encodeSetDesktopSize(
+          clamped.width,
+          clamped.height,
+          this.primaryScreenId,
+          this.primaryScreenFlags,
+        ),
+      );
+    });
+    return this.state === 'connected';
+  }
+
   public sendPointerEvent(buttonMask: number, x: number, y: number): void {
     if (this.state !== 'connected') return;
     this.invokeCallback(() => {
@@ -1106,6 +1222,10 @@ export class RfbClient {
     this.serverExtClipboardSupported = false;
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
+    this.serverExtDesktopSizeSupported = false;
+    this.primaryScreenId = 0;
+    this.primaryScreenFlags = 0;
+    this.lastDesktopSizeRequest = null;
     this.localClipboardText = null;
     this.skipIncomingBytes = 0;
     this.serverCutTextSeq = 0;
@@ -1164,6 +1284,10 @@ export class RfbClient {
     this.serverExtClipboardSupported = false;
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
+    this.serverExtDesktopSizeSupported = false;
+    this.primaryScreenId = 0;
+    this.primaryScreenFlags = 0;
+    this.lastDesktopSizeRequest = null;
     this.localClipboardText = null;
     this.skipIncomingBytes = 0;
     this.serverCutTextSeq = 0;
@@ -1424,15 +1548,7 @@ export class RfbClient {
       this.invokeCallback(() => {
         this.callbacks.send(encodeSetPixelFormat32Rgba());
         if (this.getState() === 'connected') {
-          this.callbacks.send(
-            encodeSetEncodings([
-              RFB_ENCODING_COPY_RECT,
-              RFB_ENCODING_HEXTILE,
-              RFB_ENCODING_RAW,
-              RFB_ENCODING_DESKTOP_SIZE,
-              RFB_ENCODING_EXTENDED_CLIPBOARD,
-            ]),
-          );
+          this.callbacks.send(encodeSetEncodings());
         }
         if (this.getState() === 'connected') {
           this.callbacks.send(
@@ -1977,6 +2093,89 @@ export class RfbClient {
           this.requestFramebufferUpdate(false);
         } else {
           this.needsFullUpdateAfterRects = true;
+        }
+      }
+      return true;
+    }
+
+    if (encoding === RFB_ENCODING_EXTENDED_DESKTOP_SIZE) {
+      if (this.buffer.length < 16) {
+        return false;
+      }
+      const numScreens = this.buffer.peekUint8(12);
+      const totalBytes = 12 + 4 + numScreens * 16;
+      if (this.buffer.length < totalBytes) {
+        return false;
+      }
+
+      const reason = x;
+      const statusCode = y;
+      const screenId = numScreens > 0 ? this.buffer.peekUint32BE(16) : this.primaryScreenId;
+      const flags = numScreens > 0 ? this.buffer.peekUint32BE(28) : this.primaryScreenFlags;
+
+      if (statusCode === 0 && width > 0 && height > 0) {
+        if (width > MAX_FRAMEBUFFER_DIM || height > MAX_FRAMEBUFFER_DIM) {
+          this.fail(new Error(`Invalid RFB ExtendedDesktopSize dimensions: ${width}x${height}`));
+          return false;
+        }
+        if (width * height > MAX_FRAMEBUFFER_PIXELS) {
+          this.fail(
+            new Error(
+              `RFB ExtendedDesktopSize pixel count exceeds safety cap (${width}x${height} = ${width * height} > ${MAX_FRAMEBUFFER_PIXELS} pixels).`,
+            ),
+          );
+          return false;
+        }
+      }
+
+      this.buffer.consume(totalBytes);
+      this.pendingUpdateRects -= 1;
+      this.serverExtDesktopSizeSupported = true;
+      if (numScreens > 0) {
+        this.primaryScreenId = screenId;
+        this.primaryScreenFlags = flags;
+      }
+
+      const resizeInfo: RfbDesktopResizeInfo = {
+        width,
+        height,
+        screenId,
+        flags,
+        reason,
+        statusCode,
+      };
+
+      let sizeChanged = false;
+      if (statusCode === 0 && width > 0 && height > 0) {
+        sizeChanged = width !== this.framebufferWidth || height !== this.framebufferHeight;
+        this.framebufferWidth = width;
+        this.framebufferHeight = height;
+        if (
+          this.lastDesktopSizeRequest !== null &&
+          this.lastDesktopSizeRequest.width === width &&
+          this.lastDesktopSizeRequest.height === height
+        ) {
+          this.lastDesktopSizeRequest = null;
+        }
+        this.invokeCallback(() => {
+          this.callbacks.onDesktopResize?.(width, height, resizeInfo);
+        });
+      }
+
+      if (this.getState() === 'connected') {
+        this.invokeCallback(() => {
+          this.callbacks.onExtendedDesktopSize?.(resizeInfo);
+        });
+      }
+
+      if (this.getState() === 'connected') {
+        if (sizeChanged) {
+          this.needsFullUpdateAfterRects = true;
+        }
+        if (this.pendingUpdateRects === 0) {
+          const incremental = !this.needsFullUpdateAfterRects;
+          this.needsFullUpdateAfterRects = false;
+          this.requestFramebufferUpdate(incremental);
         }
       }
       return true;

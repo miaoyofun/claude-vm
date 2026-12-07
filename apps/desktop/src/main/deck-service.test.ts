@@ -11,7 +11,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import { resolvePinnedMihomoReleaseSpec } from '@claudedeck/proxy-core';
-import { PINNED_LIMA_VERSION, resolvePinnedLimaReleaseSpec } from '@claudedeck/runtime-driver';
+import {
+  PINNED_LIMA_VERSION,
+  ProfileRuntimeManager,
+  resolvePinnedLimaReleaseSpec,
+  type GuestOpenUrlEvent,
+} from '@claudedeck/runtime-driver';
 import {
   LimaInstallInfoSchema,
   LimaInstallResultSchema,
@@ -20,10 +25,14 @@ import {
   StorageDiagnosticsReportSchema,
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
+  type EmbeddedBrowserBounds,
+  type EmbeddedBrowserStateSnapshot,
+  type GuestTerminalOutputEvent,
   type PrepareBaseVmInput,
   type Profile,
   type ProxyNode,
   type RuntimeInstanceInfo,
+  type WorkbenchNavigationEvent,
 } from '@claudedeck/shared';
 import {
   DeckService,
@@ -36,10 +45,18 @@ import {
   type RuntimeDriverLike,
 } from './deck-service.js';
 import {
+  EmbeddedBrowserManager,
+  type EmbeddedWebContentsViewConstructorOptions,
+  type EmbeddedWebContentsViewLike,
+  type HostBaseWindowLike,
+} from './embedded-browser-manager.js';
+import { awaitBoundedShutdownPromise } from './index.js';
+import {
   IsolatedWindowManager,
   type Bounds,
   type ElectronRuntimeLike,
   type IsolatedBrowserWindowLike,
+  type IsolatedWindowSessionLike,
 } from './isolated-window-manager.js';
 import {
   exportEncryptedProfilesBackupAsync,
@@ -4597,6 +4614,9 @@ describe('DeckStateStore & DeckService', () => {
         fiveHourUsagePercent: 0,
         sevenDayUsagePercent: 0,
         quotaResetAt: null,
+        rateLimitedUntil: null,
+        lastTelemetryAt: null,
+        telemetrySource: 'manual',
         activeSessionCount: 0,
       });
 
@@ -6738,11 +6758,16 @@ describe('DeckStateStore & DeckService', () => {
       });
       expect(resetDisp.fingerprint.display.customConfigured).toBeUndefined();
 
-      // 6. shutdown() strictly orders windows.closeAll -> runtime.stopAll({ stopBaseVm: true }) -> mihomo.stop
+      // 6. shutdown() strictly orders windows.closeAll -> immediate mihomo.stop -> runtime.stopAll({ stopBaseVm: true }) -> belt-and-braces mihomo.stop
       eventOrder.length = 0;
       stopBaseVmFlags.length = 0;
       await service.shutdown();
-      expect(eventOrder).toEqual(['windows.closeAll', 'runtime.stopAll', 'mihomo.stop']);
+      expect(eventOrder).toEqual([
+        'windows.closeAll',
+        'mihomo.stop',
+        'runtime.stopAll',
+        'mihomo.stop',
+      ]);
       expect(stopBaseVmFlags).toEqual([true]);
     } finally {
       await service.shutdown();
@@ -7259,20 +7284,24 @@ describe('DeckStateStore & DeckService', () => {
         rmSpy.mockRestore();
       }
 
-      // 3. Verify shutdown() allows 30_000 ms for stopAll({ stopBaseVm: true }) (does not cut off at 15_000 ms)
+      // 3. Verify shutdown() stops mihomo immediately after closing windows and still allows 30_000 ms for stopAll({ stopBaseVm: true })
       vi.useFakeTimers();
       try {
         hangStopAll = true;
         mihomoStopped = false;
-        const shutdownPromise = service.shutdown();
+        let shutdownSettled = false;
+        const shutdownPromise = service.shutdown().then(() => {
+          shutdownSettled = true;
+        });
 
         await vi.advanceTimersByTimeAsync(20_000);
-        // At 20s (< 30s), stopAll is still given margin before proceeding to mihomo.stop()
-        expect(mihomoStopped).toBe(false);
+        // Mihomo was stopped immediately before stopAll, while stopAll is still given full 30s margin
+        expect(mihomoStopped).toBe(true);
+        expect(shutdownSettled).toBe(false);
 
         await vi.advanceTimersByTimeAsync(10_000);
         await shutdownPromise;
-        expect(mihomoStopped).toBe(true);
+        expect(shutdownSettled).toBe(true);
         stopAllPromiseControl?.resolve();
       } finally {
         hangStopAll = false;
@@ -8043,5 +8072,2178 @@ describe('DeckStateStore & DeckService', () => {
     } finally {
       await faultService.shutdown();
     }
+  });
+
+  it('orchestrates v0.2.0 deferred subscription auto-refresh, EgressDriftWatchdog circuit-breaker, clean-room handoffAccountSession, snapshots, and translation history export/cleanup', async () => {
+    const dataDir = makeWorkspaceTemp('svc-v020-e2e-');
+    const projDir = path.join(dataDir, 'projects', 'clean-repo');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(path.join(projDir, 'README.md'), '# Clean Repo\n');
+
+    let subFetchIdx = 0;
+    const currentExitByPort = new Map<number, string>();
+    const severedOrder: string[] = [];
+
+    const mihomoStub: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => true,
+      async applyConfig() {
+        return {
+          running: true,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: path.join(dataDir, 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async closeActiveConnections(profileId?: string) {
+        severedOrder.push(`mihomo-sever:${profileId ?? 'all'}`);
+        return { closedCount: 2 };
+      },
+      async stop() {},
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: mihomoStub,
+      enableSubscriptionAutoRefresh: false,
+      watchdogOptions: { autoStart: false },
+      translationOptions: {
+        allowHostAutoDiscovery: false,
+        loadCoreModuleFn: async () => ({
+          createTranslatorCore: () => ({
+            clearCache: () => {},
+            translateRichText: async (text: string) => ({
+              text: `[ZH] ${text}`,
+              translated: true,
+              skipped: false,
+              protectedCount: 0,
+              detectedSourceLang: 'en',
+              targetLang: 'zh-CN',
+              provider: 'google-free',
+              model: 'stub',
+              latencyMs: 1,
+              fromCache: false,
+            }),
+          }),
+        }),
+      },
+      fetchSubscriptionFn: async () => {
+        subFetchIdx += 1;
+        if (subFetchIdx === 1) {
+          return {
+            body: [
+              'socks5://u1:pass1@203.0.113.10:1080#US-West-Slot1',
+              'socks5://u2:pass2@203.0.113.20:1080#US-West-Slot2',
+            ].join('\n'),
+            subscriptionUserinfoHeader: 'upload=1024; download=2048; total=104857600; expire=1893456000',
+          };
+        }
+        // Airport rotates port 1080 -> 2080 on US-West-Slot1 while keeping slot name!
+        return {
+          body: [
+            'socks5://u1:pass1-rot@203.0.113.10:2080#US-West-Slot1',
+            'socks5://u2:pass2@203.0.113.20:1080#US-West-Slot2',
+          ].join('\n'),
+          subscriptionUserinfoHeader: 'upload=4096; download=8192; total=104857600; expire=1893456000',
+        };
+      },
+      verifyExitFn: async ({ mixedPort }) => ({
+        ok: true,
+        exitIp: currentExitByPort.get(mixedPort) ?? `198.51.100.${mixedPort % 200}`,
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Los Angeles',
+        asn: 'AS13335 Cloudflare',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: null,
+        alignedBrowserLang: null,
+        latencyMs: 18,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const imported = await service.importProxyContent({
+        sourceName: 'Airport Sub v020',
+        kind: 'subscription-url',
+        contentOrUrl: 'https://sub.example.net/v020',
+        autoRefreshMinutes: 60,
+      });
+      const subSource = imported.sources[0]!;
+      expect(subSource.autoRefreshMinutes).toBe(60);
+      expect(subSource.subscriptionQuota?.totalBytes).toBe(104857600);
+
+      const updatedPool = await service.updateProxySource({
+        sourceId: subSource.id,
+        autoRefreshMinutes: 360,
+      });
+      expect(updatedPool.sources[0]!.autoRefreshMinutes).toBe(360);
+
+      const slot1Node = imported.nodes.find((n) => n.name === 'US-West-Slot1')!;
+      const slot2Node = imported.nodes.find((n) => n.name === 'US-West-Slot2')!;
+
+      const pPrimary = await service.createProfile({
+        name: 'Primary-Work',
+        group: 'Prod',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: slot1Node.id,
+        expectedCountryCode: 'US',
+        egressLockMode: 'strict-ip',
+        fingerprintOverrides: { osPersona: 'linux' },
+        initialMounts: [{ hostPath: projDir, guestAlias: 'clean-repo', readOnly: false }],
+      });
+      expect(pPrimary.proxy.egressLockMode).toBe('strict-ip');
+      expect(pPrimary.fingerprint.osPersona).toBe('linux');
+
+      const pStandby = await service.createProfile({
+        name: 'Standby-Account',
+        group: 'Prod',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: slot2Node.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+      await service.updateClaudeAccountMeta({
+        profileId: pStandby.id,
+        email: 'standby@example.com',
+        plan: 'Max 5x',
+        desktopAuthorized: true,
+        codeAuthorized: true,
+        autoDispatch: true,
+        priority: 10,
+      });
+
+      currentExitByPort.set(pPrimary.proxy.dedicatedMixedPort, '198.51.100.11');
+      currentExitByPort.set(pStandby.proxy.dedicatedMixedPort, '198.51.100.22');
+      await service.verifyProfileEgress(pPrimary.id);
+      await service.verifyProfileEgress(pStandby.id);
+
+      // Stopped-state snapshot create -> list -> restore -> delete
+      const snapCreated = await service.manageProfileSnapshots({
+        action: 'create',
+        profileId: pPrimary.id,
+        label: 'Before Run',
+      });
+      expect(snapCreated.snapshots).toHaveLength(1);
+      const snapId = snapCreated.snapshots[0]!.snapshotId;
+      const snapRestored = await service.manageProfileSnapshots({
+        action: 'restore',
+        profileId: pPrimary.id,
+        snapshotId: snapId,
+      });
+      expect(snapRestored.activeAction).toBe('restore');
+      const snapDeleted = await service.manageProfileSnapshots({
+        action: 'delete',
+        profileId: pPrimary.id,
+        snapshotId: snapId,
+      });
+      expect(snapDeleted.snapshots).toHaveLength(0);
+
+      // Start pPrimary and trigger deferred background refresh: slot1Node.id preserved & runtime NOT killed!
+      await service.startProfileRuntime(pPrimary.id);
+      const deferredRes = await service.refreshProxySource(subSource.id, {
+        deferActiveSessions: true,
+      });
+      expect(deferredRes.preservedBindingsCount).toBeGreaterThanOrEqual(1);
+      expect(deferredRes.deferredActiveProfileIds).toContain(pPrimary.id);
+      expect((await service.getRuntimeStatus(pPrimary.id))?.status).toBe('running');
+
+      // Rotate exit IP on pPrimary under strict-ip lock -> watchdog severs sockets BEFORE tearing down session!
+      currentExitByPort.set(pPrimary.proxy.dedicatedMixedPort, '198.51.100.99');
+      const wdAfterProbe = await service.manageEgressWatchdog({ action: 'probe-now' });
+      expect(severedOrder[0]).toBe(`mihomo-sever:${pPrimary.id}`);
+      expect(wdAfterProbe.totalSeveredCount).toBe(1);
+      expect(wdAfterProbe.alerts[0]?.reason).toBe('ip-changed');
+      expect((await service.getRuntimeStatus(pPrimary.id))?.status).toBe('stopped');
+
+      // Telemetry signal + Clean-Room Session Handoff from pPrimary -> pStandby
+      service.ingestAccountTelemetrySignal({
+        profileId: pPrimary.id,
+        email: 'primary@example.com',
+        plan: 'Pro',
+        fiveHourUsagePercent: 98,
+        rateLimitedUntil: new Date(Date.now() + 3600_000).toISOString(),
+        source: 'cdp-headers',
+      });
+      const handoff = await service.handoffAccountSession({
+        sourceProfileId: pPrimary.id,
+        strategy: 'balanced',
+        contextSummary: 'Implement feature X with sk-ant-api03-secret1234567890 and primary@example.com',
+        copyAuthorizedMounts: true,
+        markSourceRateLimited: true,
+        launchTargetSurface: 'claude-code',
+      });
+      expect(handoff.targetProfileId).toBe(pStandby.id);
+      expect(handoff.copiedMountCount).toBe(1);
+      expect(handoff.stagedPromptText).not.toContain('sk-ant-api03-secret1234567890');
+      expect(handoff.stagedPromptText).not.toContain('primary@example.com');
+      const standbyAfter = (await service.listProfiles()).find((p) => p.id === pStandby.id)!;
+      expect(standbyAfter.claudeAccount.email).toBe('standby@example.com');
+      expect(standbyAfter.fingerprint.machineId).not.toBe(pPrimary.fingerprint.machineId);
+
+      // Export translation history & verify deleteProfile purges persisted translation file
+      const stubProxyListener = net.createServer((sock) => {
+        sock.destroy();
+      });
+      const ephemeralMixedPort = await new Promise<number>((resolve, reject) => {
+        stubProxyListener.once('error', reject);
+        stubProxyListener.listen(0, '127.0.0.1', () => {
+          const addr = stubProxyListener.address();
+          if (!addr || typeof addr === 'string') {
+            reject(new Error('Expected TCP AddressInfo for stubProxyListener'));
+            return;
+          }
+          resolve(addr.port);
+        });
+      });
+      service.store.mutate((draft) => {
+        const target = draft.profiles.find((p) => p.id === pPrimary.id);
+        if (target) {
+          target.proxy.dedicatedMixedPort = ephemeralMixedPort;
+        }
+      });
+      try {
+        await service.translateText({
+          profileId: pPrimary.id,
+          text: 'Hello world',
+          direction: 'output',
+          surface: 'manual',
+          recordInStream: true,
+        });
+      } finally {
+        await new Promise<void>((resolve) => stubProxyListener.close(() => resolve()));
+      }
+      const exported = await service.exportTranslationHistory({
+        profileId: pPrimary.id,
+        format: 'markdown',
+      });
+      expect(exported.content).toContain('Claude-VM');
+
+      await service.stopProfileRuntime(pStandby.id);
+      await service.deleteProfile(pPrimary.id);
+      expect(
+        fs.existsSync(path.join(dataDir, 'translations', `${pPrimary.id}.json`)),
+      ).toBe(false);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('hardens deleteProxySource standby/frozen cleanup, updateProfile osPersona: null reset, clean-room handoff pre-mutation validation & scrubbing, and atomic 0o600 translation export jailing', async () => {
+    const fakeHome = makeWorkspaceTemp('svc-hardening-home-');
+    const dataDir = makeWorkspaceTemp('svc-hardening-data-');
+    const exportSafeDir = makeWorkspaceTemp('svc-hardening-export-');
+    const projDir = path.join(exportSafeDir, 'sample-repo');
+    fs.mkdirSync(projDir, { recursive: true });
+
+    let chosenExportPath: string | null = null;
+    let subRound = 0;
+
+    const service = new DeckService({
+      dataDir,
+      homeDir: fakeHome,
+      mihomoManager: createStubMihomo(),
+      enableSubscriptionAutoRefresh: false,
+      watchdogOptions: { autoStart: false },
+      translationOptions: {
+        allowHostAutoDiscovery: false,
+        loadCoreModuleFn: async () => ({
+          createTranslatorCore: () => ({
+            clearCache: () => {},
+            translateRichText: async (text: string) => ({
+              text: `[ZH] ${text}`,
+              translated: true,
+              skipped: false,
+              protectedCount: 0,
+              detectedSourceLang: 'en',
+              targetLang: 'zh-CN',
+              provider: 'google-free',
+              model: 'stub',
+              latencyMs: 1,
+              fromCache: false,
+            }),
+          }),
+        }),
+      },
+      saveFilePicker: async () => chosenExportPath,
+      fetchSubscriptionFn: async () => {
+        subRound += 1;
+        return {
+          body:
+            subRound === 1
+              ? 'socks5://u:p1@203.0.113.41:1080#Standby-Sub-Node\n'
+              : 'socks5://u:p2@203.0.113.41:2080#Standby-Sub-Node\n',
+          subscriptionUserinfoHeader: null,
+        };
+      },
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.55',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Seattle',
+        asn: 'AS16509',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 12,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+    });
+
+    try {
+      const primaryPool = await service.addManualProxy({
+        name: 'Primary-US',
+        protocol: 'socks5',
+        server: '198.51.100.10',
+        port: 1080,
+        tls: false,
+      });
+      const primaryNode = primaryPool.nodes.find((n) => n.name === 'Primary-US')!;
+
+      const subPool = await service.importProxyContent({
+        sourceName: 'Standby Sub',
+        kind: 'subscription-url',
+        contentOrUrl: 'https://sub.example.net/standby',
+      });
+      const standbySource = subPool.sources.find((s) => s.name === 'Standby Sub')!;
+      const standbyNode = subPool.nodes.find((n) => n.name === 'Standby-Sub-Node')!;
+
+      // 1. Create profile with osPersona='windows' and standbyNodeIds=[standbyNode.id], then reset osPersona: null
+      const pSource = await service.createProfile({
+        name: 'Source-Hardened',
+        group: 'Sec',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: primaryNode.id,
+        expectedCountryCode: 'US',
+        enableSameTzFailover: true,
+        standbyNodeIds: [standbyNode.id],
+        fingerprintOverrides: { osPersona: 'windows' },
+        initialMounts: [{ hostPath: projDir, guestAlias: 'sample-repo', readOnly: true }],
+      });
+      expect(pSource.fingerprint.osPersona).toBe('windows');
+      expect(pSource.proxy.standbyNodeIds).toEqual([standbyNode.id]);
+
+      const resetPersona = await service.updateProfile({
+        id: pSource.id,
+        osPersona: null,
+      });
+      expect(resetPersona.fingerprint.osPersona).toBeUndefined();
+
+      // Start pSource, trigger deferred refresh on standbySource (populates deferredMihomoSyncProfiles & frozenActiveProfileNodes),
+      // then delete standbySource -> must prune standbyNodeIds AND clear frozen/deferred maps!
+      await service.startProfileRuntime(pSource.id);
+      const refreshed = await service.refreshProxySource(standbySource.id, {
+        deferActiveSessions: true,
+      });
+      expect(refreshed.deferredActiveProfileIds).toContain(pSource.id);
+
+      await service.deleteProxySource(standbySource.id);
+      const afterSourceDel = (await service.listProfiles()).find((p) => p.id === pSource.id)!;
+      expect(afterSourceDel.proxy.standbyNodeIds).toEqual([]);
+      await service.stopProfileRuntime(pSource.id);
+
+      // 2. Clean-Room handoffAccountSession: pre-mutation validation when target has targetId=null or status='error'
+      const pUnboundTarget = await service.createProfile({
+        name: 'Unbound-Target',
+        group: 'Sec',
+        tags: [],
+        notes: '',
+        accentColor: '#ef4444',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: null,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      await expect(
+        service.handoffAccountSession({
+          sourceProfileId: pSource.id,
+          targetProfileId: pUnboundTarget.id,
+          contextSummary: 'Task context',
+          copyAuthorizedMounts: true,
+          markSourceRateLimited: true,
+          launchTargetSurface: 'none',
+        }),
+      ).rejects.toThrow(/no proxy node or chain is bound/i);
+
+      // Verify pSource was NOT mutated (fiveHourUsagePercent still 0, rateLimitedUntil still null)!
+      const pSourceAfterRejected1 = (await service.listProfiles()).find((p) => p.id === pSource.id)!;
+      expect(pSourceAfterRejected1.claudeAccount.fiveHourUsagePercent).toBe(0);
+      expect(pSourceAfterRejected1.claudeAccount.rateLimitedUntil).toBeNull();
+      expect(
+        (await service.listProfiles()).find((p) => p.id === pUnboundTarget.id)!.authorizedMounts,
+      ).toHaveLength(0);
+
+      // Bind pUnboundTarget, mark its persisted status='error', and verify handoff rejects before mutating pSource!
+      await service.updateProfile({
+        id: pUnboundTarget.id,
+        proxyMode: 'node',
+        proxyTargetId: primaryNode.id,
+      });
+      service.store.mutate((draft) => {
+        const tgt = draft.profiles.find((p) => p.id === pUnboundTarget.id)!;
+        tgt.status = 'error';
+        tgt.lastError = 'Simulated watchdog sever';
+      });
+
+      await expect(
+        service.handoffAccountSession({
+          sourceProfileId: pSource.id,
+          targetProfileId: pUnboundTarget.id,
+          contextSummary: 'Task context',
+          copyAuthorizedMounts: true,
+          markSourceRateLimited: true,
+          launchTargetSurface: 'none',
+        }),
+      ).rejects.toThrow(/error state/i);
+
+      const pSourceAfterRejected2 = (await service.listProfiles()).find((p) => p.id === pSource.id)!;
+      expect(pSourceAfterRejected2.claudeAccount.fiveHourUsagePercent).toBe(0);
+
+      // Healthy target: verify hardened scrubCleanRoomHandoffText strips backtick/bracket paths, fingerprint IDs, guest users, Bearer, JWT, and sessionKey
+      const pHealthyTarget = await service.createProfile({
+        name: 'Healthy-Target',
+        group: 'Sec',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: primaryNode.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      const sampleJwt =
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+      const dirtyPrompt = [
+        'Inspect `/Users/alice/secret-project/src/index.ts` and [/home/devbox/.ssh/id_ed25519] and `C:/Users/charlie/AppData/Local/secret.json`.',
+        `Host identifiers: machine=${pSource.fingerprint.machineId} uuid=${pSource.fingerprint.hardwareUuid} host=${pSource.fingerprint.hostname}`,
+        `Guest users: ws=${pSource.fingerprint.guestUsers.workspaceUser} br=${pSource.fingerprint.guestUsers.browserUser}`,
+        `Auth: Authorization: Bearer superSecretBearerToken987654 jwt=${sampleJwt} \`sessionKey=sk-session-cookie-999\` "sessionKey": "quoted-cookie-888"`,
+      ].join('\n');
+
+      const handoffOk = await service.handoffAccountSession({
+        sourceProfileId: pSource.id,
+        targetProfileId: pHealthyTarget.id,
+        contextSummary: dirtyPrompt,
+        copyAuthorizedMounts: true,
+        markSourceRateLimited: true,
+        launchTargetSurface: 'none',
+      });
+
+      expect(handoffOk.stagedPromptText).not.toContain('/Users/alice');
+      expect(handoffOk.stagedPromptText).not.toContain('/home/devbox');
+      expect(handoffOk.stagedPromptText).not.toContain('C:/Users/charlie');
+      expect(handoffOk.stagedPromptText).not.toContain(pSource.fingerprint.machineId);
+      expect(handoffOk.stagedPromptText).not.toContain(pSource.fingerprint.hardwareUuid);
+      expect(handoffOk.stagedPromptText).not.toContain(pSource.fingerprint.hostname);
+      expect(handoffOk.stagedPromptText).not.toContain(
+        pSource.fingerprint.guestUsers.workspaceUser,
+      );
+      expect(handoffOk.stagedPromptText).not.toContain(pSource.fingerprint.guestUsers.browserUser);
+      expect(handoffOk.stagedPromptText).not.toContain('superSecretBearerToken987654');
+      expect(handoffOk.stagedPromptText).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9');
+      expect(handoffOk.stagedPromptText).not.toContain('sk-session-cookie-999');
+      expect(handoffOk.stagedPromptText).not.toContain('quoted-cookie-888');
+
+      // 3. exportTranslationHistory: block ~/.ssh, ~/.gnupg, ~/.claude, and dataDir; atomic 0o600 write to safe destination
+      const forbiddenDestinations = [
+        path.join(fakeHome, '.ssh', 'authorized_keys'),
+        path.join(fakeHome, '.gnupg', 'export.md'),
+        path.join(fakeHome, '.claude', 'history.json'),
+        path.join(dataDir, 'stolen-state.json'),
+      ];
+      for (const badDest of forbiddenDestinations) {
+        chosenExportPath = badDest;
+        await expect(
+          service.exportTranslationHistory({
+            profileId: pSource.id,
+            format: 'markdown',
+            saveToDisk: true,
+          }),
+        ).rejects.toThrow(/sensitive|Refusing to export/i);
+        expect(fs.existsSync(badDest)).toBe(false);
+      }
+
+      const validExportFile = path.join(exportSafeDir, 'bilingual-export.md');
+      chosenExportPath = validExportFile;
+      const exportRes = await service.exportTranslationHistory({
+        profileId: pSource.id,
+        format: 'markdown',
+        saveToDisk: true,
+      });
+      expect(exportRes.saved).toBe(true);
+      expect(fs.existsSync(validExportFile)).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(validExportFile).mode & 0o777).toBe(0o600);
+      }
+      expect(
+        fs.readdirSync(exportSafeDir).filter((name) => name.endsWith('.tmp')),
+      ).toEqual([]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  describe('Wave 2: Embedded Browser, Guest xdg-open Polling, OAuth Relay & Guest Terminal PTY', () => {
+    class MockDeckEmbeddedView implements EmbeddedWebContentsViewLike {
+      public readonly options: EmbeddedWebContentsViewConstructorOptions;
+      public bounds: EmbeddedBrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
+      public visible = true;
+      public cdpAttached = false;
+      public destroyed = false;
+      public loading = false;
+      public title = '';
+      public loadedUrls: string[] = [];
+      public historyEntries: string[] = [];
+      public historyIndex = -1;
+      public readonly mainFrameToken = { frameId: crypto.randomUUID() };
+      private readonly wcListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      private readonly dbgListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      public readonly webContents: EmbeddedWebContentsViewLike['webContents'];
+
+      constructor(options: EmbeddedWebContentsViewConstructorOptions = {}) {
+        this.options = options;
+
+        const navigationHistory = {
+          canGoBack: (): boolean => this.historyIndex > 0,
+          canGoForward: (): boolean =>
+            this.historyIndex >= 0 && this.historyIndex < this.historyEntries.length - 1,
+          goBack: (): void => {
+            if (this.historyIndex > 0) {
+              this.historyIndex -= 1;
+              this.emitWebContents('did-navigate', {}, this.historyEntries[this.historyIndex]!);
+            }
+          },
+          goForward: (): void => {
+            if (this.historyIndex < this.historyEntries.length - 1) {
+              this.historyIndex += 1;
+              this.emitWebContents('did-navigate', {}, this.historyEntries[this.historyIndex]!);
+            }
+          },
+        };
+
+        const debuggerMock = {
+          isAttached: (): boolean => this.cdpAttached,
+          attach: (): void => {
+            this.cdpAttached = true;
+          },
+          detach: (): void => {
+            if (!this.cdpAttached) {
+              return;
+            }
+            this.cdpAttached = false;
+            for (const fn of [...(this.dbgListeners.get('detach') ?? [])]) {
+              fn({}, 'target_closed');
+            }
+          },
+          sendCommand: async (method: string): Promise<unknown> => {
+            if (method === 'Target.getTargetInfo') {
+              return {
+                targetInfo: {
+                  targetId: `target-${this.mainFrameToken.frameId}`,
+                  type: 'page',
+                  browserContextId: 'ctx-embedded',
+                },
+              };
+            }
+            return {};
+          },
+          on: (event: string, listener: (...args: unknown[]) => void): unknown => {
+            const list = this.dbgListeners.get(event) ?? [];
+            list.push(listener);
+            this.dbgListeners.set(event, list);
+            return debuggerMock;
+          },
+          removeListener: (event: string, listener: (...args: unknown[]) => void): unknown => {
+            const list = this.dbgListeners.get(event) ?? [];
+            this.dbgListeners.set(
+              event,
+              list.filter((fn) => fn !== listener),
+            );
+            return debuggerMock;
+          },
+        };
+
+        const wcMock: EmbeddedWebContentsViewLike['webContents'] = {
+          mainFrame: this.mainFrameToken,
+          navigationHistory,
+          debugger: debuggerMock,
+          setWebRTCIPHandlingPolicy: (): void => undefined,
+          setWindowOpenHandler: (): void => undefined,
+          on: (event: string, listener: (...args: unknown[]) => void): unknown => {
+            const list = this.wcListeners.get(event) ?? [];
+            list.push(listener);
+            this.wcListeners.set(event, list);
+            return wcMock;
+          },
+          once: (event: string, listener: (...args: unknown[]) => void): unknown => {
+            const wrapper = (...args: unknown[]): void => {
+              wcMock.removeListener?.(event, wrapper);
+              listener(...args);
+            };
+            return wcMock.on(event, wrapper);
+          },
+          removeListener: (event: string, listener: (...args: unknown[]) => void): unknown => {
+            const list = this.wcListeners.get(event) ?? [];
+            this.wcListeners.set(
+              event,
+              list.filter((fn) => fn !== listener),
+            );
+            return wcMock;
+          },
+          isDestroyed: (): boolean => this.destroyed,
+          isLoading: (): boolean => this.loading,
+          isLoadingMainFrame: (): boolean => this.loading,
+          getURL: (): string =>
+            this.historyIndex >= 0 && this.historyEntries[this.historyIndex]
+              ? this.historyEntries[this.historyIndex]!
+              : (this.loadedUrls.at(-1) ?? ''),
+          getTitle: (): string => this.title,
+          loadURL: async (url: string): Promise<void> => {
+            this.loadedUrls.push(url);
+            if (url !== 'about:blank') {
+              this.historyEntries = this.historyEntries.slice(0, this.historyIndex + 1);
+              this.historyEntries.push(url);
+              this.historyIndex = this.historyEntries.length - 1;
+              this.emitWebContents('did-navigate', {}, url);
+            }
+          },
+          reload: (): void => undefined,
+          stop: (): void => {
+            this.loading = false;
+          },
+          close: (): void => {
+            this.destroyed = true;
+            this.emitWebContents('destroyed');
+          },
+          destroy: (): void => {
+            this.destroyed = true;
+            this.emitWebContents('destroyed');
+          },
+        };
+
+        this.webContents = wcMock;
+      }
+
+      public setBounds(bounds: EmbeddedBrowserBounds): void {
+        this.bounds = { ...bounds };
+      }
+
+      public setVisible(visible: boolean): void {
+        this.visible = visible;
+      }
+
+      public emitWebContents(event: string, ...args: unknown[]): void {
+        for (const fn of [...(this.wcListeners.get(event) ?? [])]) {
+          fn(...args);
+        }
+      }
+    }
+
+    function createEmbeddedBrowserHarness(params: {
+      resolveDeckService: () => DeckService;
+      onEmbeddedBrowserState?: (snap: EmbeddedBrowserStateSnapshot) => void;
+      onWorkbenchNavigate?: (ev: WorkbenchNavigationEvent) => void;
+    }) {
+      const sessionInstances = new Map<string, IsolatedWindowSessionLike>();
+      const closeAllConnectionsCalls: string[] = [];
+      const createdViews: MockDeckEmbeddedView[] = [];
+      const childViews: unknown[] = [];
+
+      const hostWindow: HostBaseWindowLike = {
+        isDestroyed: () => false,
+        contentView: {
+          get children() {
+            return childViews;
+          },
+          addChildView(view: unknown) {
+            if (!childViews.includes(view)) {
+              childViews.push(view);
+            }
+          },
+          removeChildView(view: unknown) {
+            const idx = childViews.indexOf(view);
+            if (idx >= 0) {
+              childViews.splice(idx, 1);
+            }
+          },
+        },
+      };
+
+      const electronRuntime: ElectronRuntimeLike = {
+        app: {
+          isPackaged: false,
+          getName: () => 'Claude-VM',
+        },
+        BrowserWindow: class {
+          public readonly id = 1;
+          public readonly webContents = new MockDeckEmbeddedView().webContents;
+          isDestroyed(): boolean {
+            return false;
+          }
+          async loadURL(): Promise<void> {}
+          setBounds(_b: Bounds): void {}
+          show(): void {}
+          close(): void {}
+          destroy(): void {}
+          on(): unknown {
+            return this;
+          }
+        } as unknown as ElectronRuntimeLike['BrowserWindow'],
+        session: {
+          fromPartition(partition: string): IsolatedWindowSessionLike {
+            const existing = sessionInstances.get(partition);
+            if (existing) {
+              return existing;
+            }
+            const ses: IsolatedWindowSessionLike = {
+              async setProxy() {},
+              setPermissionRequestHandler() {},
+              setPermissionCheckHandler() {},
+              getUserAgent() {
+                return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.44 Safari/537.36';
+              },
+              setUserAgent() {},
+              webRequest: {
+                onBeforeRequest() {},
+              },
+              async clearStorageData() {},
+              async clearCache() {},
+              async clearAuthCache() {},
+              async clearHostResolverCache() {},
+              async closeAllConnections() {
+                closeAllConnectionsCalls.push(partition);
+              },
+              async clearCodeCaches() {},
+            };
+            sessionInstances.set(partition, ses);
+            return ses;
+          },
+        },
+        screen: {
+          getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+        },
+      };
+
+      const isolatedWindowManager = new IsolatedWindowManager({
+        preloadPath: '/app/dist-electron/preload/isolated-window.cjs',
+        electronModule: electronRuntime,
+      });
+
+      const embeddedBrowserManager = new EmbeddedBrowserManager({
+        isolatedWindowManager,
+        hostWindowResolver: () => hostWindow,
+        electronModule: electronRuntime,
+        webContentsViewFactory: (opts) => {
+          const view = new MockDeckEmbeddedView(opts);
+          createdViews.push(view);
+          return view;
+        },
+        ensureProfileEgressVerified: async (prof) =>
+          params.resolveDeckService().ensureProfileReadyForEmbeddedBrowser(prof.id),
+        onStateChanged: params.onEmbeddedBrowserState,
+        onWorkbenchNavigate: params.onWorkbenchNavigate,
+        onLoopbackOAuthCallback: (p) => params.resolveDeckService().relayLoopbackOAuthToGuest(p),
+        onClaudeProtocolCallback: (p) => params.resolveDeckService().deliverClaudeProtocolToGuest(p),
+      });
+
+      return {
+        isolatedWindowManager,
+        embeddedBrowserManager,
+        createdViews,
+        childViews,
+        closeAllConnectionsCalls,
+      };
+    }
+
+    it('enforces fail-closed egress verification on manageEmbeddedBrowser, supports multi-tab delegation without blocking metadata actions, tracks activeSessionCount & watchdog, and closes embedded tabs on stopProfileRuntime', async () => {
+      const dataDir = makeWorkspaceTemp('wave2-eb-');
+      const stateSnapshots: EmbeddedBrowserStateSnapshot[] = [];
+      let shouldFailEgress = false;
+      let currentExitIp = '198.51.100.41';
+      let geoIpProbes = 0;
+
+      const svcRef: { current: DeckService | null } = { current: null };
+      const harness = createEmbeddedBrowserHarness({
+        resolveDeckService: () => svcRef.current!,
+        onEmbeddedBrowserState: (snap) => stateSnapshots.push(snap),
+      });
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: createStubMihomo(),
+        isolatedWindowManager: harness.isolatedWindowManager,
+        embeddedBrowserManager: harness.embeddedBrowserManager,
+        onEmbeddedBrowserState: (snap) => stateSnapshots.push(snap),
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async () => {
+          geoIpProbes += 1;
+          if (shouldFailEgress) {
+            return {
+              ok: false,
+              exitIp: null,
+              countryCode: null,
+              countryName: null,
+              city: null,
+              asn: null,
+              timezone: null,
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: null,
+              checkedAt: new Date().toISOString(),
+              error: 'Simulated proxy upstream timeout',
+            };
+          }
+          return {
+            ok: true,
+            exitIp: currentExitIp,
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'Los Angeles',
+            asn: 'AS15169',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 21,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        },
+      });
+
+      svcRef.current = service;
+
+      try {
+        const unbound = await service.createProfile({
+          name: 'Unbound-Browser-Profile',
+          group: 'Wave2',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: 'US',
+          egressLockMode: 'strict-ip',
+          initialMounts: [],
+        });
+
+        // 1. Metadata get-state and set-viewport do NOT block on GeoIP probes even on an unbound profile
+        const initialSnap = await service.manageEmbeddedBrowser({
+          action: 'get-state',
+          profileId: unbound.id,
+        });
+        expect(initialSnap.tabs).toHaveLength(0);
+        expect(geoIpProbes).toBe(0);
+
+        // 2. Fail-closed: unbound profile cannot open an embedded browser tab
+        await expect(
+          service.manageEmbeddedBrowser({
+            action: 'open-tab',
+            profileId: unbound.id,
+            url: 'https://claude.ai/',
+            activate: true,
+            fromGuestRedirect: false,
+            redirectSource: 'manual',
+          }),
+        ).rejects.toThrow(/no bound proxy/i);
+
+        const proxies = await service.addManualProxy({
+          name: 'US-West-Node',
+          protocol: 'socks5',
+          server: '198.51.100.10',
+          port: 1080,
+          tls: false,
+        });
+        const nodeId = proxies.nodes[0]!.id;
+        await service.updateProfile({
+          id: unbound.id,
+          proxyMode: 'node',
+          proxyTargetId: nodeId,
+        });
+
+        // 3. Fail-closed: failed proxy egress check blocks tab creation
+        shouldFailEgress = true;
+        await expect(
+          service.manageEmbeddedBrowser({
+            action: 'open-tab',
+            profileId: unbound.id,
+            url: 'https://claude.ai/',
+            activate: true,
+            fromGuestRedirect: false,
+            redirectSource: 'manual',
+          }),
+        ).rejects.toThrow(/Simulated proxy upstream timeout/i);
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(false);
+
+        // 4. Healthy proxy egress -> open-tab & second tab + non-blocking set-viewport/activate-tab/mark-read
+        shouldFailEgress = false;
+        const probesBeforeHealthyOpen = geoIpProbes;
+        const tab1Snap = await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: unbound.id,
+          url: 'https://claude.ai/chats',
+          activate: true,
+          fromGuestRedirect: false,
+          redirectSource: 'manual',
+        });
+        expect(tab1Snap.tabs).toHaveLength(1);
+        expect(tab1Snap.appliedTz).toBe('America/Los_Angeles');
+        expect(tab1Snap.cdpOverridesApplied).toBe(true);
+        expect(geoIpProbes).toBe(probesBeforeHealthyOpen + 1);
+
+        const verifiedUnbound = (await service.listProfiles()).find((p) => p.id === unbound.id)!;
+        const tab2Snap = await harness.embeddedBrowserManager.openGuestRedirectUrl(
+          verifiedUnbound,
+          {
+            url: 'https://docs.anthropic.com/',
+            source: 'xdg-open',
+          },
+        );
+        expect(tab2Snap.tabs).toHaveLength(2);
+        expect(tab2Snap.unreadRedirectCount).toBe(1);
+        // Fresh verified egress was reused without another network GeoIP probe!
+        expect(geoIpProbes).toBe(probesBeforeHealthyOpen + 1);
+
+        const [tab1Id, tab2Id] = tab2Snap.tabs.map((t) => t.tabId);
+        await service.manageEmbeddedBrowser({
+          action: 'set-viewport',
+          profileId: unbound.id,
+          visible: true,
+          bounds: { x: 260, y: 80, width: 1024, height: 720 },
+        });
+        const activatedSnap = await service.manageEmbeddedBrowser({
+          action: 'activate-tab',
+          profileId: unbound.id,
+          tabId: tab1Id!,
+        });
+        expect(activatedSnap.activeTabId).toBe(tab1Id);
+        const markedReadSnap = await service.manageEmbeddedBrowser({
+          action: 'mark-read',
+          profileId: unbound.id,
+        });
+        expect(markedReadSnap.unreadRedirectCount).toBe(0);
+        expect(geoIpProbes).toBe(probesBeforeHealthyOpen + 1);
+
+        // 5. listProfiles() counts embedded browser session; start & stop VM runtime unifies lifecycle and closes embedded browser tabs!
+        const listedWithTabsOnly = (await service.listProfiles()).find((p) => p.id === unbound.id)!;
+        expect(listedWithTabsOnly.claudeAccount.activeSessionCount).toBe(1);
+
+        await service.startProfileRuntime(unbound.id);
+        const listedWithRuntimeAndTabs = (await service.listProfiles()).find(
+          (p) => p.id === unbound.id,
+        )!;
+        expect(listedWithRuntimeAndTabs.claudeAccount.activeSessionCount).toBe(2);
+
+        await service.stopProfileRuntime(unbound.id);
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(false);
+        const afterStopSnap = await service.manageEmbeddedBrowser({
+          action: 'get-state',
+          profileId: unbound.id,
+        });
+        expect(afterStopSnap.tabs).toHaveLength(0);
+        expect(tab1Id).toBeTruthy();
+        expect(tab2Id).toBeTruthy();
+
+        // 6. Re-open tab -> Watchdog monitors profile with open embedded tabs and drift sever closes tabs!
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: unbound.id,
+          url: 'https://claude.ai/chats',
+        });
+        const watchdogBefore = await service.manageEgressWatchdog({ action: 'status' });
+        expect(watchdogBefore.monitoredProfileIds).toContain(unbound.id);
+
+        currentExitIp = '203.0.113.99';
+        const watchdogAfterDrift = await service.manageEgressWatchdog({ action: 'probe-now' });
+        expect(watchdogAfterDrift.totalSeveredCount).toBe(1);
+        expect(harness.closeAllConnectionsCalls).toContain(`persist:claudedeck-p-${unbound.id}`);
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(false);
+        expect(stateSnapshots.at(-1)?.tabs).toHaveLength(0);
+
+        // 7. Re-open via navigate(goto) with 0 tabs -> quick reset ALSO closes embedded tabs & emits empty snapshot, and stale egress on navigate(goto/reload) enforces fail-closed re-verification
+        const reopenedViaNavigate = await service.manageEmbeddedBrowser({
+          action: 'navigate',
+          profileId: unbound.id,
+          navAction: 'goto',
+          url: 'https://claude.ai/new',
+        });
+        expect(reopenedViaNavigate.tabs).toHaveLength(1);
+        const existingTabId = reopenedViaNavigate.tabs[0]!.tabId;
+
+        // Expire cached egress freshness (> 5 minutes old) while tab is ALREADY open and verify both goto and reload enforce ensureProfileReadyForEmbeddedBrowser
+        const expireCachedEgress = (): void => {
+          service.store.mutate((draft) => {
+            const p = draft.profiles.find((item) => item.id === unbound.id);
+            if (p) {
+              p.geo.lastVerifiedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+            }
+          });
+        };
+
+        expireCachedEgress();
+        shouldFailEgress = true;
+        await expect(
+          service.manageEmbeddedBrowser({
+            action: 'navigate',
+            profileId: unbound.id,
+            tabId: existingTabId,
+            navAction: 'goto',
+            url: 'https://docs.anthropic.com/',
+          }),
+        ).rejects.toThrow(/Simulated proxy upstream timeout/i);
+
+        // Re-open healthy tab, expire egress again, and verify navigate(reload) also enforces fail-closed egress verification
+        shouldFailEgress = false;
+        const reopenedForReload = await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: unbound.id,
+          url: 'https://claude.ai/chats',
+          activate: true,
+          fromGuestRedirect: false,
+          redirectSource: 'manual',
+        });
+        const reloadTabId = reopenedForReload.tabs[0]!.tabId;
+
+        expireCachedEgress();
+        const probesBeforeHealthyReload = geoIpProbes;
+        const afterReloadVerify = await service.manageEmbeddedBrowser({
+          action: 'navigate',
+          profileId: unbound.id,
+          tabId: reloadTabId,
+          navAction: 'reload',
+        });
+        expect(geoIpProbes).toBe(probesBeforeHealthyReload + 1);
+        expect(afterReloadVerify.tabs).toHaveLength(1);
+
+        expireCachedEgress();
+        shouldFailEgress = true;
+        await expect(
+          service.manageEmbeddedBrowser({
+            action: 'navigate',
+            profileId: unbound.id,
+            tabId: reloadTabId,
+            navAction: 'reload',
+          }),
+        ).rejects.toThrow(/Simulated proxy upstream timeout/i);
+        shouldFailEgress = false;
+
+        // Open tab again and verify Quick identity reset closes embedded browser tabs and emits an empty state snapshot
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: unbound.id,
+          url: 'https://claude.ai/chats',
+          activate: true,
+          fromGuestRedirect: false,
+          redirectSource: 'manual',
+        });
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(true);
+        stateSnapshots.length = 0;
+        await service.resetProfileIdentity(unbound.id, 'quick');
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(false);
+        expect(stateSnapshots.length).toBeGreaterThanOrEqual(1);
+        expect(stateSnapshots.at(-1)?.tabs).toEqual([]);
+
+        // Full identity reset also closes embedded browser tabs
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: unbound.id,
+          url: 'https://claude.ai/',
+          activate: true,
+          fromGuestRedirect: false,
+          redirectSource: 'manual',
+        });
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(true);
+        await service.resetProfileIdentity(unbound.id, 'full');
+        expect(harness.embeddedBrowserManager.hasOpenTabs(unbound.id)).toBe(false);
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('polls guest xdg-open events into EmbeddedBrowserManager, emits onWorkbenchNavigate(browser), filters stale pre-boot URLs & duplicates, and throttles stream polling', async () => {
+      const dataDir = makeWorkspaceTemp('wave2-xdg-');
+      const workbenchEvents: WorkbenchNavigationEvent[] = [];
+      let queuedOpenUrlEvents: GuestOpenUrlEvent[] = [];
+      let nextOffset = 0;
+      let streamPollCount = 0;
+      const runningProfiles = new Set<string>();
+
+      const stubRuntime: RuntimeDriverLike = {
+        async start(profile) {
+          runningProfiles.add(profile.id);
+          return {
+            profileId: profile.id,
+            status: 'running',
+            runtimeMode: profile.runtimeMode,
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: 'claudedeck-base',
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {
+              TZ: 'America/Los_Angeles',
+              LANG: 'en_US.UTF-8',
+            },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profile.id),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async stop(profileId) {
+          runningProfiles.delete(profileId);
+          return {
+            profileId,
+            status: 'stopped',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: null,
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: '',
+            startedAt: null,
+          };
+        },
+        async openSurface(profileId) {
+          return this.getStatus(profileId)!;
+        },
+        getStatus(profileId) {
+          if (!runningProfiles.has(profileId)) {
+            return null;
+          }
+          return {
+            profileId,
+            status: 'running',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: 'claudedeck-base',
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {
+              TZ: 'America/Los_Angeles',
+              LANG: 'en_US.UTF-8',
+            },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profileId),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async pollGuestOpenUrlEvents(_profile, fromByteOffset = 0) {
+          const batch = queuedOpenUrlEvents;
+          queuedOpenUrlEvents = [];
+          nextOffset = fromByteOffset + batch.length * 120;
+          return {
+            events: batch,
+            nextByteOffset: nextOffset,
+          };
+        },
+        async pollGuestClaudeStreamEvents() {
+          streamPollCount += 1;
+          return { events: [], nextByteOffset: 0 };
+        },
+      };
+
+      const svcRef: { current: DeckService | null } = { current: null };
+      const harness = createEmbeddedBrowserHarness({
+        resolveDeckService: () => svcRef.current!,
+        onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+      });
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: createStubMihomo(),
+        runtimeManager: stubRuntime,
+        isolatedWindowManager: harness.isolatedWindowManager,
+        embeddedBrowserManager: harness.embeddedBrowserManager,
+        onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.52',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'Seattle',
+          asn: 'AS16509',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 18,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        }),
+      });
+
+      svcRef.current = service;
+
+      try {
+        const proxies = await service.addManualProxy({
+          name: 'Seattle-Socks',
+          protocol: 'socks5',
+          server: '198.51.100.52',
+          port: 1080,
+          tls: false,
+        });
+        const profile = await service.createProfile({
+          name: 'Guest-XdgOpen-Profile',
+          group: 'Wave2',
+          tags: [],
+          notes: '',
+          accentColor: '#10b981',
+          runtimeMode: 'local-container',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: proxies.nodes[0]!.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        await service.verifyProfileEgress(profile.id);
+        await service.startProfileRuntime(profile.id);
+
+        const baseNow = Date.now();
+        queuedOpenUrlEvents = [
+          {
+            id: 'stale-preboot-1',
+            url: 'https://claude.ai/oauth/stale-from-yesterday',
+            source: 'claude-desktop',
+            createdAt: new Date(baseNow - 60_000).toISOString(),
+          },
+          {
+            id: 'fresh-code-login-1',
+            url: 'https://claude.ai/oauth/authorize?client_id=claude-code&state=s1',
+            source: 'claude-code',
+            createdAt: new Date(baseNow + 100).toISOString(),
+          },
+          {
+            id: 'fresh-code-login-1',
+            url: 'https://claude.ai/oauth/authorize?client_id=claude-code&state=s1',
+            source: 'claude-code',
+            createdAt: new Date(baseNow + 100).toISOString(),
+          },
+        ];
+
+        await service.pollActiveGuestRuntimesOnce(baseNow);
+
+        // Stale pre-boot event and duplicate ID must be skipped; only fresh-code-login-1 opens a tab!
+        const browserSnap = await service.manageEmbeddedBrowser({
+          action: 'get-state',
+          profileId: profile.id,
+        });
+        expect(browserSnap.tabs).toHaveLength(1);
+        expect(browserSnap.tabs[0]!.url).toBe(
+          'https://claude.ai/oauth/authorize?client_id=claude-code&state=s1',
+        );
+        expect(browserSnap.tabs[0]!.redirectSource).toBe('claude-code');
+        expect(browserSnap.tabs[0]!.unreadRedirect).toBe(true);
+
+        expect(workbenchEvents).toHaveLength(1);
+        expect(workbenchEvents[0]).toMatchObject({
+          profileId: profile.id,
+          targetView: 'browser',
+          reason: 'guest-open-url',
+          url: 'https://claude.ai/oauth/authorize',
+          source: 'claude-code',
+          tabId: browserSnap.tabs[0]!.tabId,
+        });
+        expect(JSON.stringify(workbenchEvents)).not.toContain('state=s1');
+        expect(streamPollCount).toBe(1);
+
+        // Second tick 750ms later polls xdg-open immediately while throttling pollGuestClaudeStreamEvents (< 1500ms)
+        queuedOpenUrlEvents = [
+          {
+            id: 'fresh-desktop-2',
+            url: 'https://claude.ai/login?returnTo=desktop',
+            source: 'claude-desktop',
+            createdAt: new Date(baseNow + 750).toISOString(),
+          },
+        ];
+        await service.pollActiveGuestRuntimesOnce(baseNow + 750);
+        expect(streamPollCount).toBe(1);
+        expect(workbenchEvents).toHaveLength(2);
+        expect(workbenchEvents[1]!.source).toBe('claude-desktop');
+
+        // Tick at +1600ms runs stream poll again
+        await service.pollActiveGuestRuntimesOnce(baseNow + 1_600);
+        expect(streamPollCount).toBe(2);
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('relays loopback HTTP and claude:// OAuth callbacks to Guest VM, emits targetView claude-code vs claude-desktop, and refreshes guest auth telemetry', async () => {
+      const dataDir = makeWorkspaceTemp('wave2-oauth-');
+      const workbenchEvents: WorkbenchNavigationEvent[] = [];
+      const loopbackCalls: string[] = [];
+      const protocolCalls: string[] = [];
+      let nextDeliverProtocolOnLoopback = false;
+      let authTelemetryState = {
+        desktopAuthorized: false,
+        codeAuthorized: false,
+        email: 'authed-operator@example.com',
+        plan: 'Max 20x',
+      };
+
+      const stubRuntime: RuntimeDriverLike = {
+        async start(profile) {
+          return {
+            profileId: profile.id,
+            status: 'running',
+            runtimeMode: profile.runtimeMode,
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: 'claudedeck-base',
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/New_York', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profile.id),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async stop(profileId) {
+          return {
+            profileId,
+            status: 'stopped',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: null,
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: '',
+            startedAt: null,
+          };
+        },
+        async openSurface(profileId) {
+          return this.getStatus(profileId)!;
+        },
+        getStatus(profileId) {
+          return {
+            profileId,
+            status: 'running',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            vncAuthPassword: null,
+            limaVmName: 'claudedeck-base',
+            claudeCodeLaunchCmd: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/New_York', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profileId),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async relayGuestLoopbackOAuthCallback(_profile, input) {
+          loopbackCalls.push(input.url);
+          return {
+            ok: true,
+            statusCode: 200,
+            contentType: 'text/html',
+            bodyPreview: 'Login succeeded',
+            redirectLocation: nextDeliverProtocolOnLoopback
+              ? 'claude://anthropic.claude/oauth?code=desktop123'
+              : null,
+            rewrittenUrl: input.url.replace('localhost', '127.0.0.1'),
+            deliveredClaudeProtocol: nextDeliverProtocolOnLoopback,
+            detail: 'Relayed loopback OAuth callback to guest.',
+          };
+        },
+        async deliverGuestClaudeProtocolUrl(_profile, claudeUrl) {
+          protocolCalls.push(claudeUrl);
+          return {
+            ok: true,
+            detail: 'Delivered claude:// callback to guest Claude Desktop.',
+          };
+        },
+        async probeGuestClaudeAuthTelemetry() {
+          return authTelemetryState;
+        },
+      };
+
+      const svcRef: { current: DeckService | null } = { current: null };
+      const harness = createEmbeddedBrowserHarness({
+        resolveDeckService: () => svcRef.current!,
+        onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+      });
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: createStubMihomo(),
+        runtimeManager: stubRuntime,
+        isolatedWindowManager: harness.isolatedWindowManager,
+        embeddedBrowserManager: harness.embeddedBrowserManager,
+        onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.88',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'New York',
+          asn: 'AS15169',
+          timezone: 'America/New_York',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 14,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        }),
+      });
+
+      svcRef.current = service;
+
+      try {
+        const proxies = await service.addManualProxy({
+          name: 'NY-Socks',
+          protocol: 'socks5',
+          server: '198.51.100.88',
+          port: 1080,
+          tls: false,
+        });
+        const profile = await service.createProfile({
+          name: 'OAuth-Relay-Profile',
+          group: 'Wave2',
+          tags: [],
+          notes: '',
+          accentColor: '#f59e0b',
+          runtimeMode: 'local-container',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: proxies.nodes[0]!.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        // 1. Open tab from claude-code redirect, then intercept http://localhost:54545/callback -> navigates back to 'claude-code'
+        const verifiedForCode = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+        const codeTabSnap = await harness.embeddedBrowserManager.openGuestRedirectUrl(
+          verifiedForCode,
+          {
+            url: 'https://claude.ai/oauth/authorize?client=code',
+            source: 'claude-code',
+          },
+        );
+        workbenchEvents.length = 0;
+        const codeView = harness.createdViews[0]!;
+        let preventedCode = false;
+        codeView.emitWebContents(
+          'will-redirect',
+          {
+            preventDefault: () => {
+              preventedCode = true;
+            },
+          },
+          'http://localhost:54545/callback?code=code_abc&state=st_1',
+          false,
+          true,
+        );
+        await harness.embeddedBrowserManager.flushPendingOperations();
+
+        expect(preventedCode).toBe(true);
+        expect(loopbackCalls).toEqual([
+          'http://localhost:54545/callback?code=code_abc&state=st_1',
+        ]);
+        expect(workbenchEvents).toHaveLength(1);
+        expect(workbenchEvents[0]).toMatchObject({
+          profileId: profile.id,
+          targetView: 'claude-code',
+          reason: 'oauth-callback-complete',
+          tabId: codeTabSnap.tabs[0]!.tabId,
+          source: 'claude-code',
+        });
+
+        // 2. Loopback callback that chains claude:// redirect (deliveredClaudeProtocol: true) -> navigates to 'claude-desktop'
+        nextDeliverProtocolOnLoopback = true;
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: profile.id,
+          url: 'http://127.0.0.1:43123/oauth/callback?code=desk_loop_1',
+          activate: true,
+          fromGuestRedirect: true,
+          redirectSource: 'claude-desktop',
+        });
+        expect(workbenchEvents).toHaveLength(2);
+        expect(workbenchEvents[1]).toMatchObject({
+          profileId: profile.id,
+          targetView: 'claude-desktop',
+          reason: 'oauth-callback-complete',
+        });
+
+        // 3. Direct claude:// protocol deep-link callback from trusted IdP tab -> delivers to guest Claude Desktop & navigates to 'claude-desktop'
+        authTelemetryState = {
+          desktopAuthorized: true,
+          codeAuthorized: true,
+          email: 'authed-operator@example.com',
+          plan: 'Max 20x',
+        };
+        let preventedProto = false;
+        codeView.emitWebContents(
+          'will-navigate',
+          {
+            preventDefault: () => {
+              preventedProto = true;
+            },
+          },
+          'claude://anthropic.claude/auth-callback?code=direct_proto_99',
+        );
+        await harness.embeddedBrowserManager.flushPendingOperations();
+
+        expect(preventedProto).toBe(true);
+        expect(protocolCalls).toEqual([
+          'claude://anthropic.claude/auth-callback?code=direct_proto_99',
+        ]);
+        expect(workbenchEvents).toHaveLength(3);
+        expect(workbenchEvents[2]).toMatchObject({
+          profileId: profile.id,
+          targetView: 'claude-desktop',
+          reason: 'oauth-callback-complete',
+          source: 'claude-protocol',
+        });
+
+        // Verify post-OAuth guest auth telemetry probe updates desktopAuthorized & codeAuthorized
+        await service.probeSingleGuestAuthTelemetry(profile.id);
+        const refreshedProfile = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+        expect(refreshedProfile.claudeAccount.desktopAuthorized).toBe(true);
+        expect(refreshedProfile.claudeAccount.codeAuthorized).toBe(true);
+        expect(refreshedProfile.claudeAccount.email).toBe('authed-operator@example.com');
+
+        // 4. Verify redactErrorForState scrubs query & fragment OAuth secrets (?code=, &state=, &session_id=, &ticket=, #access_token=)
+        const originalRelayFn = stubRuntime.relayGuestLoopbackOAuthCallback!;
+        stubRuntime.relayGuestLoopbackOAuthCallback = async () => {
+          throw new Error(
+            'Relay failed for http://localhost:54545/cb?code=secret_code_111&oauth_state=st_222&session_id=sess_333&sso_ticket=tkt_444#access_token=frag_555&api_key=key_666',
+          );
+        };
+        const redactedErrRes = await service.relayLoopbackOAuthToGuest({
+          profileId: profile.id,
+          url: 'http://localhost:54545/cb?code=secret_code_111',
+          source: 'claude-code',
+        });
+        stubRuntime.relayGuestLoopbackOAuthCallback = originalRelayFn;
+        expect(redactedErrRes.ok).toBe(false);
+        expect(redactedErrRes.error).not.toContain('secret_code_111');
+        expect(redactedErrRes.error).not.toContain('st_222');
+        expect(redactedErrRes.error).not.toContain('sess_333');
+        expect(redactedErrRes.error).not.toContain('tkt_444');
+        expect(redactedErrRes.error).not.toContain('frag_555');
+        expect(redactedErrRes.error).not.toContain('key_666');
+        expect(redactedErrRes.error).toContain('?code=[REDACTED]');
+        expect(redactedErrRes.error).toContain('&oauth_state=[REDACTED]');
+        expect(redactedErrRes.error).toContain('&session_id=[REDACTED]');
+        expect(redactedErrRes.error).toContain('&sso_ticket=[REDACTED]');
+        expect(redactedErrRes.error).toContain('#access_token=[REDACTED]');
+        expect(redactedErrRes.error).toContain('&api_key=[REDACTED]');
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('manages Guest Terminal PTY sessions end-to-end (status -> open -> write -> resize -> onGuestTerminalEvent -> close)', async () => {
+      const dataDir = makeWorkspaceTemp('wave2-pty-');
+      const terminalEvents: GuestTerminalOutputEvent[] = [];
+      const writtenBuffers: string[] = [];
+      const resizeCalls: Array<{ cols: number; rows: number }> = [];
+      let triggerPtyExit: ((code: number | null) => void) | null = null;
+
+      const svcRef: { current: DeckService | null } = { current: null };
+      const runtimeManager = new ProfileRuntimeManager({
+        workRootDir: dataDir,
+        verifyEgress: (p) => svcRef.current!.verifyProfileEgress(p.id),
+        autoExecLima: false,
+        ptySpawner: async (ctx) => {
+          triggerPtyExit = ctx.onExit;
+          ctx.onStdout(`${ctx.workspaceUser ?? 'guest'}@debian:~$ `);
+          return {
+            writeInput(buf) {
+              const text = buf.toString('utf8');
+              writtenBuffers.push(text);
+              ctx.onStdout(`echo:${text}`);
+            },
+            resize(cols, rows) {
+              resizeCalls.push({ cols, rows });
+            },
+            close() {
+              ctx.onExit(0);
+            },
+          };
+        },
+      });
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: createStubMihomo(),
+        runtimeManager,
+        onGuestTerminalEvent: (ev) => terminalEvents.push(ev),
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.77',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'San Jose',
+          asn: 'AS7922',
+          timezone: 'America/Los_Angeles',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 16,
+          checkedAt: new Date().toISOString(),
+          error: null,
+        }),
+      });
+
+      svcRef.current = service;
+
+      try {
+        const proxies = await service.addManualProxy({
+          name: 'SJ-Socks',
+          protocol: 'socks5',
+          server: '198.51.100.77',
+          port: 1080,
+          tls: false,
+        });
+        const profile = await service.createProfile({
+          name: 'Guest-PTY-Profile',
+          group: 'Wave2',
+          tags: [],
+          notes: '',
+          accentColor: '#3b82f6',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: proxies.nodes[0]!.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        // 1. While runtime is stopped: status returns idle snapshot (100x28), and open rejects fail-closed
+        const idleStatus = await service.manageGuestTerminal({
+          action: 'status',
+          profileId: profile.id,
+        });
+        expect(idleStatus).toEqual({
+          profileId: profile.id,
+          sessionId: null,
+          running: false,
+          cols: 100,
+          rows: 28,
+          workspaceUser: profile.fingerprint.guestUsers.workspaceUser,
+          bufferedOutput: '',
+        });
+
+        await expect(
+          service.manageGuestTerminal({
+            action: 'open',
+            profileId: profile.id,
+            cols: 120,
+            rows: 36,
+          }),
+        ).rejects.toThrow(/runtime is not running/i);
+
+        // 2. Start runtime -> open PTY -> receives prompt data event with matching sessionId
+        await service.startProfileRuntime(profile.id);
+        const opened = await service.manageGuestTerminal({
+          action: 'open',
+          profileId: profile.id,
+          cols: 132,
+          rows: 40,
+        });
+        expect(opened.running).toBe(true);
+        expect(opened.sessionId).toMatch(/^pty-/);
+        expect(opened.cols).toBe(132);
+        expect(opened.rows).toBe(40);
+        expect(opened.bufferedOutput).toContain('@debian:~$ ');
+
+        expect(terminalEvents.length).toBeGreaterThanOrEqual(1);
+        expect(terminalEvents[0]).toEqual({
+          profileId: profile.id,
+          sessionId: opened.sessionId!,
+          kind: 'data',
+          data: `${profile.fingerprint.guestUsers.workspaceUser}@debian:~$ `,
+        });
+
+        // 3. Write input & resize PTY
+        const afterWrite = await service.manageGuestTerminal({
+          action: 'write',
+          profileId: profile.id,
+          sessionId: opened.sessionId!,
+          data: 'claude --version\n',
+        });
+        expect(afterWrite.running).toBe(true);
+        expect(writtenBuffers).toEqual(['claude --version\n']);
+        expect(terminalEvents.at(-1)).toEqual({
+          profileId: profile.id,
+          sessionId: opened.sessionId!,
+          kind: 'data',
+          data: 'echo:claude --version\n',
+        });
+
+        const afterResize = await service.manageGuestTerminal({
+          action: 'resize',
+          profileId: profile.id,
+          sessionId: opened.sessionId!,
+          cols: 160,
+          rows: 48,
+        });
+        expect(afterResize.cols).toBe(160);
+        expect(afterResize.rows).toBe(48);
+        expect(resizeCalls).toEqual([{ cols: 160, rows: 48 }]);
+
+        // 4. Close PTY -> emits exit event & returns running: false
+        const closed = await service.manageGuestTerminal({
+          action: 'close',
+          profileId: profile.id,
+          sessionId: opened.sessionId!,
+        });
+        expect(closed.running).toBe(false);
+        expect(closed.sessionId).toBeNull();
+        expect(
+          terminalEvents.some(
+            (ev) =>
+              ev.profileId === profile.id &&
+              ev.sessionId === opened.sessionId &&
+              ev.kind === 'exit' &&
+              ev.exitCode === 0,
+          ),
+        ).toBe(true);
+        expect(triggerPtyExit).not.toBeNull();
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('hardens C-1 shutdown ordering + bounded timeouts + syncMihomo guard, H-3 watcher dedup/2MiB rotation/fail-closed teardown, and MEDIUM-4 OAuth bodyPreview + /home redaction', async () => {
+      // 1. awaitBoundedShutdownPromise awaits in-flight shutdown and enforces 10s safety bound
+      let fastResolved = false;
+      await awaitBoundedShutdownPromise(
+        new Promise<void>((resolve) => {
+          setTimeout(() => {
+            fastResolved = true;
+            resolve();
+          }, 10);
+        }),
+        10_000,
+      );
+      expect(fastResolved).toBe(true);
+
+      vi.useFakeTimers();
+      try {
+        let safetyCompleted = false;
+        const neverPromise = new Promise<void>(() => {});
+        const bounded = awaitBoundedShutdownPromise(neverPromise, 10_000).then(() => {
+          safetyCompleted = true;
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(safetyCompleted).toBe(false);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await bounded;
+        expect(safetyCompleted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // 2. DeckService H-3 (watcher dedup, 2 MiB rotation cursor reset, fail-closed teardowns), MEDIUM-4 (OAuth bodyPreview scrub + /home redaction), and C-1 (shutdown guard & bounded closeAll + immediate mihomo.shutdown)
+      const dataDir = makeWorkspaceTemp('v020-hardening-');
+      const runningIds = new Set<string>();
+      let pollOpenUrlCalls = 0;
+      let watcherDisposeCount = 0;
+      let activeWatcherOnEvent:
+        | ((ev: GuestOpenUrlEvent, nextByteOffset: number) => void)
+        | null = null;
+      let unexpectedRuntimeExitCb: ((profileId: string, reason: string) => void) | undefined;
+      let tunnelExhaustedCb: ((profileId: string, err: Error) => void) | undefined;
+      let mihomoExitCb:
+        | ((
+            code: number | null,
+            signal: NodeJS.Signals | null,
+            ctx?: MihomoUnexpectedExitContext,
+          ) => void)
+        | null = null;
+      const mihomoEvents: string[] = [];
+
+      const customMihomo: MihomoManagerLike & { shutdown(): Promise<void> } = {
+        findBinaryPath: () => '/usr/local/bin/mihomo',
+        isRunning: () => true,
+        async applyConfig() {
+          mihomoEvents.push('applyConfig');
+          return {
+            running: true,
+            binaryPath: '/usr/local/bin/mihomo',
+            usingBinary: true,
+            configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+            fallbackBridgePorts: [],
+          };
+        },
+        async shutdown() {
+          mihomoEvents.push('mihomo.shutdown');
+        },
+        async stop() {
+          mihomoEvents.push('mihomo.stop');
+        },
+        setOnUnexpectedExit(handler) {
+          mihomoExitCb = handler;
+        },
+      };
+
+      const stubRuntime: RuntimeDriverLike & {
+        watchGuestOpenUrlEvents: NonNullable<RuntimeDriverLike['watchGuestOpenUrlEvents']>;
+        pollGuestOpenUrlEvents: NonNullable<RuntimeDriverLike['pollGuestOpenUrlEvents']>;
+        relayGuestLoopbackOAuthCallback: NonNullable<
+          RuntimeDriverLike['relayGuestLoopbackOAuthCallback']
+        >;
+        setOnRuntimeUnexpectedExit: NonNullable<RuntimeDriverLike['setOnRuntimeUnexpectedExit']>;
+        setOnReconnectExhausted: NonNullable<RuntimeDriverLike['setOnReconnectExhausted']>;
+        stopAll(opts?: { stopBaseVm?: boolean }): Promise<void>;
+      } = {
+        async start(profile) {
+          runningIds.add(profile.id);
+          return {
+            profileId: profile.id,
+            status: 'running',
+            runtimeMode: profile.runtimeMode,
+            activeSurfaces: ['claude-code'],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: `code-${profile.id.slice(0, 8)}`,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profile.id),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async stop(profileId) {
+          runningIds.delete(profileId);
+          return {
+            profileId,
+            status: 'stopped',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profileId),
+            startedAt: null,
+          };
+        },
+        async stopAll() {
+          mihomoEvents.push('runtime.stopAll');
+          runningIds.clear();
+        },
+        async openSurface(profileId) {
+          return this.getStatus(profileId)!;
+        },
+        getStatus(profileId) {
+          if (!runningIds.has(profileId)) return null;
+          return {
+            profileId,
+            status: 'running',
+            runtimeMode: 'local-container',
+            activeSurfaces: ['claude-code'],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: `code-${profileId.slice(0, 8)}`,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profileId),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        setOnRuntimeUnexpectedExit(cb) {
+          unexpectedRuntimeExitCb = cb;
+        },
+        setOnReconnectExhausted(cb) {
+          tunnelExhaustedCb = cb;
+        },
+        watchGuestOpenUrlEvents(_profile, opts) {
+          activeWatcherOnEvent = opts.onEvent;
+          return () => {
+            watcherDisposeCount += 1;
+            activeWatcherOnEvent = null;
+          };
+        },
+        async pollGuestOpenUrlEvents() {
+          pollOpenUrlCalls += 1;
+          return { events: [], nextByteOffset: 0 };
+        },
+        async relayGuestLoopbackOAuthCallback(profile) {
+          return {
+            ok: true,
+            statusCode: 200,
+            bodyPreview: `Logged in user@example.com on ${profile.fingerprint.hostname} /home/linuxdev/.claude/auth.json Bearer sk-ant-api03-supersecret123456`,
+            detail: 'ok',
+          };
+        },
+      };
+
+      const svcRef: { current: DeckService | null } = { current: null };
+      const harness = createEmbeddedBrowserHarness({
+        resolveDeckService: () => svcRef.current!,
+      });
+
+      let failNextVerify = false;
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: customMihomo,
+        runtimeManager: stubRuntime,
+        isolatedWindowManager: harness.isolatedWindowManager,
+        embeddedBrowserManager: harness.embeddedBrowserManager,
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async () =>
+          failNextVerify
+            ? {
+                ok: false,
+                exitIp: null,
+                countryCode: null,
+                countryName: null,
+                city: null,
+                asn: null,
+                timezone: null,
+                alignedLocale: null,
+                alignedBrowserLang: null,
+                latencyMs: null,
+                checkedAt: new Date().toISOString(),
+                error: 'Simulated proxy failure',
+              }
+            : {
+                ok: true,
+                exitIp: '198.51.100.88',
+                countryCode: 'US',
+                countryName: 'United States',
+                city: 'Seattle',
+                asn: 'AS16509',
+                timezone: 'America/Los_Angeles',
+                alignedLocale: 'en_US.UTF-8',
+                alignedBrowserLang: 'en-US',
+                latencyMs: 14,
+                checkedAt: new Date().toISOString(),
+                error: null,
+              },
+      });
+      svcRef.current = service;
+
+      try {
+        const proxies = await service.addManualProxy({
+          name: 'Hardened-Socks',
+          protocol: 'socks5',
+          server: '198.51.100.88',
+          port: 1080,
+          tls: false,
+        });
+        const profile = await service.createProfile({
+          name: 'Hardened-Profile',
+          group: 'Hardening',
+          tags: [],
+          notes: '',
+          accentColor: '#3b82f6',
+          runtimeMode: 'local-container',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: proxies.nodes[0]!.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        await service.startProfileRuntime(profile.id);
+        expect(activeWatcherOnEvent).not.toBeNull();
+
+        // H-3a: pollActiveGuestRuntimesOnce skips pollGuestOpenUrlEvents while persistent watcher is active
+        await service.pollActiveGuestRuntimesOnce();
+        expect(pollOpenUrlCalls).toBe(0);
+
+        // H-3b: 2 MiB queue log rotation (nextByteOffset < cur) updates guestOpenUrlCursors unconditionally
+        const cursorsMap = (
+          service as unknown as { guestOpenUrlCursors: Map<string, number> }
+        ).guestOpenUrlCursors;
+        activeWatcherOnEvent!(
+          {
+            id: 'ev-before-rotate',
+            url: 'https://claude.ai/login',
+            source: 'claude-code',
+            createdAt: new Date().toISOString(),
+          },
+          2_050_000,
+        );
+        expect(cursorsMap.get(profile.id)).toBe(2_050_000);
+        activeWatcherOnEvent!(
+          {
+            id: 'ev-after-rotate',
+            url: 'https://claude.ai/oauth/authorize',
+            source: 'claude-code',
+            createdAt: new Date().toISOString(),
+          },
+          140,
+        );
+        expect(cursorsMap.get(profile.id)).toBe(140);
+
+        await vi.waitFor(() => {
+          expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(true);
+        });
+
+        // MEDIUM-4a: relayLoopbackOAuthToGuest scrubs bodyPreview (tokens, emails, hostname, /home/<user>)
+        const oauthRelayRes = await service.relayLoopbackOAuthToGuest({
+          profileId: profile.id,
+          url: 'http://127.0.0.1:54321/callback?code=abc',
+          source: 'claude-code',
+        });
+        expect(oauthRelayRes.ok).toBe(true);
+        expect(oauthRelayRes.bodyPreview).not.toContain('user@example.com');
+        expect(oauthRelayRes.bodyPreview).not.toContain('sk-ant-api03-supersecret123456');
+        expect(oauthRelayRes.bodyPreview).not.toContain('/home/linuxdev');
+        expect(oauthRelayRes.bodyPreview).not.toContain(profile.fingerprint.hostname);
+
+        // MEDIUM-4b: redactHomeDirAnywhere scrubs Linux /home/<username> alongside /Users/<username> and C:\Users\<username>
+        const redactHomeFn = (
+          service as unknown as {
+            redactHomeDirAnywhere: (raw: string, home: string) => string;
+          }
+        ).redactHomeDirAnywhere.bind(service);
+        const redactedCmd = redactHomeFn(
+          'cd /home/ubuntu/work && open /Users/alice/app && dir C:\\Users\\bob\\repo',
+          '/Users/custom',
+        );
+        expect(redactedCmd).not.toContain('/home/ubuntu');
+        expect(redactedCmd).not.toContain('/Users/alice');
+        expect(redactedCmd).not.toContain('C:\\Users\\bob');
+        expect(redactedCmd).toContain('~/work');
+
+        // H-3c: Fail-closed handleRuntimeUnexpectedExit stops watcher AND closes embedded browser tabs
+        const prevDisposes1 = watcherDisposeCount;
+        unexpectedRuntimeExitCb!(profile.id, 'Guest VM exited unexpectedly');
+        await vi.waitFor(() => {
+          expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(false);
+        });
+        expect(watcherDisposeCount).toBe(prevDisposes1 + 1);
+
+        // Restart & verify handleRemoteTunnelReconnectExhausted stops watcher AND closes embedded browser tabs
+        await service.startProfileRuntime(profile.id);
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: profile.id,
+          url: 'https://claude.ai/',
+        });
+        expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(true);
+        const prevDisposes2 = watcherDisposeCount;
+        tunnelExhaustedCb!(profile.id, new Error('SSH tunnel dropped'));
+        await vi.waitFor(() => {
+          expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(false);
+        });
+        expect(watcherDisposeCount).toBe(prevDisposes2 + 1);
+
+        // Restart & verify verifyProfileEgress fail-closed stops watcher AND closes embedded browser tabs
+        await service.startProfileRuntime(profile.id);
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: profile.id,
+          url: 'https://claude.ai/',
+        });
+        const prevDisposes3 = watcherDisposeCount;
+        failNextVerify = true;
+        const failedVerify = await service.verifyProfileEgress(profile.id);
+        expect(failedVerify.ok).toBe(false);
+        expect(watcherDisposeCount).toBe(prevDisposes3 + 1);
+        expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(false);
+        failNextVerify = false;
+
+        // Restart & verify scoped handleMihomoUnexpectedExit stops watcher AND closes embedded browser tabs
+        await service.startProfileRuntime(profile.id);
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: profile.id,
+          url: 'https://claude.ai/',
+        });
+        const prevDisposes4 = watcherDisposeCount;
+        mihomoExitCb?.(1, null, { profileId: profile.id, recentStderr: 'crash' });
+        await vi.waitFor(() => {
+          expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(false);
+        });
+        expect(watcherDisposeCount).toBe(prevDisposes4 + 1);
+
+        // Restart & verify resetProfileIdentity stops watcher AND closes embedded browser tabs
+        await service.startProfileRuntime(profile.id);
+        await service.manageEmbeddedBrowser({
+          action: 'open-tab',
+          profileId: profile.id,
+          url: 'https://claude.ai/',
+        });
+        const prevDisposes5 = watcherDisposeCount;
+        await service.resetProfileIdentity(profile.id, 'quick');
+        expect(watcherDisposeCount).toBe(prevDisposes5 + 1);
+        expect(harness.embeddedBrowserManager.hasOpenTabs(profile.id)).toBe(false);
+
+        // C-1: shutdown() orders mihomo.shutdown BEFORE runtime.stopAll, runs belt-and-braces mihomo.stop AFTER, and blocks syncMihomoSidecar from respawning mihomo!
+        mihomoEvents.length = 0;
+        await service.shutdown();
+        expect(mihomoEvents).toEqual(['mihomo.shutdown', 'runtime.stopAll', 'mihomo.stop']);
+
+        // Calling syncMihomoSidecar after isShuttingDown=true must NOT call applyConfig
+        await (
+          service as unknown as { syncMihomoSidecar: () => Promise<void> }
+        ).syncMihomoSidecar();
+        expect(mihomoEvents).not.toContain('applyConfig');
+      } finally {
+        await service.shutdown();
+      }
+    });
   });
 });

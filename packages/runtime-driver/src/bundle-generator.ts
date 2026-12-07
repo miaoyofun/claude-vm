@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
+import {
+  buildChromiumFingerprintArgs,
+  buildGuestChromiumMv3Bundle,
+} from '@claudedeck/fingerprint';
 import {
   computeProfileSubnetSlot,
   resolveEffectiveDisplayScale,
@@ -56,6 +59,9 @@ export interface ProfileNetworkAllocation {
 export interface MaterializedProfileBundle {
   bundleDir: string;
   profileStateDir: string;
+  dmiIdDir: string;
+  chromiumExtDir: string;
+  chromiumManagedPolicyPath: string;
   nftablesPath: string;
   guestEnvPath: string;
   limaYamlPath: string;
@@ -215,6 +221,243 @@ function validateBaseImageLocation(rawLocation: string): string {
 async function writePrivateFile(filePath: string, content: string): Promise<void> {
   await fs.promises.writeFile(filePath, content, { mode: 0o600 });
   await fs.promises.chmod(filePath, 0o600);
+}
+
+function sanitizeSingleLineArtifactValue(raw: string, fallback: string): string {
+  const cleaned = Array.from(raw)
+    .map((ch) => (ch === '\t' ? ' ' : ch))
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('')
+    .trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function renderCanvasBlockReadbackZeroingPatch(): string {
+  return [
+    '(() => {',
+    "  'use strict';",
+    "  const g = typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : window);",
+    '  const ReflectApply = Reflect.apply;',
+    '  const ObjectDefineProperty = Object.defineProperty;',
+    '  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;',
+    '  const nativeCodeStrings = new WeakMap();',
+    '  const prevFunctionToString = Function.prototype.toString;',
+    '',
+    '  function maskFunction(fn, name, length) {',
+    "    const safeName = typeof name === 'string' ? name : '';",
+    '    try {',
+    "      if (typeof length === 'number') {",
+    "        ObjectDefineProperty(fn, 'length', { value: length, configurable: true });",
+    '      }',
+    '    } catch (_) {}',
+    '    try {',
+    "      ObjectDefineProperty(fn, 'name', { value: safeName, configurable: true });",
+    '    } catch (_) {}',
+    "    nativeCodeStrings.set(fn, 'function ' + safeName + '() { [native code] }');",
+    '    return fn;',
+    '  }',
+    '',
+    '  function makeConciseNativeFn(name, length, handler) {',
+    '    const fn = {',
+    '      [name](...args) {',
+    '        return ReflectApply(handler, this, args);',
+    '      },',
+    '    }[name];',
+    '    return maskFunction(fn, name, length);',
+    '  }',
+    '',
+    '  try {',
+    "    const patchedToString = makeConciseNativeFn('toString', 0, function () {",
+    "      if (typeof this === 'function' && nativeCodeStrings.has(this)) {",
+    '        return nativeCodeStrings.get(this);',
+    '      }',
+    '      return ReflectApply(prevFunctionToString, this, arguments);',
+    '    });',
+    "    ObjectDefineProperty(Function.prototype, 'toString', {",
+    '      value: patchedToString,',
+    '      writable: true,',
+    '      enumerable: false,',
+    '      configurable: true,',
+    '    });',
+    '  } catch (_) {}',
+    '',
+    '  function wrapMethod(proto, methodName, wrapperFactory) {',
+    '    if (!proto) return;',
+    '    const desc = ObjectGetOwnPropertyDescriptor(proto, methodName);',
+    "    const orig = desc && typeof desc.value === 'function' ? desc.value : (typeof proto[methodName] === 'function' ? proto[methodName] : null);",
+    '    if (!orig || (desc && desc.configurable === false && desc.writable === false)) return;',
+    '    const wrapped = makeConciseNativeFn(methodName, orig.length, wrapperFactory(orig));',
+    '    try {',
+    '      ObjectDefineProperty(proto, methodName, {',
+    '        value: wrapped,',
+    '        writable: desc ? Boolean(desc.writable) : true,',
+    '        enumerable: desc ? Boolean(desc.enumerable) : true,',
+    '        configurable: desc ? Boolean(desc.configurable) : true,',
+    '      });',
+    '    } catch (_) {',
+    '      try { proto[methodName] = wrapped; } catch (_2) {}',
+    '    }',
+    '  }',
+    '',
+    '  function patchZeroGetImageData(ctor) {',
+    "    if (typeof ctor !== 'function' || !ctor.prototype) return;",
+    "    wrapMethod(ctor.prototype, 'getImageData', (orig) => function () {",
+    '      const imgData = ReflectApply(orig, this, arguments);',
+    "      if (imgData && imgData.data && typeof imgData.data.fill === 'function') {",
+    '        imgData.data.fill(0);',
+    '      }',
+    '      return imgData;',
+    '    });',
+    '  }',
+    '',
+    '  patchZeroGetImageData(g.CanvasRenderingContext2D);',
+    '  patchZeroGetImageData(g.OffscreenCanvasRenderingContext2D);',
+    '',
+    "  if (typeof g.HTMLCanvasElement === 'function' && g.HTMLCanvasElement.prototype) {",
+    '    const makeBlankCanvas = (src) => {',
+    "      if (!src || !g.document || typeof g.document.createElement !== 'function') return null;",
+    '      const w = Number(src.width);',
+    '      const h = Number(src.height);',
+    '      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;',
+    "      const blank = g.document.createElement('canvas');",
+    '      blank.width = w;',
+    '      blank.height = h;',
+    '      return blank;',
+    '    };',
+    "    wrapMethod(g.HTMLCanvasElement.prototype, 'toDataURL', (orig) => function () {",
+    '      const blank = makeBlankCanvas(this);',
+    '      if (blank) return ReflectApply(orig, blank, arguments);',
+    "      return 'data:,';",
+    '    });',
+    "    wrapMethod(g.HTMLCanvasElement.prototype, 'toBlob', (orig) => function (cb) {",
+    '      const blank = makeBlankCanvas(this);',
+    '      if (blank) return ReflectApply(orig, blank, arguments);',
+    "      if (typeof cb === 'function') cb(null);",
+    '      return undefined;',
+    '    });',
+    '  }',
+    '',
+    "  if (typeof g.OffscreenCanvas === 'function' && g.OffscreenCanvas.prototype) {",
+    '    const OrigOffscreen = g.OffscreenCanvas;',
+    "    wrapMethod(g.OffscreenCanvas.prototype, 'convertToBlob', (orig) => function () {",
+    '      const w = Number(this && this.width);',
+    '      const h = Number(this && this.height);',
+    '      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {',
+    '        try {',
+    '          const blank = new OrigOffscreen(w, h);',
+    '          return ReflectApply(orig, blank, arguments);',
+    '        } catch (_) {}',
+    '      }',
+    '      return ReflectApply(orig, this, arguments);',
+    '    });',
+    '  }',
+    '',
+    '  function patchZeroReadPixels(ctor) {',
+    "    if (typeof ctor !== 'function' || !ctor.prototype) return;",
+    "    wrapMethod(ctor.prototype, 'readPixels', (orig) => function () {",
+    '      const res = ReflectApply(orig, this, arguments);',
+    '      const dst = arguments[6];',
+    "      if (dst && typeof dst.fill === 'function') {",
+    '        try { dst.fill(0); } catch (_) {}',
+    '      }',
+    '      return res;',
+    '    });',
+    '  }',
+    '',
+    '  patchZeroReadPixels(g.WebGLRenderingContext);',
+    '  patchZeroReadPixels(g.WebGL2RenderingContext);',
+    '})();',
+    '',
+  ].join('\n');
+}
+
+function buildUnifiedGuestChromiumMv3Bundle(params: {
+  identity: FingerprintIdentity;
+  timezone: string;
+  locale: string;
+  acceptLanguage: string;
+}): ReturnType<typeof buildGuestChromiumMv3Bundle> {
+  const bundle = buildGuestChromiumMv3Bundle(params);
+  if (params.identity.browserPolicy.canvas === 'block-readback') {
+    return {
+      ...bundle,
+      injectMainJs: `${bundle.injectMainJs}\n${renderCanvasBlockReadbackZeroingPatch()}`,
+    };
+  }
+  return bundle;
+}
+
+export function renderChromiumMv3MainWorldScript(params: {
+  machineId: string;
+  tz: string;
+  browserLang: string;
+  acceptLanguage: string;
+  canvasPolicy: string;
+  identity?: FingerprintIdentity;
+}): string {
+  const canvas: 'native' | 'block-readback' =
+    params.canvasPolicy === 'block-readback' ? 'block-readback' : 'native';
+  const syntheticIdentity: FingerprintIdentity = params.identity
+    ? {
+        ...params.identity,
+        machineId: params.machineId,
+        browserPolicy: {
+          ...params.identity.browserPolicy,
+          canvas,
+        },
+      }
+    : {
+        hostname: 'ws-dev-01',
+        machineId: params.machineId,
+        hardwareUuid: '00000000-0000-4000-8000-000000000000',
+        macAddress: '02:00:00:00:00:01',
+        gatewayMacAddress: '02:00:00:00:00:02',
+        smbios: {
+          vendor: 'ASUS',
+          productModel: 'Workstation',
+          systemSerial: 'SN00000001',
+          boardSerial: 'MB00000001',
+          chassisSerial: 'CH00000001',
+        },
+        display: {
+          screenWidth: 1920,
+          screenHeight: 1080,
+          windowWidth: 1800,
+          windowHeight: 1000,
+          pixelRatio: 1,
+        },
+        audioDevice: {
+          vendor: 'Focusrite',
+          model: 'Scarlett 2i2 USB',
+          sinkName: 'usb_audio_dac',
+          description: 'USB Audio DAC',
+        },
+        guestUsers: {
+          workspaceUser: 'dev_ws',
+          workspaceHome: '/home/dev_ws',
+          browserUser: 'web_ops',
+          browserHome: '/home/web_ops',
+        },
+        browserPolicy: {
+          webgl: 'native',
+          canvas,
+          graphicsBackend: 'angle-opengl',
+          extensionName: 'Viewport Sync Helper',
+          extensionId: 'abcdefghijklmnopabcdefghijklmnop',
+        },
+        createdAt: '2026-01-01T00:00:00.000Z',
+        rotatedAt: '2026-01-01T00:00:00.000Z',
+      };
+
+  return buildUnifiedGuestChromiumMv3Bundle({
+    identity: syntheticIdentity,
+    timezone: params.tz,
+    locale: params.browserLang,
+    acceptLanguage: params.acceptLanguage,
+  }).injectMainJs;
 }
 
 function formatSafeBootstrapLine(key: string, value: string): string {
@@ -654,6 +897,7 @@ export async function materializeProfileBundle(
     ['SCREEN_WIDTH', String(profile.fingerprint.display.screenWidth)],
     ['SCREEN_HEIGHT', String(profile.fingerprint.display.screenHeight)],
     ['SCREEN_SCALE', String(resolvedScreenScale)],
+    ['WEBGL_POLICY', profile.fingerprint.browserPolicy.webgl],
     ['VNC_DISPLAY', `:${workspaceVncDisplayNum}`],
     ['VNC_PORT', String(workspaceVncPort)],
     ['BROWSER_VNC_DISPLAY', `:${browserVncDisplayNum}`],
@@ -676,6 +920,72 @@ export async function materializeProfileBundle(
       : '';
   const mountsManifestPath = path.join(bundleDir, 'mounts.manifest');
 
+  // 6. SMBIOS / DMI single-line identity mask files (dmi-id/*)
+  const dmiIdDir = path.join(bundleDir, 'dmi-id');
+  await fs.promises.mkdir(dmiIdDir, { recursive: true, mode: 0o700 });
+  await fs.promises.chmod(dmiIdDir, 0o700);
+
+  const smbios = profile.fingerprint.smbios;
+  const sanitizedVendor = sanitizeSingleLineArtifactValue(smbios.vendor, 'ASUS');
+  const sanitizedProductModel = sanitizeSingleLineArtifactValue(
+    smbios.productModel,
+    'Workstation',
+  );
+  const sanitizedSystemSerial = sanitizeSingleLineArtifactValue(
+    smbios.systemSerial,
+    'SN00000001',
+  );
+  const sanitizedBoardSerial = sanitizeSingleLineArtifactValue(
+    smbios.boardSerial,
+    'MB00000001',
+  );
+  const sanitizedChassisSerial = sanitizeSingleLineArtifactValue(
+    smbios.chassisSerial,
+    'CH00000001',
+  );
+  const sanitizedHardwareUuid = sanitizeSingleLineArtifactValue(
+    profile.fingerprint.hardwareUuid,
+    profile.id,
+  );
+
+  const dmiFileEntries: ReadonlyArray<[string, string]> = [
+    ['sys_vendor', sanitizedVendor],
+    ['board_vendor', sanitizedVendor],
+    ['chassis_vendor', sanitizedVendor],
+    ['product_name', sanitizedProductModel],
+    ['board_name', sanitizedProductModel],
+    ['product_serial', sanitizedSystemSerial],
+    ['board_serial', sanitizedBoardSerial],
+    ['chassis_serial', sanitizedChassisSerial],
+    ['product_uuid', sanitizedHardwareUuid],
+  ];
+
+  // 7. Unpacked Guest Chromium MV3 MAIN-world policy extension bundle (chromium-ext/*) & managed policy (etc-overlay/chromium-managed-policy.json)
+  const chromiumExtDir = path.join(bundleDir, 'chromium-ext');
+  const etcOverlayDir = path.join(bundleDir, 'etc-overlay');
+  await Promise.all([
+    fs.promises.mkdir(chromiumExtDir, { recursive: true, mode: 0o700 }),
+    fs.promises.mkdir(etcOverlayDir, { recursive: true, mode: 0o700 }),
+  ]);
+  await Promise.all([
+    fs.promises.chmod(chromiumExtDir, 0o700),
+    fs.promises.chmod(etcOverlayDir, 0o700),
+  ]);
+
+  const mv3Bundle = buildUnifiedGuestChromiumMv3Bundle({
+    identity: profile.fingerprint,
+    timezone: alignedGeo.tz,
+    locale: alignedGeo.browserLang,
+    acceptLanguage: alignedGeo.acceptLanguage,
+  });
+  const manifestContent = mv3Bundle.manifestJson.endsWith('\n')
+    ? mv3Bundle.manifestJson
+    : `${mv3Bundle.manifestJson}\n`;
+  const managedPolicyContent = mv3Bundle.managedPolicyJson.endsWith('\n')
+    ? mv3Bundle.managedPolicyJson
+    : `${mv3Bundle.managedPolicyJson}\n`;
+  const chromiumManagedPolicyPath = path.join(etcOverlayDir, 'chromium-managed-policy.json');
+
   await Promise.all([
     writePrivateFile(nftablesPath, nftablesContent),
     writePrivateFile(guestEnvPath, guestEnvContent),
@@ -690,11 +1000,20 @@ export async function materializeProfileBundle(
     ),
     writePrivateFile(bootstrapEnvPath, bootstrapEnvLines),
     writePrivateFile(mountsManifestPath, mountsManifestLines),
+    ...dmiFileEntries.map(([fileName, val]) =>
+      writePrivateFile(path.join(dmiIdDir, fileName), `${val}\n`),
+    ),
+    writePrivateFile(path.join(chromiumExtDir, 'manifest.json'), manifestContent),
+    writePrivateFile(path.join(chromiumExtDir, 'inject-main.js'), mv3Bundle.injectMainJs),
+    writePrivateFile(chromiumManagedPolicyPath, managedPolicyContent),
   ]);
 
   return {
     bundleDir,
     profileStateDir,
+    dmiIdDir,
+    chromiumExtDir,
+    chromiumManagedPolicyPath,
     nftablesPath,
     guestEnvPath,
     limaYamlPath,

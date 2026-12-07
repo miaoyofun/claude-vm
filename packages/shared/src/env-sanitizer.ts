@@ -204,6 +204,7 @@ export function buildIsolatedHostToolEnv(input: HostSidecarEnvInput): Record<str
       sysRoot,
       `${sysRoot}\\System32\\Wbem`,
       `${sysRoot}\\System32\\WindowsPowerShell\\v1.0`,
+      `${sysRoot}\\System32\\OpenSSH`,
     ];
     const winTmp = `${trimmedScratch.replace(/[\\/]+$/, '')}\\tmp`;
 

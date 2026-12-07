@@ -27,6 +27,11 @@ import {
   replaceLiteralAll,
 } from './commands.js';
 import {
+  handleFilesCommand,
+  handlePullCommand,
+  handlePushCommand,
+  handleSnapshotCommand,
+  handleUpgradeGuestCommand,
   readDeckState,
   resolveDataDir,
   runCliCommand,
@@ -35,7 +40,12 @@ import {
   type BatchVerifyReport,
   type CliAskReport,
   type CliExecReport,
+  type CliFilesReport,
+  type CliPullReport,
+  type CliPushReport,
+  type CliSnapshotReport,
   type CliTranslateReport,
+  type CliUpgradeGuestReport,
   type DoctorReport,
   type GuestClaudeExecRequest,
   type ProfileInspectionReport,
@@ -243,6 +253,9 @@ function makeProfile(overrides: {
       targetId: overrides.proxyTargetId !== undefined ? overrides.proxyTargetId : 'node-us-1',
       expectedCountryCode:
         overrides.expectedCountryCode !== undefined ? overrides.expectedCountryCode : 'US',
+      egressLockMode: 'strict-ip',
+      enableSameTzFailover: false,
+      standbyNodeIds: [],
       dedicatedMixedPort: overrides.mixedPort,
       dedicatedDnsPort: overrides.dnsPort,
     },
@@ -258,6 +271,9 @@ function makeProfile(overrides: {
       fiveHourUsagePercent: overrides.fiveHourUsagePercent ?? 20,
       sevenDayUsagePercent: overrides.sevenDayUsagePercent ?? 25,
       quotaResetAt: null,
+      rateLimitedUntil: null,
+      lastTelemetryAt: null,
+      telemetrySource: 'manual',
       activeSessionCount: overrides.activeSessionCount ?? 0,
     },
     status: overrides.status ?? 'stopped',
@@ -294,6 +310,9 @@ function makeSecretBearingProxyNode(
     secretRefId: 'vault-secret-ref-proxy-001',
     latencyMs: 42,
     lastError: null,
+    verifiedExitIp: null,
+    verifiedCountryCode: null,
+    verifiedTimezone: null,
   };
 }
 
@@ -304,6 +323,9 @@ function makeProxySource(): ProxySource {
     kind: 'subscription-url',
     nodeCount: 1,
     secretRefId: 'vault-secret-ref-sub-url-001',
+    autoRefreshMinutes: 0,
+    lastRefreshError: null,
+    subscriptionQuota: null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -406,6 +428,11 @@ describe('@claudedeck/cli', () => {
       expect(helpRes.stdout).toContain('ask');
       expect(helpRes.stdout).toContain('shell');
       expect(helpRes.stdout).toContain('exec');
+      expect(helpRes.stdout).toContain('files');
+      expect(helpRes.stdout).toContain('pull');
+      expect(helpRes.stdout).toContain('push');
+      expect(helpRes.stdout).toContain('snapshot');
+      expect(helpRes.stdout).toContain('upgrade-guest');
       expect(helpRes.stdout).toContain('prune');
       expect(helpRes.stdout).toContain('backup export');
       expect(helpRes.stdout).toContain('backup verify');
@@ -415,15 +442,15 @@ describe('@claudedeck/cli', () => {
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
       expect(verRes.stdout).toBe(`claude-vm v${CLI_VERSION}\n`);
-      expect(CLI_VERSION).toBe('0.1.7');
+      expect(CLI_VERSION).toBe('0.2.0');
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);
       expect(badRes.stderr).toContain('Unknown command');
     });
 
-    it('keeps CLI_VERSION === 0.1.7 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
-      expect(CLI_VERSION).toBe('0.1.7');
+    it('keeps CLI_VERSION === 0.2.0 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
+      expect(CLI_VERSION).toBe('0.2.0');
 
       const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
       const relativePackageJsonPaths = [
@@ -456,7 +483,7 @@ describe('@claudedeck/cli', () => {
           name?: string;
           version?: string;
         };
-        expect(parsed.version, `${relPath} version`).toBe('0.1.7');
+        expect(parsed.version, `${relPath} version`).toBe('0.2.0');
         expect(parsed.version, `${relPath} matches CLI_VERSION`).toBe(CLI_VERSION);
       }
     });
@@ -3398,54 +3425,56 @@ describe('@claudedeck/cli', () => {
       });
       await writeStateFixture(dataDir, { profiles: [stoppedProfile] });
 
-      // 1. Symlink --data-dir MUST fail closed with exitCode 1
-      const symlinkDataDir = path.join(fakeHome, 'symlink-data-dir');
-      await fsp.symlink(dataDir, symlinkDataDir);
-      const symDataRes = await runCliCommand(['prune', '--yes', '--data-dir', symlinkDataDir], {
-        homeDir: fakeHome,
-        tmpDir: isolatedTmpDir,
-      });
-      expect(symDataRes.exitCode).toBe(1);
-      expect(symDataRes.stderr).toMatch(/symbolic link/i);
-      expect(symDataRes.stderr).not.toContain(fakeHome);
-      expect(symDataRes.stderr).not.toContain(realFakeHome);
-
-      // 2. Symlinks planted inside runtimes/, mihomo/, tmpDir/, and Partitions/ MUST NEVER be followed or delete their targets
-      await fsp.mkdir(path.join(dataDir, 'runtimes'), { recursive: true });
-      await fsp.mkdir(path.join(dataDir, 'mihomo'), { recursive: true });
-      const stoppedPartDir = path.join(partitionsDir, `claudedeck-p-${stoppedProfile.id}`);
-      await fsp.mkdir(stoppedPartDir, { recursive: true });
-
-      const symRuntime = path.join(dataDir, 'runtimes', 'orphan-symlink-runtime');
-      const symMihomo = path.join(dataDir, 'mihomo', 'evil.yaml');
-      const symTmp = path.join(isolatedTmpDir, 'claudedeck-scratch-evil-link');
-      const symCache = path.join(stoppedPartDir, 'Cache');
-      await fsp.symlink(externalProtectedDir, symRuntime);
-      await fsp.symlink(externalSecretFile, symMihomo);
-      await fsp.symlink(externalProtectedDir, symTmp);
-      await fsp.symlink(externalProtectedDir, symCache);
-
-      const res = await runCliCommand(
-        ['prune', '--yes', '--include-browser-cache', '--json'],
-        {
-          dataDir,
+      if (process.platform !== 'win32') {
+        // 1. Symlink --data-dir MUST fail closed with exitCode 1
+        const symlinkDataDir = path.join(fakeHome, 'symlink-data-dir');
+        await fsp.symlink(dataDir, symlinkDataDir);
+        const symDataRes = await runCliCommand(['prune', '--yes', '--data-dir', symlinkDataDir], {
           homeDir: fakeHome,
           tmpDir: isolatedTmpDir,
-        },
-      );
-      expect(res.exitCode).toBe(0);
-      expect(res.stdout).not.toContain(fakeHome);
-      expect(res.stdout).not.toContain(realFakeHome);
+        });
+        expect(symDataRes.exitCode).toBe(1);
+        expect(symDataRes.stderr).toMatch(/symbolic link/i);
+        expect(symDataRes.stderr).not.toContain(fakeHome);
+        expect(symDataRes.stderr).not.toContain(realFakeHome);
 
-      const report = JSON.parse(res.stdout) as PruneReport;
-      expect(report.ok).toBe(true);
-      expect(report.prunedCount).toBe(0);
-      expect(report.skippedSymlinks?.length).toBe(4);
-      expect(await fsp.readFile(externalSecretFile, 'utf8')).toBe('PROTECTED_OUTSIDE_CONTENT');
-      expect((await fsp.lstat(symRuntime)).isSymbolicLink()).toBe(true);
-      expect((await fsp.lstat(symMihomo)).isSymbolicLink()).toBe(true);
-      expect((await fsp.lstat(symTmp)).isSymbolicLink()).toBe(true);
-      expect((await fsp.lstat(symCache)).isSymbolicLink()).toBe(true);
+        // 2. Symlinks planted inside runtimes/, mihomo/, tmpDir/, and Partitions/ MUST NEVER be followed or delete their targets
+        await fsp.mkdir(path.join(dataDir, 'runtimes'), { recursive: true });
+        await fsp.mkdir(path.join(dataDir, 'mihomo'), { recursive: true });
+        const stoppedPartDir = path.join(partitionsDir, `claudedeck-p-${stoppedProfile.id}`);
+        await fsp.mkdir(stoppedPartDir, { recursive: true });
+
+        const symRuntime = path.join(dataDir, 'runtimes', 'orphan-symlink-runtime');
+        const symMihomo = path.join(dataDir, 'mihomo', 'evil.yaml');
+        const symTmp = path.join(isolatedTmpDir, 'claudedeck-scratch-evil-link');
+        const symCache = path.join(stoppedPartDir, 'Cache');
+        await fsp.symlink(externalProtectedDir, symRuntime);
+        await fsp.symlink(externalSecretFile, symMihomo);
+        await fsp.symlink(externalProtectedDir, symTmp);
+        await fsp.symlink(externalProtectedDir, symCache);
+
+        const res = await runCliCommand(
+          ['prune', '--yes', '--include-browser-cache', '--json'],
+          {
+            dataDir,
+            homeDir: fakeHome,
+            tmpDir: isolatedTmpDir,
+          },
+        );
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).not.toContain(fakeHome);
+        expect(res.stdout).not.toContain(realFakeHome);
+
+        const report = JSON.parse(res.stdout) as PruneReport;
+        expect(report.ok).toBe(true);
+        expect(report.prunedCount).toBe(0);
+        expect(report.skippedSymlinks?.length).toBe(4);
+        expect(await fsp.readFile(externalSecretFile, 'utf8')).toBe('PROTECTED_OUTSIDE_CONTENT');
+        expect((await fsp.lstat(symRuntime)).isSymbolicLink()).toBe(true);
+        expect((await fsp.lstat(symMihomo)).isSymbolicLink()).toBe(true);
+        expect((await fsp.lstat(symTmp)).isSymbolicLink()).toBe(true);
+        expect((await fsp.lstat(symCache)).isSymbolicLink()).toBe(true);
+      }
     });
 
     it('preserves live <workDir>/mihomo.pid runtime directories and Electron SingletonLock partitions', async () => {
@@ -3475,7 +3504,7 @@ describe('@claudedeck/cli', () => {
       await fsp.writeFile(path.join(deadInstanceDir, 'mihomo.pid'), '999999\n', 'utf8');
       await fsp.writeFile(path.join(deadInstanceDir, 'config.yaml'), 'dead-prune', 'utf8');
 
-      // 2. Electron SingletonLock symlink (`<hostname>-<pid>`) on userDataDir blocks browser-cache deletion
+      // 2. Electron SingletonLock symlink (`<hostname>-<pid>`) on userDataDir blocks browser-cache deletion on POSIX
       const partCacheDir = path.join(
         partitionsDir,
         `claudedeck-p-${stoppedProfile.id}`,
@@ -3483,26 +3512,30 @@ describe('@claudedeck/cli', () => {
       );
       await fsp.mkdir(partCacheDir, { recursive: true });
       await fsp.writeFile(path.join(partCacheDir, 'index'), 'active-electron-cache', 'utf8');
-      const singletonLockPath = path.join(userDataDir, 'SingletonLock');
-      await fsp.symlink(`${os.hostname()}-${process.pid}`, singletonLockPath);
 
-      const lockedRes = await runCliCommand(
-        ['prune', '--yes', '--include-browser-cache', '--json'],
-        {
-          dataDir,
-          homeDir: fakeHome,
-          tmpDir: isolatedTmpDir,
-        },
-      );
-      expect(lockedRes.exitCode).toBe(0);
-      const lockedReport = JSON.parse(lockedRes.stdout) as PruneReport;
-      expect(lockedReport.ok).toBe(true);
-      expect(fs.existsSync(liveInstanceDir)).toBe(true);
-      expect(fs.existsSync(deadInstanceDir)).toBe(false);
-      expect(fs.existsSync(partCacheDir)).toBe(true);
+      if (process.platform !== 'win32') {
+        const singletonLockPath = path.join(userDataDir, 'SingletonLock');
+        await fsp.symlink(`${os.hostname()}-${process.pid}`, singletonLockPath);
 
-      // Removing SingletonLock allows stopped browser cache to be pruned while live mihomo.pid stays protected
-      await fsp.unlink(singletonLockPath);
+        const lockedRes = await runCliCommand(
+          ['prune', '--yes', '--include-browser-cache', '--json'],
+          {
+            dataDir,
+            homeDir: fakeHome,
+            tmpDir: isolatedTmpDir,
+          },
+        );
+        expect(lockedRes.exitCode).toBe(0);
+        const lockedReport = JSON.parse(lockedRes.stdout) as PruneReport;
+        expect(lockedReport.ok).toBe(true);
+        expect(fs.existsSync(liveInstanceDir)).toBe(true);
+        expect(fs.existsSync(deadInstanceDir)).toBe(false);
+        expect(fs.existsSync(partCacheDir)).toBe(true);
+
+        // Removing SingletonLock allows stopped browser cache to be pruned while live mihomo.pid stays protected
+        await fsp.unlink(singletonLockPath);
+      }
+
       const unlockedRes = await runCliCommand(
         ['prune', '--yes', '--include-browser-cache', '--json'],
         {
@@ -3512,6 +3545,7 @@ describe('@claudedeck/cli', () => {
         },
       );
       expect(unlockedRes.exitCode).toBe(0);
+      expect(fs.existsSync(deadInstanceDir)).toBe(false);
       expect(fs.existsSync(partCacheDir)).toBe(false);
       expect(fs.existsSync(liveInstanceDir)).toBe(true);
     });
@@ -4111,6 +4145,736 @@ describe('@claudedeck/cli', () => {
       expect(wslCheck?.status).toBe('pass');
       expect(wslCheck?.detail).toContain('Default Version: 2');
       expect(winWslReport.checks.find((c) => c.id === 'node-runtime')?.summary).toContain('>=22');
+    });
+  });
+
+  describe('operator commands: files, pull, push, snapshot & upgrade-guest', () => {
+    function checkLocalPortListening(port: number): Promise<boolean> {
+      return new Promise((resolve) => {
+        const probe = net.connect({ host: '127.0.0.1', port, timeout: 250 });
+        probe.once('connect', () => {
+          probe.destroy();
+          resolve(true);
+        });
+        probe.once('timeout', () => {
+          probe.destroy();
+          resolve(false);
+        });
+        probe.once('error', () => {
+          probe.destroy();
+          resolve(false);
+        });
+      });
+    }
+
+    it('exports operator command handlers from index.ts and supports jailed push, files, and pull (with SHA-256 verification and default cwd basename)', async () => {
+      expect(typeof handleFilesCommand).toBe('function');
+      expect(typeof handlePullCommand).toBe('function');
+      expect(typeof handlePushCommand).toBe('function');
+      expect(typeof handleSnapshotCommand).toBe('function');
+      expect(typeof handleUpgradeGuestCommand).toBe('function');
+
+      const fakeHome = await makeTempDir('claudedeck-cli-files-home-');
+      const dataDir = path.join(fakeHome, 'data');
+      const hostWorkDir = await makeTempDir('claudedeck-cli-files-work-');
+      const pullCwdDir = await makeTempDir('claudedeck-cli-pull-cwd-');
+
+      const profile = makeProfile({
+        id: '12121212-3434-4567-89ab-cdef01234567',
+        name: 'Files-Operator',
+        runtimeMode: 'local-vm',
+        mixedPort: 24701,
+        dnsPort: 34701,
+      });
+      await writeStateFixture(dataDir, { profiles: [profile] });
+
+      const samplePayload = 'Confidential architecture notes v1\nLine 2 with UTF-8 ✓\n';
+      const expectedSha256 = crypto
+        .createHash('sha256')
+        .update(Buffer.from(samplePayload, 'utf8'))
+        .digest('hex');
+      const hostSourceFile = path.join(hostWorkDir, 'arch-notes.txt');
+      await fsp.writeFile(hostSourceFile, samplePayload, 'utf8');
+
+      // 1. Push into default `downloads` root by case-insensitive profile name
+      const pushDownloadsRes = await runCliCommand(
+        ['push', 'files-operator', hostSourceFile, '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(pushDownloadsRes.exitCode).toBe(0);
+      const pushDownloadsReport = JSON.parse(pushDownloadsRes.stdout) as CliPushReport;
+      expect(pushDownloadsReport.ok).toBe(true);
+      expect(pushDownloadsReport.root).toBe('downloads');
+      expect(pushDownloadsReport.bytesWritten).toBe(Buffer.byteLength(samplePayload, 'utf8'));
+      expect(pushDownloadsReport.guestPath).toBe(
+        `${profile.fingerprint.guestUsers.workspaceHome}/Downloads/arch-notes.txt`,
+      );
+
+      // 2. Push into `workspace` root with --name override (text mode)
+      const pushWorkspaceText = await runCliCommand(
+        ['push', '12121212', hostSourceFile, '--root', 'workspace', '--name', 'renamed-notes.md'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(pushWorkspaceText.exitCode).toBe(0);
+      expect(pushWorkspaceText.stdout).toContain(
+        `${profile.fingerprint.guestUsers.workspaceHome}/workspace/renamed-notes.md`,
+      );
+      expect(pushWorkspaceText.stdout).toContain(String(Buffer.byteLength(samplePayload, 'utf8')));
+
+      // Seed a nested directory inside Downloads to test --subpath and nested pull default --out basename
+      const nestedDir = path.join(
+        dataDir,
+        'runtimes',
+        profile.id,
+        'homes',
+        'ws',
+        'Downloads',
+        'reports',
+      );
+      await fsp.mkdir(nestedDir, { recursive: true });
+      const nestedFileContent = 'Quarterly telemetry export 2026\n';
+      const nestedSha256 = crypto
+        .createHash('sha256')
+        .update(Buffer.from(nestedFileContent, 'utf8'))
+        .digest('hex');
+      await fsp.writeFile(path.join(nestedDir, 'q4-summary.csv'), nestedFileContent, 'utf8');
+
+      // 3. List files in `downloads` (JSON & text) and `--subpath reports`
+      const filesRootJson = await runCliCommand(['files', 'Files-Operator', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+        autoExecLima: false,
+      });
+      expect(filesRootJson.exitCode).toBe(0);
+      expect(filesRootJson.stdout).not.toContain(fakeHome);
+      const filesReport = JSON.parse(filesRootJson.stdout) as CliFilesReport;
+      expect(filesReport.ok).toBe(true);
+      expect(filesReport.root).toBe('downloads');
+      expect(filesReport.count).toBe(2);
+      expect(filesReport.entries.map((e) => `${e.kind}:${e.relativePath}`)).toEqual([
+        'directory:reports',
+        'file:arch-notes.txt',
+      ]);
+
+      const filesSubpathText = await runCliCommand(
+        ['files', '12121212', '--root', 'downloads', '--subpath', 'reports'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(filesSubpathText.exitCode).toBe(0);
+      expect(filesSubpathText.stdout).toContain('reports/q4-summary.csv');
+      expect(filesSubpathText.stdout).not.toContain(fakeHome);
+
+      // 4. Pull nested guest file without --out: defaults to ./<basename(guestRelativePath)> in cwd!
+      const pullDefaultText = await runCliCommand(
+        ['pull', 'Files-Operator', 'reports/q4-summary.csv'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          cwd: pullCwdDir,
+          autoExecLima: false,
+        },
+      );
+      expect(pullDefaultText.exitCode).toBe(0);
+      expect(pullDefaultText.stdout).toContain(
+        `Bytes Written: ${Buffer.byteLength(nestedFileContent, 'utf8')}`,
+      );
+      expect(pullDefaultText.stdout).toContain(`SHA-256:       ${nestedSha256}`);
+      const defaultPulledPath = path.join(pullCwdDir, 'q4-summary.csv');
+      expect(await fsp.readFile(defaultPulledPath, 'utf8')).toBe(nestedFileContent);
+      if (process.platform !== 'win32') {
+        expect((await fsp.stat(defaultPulledPath)).mode & 0o777).toBe(0o600);
+      }
+
+      // 5. Pull from `workspace` root with explicit --out and --json
+      const explicitOutFile = path.join(pullCwdDir, 'exported-arch.md');
+      const pullExplicitJson = await runCliCommand(
+        [
+          'pull',
+          profile.id,
+          'renamed-notes.md',
+          '--root',
+          'workspace',
+          '--out',
+          explicitOutFile,
+          '--json',
+        ],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(pullExplicitJson.exitCode).toBe(0);
+      const pullReport = JSON.parse(pullExplicitJson.stdout) as CliPullReport;
+      expect(pullReport.ok).toBe(true);
+      expect(pullReport.bytesWritten).toBe(Buffer.byteLength(samplePayload, 'utf8'));
+      expect(pullReport.sha256).toBe(expectedSha256);
+      expect(await fsp.readFile(explicitOutFile, 'utf8')).toBe(samplePayload);
+    });
+
+    it('rejects sensitive host paths (~/.ssh, ~/.gnupg, ~/.claude), directory/symlink overwrites, and guest path traversal on pull & push', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-pull-sec-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'app-data');
+      const safeTempDir = await makeTempDir('claudedeck-cli-pull-sec-safe-');
+
+      const profile = makeProfile({
+        id: '34343434-5656-4789-8abc-def012345678',
+        name: 'Sec-Pull-Profile',
+        runtimeMode: 'local-vm',
+        mixedPort: 24702,
+        dnsPort: 34702,
+      });
+      await writeStateFixture(dataDir, { profiles: [profile] });
+
+      // Seed a legitimate file inside guest Downloads
+      const guestDownloads = path.join(
+        dataDir,
+        'runtimes',
+        profile.id,
+        'homes',
+        'ws',
+        'Downloads',
+      );
+      await fsp.mkdir(guestDownloads, { recursive: true });
+      await fsp.writeFile(path.join(guestDownloads, 'artifact.bin'), 'guest-data', 'utf8');
+
+      // Seed sensitive host directories & symlink aliases
+      const sshDir = path.join(fakeHome, '.ssh');
+      const gnupgDir = path.join(fakeHome, '.gnupg');
+      const claudeDir = path.join(fakeHome, '.claude');
+      await fsp.mkdir(sshDir, { recursive: true });
+      await fsp.mkdir(gnupgDir, { recursive: true });
+      await fsp.mkdir(claudeDir, { recursive: true });
+      await fsp.writeFile(path.join(sshDir, 'id_ed25519'), 'PRIVATE_KEY_DO_NOT_PUSH', 'utf8');
+      await fsp.writeFile(
+        path.join(claudeDir, '.credentials.json'),
+        '{"claudeAiOauth":"HOST_SECRET"}',
+        'utf8',
+      );
+
+      const existingSubdir = path.join(safeTempDir, 'existing-dir');
+      await fsp.mkdir(existingSubdir, { recursive: true });
+
+      const targetRegular = path.join(safeTempDir, 'protected-target.txt');
+      await fsp.writeFile(targetRegular, 'original-host-content', 'utf8');
+      const existingFileSymlink = path.join(safeTempDir, 'link-to-target.txt');
+      const sneakySymlinkToClaude = path.join(safeTempDir, 'sneaky-claude-dir');
+
+      const forbiddenOutTargets = [
+        path.join(sshDir, 'authorized_keys'),
+        path.join(gnupgDir, 'pubring.kbx'),
+        path.join(claudeDir, 'settings.json'),
+        path.join(fakeHome, '.claude.json'),
+        path.join(dataDir, 'clobber-state.txt'),
+        existingSubdir,
+      ];
+
+      if (process.platform !== 'win32') {
+        await fsp.symlink(targetRegular, existingFileSymlink);
+        await fsp.symlink(claudeDir, sneakySymlinkToClaude);
+        forbiddenOutTargets.push(
+          path.join(sneakySymlinkToClaude, 'injected.json'),
+          existingFileSymlink,
+        );
+      }
+
+      for (const badOut of forbiddenOutTargets) {
+        const res = await runCliCommand(
+          ['pull', 'Sec-Pull-Profile', 'artifact.bin', '--out', badOut, '--json'],
+          {
+            dataDir,
+            homeDir: fakeHome,
+            autoExecLima: false,
+          },
+        );
+        expect(res.exitCode, `expected rejection for --out ${badOut}`).toBe(1);
+        expect(res.stdout).not.toContain(fakeHome);
+        expect(res.stdout).not.toContain(realFakeHome);
+        const parsed = JSON.parse(res.stdout) as CliPullReport;
+        expect(parsed.ok).toBe(false);
+        expect(parsed.error).toMatch(/Security violation/i);
+      }
+
+      // Confirm protected target behind symlink was never modified
+      expect(await fsp.readFile(targetRegular, 'utf8')).toBe('original-host-content');
+
+      // Guest relative path traversal (`..`) MUST be rejected
+      const traversalPull = await runCliCommand(
+        [
+          'pull',
+          'Sec-Pull-Profile',
+          '../.claude/.credentials.json',
+          '--out',
+          path.join(safeTempDir, 'out.json'),
+        ],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(traversalPull.exitCode).toBe(1);
+      expect(traversalPull.stderr).toMatch(/Security violation/i);
+
+      // Sensitive host source files (~/.ssh, ~/.claude) MUST also be rejected on push
+      for (const badSrc of [
+        path.join(sshDir, 'id_ed25519'),
+        path.join(claudeDir, '.credentials.json'),
+      ]) {
+        const pushRes = await runCliCommand(['push', 'Sec-Pull-Profile', badSrc], {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        });
+        expect(pushRes.exitCode).toBe(1);
+        expect(pushRes.stderr).toMatch(/Security violation/i);
+        expect(pushRes.stderr).not.toContain(fakeHome);
+        expect(pushRes.stderr).not.toContain(realFakeHome);
+      }
+    });
+
+    it('supports snapshot create, list, restore, and delete on stopped profiles and blocks active profiles fail-closed', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-snapshot-home-');
+      const dataDir = path.join(fakeHome, 'data');
+
+      const stoppedProfile = makeProfile({
+        id: '56565656-7878-49ab-8cde-f01234567890',
+        name: 'Snap-Stopped',
+        status: 'stopped',
+        mixedPort: 24710,
+        dnsPort: 34710,
+      });
+      const runningProfile = makeProfile({
+        id: '78787878-9a9a-4bcd-8ef0-123456789012',
+        name: 'Snap-Running',
+        status: 'running',
+        mixedPort: 24711,
+        dnsPort: 34711,
+        existingProfiles: [stoppedProfile],
+      });
+      await writeStateFixture(dataDir, { profiles: [stoppedProfile, runningProfile] });
+
+      const wsConfigDir = path.join(
+        dataDir,
+        'runtimes',
+        stoppedProfile.id,
+        'homes',
+        'ws',
+        '.claude',
+      );
+      await fsp.mkdir(wsConfigDir, { recursive: true });
+      const settingsFile = path.join(wsConfigDir, 'settings.json');
+      await fsp.writeFile(settingsFile, '{"checkpoint":"clean-v1"}\n', 'utf8');
+
+      // 1. Create first checkpoint
+      const create1Res = await runCliCommand(
+        ['snapshot', 'create', 'Snap-Stopped', '--label', 'Clean Auth v1', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(create1Res.exitCode).toBe(0);
+      const create1Report = JSON.parse(create1Res.stdout) as CliSnapshotReport;
+      expect(create1Report.ok).toBe(true);
+      expect(create1Report.action).toBe('create');
+      expect(create1Report.snapshot?.snapshotId).toMatch(/^snap-/);
+      expect(create1Report.snapshot?.label).toBe('Clean Auth v1');
+      const firstSnapId = create1Report.snapshot!.snapshotId;
+
+      // 2. Mutate live home and create a second checkpoint with explicit --id
+      await fsp.writeFile(settingsFile, '{"checkpoint":"mutated-v2"}\n', 'utf8');
+      const create2Text = await runCliCommand(
+        [
+          'snapshot',
+          'create',
+          '56565656',
+          '--id',
+          'snap-custom-v2',
+          '--label',
+          'Mutated v2',
+        ],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(create2Text.exitCode).toBe(0);
+      expect(create2Text.stdout).toContain('snap-custom-v2');
+      expect(create2Text.stdout).toContain('Mutated v2');
+
+      // 3. List snapshots (JSON & text)
+      const listJsonRes = await runCliCommand(['snapshot', 'list', 'Snap-Stopped', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+        autoExecLima: false,
+      });
+      expect(listJsonRes.exitCode).toBe(0);
+      const listReport = JSON.parse(listJsonRes.stdout) as CliSnapshotReport;
+      expect(listReport.snapshots).toHaveLength(2);
+      expect(listReport.snapshots.map((s) => s.snapshotId)).toEqual(
+        expect.arrayContaining([firstSnapId, 'snap-custom-v2']),
+      );
+
+      // 4. Restore first snapshot and verify live settings.json rolled back to clean-v1
+      const restoreRes = await runCliCommand(
+        ['snapshot', 'restore', 'Snap-Stopped', '--id', firstSnapId, '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(restoreRes.exitCode).toBe(0);
+      expect(await fsp.readFile(settingsFile, 'utf8')).toBe('{"checkpoint":"clean-v1"}\n');
+
+      // 5. Delete second snapshot
+      const deleteRes = await runCliCommand(
+        ['snapshot', 'delete', 'Snap-Stopped', '--id', 'snap-custom-v2', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(deleteRes.exitCode).toBe(0);
+      const deleteReport = JSON.parse(deleteRes.stdout) as CliSnapshotReport;
+      expect(deleteReport.snapshots.map((s) => s.snapshotId)).toEqual([firstSnapId]);
+
+      // 6. Missing --id on restore/delete exits 2; active profile fails closed with exitCode 1
+      const missingIdRes = await runCliCommand(['snapshot', 'restore', 'Snap-Stopped'], {
+        dataDir,
+        homeDir: fakeHome,
+        autoExecLima: false,
+      });
+      expect(missingIdRes.exitCode).toBe(2);
+
+      const activeBlockRes = await runCliCommand(
+        ['snapshot', 'create', 'Snap-Running', '--label', 'Should Fail'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          autoExecLima: false,
+        },
+      );
+      expect(activeBlockRes.exitCode).toBe(1);
+      expect(activeBlockRes.stderr).toMatch(/Fail-closed.*running/i);
+    });
+
+    it('starts temporary Mihomo sidecar for upgrade-guest, verifies egress fail-closed, uses platform proxyUrl (darwin 192.168.5.2 vs linux 127.0.0.1), and stops sidecar in finally', async () => {
+      const fakeHome = await makeTempDir('claudedeck-cli-upgrade-guest-home-');
+      const dataDir = path.join(fakeHome, 'data');
+      const limaRootDir = await makeTempDir('claudedeck-cli-upgrade-lima-');
+
+      // Local upstream HTTP proxy node so MihomoSidecarManager JS fallback bridge binds dedicatedMixedPort
+      const upstreamServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+      serversToClose.push(upstreamServer);
+      const upstreamPort = await listenOnRandomLocalPort(upstreamServer);
+
+      const mixedPort = await getUnusedLocalPort();
+      const dnsPort = await getUnusedLocalPort();
+      const unboundMixedPort = await getUnusedLocalPort();
+
+      const proxyProfile = makeProfile({
+        id: '90909090-abab-4cde-8f01-234567890abc',
+        name: 'Upgrade-Proxy-US',
+        runtimeMode: 'local-vm',
+        mixedPort,
+        dnsPort,
+        proxyTargetId: 'node-http-upgrade',
+        expectedCountryCode: 'US',
+      });
+      const unboundProfile = makeProfile({
+        id: 'abababab-cdcd-4ef0-8123-4567890abcde',
+        name: 'Upgrade-Unbound',
+        runtimeMode: 'local-vm',
+        mixedPort: unboundMixedPort,
+        dnsPort: dnsPort + 1,
+        proxyTargetId: null,
+        existingProfiles: [proxyProfile],
+      });
+
+      const httpProxyNode: ProxyNode = {
+        id: 'node-http-upgrade',
+        name: 'Local-HTTP-Bridge',
+        sourceId: 'src-sub-1',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: upstreamPort,
+        tls: false,
+        skipCertVerify: false,
+        transport: 'tcp',
+        outboundConfig: {
+          username: 'proxy-user',
+          password: 'TOP_SECRET_UPGRADE_PROXY_PASSWORD',
+        },
+        secretRefId: null,
+        latencyMs: 12,
+        lastError: null,
+        verifiedExitIp: null,
+        verifiedCountryCode: null,
+        verifiedTimezone: null,
+      };
+
+      await writeStateFixture(dataDir, {
+        profiles: [proxyProfile, unboundProfile],
+        proxyNodes: [httpProxyNode],
+      });
+
+      expect(await checkLocalPortListening(mixedPort)).toBe(false);
+
+      // 1. --check-only on darwin: starts sidecar on mixedPort, verifies egress, passes http://192.168.5.2:<mixedPort>, stops sidecar in finally
+      const darwinLimaCalls: Array<readonly string[]> = [];
+      let sidecarWasLiveDuringVerify = false;
+
+      const checkOnlyRes = await runCliCommand(
+        ['upgrade-guest', '--proxy-profile', 'Upgrade-Proxy-US', '--check-only', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          platform: 'darwin',
+          limaHomeDir: limaRootDir,
+          mihomoBinaryPath: '',
+          verifyExitFn: async (opts) => {
+            sidecarWasLiveDuringVerify = await checkLocalPortListening(opts.mixedPort);
+            // Verify temporary sidecar bound strictly to 127.0.0.1 (NEVER wildcard 0.0.0.0 on LAN interfaces)
+            const nonLoopbackIpv4 = Object.values(os.networkInterfaces())
+              .flat()
+              .find((ni) => ni && ni.family === 'IPv4' && !ni.internal)?.address;
+            if (nonLoopbackIpv4) {
+              const probeLanSrv = http.createServer();
+              await new Promise<void>((resolve, reject) => {
+                probeLanSrv.once('error', reject);
+                probeLanSrv.listen(opts.mixedPort, nonLoopbackIpv4, () => {
+                  probeLanSrv.close(() => resolve());
+                });
+              });
+            }
+            return {
+              ok: true,
+              exitIp: '198.51.100.77',
+              countryCode: 'US',
+              countryName: 'United States',
+              city: 'Seattle',
+              asn: 'AS16509',
+              timezone: 'America/Los_Angeles',
+              alignedLocale: 'en_US.UTF-8',
+              alignedBrowserLang: 'en-US',
+              latencyMs: 19,
+              checkedAt: new Date().toISOString(),
+              error: null,
+            };
+          },
+          limaCommandRunner: async (_bin, args) => {
+            darwinLimaCalls.push(args);
+            if (args[0] === 'list') {
+              return {
+                stdout: '{"name":"claudedeck-base","status":"Running"}\n',
+                stderr: '',
+              };
+            }
+            if (args.includes('/opt/claudedeck/guest/install-claude-guest.sh')) {
+              return {
+                stdout:
+                  '{"claudeDesktopVersion":"0.9.2","claudeCodeInstalledVersion":"1.0.21","claudeCodeLatestVersion":"1.0.25"}\n',
+                stderr: '',
+              };
+            }
+            return { stdout: '', stderr: '' };
+          },
+        },
+      );
+
+      expect(checkOnlyRes.exitCode).toBe(0);
+      expect(sidecarWasLiveDuringVerify).toBe(true);
+      // Sidecar MUST be stopped cleanly in `finally`!
+      expect(await checkLocalPortListening(mixedPort)).toBe(false);
+
+      const checkReport = JSON.parse(checkOnlyRes.stdout) as CliUpgradeGuestReport;
+      expect(checkReport.ok).toBe(true);
+      expect(checkReport.checkOnly).toBe(true);
+      expect(checkReport.proxyUrl).toBe(`http://192.168.5.2:${mixedPort}`);
+      expect(checkReport.proxyExitIp).toBe('198.51.100.77');
+      expect(checkReport.packageInfo).toMatchObject({
+        vmStatus: 'running',
+        claudeDesktopVersion: '0.9.2',
+        claudeCodeInstalledVersion: '1.0.21',
+        claudeCodeLatestVersion: '1.0.25',
+        updateAvailable: true,
+      });
+      expect(
+        darwinLimaCalls.some(
+          (argv) =>
+            argv.includes('--check-versions') &&
+            argv.includes('--proxy-url') &&
+            argv.includes(`http://192.168.5.2:${mixedPort}`),
+        ),
+      ).toBe(true);
+
+      // 2. Full upgrade on linux with --no-desktop: passes http://127.0.0.1:<mixedPort> + --no-desktop
+      const linuxLimaCalls: Array<readonly string[]> = [];
+      const upgradeLinuxRes = await runCliCommand(
+        ['upgrade-guest', '--proxy-profile', proxyProfile.id, '--no-desktop', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          platform: 'linux',
+          limaHomeDir: limaRootDir,
+          mihomoBinaryPath: '',
+          verifyExitFn: async (opts) => {
+            expect(await checkLocalPortListening(opts.mixedPort)).toBe(true);
+            return {
+              ok: true,
+              exitIp: '198.51.100.88',
+              countryCode: 'US',
+              countryName: 'United States',
+              city: 'New York',
+              asn: 'AS13335',
+              timezone: 'America/New_York',
+              alignedLocale: 'en_US.UTF-8',
+              alignedBrowserLang: 'en-US',
+              latencyMs: 24,
+              checkedAt: new Date().toISOString(),
+              error: null,
+            };
+          },
+          limaCommandRunner: async (_bin, args) => {
+            linuxLimaCalls.push(args);
+            if (args[0] === 'list') {
+              return {
+                stdout: '{"name":"claudedeck-base","status":"Running"}\n',
+                stderr: '',
+              };
+            }
+            if (args.includes('--check-versions')) {
+              return {
+                stdout:
+                  '{"claudeDesktopVersion":"0.9.2","claudeCodeInstalledVersion":"1.0.25"}\n',
+                stderr: '',
+              };
+            }
+            return { stdout: '', stderr: '' };
+          },
+        },
+      );
+
+      expect(upgradeLinuxRes.exitCode).toBe(0);
+      expect(await checkLocalPortListening(mixedPort)).toBe(false);
+      const upgradeReport = JSON.parse(upgradeLinuxRes.stdout) as CliUpgradeGuestReport;
+      expect(upgradeReport.ok).toBe(true);
+      expect(upgradeReport.proxyUrl).toBe(`http://127.0.0.1:${mixedPort}`);
+      expect(upgradeReport.upgradeResult).toMatchObject({
+        ok: true,
+        proxyUrl: `http://127.0.0.1:${mixedPort}`,
+        proxyExitIp: '198.51.100.88',
+        upgradedClaudeDesktop: false,
+        upgradedClaudeCode: true,
+        claudeCodeInstalledVersion: '1.0.25',
+      });
+      expect(
+        linuxLimaCalls.some(
+          (argv) =>
+            argv.includes('--upgrade-claude') &&
+            argv.includes(`http://127.0.0.1:${mixedPort}`) &&
+            argv.includes('--no-desktop'),
+        ),
+      ).toBe(true);
+
+      // 3. Fail-closed enforcement: unbound profile & failed egress NEVER invoke Lima guest scripts and ALWAYS stop temporary sidecar
+      let blockedLimaInvocations = 0;
+      const unboundUpgradeRes = await runCliCommand(
+        ['upgrade-guest', '--proxy-profile', 'Upgrade-Unbound', '--check-only'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          limaHomeDir: limaRootDir,
+          limaCommandRunner: async () => {
+            blockedLimaInvocations += 1;
+            return { stdout: '', stderr: '' };
+          },
+        },
+      );
+      expect(unboundUpgradeRes.exitCode).toBe(1);
+      expect(unboundUpgradeRes.stderr).toMatch(/Fail-closed.*no bound proxy/i);
+      expect(blockedLimaInvocations).toBe(0);
+
+      let sidecarStartedBeforeFailClosed = false;
+      const failedEgressRes = await runCliCommand(
+        ['upgrade-guest', '--proxy-profile', 'Upgrade-Proxy-US', '--json'],
+        {
+          dataDir,
+          homeDir: fakeHome,
+          platform: 'darwin',
+          limaHomeDir: limaRootDir,
+          mihomoBinaryPath: '',
+          verifyExitFn: async (opts) => {
+            sidecarStartedBeforeFailClosed = await checkLocalPortListening(opts.mixedPort);
+            return {
+              ok: false,
+              exitIp: null,
+              countryCode: null,
+              countryName: null,
+              city: null,
+              asn: null,
+              timezone: null,
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: null,
+              checkedAt: new Date().toISOString(),
+              error: 'Fail-closed: simulated upstream proxy timeout',
+            };
+          },
+          limaCommandRunner: async () => {
+            blockedLimaInvocations += 1;
+            return { stdout: '', stderr: '' };
+          },
+        },
+      );
+      expect(failedEgressRes.exitCode).toBe(1);
+      expect(sidecarStartedBeforeFailClosed).toBe(true);
+      expect(await checkLocalPortListening(mixedPort)).toBe(false);
+      expect(blockedLimaInvocations).toBe(0);
+      expect(failedEgressRes.stdout).not.toContain('TOP_SECRET_UPGRADE_PROXY_PASSWORD');
+      const failedReport = JSON.parse(failedEgressRes.stdout) as CliUpgradeGuestReport;
+      expect(failedReport.ok).toBe(false);
+      expect(failedReport.error).toMatch(/Fail-closed/i);
+
+      if (process.platform !== 'win32') {
+        const symlinkLimaDir = path.join(fakeHome, 'symlink-lima-root');
+        await fsp.symlink(limaRootDir, symlinkLimaDir);
+        const symLimaExec = await runCliCommand(
+          ['exec', 'Upgrade-Proxy-US', '--json', '--', 'echo', 'hi'],
+          {
+            dataDir,
+            homeDir: fakeHome,
+            limaHomeDir: symlinkLimaDir,
+            probeProxyPortFn: async () => true,
+            execFileImpl: async () => ({ exitCode: 0, stdout: 'hi\n', stderr: '' }),
+          },
+        );
+        expect(symLimaExec.exitCode).toBe(1);
+        const symLimaParsed = JSON.parse(symLimaExec.stdout) as CliExecReport;
+        expect(symLimaParsed.ok).toBe(false);
+        expect(symLimaParsed.error).toMatch(/symbolic link/i);
+      }
     });
   });
 });

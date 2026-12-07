@@ -10,6 +10,7 @@ import {
   Info,
   Lock,
   Network,
+  Radar,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -17,6 +18,8 @@ import {
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
+  EgressWatchdogAlert,
+  EgressWatchdogState,
   FleetAuditFinding,
   FleetAuditReport,
   HostRuntimeCapabilities,
@@ -29,12 +32,64 @@ import type {
 } from '@claudedeck/shared';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
 
+function formatBridgeErrorMessage(err: unknown, fallback = 'Unknown error'): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : err === null || err === undefined
+        ? ''
+        : String(err);
+  const stripped = raw
+    .replace(/^(?:Error:\s*)*Error invoking remote method ['"][^'"]+['"]:\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || fallback;
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function redactWatchdogText(raw: string): string {
+  return raw
+    .replace(/\/Users\/[^/\s"']+(?=\/|$)/gi, '~')
+    .replace(/\/home\/[^/\s"']+(?=\/|$)/gi, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+(?=\\|$)/gi, '~');
+}
+
+function formatWatchdogTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '--';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '--';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatWatchdogReasonLabel(
+  reason: EgressWatchdogAlert['reason'],
+  isEn: boolean,
+): string {
+  switch (reason) {
+    case 'ip-changed':
+      return isEn ? 'Exit IP Changed' : '出口 IP 漂移';
+    case 'asn-changed':
+      return isEn ? 'ASN Changed' : 'ASN 运营商变更';
+    case 'country-or-tz-changed':
+      return isEn ? 'Country / TZ Changed' : '国家或时区突变';
+    case 'fleet-ip-collision':
+      return isEn ? 'Fleet IP Collision' : '并发同 IP 碰撞';
+    case 'probe-failed':
+      return isEn ? 'Probe Failed' : '出口探测失败';
+    default:
+      return String(reason);
+  }
 }
 
 const STORAGE_CATEGORY_LABELS_ZH: Readonly<Record<StorageCategoryId, string>> = {
@@ -84,9 +139,18 @@ export function SecurityGuardrailsView({
   } | null>(null);
   const auditReqSeqRef = useRef(0);
   const storageReqSeqRef = useRef(0);
+  const watchdogReqSeqRef = useRef(0);
   const localBatchVerifyingRef = useRef(false);
   const pruningRef = useRef(false);
+  const watchdogBusyRef = useRef(false);
   const isBatchVerifying = batchVerifying || localBatchVerifying;
+
+  // EgressDriftWatchdog live circuit-breaker state
+  const [watchdogState, setWatchdogState] = useState<EgressWatchdogState | null>(null);
+  const [watchdogBusyAction, setWatchdogBusyAction] = useState<
+    'status' | 'probe-now' | 'clear-alerts' | null
+  >(null);
+  const [watchdogError, setWatchdogError] = useState<string | null>(null);
 
   // Storage & Cache Hygiene state
   const [storageReport, setStorageReport] = useState<StorageDiagnosticsReport | null>(null);
@@ -105,8 +169,52 @@ export function SecurityGuardrailsView({
     return () => {
       auditReqSeqRef.current += 1;
       storageReqSeqRef.current += 1;
+      watchdogReqSeqRef.current += 1;
     };
   }, []);
+
+  const fetchWatchdogStatus = useCallback(async () => {
+    if (typeof api?.manageEgressWatchdog !== 'function') return;
+    const reqId = ++watchdogReqSeqRef.current;
+    try {
+      const nextState = await api.manageEgressWatchdog({ action: 'status' });
+      if (reqId !== watchdogReqSeqRef.current) return;
+      setWatchdogState(nextState);
+    } catch (err) {
+      if (reqId !== watchdogReqSeqRef.current) return;
+      setWatchdogError(formatBridgeErrorMessage(err, 'Failed to load watchdog status'));
+    }
+  }, [api]);
+
+  const handleWatchdogAction = async (action: 'probe-now' | 'clear-alerts') => {
+    if (watchdogBusyRef.current || typeof api?.manageEgressWatchdog !== 'function') return;
+    watchdogBusyRef.current = true;
+    setWatchdogBusyAction(action);
+    setWatchdogError(null);
+    const reqId = ++watchdogReqSeqRef.current;
+    try {
+      const nextState = await api.manageEgressWatchdog({ action });
+      if (reqId === watchdogReqSeqRef.current) {
+        setWatchdogState(nextState);
+      }
+      if (action === 'probe-now') {
+        await onRefresh?.();
+        await runFleetAudit();
+      }
+    } catch (err) {
+      if (reqId === watchdogReqSeqRef.current) {
+        setWatchdogError(
+          formatBridgeErrorMessage(
+            err,
+            t('执行监控操作失败', 'Failed to execute watchdog action'),
+          ),
+        );
+      }
+    } finally {
+      watchdogBusyRef.current = false;
+      setWatchdogBusyAction(null);
+    }
+  };
 
   const scanStorageDiagnostics = useCallback(async () => {
     if (typeof api?.getStorageDiagnostics !== 'function') return;
@@ -119,7 +227,7 @@ export function SecurityGuardrailsView({
       setStorageReport(report);
     } catch (err) {
       if (reqId !== storageReqSeqRef.current) return;
-      setStorageError(err instanceof Error ? err.message : String(err));
+      setStorageError(formatBridgeErrorMessage(err, 'Failed to scan storage diagnostics'));
     } finally {
       if (reqId === storageReqSeqRef.current) {
         setScanningStorage(false);
@@ -145,7 +253,9 @@ export function SecurityGuardrailsView({
       }
     } catch (err) {
       if (reqId === storageReqSeqRef.current) {
-        setStorageError(err instanceof Error ? err.message : String(err));
+        setStorageError(
+          formatBridgeErrorMessage(err, t('清理缓存失败', 'Failed to prune caches')),
+        );
       }
     } finally {
       pruningRef.current = false;
@@ -170,7 +280,7 @@ export function SecurityGuardrailsView({
       setAuditReport(report);
     } catch (err) {
       if (reqId !== auditReqSeqRef.current) return;
-      setAuditError(err instanceof Error ? err.message : String(err));
+      setAuditError(formatBridgeErrorMessage(err, 'Failed to run fleet audit'));
     } finally {
       if (reqId === auditReqSeqRef.current) {
         setAuditing(false);
@@ -214,7 +324,8 @@ export function SecurityGuardrailsView({
 
   useEffect(() => {
     void runFleetAudit();
-  }, [runFleetAudit, securityProfileFingerprint]);
+    void fetchWatchdogStatus();
+  }, [runFleetAudit, fetchWatchdogStatus, securityProfileFingerprint]);
 
   const handleVerifyAllEgressClick = async () => {
     if (isBatchVerifying || localBatchVerifyingRef.current) return;
@@ -246,11 +357,12 @@ export function SecurityGuardrailsView({
     } catch (err) {
       await onRefresh?.();
       await runFleetAudit();
+      const reason = formatBridgeErrorMessage(err);
       setLocalBatchNotice({
         tone: 'error',
         message: t(
-          `批量出口验证失败：${err instanceof Error ? err.message : String(err)}`,
-          `Batch egress verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          `批量出口验证失败：${reason}`,
+          `Batch egress verification failed: ${reason}`,
         ),
       });
     } finally {
@@ -390,12 +502,6 @@ export function SecurityGuardrailsView({
               </>
             )}
           </h1>
-          <p className="page-subtitle">
-            {t(
-              '网络防直连泄漏、出口时区与语言锁、白名单挂载与硬件指纹碰撞审计',
-              'Fail-closed routing, exit timezone & guest locale locks, jailed mounts, and fleet fingerprint collision audit',
-            )}
-          </p>
         </div>
         <span className={headerBadge.className} data-testid="guardrails-header-badge">
           {headerBadge.icon === 'shield-alert' ? (
@@ -799,6 +905,192 @@ export function SecurityGuardrailsView({
               'Running fleet-wide anti-correlation audit...',
             )}
           </span>
+        )}
+      </div>
+
+      {/* EgressDriftWatchdog Live Circuit-Breaker Panel */}
+      <div
+        className="card cd-watchdog-card"
+        aria-label="Egress Drift Watchdog"
+        data-testid="egress-watchdog-card"
+      >
+        <div className="card__header">
+          <div className="cell-stack" style={{ gap: '0.3rem' }}>
+            <div className="badge-row">
+              <Radar size={15} aria-hidden="true" />
+              <h2 className="card__title">
+                {isEn ? (
+                  'Egress Drift Watchdog'
+                ) : (
+                  <>
+                    实时出口漂移监控与同 IP 碰撞熔断器
+                    <span className="sr-only"> (Egress Drift Watchdog)</span>
+                  </>
+                )}
+              </h2>
+              <span
+                className={watchdogState?.running ? 'badge badge--ok' : 'badge'}
+                data-testid="watchdog-status-pill"
+              >
+                <span
+                  className={
+                    watchdogState?.running ? 'status-dot status-dot--ok' : 'status-dot'
+                  }
+                  aria-hidden="true"
+                />
+                {watchdogState?.running
+                  ? t('巡检运行中', 'Monitoring Active')
+                  : t('待命', 'Standby')}
+              </span>
+            </div>
+            <span className="field__hint">
+              {t(
+                '持续巡检运行态隔离环境的公网出口 IP、ASN 与时区；一旦发生漂移或跨账号同 IP 碰撞立即熔断阻断直连风险',
+                'Continuously sweeps active profiles for exit IP, ASN, or country/TZ drift and concurrent fleet IP collisions, severing sessions fail-closed',
+              )}
+            </span>
+          </div>
+
+          <div className="toolbar-group">
+            <button
+              type="button"
+              className="btn btn--sm btn--primary"
+              data-testid="watchdog-probe-now-btn"
+              disabled={
+                watchdogBusyAction !== null ||
+                typeof api?.manageEgressWatchdog !== 'function'
+              }
+              onClick={() => void handleWatchdogAction('probe-now')}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              {watchdogBusyAction === 'probe-now'
+                ? t('巡检中...', 'Sweeping...')
+                : t('立即巡检', 'Probe Now')}
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              data-testid="watchdog-clear-alerts-btn"
+              disabled={
+                watchdogBusyAction !== null ||
+                !watchdogState ||
+                watchdogState.alerts.length === 0 ||
+                typeof api?.manageEgressWatchdog !== 'function'
+              }
+              onClick={() => void handleWatchdogAction('clear-alerts')}
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              {t('清空记录', 'Clear Alerts')}
+            </button>
+          </div>
+        </div>
+
+        {watchdogError ? (
+          <div role="alert" className="alert alert--error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{redactWatchdogText(watchdogError)}</span>
+          </div>
+        ) : null}
+
+        <div className="grid-4">
+          <div className="kv-item">
+            <span className="kv-item__key">
+              {t('监控中活跃会话', 'Monitored Active Sessions')}
+            </span>
+            <span className="kv-item__val mono" data-testid="watchdog-monitored-count">
+              {watchdogState ? watchdogState.monitoredProfileIds.length : 0}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-item__key">{t('累计巡检次数', 'Total Sweeps')}</span>
+            <span className="kv-item__val mono" data-testid="watchdog-total-sweeps">
+              {watchdogState ? watchdogState.totalSweeps : 0}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-item__key">{t('累计熔断会话', 'Total Severed Sessions')}</span>
+            <span className="kv-item__val">
+              <span
+                className={
+                  (watchdogState?.totalSeveredCount ?? 0) > 0
+                    ? 'badge badge--err mono'
+                    : 'badge badge--ok mono'
+                }
+                data-testid="watchdog-severed-count"
+              >
+                {watchdogState ? watchdogState.totalSeveredCount : 0}
+              </span>
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-item__key">{t('最近巡检时间', 'Last Sweep')}</span>
+            <span className="kv-item__val mono">
+              {watchdogState?.lastSweepAt
+                ? formatWatchdogTimestamp(watchdogState.lastSweepAt)
+                : t('尚未执行', 'Not yet run')}
+            </span>
+          </div>
+        </div>
+
+        {watchdogState && watchdogState.alerts.length > 0 ? (
+          <div className="cell-stack" style={{ gap: '0.55rem' }}>
+            {watchdogState.alerts.map((alertItem) => (
+              <div
+                key={alertItem.id}
+                className="audit-finding audit-finding--critical cd-watchdog-alert"
+                data-testid={`watchdog-alert-${alertItem.id}`}
+              >
+                <div className="card__header">
+                  <div className="badge-row">
+                    <ShieldAlert
+                      size={14}
+                      style={{ color: 'var(--status-err)' }}
+                      aria-hidden="true"
+                    />
+                    <strong>{alertItem.profileName}</strong>
+                    <span className="badge badge--err">
+                      {formatWatchdogReasonLabel(alertItem.reason, isEn)}
+                    </span>
+                    <span className="badge mono">{alertItem.reason}</span>
+                  </div>
+                  <span className="badge mono">
+                    {formatWatchdogTimestamp(alertItem.severedAt)}
+                  </span>
+                </div>
+
+                <div className="badge-row">
+                  <span className="badge mono">
+                    IP: {alertItem.previousExitIp ?? '--'} → {alertItem.currentExitIp ?? '--'}
+                  </span>
+                  {alertItem.previousAsn || alertItem.currentAsn ? (
+                    <span className="badge mono">
+                      ASN: {alertItem.previousAsn ?? '--'} → {alertItem.currentAsn ?? '--'}
+                    </span>
+                  ) : null}
+                  {alertItem.collidingProfileId ? (
+                    <span className="badge badge--warn mono">
+                      {t('碰撞对象', 'Collided With')}:{' '}
+                      {resolveProfileLabel(alertItem.collidingProfileId)}
+                    </span>
+                  ) : null}
+                </div>
+
+                <p className="audit-finding__summary">
+                  {redactWatchdogText(alertItem.detail)}
+                </p>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div role="status" className="alert alert--ok">
+            <CheckCircle2 size={15} aria-hidden="true" />
+            <span>
+              {t(
+                '当前零出口漂移、零同 IP 碰撞熔断记录。',
+                'Zero egress drift or concurrent IP collision circuit-breaker events recorded.',
+              )}
+            </span>
+          </div>
         )}
       </div>
 

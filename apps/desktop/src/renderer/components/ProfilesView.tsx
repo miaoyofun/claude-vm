@@ -844,12 +844,6 @@ export function ProfilesView({
               </>
             )}
           </h1>
-          <p className="page-subtitle">
-            {t(
-              '每个环境拥有独立硬件指纹、代理端口、出口时区与独立语言隔离',
-              'Dedicated hardware fingerprint, isolated proxy port, exit timezone alignment, and guest locale per profile',
-            )}
-          </p>
         </div>
         <div className="toolbar-group">
           {proxyNodes.length === 0 ? (
@@ -1267,12 +1261,6 @@ export function ProfilesView({
               </>
             )}
           </h2>
-          <p className="empty-state__desc">
-            {t(
-              '为每个 Claude 账号配置独立硬件指纹、代理端口与出口时区。默认强制开启 MATCH,REJECT 防泄漏与独立语言隔离。',
-              'Configure isolated hardware fingerprints, dedicated proxy ports, and exit-aligned timezones for each Claude account with MATCH,REJECT leak protection.',
-            )}
-          </p>
           <div className="toolbar-group">
             <button type="button" className="btn btn--primary" onClick={onOpenCreateModal}>
               <Plus size={15} aria-hidden="true" />
@@ -1682,21 +1670,41 @@ export function ProfilesView({
                               </button>
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              className="btn btn--sm btn--success"
-                              disabled={isBusy}
-                              onClick={() => onLaunchProfile(profile.id)}
-                            >
-                              <Play size={13} aria-hidden="true" />
-                              {isEn ? (
-                                'Launch'
-                              ) : (
-                                <>
-                                  启动<span className="sr-only"> (Launch)</span>
-                                </>
-                              )}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn--sm btn--success"
+                                disabled={isBusy}
+                                onClick={() => onLaunchProfile(profile.id)}
+                              >
+                                <Play size={13} aria-hidden="true" />
+                                {isEn ? (
+                                  'Launch'
+                                ) : (
+                                  <>
+                                    启动<span className="sr-only"> (Launch)</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--sm"
+                                onClick={() => onOpenWorkbench(profile.id)}
+                                title={t(
+                                  '查看该隔离环境工作台',
+                                  'Open profile workbench',
+                                )}
+                              >
+                                <MonitorPlay size={13} aria-hidden="true" />
+                                {isEn ? (
+                                  'Workbench'
+                                ) : (
+                                  <>
+                                    进入工作台<span className="sr-only"> (Workbench)</span>
+                                  </>
+                                )}
+                              </button>
+                            </>
                           )}
 
                           <button
@@ -1858,10 +1866,6 @@ export function ProfilesView({
         open={exportModalOpen}
         disableClose={exportBusy}
         title={t('导出加密备份 .cdeck', 'Export Encrypted .cdeck Backup')}
-        subtitle={t(
-          '使用 scrypt + AES-256-GCM 加密打包所选环境配置，支持跨设备安全迁移',
-          'Encrypt selected profiles with scrypt + AES-256-GCM for safe cross-device migration',
-        )}
         onClose={closeExportBackupModal}
         footer={
           <>

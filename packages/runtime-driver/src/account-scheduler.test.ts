@@ -735,4 +735,78 @@ describe('selectNextClaudeAccount', () => {
     expect(priorityDecision.selectedProfileId).toBe(expired5hExhausted.id);
     expect(priorityDecision.rankedCandidates[0]?.fiveHourUsagePercent).toBe(0);
   });
+
+  it('skips future rateLimitedUntil accounts with exact cooldown reason and recovers automatically once cooldown/reset window elapses (supporting nowMs)', () => {
+    const nowMs = fixedNow.getTime();
+    const futureCooldownIso = '2026-12-04T20:15:00.000Z';
+    const expiredCooldownIso = '2026-12-04T19:59:59.000Z';
+    const boundaryCooldownIso = fixedNow.toISOString();
+
+    const rateLimitedFuture = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000101',
+      name: 'Future Cooldown Account',
+      claudeAccount: {
+        priority: 1,
+        fiveHourUsagePercent: 99,
+        sevenDayUsagePercent: 20,
+        rateLimitedUntil: futureCooldownIso,
+        quotaResetAt: futureCooldownIso,
+      },
+    });
+
+    const recoveredCooldownAndReset = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000102',
+      name: 'Recovered Cooldown + 5h Reset Account',
+      claudeAccount: {
+        priority: 50,
+        fiveHourUsagePercent: 97, // >= maxFiveHourPercent, but quotaResetAt already elapsed!
+        sevenDayUsagePercent: 15,
+        rateLimitedUntil: expiredCooldownIso,
+        quotaResetAt: expiredCooldownIso,
+      },
+    });
+
+    const exactBoundaryCooldown = createDispatchTestProfile({
+      id: '00000000-0000-4000-8000-000000000103',
+      name: 'Exact Boundary Cooldown Account',
+      claudeAccount: {
+        priority: 100,
+        fiveHourUsagePercent: 20,
+        sevenDayUsagePercent: 20,
+        rateLimitedUntil: boundaryCooldownIso, // == nowMs -> cooldown elapsed
+      },
+    });
+
+    // Test passing nowMs inside options object
+    const decisionViaOption = selectNextClaudeAccount(
+      [rateLimitedFuture, exactBoundaryCooldown, recoveredCooldownAndReset],
+      { strategy: 'balanced', nowMs },
+    );
+
+    expect(decisionViaOption.selectedProfileId).toBe(recoveredCooldownAndReset.id);
+    expect(decisionViaOption.decidedAt).toBe(fixedNow.toISOString());
+    expect(decisionViaOption.skippedProfiles).toEqual([
+      {
+        profileId: rateLimitedFuture.id,
+        profileName: rateLimitedFuture.name,
+        reason: `Rate-limited until ${futureCooldownIso}`,
+      },
+    ]);
+    expect(decisionViaOption.rankedCandidates.map((c) => c.profileId)).toEqual([
+      recoveredCooldownAndReset.id,
+      exactBoundaryCooldown.id,
+    ]);
+    expect(decisionViaOption.rankedCandidates[0]?.fiveHourUsagePercent).toBe(0);
+
+    // Also test passing nowMs as 3rd parameter
+    const decisionViaThirdArg = selectNextClaudeAccount(
+      [rateLimitedFuture, recoveredCooldownAndReset],
+      { strategy: 'priority-order' },
+      nowMs,
+    );
+    expect(decisionViaThirdArg.selectedProfileId).toBe(recoveredCooldownAndReset.id);
+    expect(decisionViaThirdArg.skippedProfiles[0]?.reason).toBe(
+      `Rate-limited until ${futureCooldownIso}`,
+    );
+  });
 });

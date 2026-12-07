@@ -6,10 +6,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   BrowserWindow: class {},
+  WebContentsView: class {},
   Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
   app: undefined,
   clipboard: { readText: async () => '', writeText: async () => undefined },
-  dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+  dialog: {
+    showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+    showSaveDialog: async () => ({ canceled: true, filePath: undefined }),
+  },
   ipcMain: { handle: () => undefined },
   nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
   nativeTheme: { shouldUseDarkColors: true, on: () => undefined, removeListener: () => undefined },
@@ -17,6 +21,7 @@ vi.mock('electron', () => ({
   safeStorage: null,
   screen: undefined,
   session: { defaultSession: {} },
+  shell: { showItemInFolder: () => undefined },
 }));
 
 import { generateFingerprint } from '@claudedeck/fingerprint';
@@ -189,11 +194,18 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 57 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(57);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 71 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(71);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
+    expect(indexSource).toContain("app.commandLine.appendSwitch('disable-quic')");
+    expect(indexSource).toContain('app.configureHostResolver');
+    expect(indexSource).toContain('enableDnsOverHttps: false');
+    expect(indexSource).toContain('enableBuiltInDnsClient: false');
+    expect(indexSource).toContain("accelerator: 'CmdOrCtrl+Shift+Y'");
+    expect(indexSource).toContain('shell.showItemInFolder');
+    expect(indexSource).not.toContain('shell.openPath');
     expect(indexSource).toContain("process.platform === 'darwin' ? null : safeStorage");
     expect(indexSource).toContain("'claude-vm-data'");
     expect(indexSource).toContain('buildMainConsoleCsp');
@@ -241,21 +253,84 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('TRANSLATION_GET_STREAM');
     expect(indexSource).toContain('TRANSLATION_CLEAR_STREAM');
     expect(indexSource).toContain('TRANSLATION_CONTROL_VNC');
+    expect(indexSource).toContain('TRANSLATION_EXPORT_HISTORY');
+    expect(indexSource).toContain('PROXIES_UPDATE_SOURCE');
+    expect(indexSource).toContain('ACCOUNTS_HANDOFF_SESSION');
+    expect(indexSource).toContain('RUNTIME_LIST_GUEST_FILES');
+    expect(indexSource).toContain('RUNTIME_PULL_GUEST_FILE');
+    expect(indexSource).toContain('RUNTIME_GUEST_PACKAGE_INFO');
+    expect(indexSource).toContain('RUNTIME_UPGRADE_GUEST_PACKAGES');
+    expect(indexSource).toContain('RUNTIME_MANAGE_SNAPSHOTS');
+    expect(indexSource).toContain('RUNTIME_PROVISION_REMOTE_VPS');
+    expect(indexSource).toContain('SECURITY_WATCHDOG_STATUS');
+    expect(indexSource).toContain('APP_CHECK_UPDATES');
+    expect(indexSource).toContain('APP_INSTALL_UPDATE');
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.PROXIES_UPDATE_SOURCE\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.ACCOUNTS_HANDOFF_SESSION\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_GUEST_PACKAGE_INFO\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_UPGRADE_GUEST_PACKAGES\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_MANAGE_SNAPSHOTS\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_PROVISION_REMOTE_VPS\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.SECURITY_WATCHDOG_STATUS\b/,
+    );
+    expect(indexSource).toMatch(/\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.APP_CHECK_UPDATES\b/);
+    expect(indexSource).toMatch(/\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.APP_INSTALL_UPDATE\b/);
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.RUNTIME_LIST_GUEST_FILES\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.RUNTIME_PULL_GUEST_FILE\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.TRANSLATION_EXPORT_HISTORY\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.BROWSER_EMBEDDED_MANAGE\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.TERMINAL_GUEST_MANAGE\b/,
+    );
+    expect(indexSource).toContain('EmbeddedBrowserManager');
+    expect(indexSource).toContain('setEmbeddedBrowserManager');
+    expect(indexSource).toContain('broadcastEmbeddedBrowserState');
+    expect(indexSource).toContain('broadcastWorkbenchNavigate');
+    expect(indexSource).toContain('broadcastGuestTerminalEvent');
     expect(indexSource).toContain('computeVncSplitWorkspaceBounds');
     expect(indexSource).toContain('fullscreenable: false');
     expect(indexSource).not.toContain('clipboard-sanitized-write');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 57)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 71)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(57);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(71);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
     expect(preloadSource).toContain('claudedeck:event:vnc-control');
+    expect(preloadSource).toContain('claudedeck:event:embedded-browser-state');
+    expect(preloadSource).toContain('claudedeck:event:workbench-navigate');
+    expect(preloadSource).toContain('claudedeck:event:guest-terminal');
     expect(preloadSource).toContain('onStateChanged');
     expect(preloadSource).toContain('onVncControlCommand');
+    expect(preloadSource).toContain('onEmbeddedBrowserState');
+    expect(preloadSource).toContain('onWorkbenchNavigate');
+    expect(preloadSource).toContain('onGuestTerminalEvent');
+    expect(preloadSource).toContain('manageEmbeddedBrowser');
+    expect(preloadSource).toContain('manageGuestTerminal');
     expect(preloadSource).toContain('removeListener');
     expect(preloadSource).toContain('getStorageDiagnostics');
     expect(preloadSource).toContain('pruneCaches');
@@ -270,6 +345,18 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('getProfileTranslationStream');
     expect(preloadSource).toContain('clearProfileTranslationStream');
     expect(preloadSource).toContain('controlVncDesktop');
+    expect(preloadSource).toContain('updateProxySource');
+    expect(preloadSource).toContain('handoffAccountSession');
+    expect(preloadSource).toContain('listGuestFiles');
+    expect(preloadSource).toContain('pullGuestFile');
+    expect(preloadSource).toContain('getGuestPackageInfo');
+    expect(preloadSource).toContain('upgradeGuestPackages');
+    expect(preloadSource).toContain('manageProfileSnapshots');
+    expect(preloadSource).toContain('provisionRemoteVps');
+    expect(preloadSource).toContain('manageEgressWatchdog');
+    expect(preloadSource).toContain('exportTranslationHistory');
+    expect(preloadSource).toContain('checkAppUpdates');
+    expect(preloadSource).toContain('installAppUpdate');
 
     expect(indexSource).toContain("protocol.handle('file'");
     expect(indexSource).toContain('fs.realpathSync.native');

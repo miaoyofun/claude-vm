@@ -1364,8 +1364,9 @@ exit 1
       `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${openUrlLog}"\n`,
       { mode: 0o755 },
     );
+    const mockOAuthDeliverPath = path.join(helperDir, 'oauth-deliver');
     await fs.promises.writeFile(
-      path.join(sysBinDir, 'claude-desktop'),
+      mockOAuthDeliverPath,
       `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${claudeDesktopLog}"\n`,
       { mode: 0o755 },
     );
@@ -1380,6 +1381,7 @@ exit 1
       .replace(/\\\$/g, '$')
       .replaceAll('${CLEAN_SYSTEM_FALLBACK_PATH}', `${sysBinDir}:/usr/bin:/bin`)
       .replaceAll('${OPEN_URL_PATH}', mockOpenUrlPath)
+      .replaceAll('${INNER_OAUTH_DELIVER}', mockOAuthDeliverPath)
       .replaceAll('/usr/bin/xdg-open', mockSysXdgOpenPath)
       .replaceAll('${VNC_DISPLAY}', ':2')
       .replaceAll('${WS_XAUTH}', '/tmp/ws-xauth')
@@ -1407,13 +1409,17 @@ exit 1
     await execFileAsync('bash', [xdgWrapperPath, 'claude://claude.ai/magic-link#tok123'], {
       env: xdgEnv,
     });
-    const waitDeadline = Date.now() + 1_500;
-    while (!fs.existsSync(claudeDesktopLog) && Date.now() < waitDeadline) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
     expect(fs.readFileSync(claudeDesktopLog, 'utf8')).toContain(
-      '--force-device-scale-factor=2 claude://claude.ai/magic-link#tok123',
+      'claude-uri claude://claude.ai/magic-link#tok123',
     );
+
+    // Fails closed if oauth-deliver helper is unavailable (never falls back to unvalidated direct launch)
+    await fs.promises.unlink(mockOAuthDeliverPath);
+    await expect(
+      execFileAsync('bash', [xdgWrapperPath, 'claude://claude.ai/magic-link#tok123'], {
+        env: xdgEnv,
+      }),
+    ).rejects.toMatchObject({ code: 1 });
 
     await execFileAsync('bash', [xdgWrapperPath, '/tmp/local-notes.txt'], { env: xdgEnv });
     const sysLogContent = fs.readFileSync(sysXdgOpenLog, 'utf8');

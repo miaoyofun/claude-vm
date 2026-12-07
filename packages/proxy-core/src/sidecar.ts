@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import * as dgram from 'node:dgram';
 import * as fs from 'node:fs';
@@ -12,7 +12,6 @@ import type * as stream from 'node:stream';
 import * as tls from 'node:tls';
 import {
   buildIsolatedHostToolEnv,
-  type ProxyBinding,
   type ProxyChain,
   type ProxyNode,
 } from '@claudedeck/shared';
@@ -20,11 +19,13 @@ import {
   compileMihomoConfig,
   validateProxyChainCompatibility,
   type CompileMihomoParams,
+  type CompileProfileBindingInput,
 } from './compiler.js';
 
 const DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_PORT_READY_TIMEOUT_MS = 2_500;
 const DEFAULT_FOREIGN_PORT_PROBE_TIMEOUT_MS = 200;
+const DEFAULT_CONTROLLER_TIMEOUT_MS = 1_500;
 const MAX_STDERR_RING_BYTES = 16 * 1024;
 const DEFAULT_FALLBACK_DNS_TARGET = { host: '1.1.1.1', port: 53 } as const;
 
@@ -55,11 +56,17 @@ export interface ApplyMihomoResult {
   fallbackBridgePorts: number[];
 }
 
+export interface CloseActiveConnectionsResult {
+  closedCount: number;
+}
+
 interface ActiveLocalBridge {
   port: number;
   key: string;
+  profileId: string;
   fingerprint: string;
   isListening: () => boolean;
+  severActiveSockets: () => number;
   close: () => Promise<void>;
 }
 
@@ -69,6 +76,8 @@ interface ActiveMihomoInstance {
   listenHost: string;
   mixedPort: number;
   dnsPort: number;
+  controllerPort: number;
+  controllerSecret: string;
   fingerprint: string;
   configPath: string;
   dataDir: string;
@@ -1310,12 +1319,14 @@ function startLocalMixedBridge(
   listenAddress: string,
   upstreamHops: readonly ProxyNode[],
   handshakeTimeoutMs = DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS,
+  profileId = '',
 ): Promise<ActiveLocalBridge> {
   return new Promise((resolve, reject) => {
     const bindHost = stripHostBrackets(listenAddress) || '127.0.0.1';
     const upstreamNode = upstreamHops[0]!;
     const extraHops = upstreamHops.slice(1);
     const activeSockets = new Set<net.Socket>();
+    const clientSockets = new Set<net.Socket>();
 
     const httpServer = http.createServer((req, res) => {
       // Forward plain HTTP proxy requests strictly through upstreamHops (never direct!)
@@ -1530,12 +1541,14 @@ function startLocalMixedBridge(
 
     const netServer = net.createServer((clientSocket) => {
       activeSockets.add(clientSocket);
+      clientSockets.add(clientSocket);
       const initialDataTimer = setTimeout(() => {
         clientSocket.destroy();
       }, handshakeTimeoutMs);
       clientSocket.once('close', () => {
         clearTimeout(initialDataTimer);
         activeSockets.delete(clientSocket);
+        clientSockets.delete(clientSocket);
       });
       clientSocket.on('error', () => clientSocket.destroy());
 
@@ -1577,6 +1590,7 @@ function startLocalMixedBridge(
       resolve({
         port: dedicatedPort,
         key: `${bindHost}:${dedicatedPort}`,
+        profileId,
         fingerprint: computeFallbackBridgeFingerprint(
           'mixed',
           bindHost,
@@ -1584,6 +1598,26 @@ function startLocalMixedBridge(
           upstreamHops,
         ),
         isListening: () => !closed && netServer.listening,
+        severActiveSockets: () => {
+          const clientSnapshot = Array.from(clientSockets);
+          const allSnapshot = Array.from(activeSockets);
+          clientSockets.clear();
+          activeSockets.clear();
+          let severedClients = 0;
+          for (const cs of clientSnapshot) {
+            if (!cs.destroyed) {
+              severedClients += 1;
+            }
+          }
+          let severedAny = 0;
+          for (const s of allSnapshot) {
+            if (!s.destroyed) {
+              s.destroy();
+              severedAny += 1;
+            }
+          }
+          return severedClients > 0 ? severedClients : severedAny;
+        },
         close: () => {
           if (closed) {
             return Promise.resolve();
@@ -1613,10 +1647,12 @@ function startLocalDnsBridge(
   upstreamHops: readonly ProxyNode[] | null,
   dnsTarget: { host: string; port: number },
   handshakeTimeoutMs = DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS,
+  profileId = '',
 ): Promise<ActiveLocalBridge> {
   return new Promise((resolve, reject) => {
     const bindHost = stripHostBrackets(listenAddress) || '127.0.0.1';
     const activeSockets = new Set<net.Socket>();
+    const clientSockets = new Set<net.Socket>();
     let closed = false;
     let udpBound = false;
 
@@ -1629,7 +1665,11 @@ function startLocalDnsBridge(
       }
 
       activeSockets.add(clientSocket);
-      clientSocket.once('close', () => activeSockets.delete(clientSocket));
+      clientSockets.add(clientSocket);
+      clientSocket.once('close', () => {
+        activeSockets.delete(clientSocket);
+        clientSockets.delete(clientSocket);
+      });
       clientSocket.pause();
 
       const timer = setTimeout(() => {
@@ -1749,6 +1789,7 @@ function startLocalDnsBridge(
         resolve({
           port: dedicatedDnsPort,
           key: `${bindHost}:${dedicatedDnsPort}`,
+          profileId,
           fingerprint: computeFallbackBridgeFingerprint(
             'dns',
             bindHost,
@@ -1757,6 +1798,26 @@ function startLocalDnsBridge(
             dnsTarget,
           ),
           isListening: () => !closed && tcpServer.listening && udpBound,
+          severActiveSockets: () => {
+            const clientSnapshot = Array.from(clientSockets);
+            const allSnapshot = Array.from(activeSockets);
+            clientSockets.clear();
+            activeSockets.clear();
+            let severedClients = 0;
+            for (const cs of clientSnapshot) {
+              if (!cs.destroyed) {
+                severedClients += 1;
+              }
+            }
+            let severedAny = 0;
+            for (const s of allSnapshot) {
+              if (!s.destroyed) {
+                s.destroy();
+                severedAny += 1;
+              }
+            }
+            return severedClients > 0 ? severedClients : severedAny;
+          },
           close: () => {
             if (closed) {
               return Promise.resolve();
@@ -1800,7 +1861,7 @@ function startLocalDnsBridge(
 }
 
 function resolveFallbackUpstreamHops(
-  binding: ProxyBinding,
+  binding: CompileProfileBindingInput,
   nodeById: ReadonlyMap<string, ProxyNode>,
   chainById: ReadonlyMap<string, ProxyChain>,
 ): ProxyNode[] | null {
@@ -1831,6 +1892,100 @@ function resolveFallbackUpstreamHops(
     return null;
   }
   return [targetNode];
+}
+
+function allocateEphemeralLoopbackPortOnce(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+      server.close((err) => {
+        if (err || port <= 0) {
+          reject(err ?? new Error('Failed to allocate ephemeral loopback port'));
+          return;
+        }
+        resolve(port);
+      });
+    });
+  });
+}
+
+async function allocateDedicatedControllerPort(
+  reservedPorts: ReadonlySet<number>,
+): Promise<number> {
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidate = await allocateEphemeralLoopbackPortOnce();
+    if (!reservedPorts.has(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error('Failed to allocate non-colliding loopback controller port for Mihomo sidecar');
+}
+
+async function closeMihomoControllerConnections(
+  controllerPort: number,
+  controllerSecret: string,
+): Promise<number> {
+  if (!Number.isInteger(controllerPort) || controllerPort < 1 || controllerPort > 65535) {
+    return 0;
+  }
+  const url = `http://127.0.0.1:${controllerPort}/connections`;
+  const headers: Record<string, string> = controllerSecret
+    ? { Authorization: `Bearer ${controllerSecret}` }
+    : {};
+  const signal = AbortSignal.timeout(DEFAULT_CONTROLLER_TIMEOUT_MS);
+
+  let preDeleteCount: number | null = null;
+  try {
+    const getRes = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal,
+    });
+    if (getRes.ok) {
+      const payload = (await getRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (payload !== null && typeof payload === 'object' && 'connections' in payload) {
+        preDeleteCount = Array.isArray(payload.connections) ? payload.connections.length : 0;
+      }
+    }
+  } catch {
+    // Best-effort snapshot count; still attempt DELETE unless signal already timed out
+  }
+
+  if (signal.aborted) {
+    return 0;
+  }
+
+  try {
+    const deleteRes = await fetch(url, {
+      method: 'DELETE',
+      headers,
+      signal,
+    });
+    if (!deleteRes.ok) {
+      return 0;
+    }
+    const rawBody = await deleteRes.text().catch(() => '');
+    const trimmed = rawBody.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof parsed.closedCount === 'number' && Number.isFinite(parsed.closedCount)) {
+          return Math.max(0, Math.trunc(parsed.closedCount));
+        }
+        if (Array.isArray(parsed.connections)) {
+          return parsed.connections.length;
+        }
+      } catch {
+        // Ignore non-JSON body
+      }
+    }
+    return preDeleteCount ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 function probeTcpPortOccupied(
@@ -1939,6 +2094,10 @@ export class MihomoSidecarManager {
   private lastAppliedHash: string | null = null;
   private activeBinaryPath: string | null = null;
   private recentStderr = '';
+  private coldStartOrphansReaped = false;
+  private disposed = false;
+  private readonly trackedChildPids = new Set<number>();
+  private processExitHandler: (() => void) | null = null;
 
   constructor(options: MihomoSidecarOptions) {
     this.workDir = path.resolve(options.workDir);
@@ -2052,6 +2211,49 @@ export class MihomoSidecarManager {
     }
   }
 
+  private registerProcessExitHandler(): void {
+    if (this.processExitHandler !== null) {
+      return;
+    }
+    const handler = () => {
+      const pidsToKill = new Set<number>(this.trackedChildPids);
+      for (const inst of this.mihomoInstances) {
+        const pid = inst.childProcess.pid;
+        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 1) {
+          pidsToKill.add(pid);
+        }
+      }
+      for (const pid of pidsToKill) {
+        if (pid > 1 && pid !== process.pid) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // Ignore ESRCH if child already exited
+          }
+        }
+      }
+    };
+    this.processExitHandler = handler;
+    process.on('exit', handler);
+  }
+
+  private unregisterProcessExitHandlerIfIdle(): void {
+    if (this.processExitHandler === null) {
+      return;
+    }
+    if (this.trackedChildPids.size === 0 && !this.isAnyMihomoInstanceAlive()) {
+      process.off('exit', this.processExitHandler);
+      this.processExitHandler = null;
+    }
+  }
+
+  private forceUnregisterProcessExitHandler(): void {
+    if (this.processExitHandler !== null) {
+      process.off('exit', this.processExitHandler);
+      this.processExitHandler = null;
+    }
+  }
+
   private async spawnIsolatedMihomoInstance(spec: {
     key: string;
     slug: string;
@@ -2059,6 +2261,8 @@ export class MihomoSidecarManager {
     listenHost: string;
     mixedPort: number;
     dnsPort: number;
+    controllerPort: number;
+    controllerSecret: string;
     fingerprint: string;
     yaml: string;
     binaryPath: string;
@@ -2095,6 +2299,21 @@ export class MihomoSidecarManager {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+
+    const spawnedPid =
+      typeof proc.pid === 'number' && Number.isInteger(proc.pid) && proc.pid > 1
+        ? proc.pid
+        : null;
+    if (spawnedPid !== null) {
+      this.trackedChildPids.add(spawnedPid);
+      this.registerProcessExitHandler();
+    }
+    const untrackSpawnedPid = () => {
+      if (spawnedPid !== null) {
+        this.trackedChildPids.delete(spawnedPid);
+      }
+      this.unregisterProcessExitHandlerIfIdle();
+    };
 
     // Drain stdout and bound stderr in a ring buffer so pipe backpressure NEVER deadlocks Mihomo
     proc.stdout?.resume();
@@ -2151,6 +2370,7 @@ export class MihomoSidecarManager {
           }, 1500);
         });
       }
+      untrackSpawnedPid();
       await secureZeroAndUnlink(configPath);
       await withWindowsFileLockRetry(() =>
         fsp.rm(dataDir, { recursive: true, force: true }),
@@ -2163,6 +2383,8 @@ export class MihomoSidecarManager {
       listenHost: spec.listenHost,
       mixedPort: spec.mixedPort,
       dnsPort: spec.dnsPort,
+      controllerPort: spec.controllerPort,
+      controllerSecret: spec.controllerSecret,
       fingerprint: spec.fingerprint,
       configPath,
       dataDir,
@@ -2209,11 +2431,17 @@ export class MihomoSidecarManager {
     };
 
     proc.once('exit', (code, signal) => {
+      untrackSpawnedPid();
       handleUnexpectedDeath(code, signal);
     });
     proc.once('error', () => {
+      untrackSpawnedPid();
       handleUnexpectedDeath(null, null);
     });
+
+    if (spawnedPid !== null) {
+      await this.syncPidFileFromActiveInstances();
+    }
 
     const portsReady = await waitForPortsReady(
       [{ host: spec.listenHost, port: spec.mixedPort }],
@@ -2234,10 +2462,228 @@ export class MihomoSidecarManager {
     return this.runExclusive(() => this.applyConfigUnlocked(params));
   }
 
+  private async execHostProcessTableCommand(
+    cmd: string,
+    args: string[],
+  ): Promise<string> {
+    const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+    const scratchDir = path.join(os.tmpdir(), `claudedeck-mihomo-ps${uidSuffix}`);
+    await ensureSecurePrivateDir(scratchDir).catch(() => {});
+    await ensureSecurePrivateDir(path.join(scratchDir, 'tmp')).catch(() => {});
+    const env = buildIsolatedHostToolEnv({ scratchHomeDir: scratchDir });
+    return new Promise<string>((resolve) => {
+      execFile(
+        cmd,
+        args,
+        {
+          env,
+          timeout: 4000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          resolve(err ? '' : String(stdout ?? ''));
+        },
+      );
+    });
+  }
+
+  private async reapOrphanedMihomoProcesses(): Promise<number> {
+    const activeOwnedPids = new Set<number>([process.pid, ...this.trackedChildPids]);
+    for (const inst of this.mihomoInstances) {
+      if (inst.isAlive() && typeof inst.childProcess.pid === 'number') {
+        activeOwnedPids.add(inst.childProcess.pid);
+      }
+    }
+
+    const verifiedOrphanPids = new Set<number>();
+    const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const uidSuffix = myUid !== null ? `-${myUid}` : '';
+    const runtimeDirMarker = `claudedeck-mihomo-runtime${uidSuffix}`;
+    const matchesOwnedMihomoCmdLine = (cmdLine: string): boolean =>
+      cmdLine.toLowerCase().includes('mihomo') &&
+      (cmdLine.includes(this.volatileRuntimeDir) ||
+        cmdLine.includes(this.workDir) ||
+        cmdLine.includes(runtimeDirMarker));
+
+    // 1. Check PIDs recorded in <workDir>/mihomo.pid before any cleanup removes it
+    const pidFilePath = this.getPidFilePath();
+    try {
+      const st = await fsp.lstat(pidFilePath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= 4096) {
+        const raw = await fsp.readFile(pidFilePath, 'utf8');
+        const candidatePids = raw
+          .split(/\r?\n/)
+          .map((line) => Number.parseInt(line.trim(), 10))
+          .filter((n) => Number.isInteger(n) && n > 1 && !activeOwnedPids.has(n));
+
+        for (const pid of candidatePids) {
+          if (process.platform === 'win32') {
+            const out = await this.execHostProcessTableCommand('tasklist', [
+              '/FI',
+              `PID eq ${pid}`,
+              '/FO',
+              'CSV',
+              '/NH',
+            ]);
+            if (out.toLowerCase().includes('"mihomo.exe"')) {
+              verifiedOrphanPids.add(pid);
+            }
+          } else {
+            const out = await this.execHostProcessTableCommand('ps', [
+              '-ww',
+              '-p',
+              String(pid),
+              '-o',
+              'uid=,command=',
+            ]);
+            const trimmed = out.trim();
+            const match = /^(\d+)\s+(.+)$/s.exec(trimmed);
+            if (match) {
+              const procUid = Number.parseInt(match[1]!, 10);
+              const cmdLine = match[2]!;
+              if (
+                (myUid === null || procUid === myUid) &&
+                matchesOwnedMihomoCmdLine(cmdLine)
+              ) {
+                verifiedOrphanPids.add(pid);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable pidfile
+    }
+
+    // 2. POSIX self-healing scan with -axww (prevents BSD/macOS 80-col truncation and catches prior $TMPDIR / migrated dirs)
+    if (process.platform !== 'win32') {
+      const psAll = await this.execHostProcessTableCommand('ps', [
+        '-axww',
+        '-o',
+        'pid=,uid=,command=',
+      ]);
+      for (const rawLine of psAll.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (
+          !line ||
+          !(
+            line.includes(this.volatileRuntimeDir) ||
+            line.includes(this.workDir) ||
+            line.includes(runtimeDirMarker)
+          )
+        ) {
+          continue;
+        }
+        const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+        if (!match) {
+          continue;
+        }
+        const pid = Number.parseInt(match[1]!, 10);
+        const procUid = Number.parseInt(match[2]!, 10);
+        const cmdLine = match[3]!;
+        if (
+          Number.isInteger(pid) &&
+          pid > 1 &&
+          !activeOwnedPids.has(pid) &&
+          (myUid === null || procUid === myUid) &&
+          matchesOwnedMihomoCmdLine(cmdLine)
+        ) {
+          const isSameWorkDir =
+            cmdLine.includes(this.volatileRuntimeDir) || cmdLine.includes(this.workDir);
+          if (!isSameWorkDir) {
+            const ppidOut = await this.execHostProcessTableCommand('ps', [
+              '-p',
+              String(pid),
+              '-o',
+              'ppid=',
+            ]);
+            const ppid = Number.parseInt(ppidOut.trim(), 10);
+            if (ppid !== 1) {
+              continue;
+            }
+          }
+          verifiedOrphanPids.add(pid);
+        }
+      }
+    }
+
+    if (verifiedOrphanPids.size === 0) {
+      return 0;
+    }
+
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    let reapedCount = 0;
+    for (const pid of verifiedOrphanPids) {
+      if (!isPidAlive(pid)) {
+        continue;
+      }
+      reapedCount += 1;
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        continue;
+      }
+    }
+
+    const termDeadline = Date.now() + 600;
+    while (Date.now() < termDeadline) {
+      if ([...verifiedOrphanPids].every((pid) => !isPidAlive(pid))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    for (const pid of verifiedOrphanPids) {
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Ignore ESRCH race
+        }
+      }
+    }
+
+    const killDeadline = Date.now() + 300;
+    while (Date.now() < killDeadline) {
+      if ([...verifiedOrphanPids].every((pid) => !isPidAlive(pid))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    return reapedCount;
+  }
+
+  private async reapOrphanedMihomoProcessesOnce(): Promise<void> {
+    if (this.coldStartOrphansReaped) {
+      return;
+    }
+    this.coldStartOrphansReaped = true;
+    await this.reapOrphanedMihomoProcesses();
+  }
+
   private async applyConfigUnlocked(params: CompileMihomoParams): Promise<ApplyMihomoResult> {
+    const configPath = path.join(this.volatileRuntimeDir, 'mihomo.yaml');
+    if (this.disposed) {
+      return {
+        running: false,
+        binaryPath: null,
+        configPath,
+        fallbackBridgePorts: [],
+      };
+    }
+    await this.reapOrphanedMihomoProcessesOnce();
     const compiled = compileMihomoConfig(params);
     const binaryPath = this.findBinaryPath();
-    const configPath = path.join(this.volatileRuntimeDir, 'mihomo.yaml');
     const defaultListenHost = params.listenAddress?.trim() || '127.0.0.1';
 
     let binaryIdentity = 'fallback';
@@ -2306,6 +2752,23 @@ export class MihomoSidecarManager {
 
       // Build per-binding isolated Mihomo specs so updating/adding/removing one profile
       // NEVER restarts or drops active connections on other healthy profiles!
+      const reservedControllerPorts = new Set<number>();
+      for (const pb of params.profileBindings) {
+        reservedControllerPorts.add(pb.binding.dedicatedMixedPort);
+        reservedControllerPorts.add(pb.binding.dedicatedDnsPort);
+      }
+      for (const existing of this.mihomoInstances) {
+        if (existing.isAlive()) {
+          reservedControllerPorts.add(existing.mixedPort);
+          reservedControllerPorts.add(existing.dnsPort);
+          reservedControllerPorts.add(existing.controllerPort);
+        }
+      }
+      if (params.controlPort !== undefined) {
+        reservedControllerPorts.add(params.controlPort);
+      }
+      const usedControllerPortsThisPass = new Set<number>();
+
       const desiredInstanceSpecs = new Map<
         string,
         {
@@ -2315,6 +2778,8 @@ export class MihomoSidecarManager {
           listenHost: string;
           mixedPort: number;
           dnsPort: number;
+          controllerPort: number;
+          controllerSecret: string;
           fingerprint: string;
           yaml: string;
         }
@@ -2340,22 +2805,59 @@ export class MihomoSidecarManager {
               relevantChains = [chain];
             }
           } else {
-            relevantNodes = params.nodes.filter((n) => n.id === pb.binding.targetId);
+            const standbyIds = pb.standbyNodeIds ?? pb.binding.standbyNodeIds ?? [];
+            const relevantNodeIds = new Set<string>([pb.binding.targetId, ...standbyIds]);
+            relevantNodes = params.nodes.filter((n) => relevantNodeIds.has(n.id));
           }
         }
 
-        const includeController = i === 0 && params.controlPort !== undefined;
+        const existingForKey = this.mihomoInstances.find(
+          (inst) => inst.key === key && inst.isAlive(),
+        );
+        const includeExplicitController = i === 0 && params.controlPort !== undefined;
+        let controllerPort: number;
+        let controllerSecret: string;
+        if (includeExplicitController) {
+          controllerPort = params.controlPort!;
+          controllerSecret =
+            params.secret ??
+            existingForKey?.controllerSecret ??
+            randomBytes(24).toString('hex');
+        } else if (
+          existingForKey !== undefined &&
+          !usedControllerPortsThisPass.has(existingForKey.controllerPort)
+        ) {
+          controllerPort = existingForKey.controllerPort;
+          controllerSecret = existingForKey.controllerSecret;
+        } else {
+          controllerPort = await allocateDedicatedControllerPort(reservedControllerPorts);
+          reservedControllerPorts.add(controllerPort);
+          controllerSecret = randomBytes(24).toString('hex');
+        }
+        usedControllerPortsThisPass.add(controllerPort);
+
+        const fingerprintCompiled = compileMihomoConfig({
+          nodes: relevantNodes,
+          chains: relevantChains,
+          profileBindings: [pb],
+          listenAddress: params.listenAddress,
+          ...(includeExplicitController ? { controlPort: params.controlPort } : {}),
+          ...(includeExplicitController && params.secret !== undefined
+            ? { secret: params.secret }
+            : {}),
+        });
+
         const singleCompiled = compileMihomoConfig({
           nodes: relevantNodes,
           chains: relevantChains,
           profileBindings: [pb],
           listenAddress: params.listenAddress,
-          ...(includeController ? { controlPort: params.controlPort } : {}),
-          ...(includeController && params.secret !== undefined ? { secret: params.secret } : {}),
+          controlPort: controllerPort,
+          secret: controllerSecret,
         });
 
         const fingerprint = createHash('sha256')
-          .update(`${binaryIdentity}::${effectiveHost}::${singleCompiled.yaml}`)
+          .update(`${binaryIdentity}::${effectiveHost}::${fingerprintCompiled.yaml}`)
           .digest('hex');
 
         desiredInstanceSpecs.set(key, {
@@ -2365,6 +2867,8 @@ export class MihomoSidecarManager {
           listenHost: effectiveHost,
           mixedPort: pb.binding.dedicatedMixedPort,
           dnsPort: pb.binding.dedicatedDnsPort,
+          controllerPort,
+          controllerSecret,
           fingerprint,
           yaml: singleCompiled.yaml,
         });
@@ -2387,6 +2891,7 @@ export class MihomoSidecarManager {
           existing.isAlive() &&
           fs.existsSync(existing.configPath)
         ) {
+          existing.profileId = desired.profileId;
           retainedInstances.set(existing.key, existing);
         } else {
           obsoleteInstances.push(existing);
@@ -2407,7 +2912,16 @@ export class MihomoSidecarManager {
           preStopEndpointsToProbe.push({ host: spec.listenHost, port: spec.dnsPort });
         }
       }
-      await assertNoForeignListeners(preStopEndpointsToProbe);
+      try {
+        await assertNoForeignListeners(preStopEndpointsToProbe);
+      } catch (conflictErr) {
+        const reaped = await this.reapOrphanedMihomoProcesses();
+        if (reaped > 0) {
+          await assertNoForeignListeners(preStopEndpointsToProbe);
+        } else {
+          throw conflictErr;
+        }
+      }
 
       // Now stop only obsolete instances while keeping retained healthy instances untouched
       if (obsoleteInstances.length > 0) {
@@ -2535,14 +3049,26 @@ export class MihomoSidecarManager {
 
     const desiredMixedSpecs = new Map<
       string,
-      { listenAddress: string; port: number; upstreamHops: ProxyNode[]; fingerprint: string }
+      {
+        profileId: string;
+        listenAddress: string;
+        port: number;
+        upstreamHops: ProxyNode[];
+        fingerprint: string;
+      }
     >();
     const desiredDnsSpecs = new Map<
       string,
-      { listenAddress: string; port: number; upstreamHops: ProxyNode[] | null; fingerprint: string }
+      {
+        profileId: string;
+        listenAddress: string;
+        port: number;
+        upstreamHops: ProxyNode[] | null;
+        fingerprint: string;
+      }
     >();
 
-    for (const { binding, listenAddress } of params.profileBindings) {
+    for (const { profileId, binding, listenAddress } of params.profileBindings) {
       const effectiveListenAddress =
         stripHostBrackets(listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
       const upstreamHops = resolveFallbackUpstreamHops(binding, nodeById, chainById);
@@ -2550,6 +3076,7 @@ export class MihomoSidecarManager {
       const mixedKey = `${effectiveListenAddress}:${binding.dedicatedMixedPort}`;
       if (upstreamHops !== null && !desiredMixedSpecs.has(mixedKey)) {
         desiredMixedSpecs.set(mixedKey, {
+          profileId,
           listenAddress: effectiveListenAddress,
           port: binding.dedicatedMixedPort,
           upstreamHops,
@@ -2565,6 +3092,7 @@ export class MihomoSidecarManager {
       const dnsKey = `${effectiveListenAddress}:${binding.dedicatedDnsPort}`;
       if (!desiredDnsSpecs.has(dnsKey)) {
         desiredDnsSpecs.set(dnsKey, {
+          profileId,
           listenAddress: effectiveListenAddress,
           port: binding.dedicatedDnsPort,
           upstreamHops,
@@ -2584,6 +3112,7 @@ export class MihomoSidecarManager {
     for (const existing of this.fallbackBridges) {
       const desired = desiredMixedSpecs.get(existing.key);
       if (desired && desired.fingerprint === existing.fingerprint && existing.isListening()) {
+        existing.profileId = desired.profileId;
         retainedMixedBridges.set(existing.key, existing);
       } else {
         bridgesToClose.push(existing);
@@ -2594,6 +3123,7 @@ export class MihomoSidecarManager {
     for (const existing of this.fallbackDnsBridges) {
       const desired = desiredDnsSpecs.get(existing.key);
       if (desired && desired.fingerprint === existing.fingerprint && existing.isListening()) {
+        existing.profileId = desired.profileId;
         retainedDnsBridges.set(existing.key, existing);
       } else {
         bridgesToClose.push(existing);
@@ -2619,11 +3149,24 @@ export class MihomoSidecarManager {
     try {
       await assertNoForeignListeners(endpointsToProbe);
     } catch (err) {
-      this.fallbackBridges = Array.from(retainedMixedBridges.values());
-      this.fallbackDnsBridges = Array.from(retainedDnsBridges.values());
-      this.lastAppliedHash = null;
-      this.activeBinaryPath = null;
-      throw err;
+      const reaped = await this.reapOrphanedMihomoProcesses();
+      if (reaped > 0) {
+        try {
+          await assertNoForeignListeners(endpointsToProbe);
+        } catch (retryErr) {
+          this.fallbackBridges = Array.from(retainedMixedBridges.values());
+          this.fallbackDnsBridges = Array.from(retainedDnsBridges.values());
+          this.lastAppliedHash = null;
+          this.activeBinaryPath = null;
+          throw retryErr;
+        }
+      } else {
+        this.fallbackBridges = Array.from(retainedMixedBridges.values());
+        this.fallbackDnsBridges = Array.from(retainedDnsBridges.values());
+        this.lastAppliedHash = null;
+        this.activeBinaryPath = null;
+        throw err;
+      }
     }
 
     const newlyStartedMixedBridges: ActiveLocalBridge[] = [];
@@ -2644,6 +3187,7 @@ export class MihomoSidecarManager {
             spec.listenAddress,
             spec.upstreamHops,
             this.bridgeHandshakeTimeoutMs,
+            spec.profileId,
           );
           newlyStartedMixedBridges.push(mixedBridge);
           finalMixedBridges.push(mixedBridge);
@@ -2662,6 +3206,7 @@ export class MihomoSidecarManager {
             spec.upstreamHops,
             this.fallbackDnsTarget,
             this.bridgeHandshakeTimeoutMs,
+            spec.profileId,
           );
           newlyStartedDnsBridges.push(dnsBridge);
           finalDnsBridges.push(dnsBridge);
@@ -2694,11 +3239,70 @@ export class MihomoSidecarManager {
     };
   }
 
+  async closeActiveConnections(profileId?: string): Promise<CloseActiveConnectionsResult> {
+    const normalizedProfileId =
+      typeof profileId === 'string' && profileId.trim().length > 0 ? profileId.trim() : null;
+
+    let fallbackClosedCount = 0;
+    for (const bridge of this.fallbackBridges) {
+      if (
+        bridge.isListening() &&
+        (normalizedProfileId === null || bridge.profileId === normalizedProfileId)
+      ) {
+        try {
+          fallbackClosedCount += bridge.severActiveSockets();
+        } catch {
+          // Never throw from emergency circuit-breaker
+        }
+      }
+    }
+    for (const dnsBridge of this.fallbackDnsBridges) {
+      if (
+        dnsBridge.isListening() &&
+        (normalizedProfileId === null || dnsBridge.profileId === normalizedProfileId)
+      ) {
+        try {
+          fallbackClosedCount += dnsBridge.severActiveSockets();
+        } catch {
+          // Never throw from emergency circuit-breaker
+        }
+      }
+    }
+
+    const targetInstances = this.mihomoInstances.filter(
+      (inst) =>
+        inst.isAlive() &&
+        (normalizedProfileId === null || inst.profileId === normalizedProfileId),
+    );
+    if (targetInstances.length === 0) {
+      return { closedCount: fallbackClosedCount };
+    }
+
+    const controllerCounts = await Promise.all(
+      targetInstances.map((inst) =>
+        closeMihomoControllerConnections(inst.controllerPort, inst.controllerSecret),
+      ),
+    );
+    const mihomoClosedCount = controllerCounts.reduce((acc, c) => acc + c, 0);
+
+    return { closedCount: fallbackClosedCount + mihomoClosedCount };
+  }
+
   async stop(): Promise<void> {
     return this.runExclusive(() => this.stopUnlocked());
   }
 
+  async shutdown(): Promise<void> {
+    this.disposed = true;
+    try {
+      await this.stop();
+    } finally {
+      this.forceUnregisterProcessExitHandler();
+    }
+  }
+
   private async stopUnlocked(): Promise<void> {
+    await this.reapOrphanedMihomoProcessesOnce();
     this.lastAppliedHash = null;
     this.activeBinaryPath = null;
 
@@ -2710,6 +3314,9 @@ export class MihomoSidecarManager {
     if (instancesToStop.length > 0) {
       await Promise.allSettled(instancesToStop.map((inst) => inst.stop()));
     }
+
+    this.trackedChildPids.clear();
+    this.forceUnregisterProcessExitHandler();
 
     // Zero-overwrite and unlink any mihomo/*.yaml files in workDir and volatileRuntimeDir, plus mihomo.pid
     await this.removePidFile();
@@ -2732,10 +3339,27 @@ export class MihomoSidecarManager {
   }
 
   private async syncPidFileFromActiveInstances(): Promise<void> {
-    const alivePids = this.mihomoInstances
-      .filter((inst) => inst.isAlive())
-      .map((inst) => inst.childProcess.pid)
-      .filter((pid): pid is number => typeof pid === 'number' && Number.isInteger(pid) && pid > 0);
+    const alivePids: number[] = [];
+    const seenPids = new Set<number>();
+    for (const inst of this.mihomoInstances) {
+      const pid = inst.childProcess.pid;
+      if (
+        inst.isAlive() &&
+        typeof pid === 'number' &&
+        Number.isInteger(pid) &&
+        pid > 0 &&
+        !seenPids.has(pid)
+      ) {
+        seenPids.add(pid);
+        alivePids.push(pid);
+      }
+    }
+    for (const pid of this.trackedChildPids) {
+      if (Number.isInteger(pid) && pid > 0 && !seenPids.has(pid)) {
+        seenPids.add(pid);
+        alivePids.push(pid);
+      }
+    }
 
     if (alivePids.length === 0) {
       await this.removePidFile();

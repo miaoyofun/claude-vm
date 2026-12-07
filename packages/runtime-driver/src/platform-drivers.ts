@@ -868,6 +868,7 @@ const INSTALL_STAGED_BUNDLE_GUEST_SCRIPT = [
   'cp -R "${SRC_DIR}/." "${TMP_TARGET}/"',
   'chown -R root:root "${TMP_TARGET}"',
   'chmod 0711 "${TMP_TARGET}"',
+  'find "${TMP_TARGET}" -mindepth 1 -type d -exec chmod 0700 {} +',
   'find "${TMP_TARGET}" -type f -exec chmod 0600 {} +',
   'if [[ -e "${TARGET_DIR}" ]]; then',
   '  mv "${TARGET_DIR}" "${PREV_TARGET}"',
@@ -1172,6 +1173,289 @@ export function buildReadVncAuthSecretCommand(
       `/var/lib/claudedeck/${safeProfileId}/auth/workspace.vncsecret`,
     ],
     description: `Read per-session VncAuth secret for profile ${safeProfileId} from Lima VM "${safeVm}"`,
+    requiresShell: false,
+  };
+}
+
+export const GUEST_PTY_RELAY_PYTHON_SCRIPT = [
+  'import base64, errno, fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios',
+  'cols = max(20, min(500, int(sys.argv[1])))',
+  'rows = max(6, min(200, int(sys.argv[2])))',
+  'shell_cmd = sys.argv[3:]',
+  'if not shell_cmd:',
+  '    sys.exit(2)',
+  'master_fd, slave_fd = pty.openpty()',
+  'def set_winsize(fd, r, c):',
+  '    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))',
+  'set_winsize(master_fd, rows, cols)',
+  'def child_preexec():',
+  '    os.setsid()',
+  '    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)',
+  'proc = subprocess.Popen(',
+  '    shell_cmd,',
+  '    stdin=slave_fd,',
+  '    stdout=slave_fd,',
+  '    stderr=slave_fd,',
+  '    preexec_fn=child_preexec,',
+  '    close_fds=True,',
+  ')',
+  'os.close(slave_fd)',
+  'stdin_fd = sys.stdin.fileno()',
+  'stdout_fd = sys.stdout.fileno()',
+  'os.set_blocking(master_fd, False)',
+  'os.set_blocking(stdin_fd, False)',
+  'stdin_buf = b""',
+  'stdin_open = True',
+  'def terminate_child(*_):',
+  '    try:',
+  '        os.killpg(proc.pid, signal.SIGHUP)',
+  '    except OSError:',
+  '        try:',
+  '            proc.terminate()',
+  '        except OSError:',
+  '            pass',
+  'signal.signal(signal.SIGTERM, terminate_child)',
+  'signal.signal(signal.SIGINT, terminate_child)',
+  'try:',
+  '    while True:',
+  '        watch_r = [master_fd]',
+  '        if stdin_open:',
+  '            watch_r.append(stdin_fd)',
+  '        try:',
+  '            rlist, _, _ = select.select(watch_r, [], [], 0.2)',
+  '        except InterruptedError:',
+  '            continue',
+  '        if master_fd in rlist:',
+  '            try:',
+  '                data = os.read(master_fd, 16384)',
+  '            except OSError as exc:',
+  '                if exc.errno in (errno.EIO, errno.EBADF):',
+  '                    break',
+  '                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):',
+  '                    data = b""',
+  '                else:',
+  '                    break',
+  '            if not data:',
+  '                break',
+  '            view = memoryview(data)',
+  '            off = 0',
+  '            while off < len(data):',
+  '                try:',
+  '                    written = os.write(stdout_fd, view[off:])',
+  '                    if written <= 0:',
+  '                        break',
+  '                    off += written',
+  '                except OSError as exc:',
+  '                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):',
+  '                        select.select([], [stdout_fd], [], 0.1)',
+  '                        continue',
+  '                    raise',
+  '        if stdin_open and stdin_fd in rlist:',
+  '            try:',
+  '                chunk = os.read(stdin_fd, 65536)',
+  '            except OSError as exc:',
+  '                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):',
+  '                    chunk = None',
+  '                else:',
+  '                    chunk = b""',
+  '            if chunk == b"":',
+  '                stdin_open = False',
+  '                terminate_child()',
+  '            elif chunk:',
+  '                stdin_buf += chunk',
+  '                if len(stdin_buf) > 262144 and b"\\n" not in stdin_buf:',
+  '                    stdin_open = False',
+  '                    stdin_buf = b""',
+  '                    terminate_child()',
+  '                    break',
+  '                oversized_line = False',
+  '                while b"\\n" in stdin_buf:',
+  '                    raw_line, stdin_buf = stdin_buf.split(b"\\n", 1)',
+  '                    if len(raw_line) > 262144:',
+  '                        oversized_line = True',
+  '                        break',
+  '                    raw_line = raw_line.strip()',
+  '                    if not raw_line:',
+  '                        continue',
+  '                    try:',
+  '                        msg = json.loads(raw_line.decode("utf-8", errors="replace"))',
+  '                    except Exception:',
+  '                        continue',
+  '                    if not isinstance(msg, dict):',
+  '                        continue',
+  '                    mtype = msg.get("t")',
+  '                    if mtype == "d":',
+  '                        b64 = msg.get("b")',
+  '                        if isinstance(b64, str) and b64:',
+  '                            try:',
+  '                                payload = base64.b64decode(b64)',
+  '                            except Exception:',
+  '                                payload = b""',
+  '                            p_off = 0',
+  '                            while p_off < len(payload):',
+  '                                try:',
+  '                                    w = os.write(master_fd, payload[p_off:])',
+  '                                    if w <= 0:',
+  '                                        break',
+  '                                    p_off += w',
+  '                                except OSError as exc:',
+  '                                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):',
+  '                                        select.select([], [master_fd], [], 0.05)',
+  '                                        continue',
+  '                                    break',
+  '                    elif mtype == "r":',
+  '                        new_c = max(20, min(500, int(msg.get("c") or cols)))',
+  '                        new_r = max(6, min(200, int(msg.get("r") or rows)))',
+  '                        cols, rows = new_c, new_r',
+  '                        try:',
+  '                            set_winsize(master_fd, rows, cols)',
+  '                            os.killpg(proc.pid, signal.SIGWINCH)',
+  '                        except OSError:',
+  '                            pass',
+  '                    elif mtype == "x":',
+  '                        stdin_open = False',
+  '                        terminate_child()',
+  '                if oversized_line or (len(stdin_buf) > 262144 and b"\\n" not in stdin_buf):',
+  '                    stdin_open = False',
+  '                    stdin_buf = b""',
+  '                    terminate_child()',
+  '                    break',
+  '        if proc.poll() is not None and master_fd not in rlist:',
+  '            try:',
+  '                rem = os.read(master_fd, 16384)',
+  '                if rem:',
+  '                    os.write(stdout_fd, rem)',
+  '                    continue',
+  '            except OSError:',
+  '                pass',
+  '            break',
+  'finally:',
+  '    try:',
+  '        os.close(master_fd)',
+  '    except OSError:',
+  '        pass',
+  '    if proc.poll() is None:',
+  '        terminate_child()',
+  '        try:',
+  '            proc.wait(timeout=1.5)',
+  '        except Exception:',
+  '            try:',
+  '                os.killpg(proc.pid, signal.SIGKILL)',
+  '            except OSError:',
+  '                try:',
+  '                    proc.kill()',
+  '                except OSError:',
+  '                    pass',
+  '            proc.wait()',
+  'sys.exit(proc.returncode if proc.returncode is not None else 0)',
+].join('\n');
+
+export interface BuildGuestOAuthDeliverLimaCommandParams {
+  vmName: string;
+  profileStateDir: string;
+  subcommand: 'claude-uri' | 'http-loopback';
+  targetUrl: string;
+  limactlBinary?: string;
+}
+
+/**
+ * Pure command-spec builder to invoke the fail-closed `claudedeck-oauth-deliver` wrapper
+ * inside a running Lima VM without shell interpolation.
+ */
+export function buildGuestOAuthDeliverLimaCommand(
+  params: BuildGuestOAuthDeliverLimaCommandParams,
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(params.vmName);
+  const safeBin = assertSafePathArg(params.limactlBinary ?? 'limactl', 'limactlBinary');
+  const safeStateDir = assertSafePathArg(params.profileStateDir, 'profileStateDir')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+  if (params.subcommand !== 'claude-uri' && params.subcommand !== 'http-loopback') {
+    throw new Error(`Unsupported claudedeck-oauth-deliver subcommand "${String(params.subcommand)}".`);
+  }
+  const targetUrl = params.targetUrl;
+  const hasControlOrWhitespace = (() => {
+    if (!targetUrl) return true;
+    for (let i = 0; i < targetUrl.length; i += 1) {
+      const code = targetUrl.charCodeAt(i);
+      if (code <= 0x20 || code === 0x7f) {
+        return true;
+      }
+    }
+    return false;
+  })();
+  if (
+    !targetUrl ||
+    targetUrl.length > 8192 ||
+    hasControlOrWhitespace ||
+    targetUrl.startsWith('-')
+  ) {
+    throw new Error('Invalid targetUrl for claudedeck-oauth-deliver command.');
+  }
+  const wrapperPath = `${safeStateDir}/bin/claudedeck-oauth-deliver`;
+
+  return {
+    binary: safeBin,
+    args: [
+      'shell',
+      '--workdir',
+      '/',
+      safeVm,
+      '--',
+      'sudo',
+      '-n',
+      wrapperPath,
+      params.subcommand,
+      targetUrl,
+    ],
+    description: `Deliver ${params.subcommand} OAuth callback via ${wrapperPath} in Lima VM "${safeVm}"`,
+    requiresShell: false,
+  };
+}
+
+export interface BuildGuestPtyRelayLimaCommandParams {
+  vmName: string;
+  profileStateDir: string;
+  cols: number;
+  rows: number;
+  limactlBinary?: string;
+}
+
+/**
+ * Pure command-spec builder to spawn the Python3 `pty.openpty()` bridge attached to
+ * `<profileStateDir>/bin/claudedeck-pty-shell` inside a running Lima VM (`shell: false`).
+ */
+export function buildGuestPtyRelayLimaCommand(
+  params: BuildGuestPtyRelayLimaCommandParams,
+): HostCommandSpec {
+  const safeVm = assertSafeVmName(params.vmName);
+  const safeBin = assertSafePathArg(params.limactlBinary ?? 'limactl', 'limactlBinary');
+  const safeStateDir = assertSafePathArg(params.profileStateDir, 'profileStateDir')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '');
+  const cols = Math.max(20, Math.min(500, Math.floor(params.cols)));
+  const rows = Math.max(6, Math.min(200, Math.floor(params.rows)));
+  const wrapperPath = `${safeStateDir}/bin/claudedeck-pty-shell`;
+
+  return {
+    binary: safeBin,
+    args: [
+      'shell',
+      '--workdir',
+      '/',
+      safeVm,
+      '--',
+      'sudo',
+      '-n',
+      '/usr/bin/python3',
+      '-u',
+      '-c',
+      GUEST_PTY_RELAY_PYTHON_SCRIPT,
+      String(cols),
+      String(rows),
+      wrapperPath,
+    ],
+    description: `Spawn interactive PTY bridge (${cols}x${rows}) via ${wrapperPath} in Lima VM "${safeVm}"`,
     requiresShell: false,
   };
 }
@@ -1552,6 +1836,21 @@ export function generateWindowsWsl2BootstrapScript(
     '  $ArtifactB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeArtifactCmd -- $TargetGuestPath',
     '  if ($LASTEXITCODE -ne 0) {',
     '    throw "Failed to stage profile bundle artifact $ArtifactName (exit code $LASTEXITCODE)"',
+    '  }',
+    '}',
+    '',
+    '# Stage optional dmi-id and chromium-ext directories when present in bundle',
+    'foreach ($SubDirName in @(\'dmi-id\', \'chromium-ext\')) {',
+    '  $LocalSubDir = Join-Path $BundleDir $SubDirName',
+    '  if (Test-Path -LiteralPath $LocalSubDir -PathType Container) {',
+    '    & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/mkdir -p -m 0700 "$GuestStateDir/$SubDirName"',
+    '    foreach ($ChildFile in (Get-ChildItem -LiteralPath $LocalSubDir -File)) {',
+    '      $ChildB64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($ChildFile.FullName))',
+    '      $ChildB64 | & $WslExe -d $DistroName -u root -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c $DecodeArtifactCmd -- "$GuestStateDir/$SubDirName/$($ChildFile.Name)"',
+    '      if ($LASTEXITCODE -ne 0) {',
+    '        throw "Failed to stage bundle sub-artifact $SubDirName/$($ChildFile.Name) (exit code $LASTEXITCODE)"',
+    '      }',
+    '    }',
     '  }',
     '}',
     '',

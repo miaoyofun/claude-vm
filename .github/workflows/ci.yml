@@ -59,7 +59,7 @@ jobs:
 
       - name: Run cross-platform & desktop UI/security tests (Windows)
         if: runner.os == 'Windows'
-        run: pnpm exec vitest run packages/fingerprint packages/runtime-driver/src/lima-installer.test.ts packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/mihomo-installer.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts && pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts
+        run: pnpm exec vitest run packages/fingerprint packages/fingerprint/src/fingerprint.test.ts packages/runtime-driver/src/lima-installer.test.ts packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/mihomo-installer.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts packages/proxy-core/src/wave1b-failover-doh-subscription.test.ts && pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/renderer/rfb/rfb-client.test.ts src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts src/main/egress-watchdog.test.ts src/main/app-updater.test.ts src/main/embedded-browser-manager.test.ts src/main/translation-service.test.ts src/main/vps-provisioner.test.ts
 
       - name: Run headless Electron smoke check
         if: runner.os == 'macOS'

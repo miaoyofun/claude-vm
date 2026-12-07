@@ -18,6 +18,12 @@ PREPARE_TEMPLATE_ONLY=0
 COMPACT_CACHES_ONLY=0
 ENSURE_CLAUDE_DESKTOP_ONLY=0
 SKIP_CLAUDE_DESKTOP_APT=0
+CHECK_VERSIONS_ONLY=0
+UPGRADE_CLAUDE_ONLY=0
+NO_DESKTOP=0
+NO_CODE=0
+PROXY_URL=""
+PROXY_URL_SET=0
 
 ANTHROPIC_APT_KEY_URL="${ANTHROPIC_APT_KEY_URL:-https://downloads.claude.ai/claude-desktop/key.asc}"
 ANTHROPIC_APT_REPO_URL="${ANTHROPIC_APT_REPO_URL:-https://downloads.claude.ai/claude-desktop/apt/stable}"
@@ -40,6 +46,14 @@ Options:
                              /etc/claude-vm/guest-provisioned already exists).
   --skip-claude-desktop-apt  Skip configuring Anthropic Linux APT repository and
                              installing claude-desktop (CLI + base packages only).
+  --check-versions           Print JSON version summary for claude-desktop and
+                             @anthropic-ai/claude-code and exit 0.
+  --upgrade-claude           Upgrade @anthropic-ai/claude-code and/or claude-desktop
+                             in-place even when already provisioned.
+  --no-desktop               Skip claude-desktop package operations.
+  --no-code                  Skip @anthropic-ai/claude-code npm operations.
+  --proxy-url <url>          Route curl, apt-get, and npm strictly via HTTP(S) proxy
+                             in process memory (^https?://[A-Za-z0-9._:-]+$).
   -h, --help                 Show this help message.
 
 Environment overrides:
@@ -71,6 +85,32 @@ while [[ $# -gt 0 ]]; do
       SKIP_CLAUDE_DESKTOP_APT=1
       shift
       ;;
+    --check-versions)
+      CHECK_VERSIONS_ONLY=1
+      shift
+      ;;
+    --upgrade-claude)
+      UPGRADE_CLAUDE_ONLY=1
+      shift
+      ;;
+    --no-desktop)
+      NO_DESKTOP=1
+      SKIP_CLAUDE_DESKTOP_APT=1
+      shift
+      ;;
+    --no-code)
+      NO_CODE=1
+      shift
+      ;;
+    --proxy-url)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --proxy-url requires a URL argument" >&2
+        exit 2
+      fi
+      PROXY_URL="$2"
+      PROXY_URL_SET=1
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -91,6 +131,102 @@ validate_https_url() {
     exit 2
   fi
 }
+
+validate_proxy_url() {
+  local url_val="$1"
+  if [[ ! "${url_val}" =~ ^https?://[A-Za-z0-9._:-]+$ ]]; then
+    echo "Error: invalid --proxy-url '${url_val}' (must match ^https?://[A-Za-z0-9._:-]+$)" >&2
+    exit 2
+  fi
+}
+
+if [[ "${PROXY_URL_SET}" -eq 1 ]]; then
+  validate_proxy_url "${PROXY_URL}"
+  export HTTP_PROXY="${PROXY_URL}"
+  export HTTPS_PROXY="${PROXY_URL}"
+  export ALL_PROXY="${PROXY_URL}"
+  export http_proxy="${PROXY_URL}"
+  export https_proxy="${PROXY_URL}"
+  export all_proxy="${PROXY_URL}"
+fi
+
+print_guest_versions_json() {
+  local desktop_ver=""
+  local code_installed_ver=""
+  local code_latest_ver=""
+
+  if [[ "${NO_DESKTOP}" -eq 0 ]]; then
+    if command -v dpkg-query >/dev/null 2>&1; then
+      local dpkg_status=""
+      dpkg_status="$(dpkg-query -W -f='${db:Status-Abbrev}' claude-desktop 2>/dev/null || true)"
+      if [[ "${dpkg_status}" == ii* ]]; then
+        desktop_ver="$(dpkg-query -W -f='${Version}' claude-desktop 2>/dev/null || true)"
+      fi
+    fi
+    if [[ -z "${desktop_ver}" ]] && command -v claude-desktop >/dev/null 2>&1; then
+      desktop_ver="$(claude-desktop --version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+    fi
+  fi
+
+  if [[ "${NO_CODE}" -eq 0 ]]; then
+    if command -v npm >/dev/null 2>&1; then
+      local npm_root=""
+      npm_root="$(npm root -g 2>/dev/null || true)"
+      if [[ -n "${npm_root}" && -f "${npm_root}/@anthropic-ai/claude-code/package.json" ]]; then
+        if command -v jq >/dev/null 2>&1; then
+          code_installed_ver="$(jq -r '.version // empty' "${npm_root}/@anthropic-ai/claude-code/package.json" 2>/dev/null || true)"
+        elif command -v python3 >/dev/null 2>&1; then
+          code_installed_ver="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], "r", encoding="utf-8")).get("version") or "")' "${npm_root}/@anthropic-ai/claude-code/package.json" 2>/dev/null || true)"
+        fi
+      fi
+    fi
+    if [[ -z "${code_installed_ver}" ]] && command -v claude >/dev/null 2>&1; then
+      local raw_claude_ver=""
+      raw_claude_ver="$(claude --version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+      if [[ "${raw_claude_ver}" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
+        code_installed_ver="${BASH_REMATCH[1]}"
+      fi
+    fi
+
+    if [[ "${PROXY_URL_SET}" -eq 1 ]]; then
+      if command -v curl >/dev/null 2>&1; then
+        local reg_json=""
+        reg_json="$(curl --proto '=https' --tlsv1.2 --max-time 12 -fsSL 'https://registry.npmjs.org/@anthropic-ai%2fclaude-code/latest' 2>/dev/null || true)"
+        if [[ -n "${reg_json}" ]]; then
+          if command -v jq >/dev/null 2>&1; then
+            code_latest_ver="$(printf '%s' "${reg_json}" | jq -r '.version // empty' 2>/dev/null || true)"
+          elif command -v python3 >/dev/null 2>&1; then
+            code_latest_ver="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("version") or "")' "${reg_json}" 2>/dev/null || true)"
+          fi
+        fi
+      fi
+      if [[ -z "${code_latest_ver}" ]] && command -v npm >/dev/null 2>&1; then
+        code_latest_ver="$(npm view @anthropic-ai/claude-code version --no-update-notifier 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+      fi
+    fi
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys
+d, ci, cl = (x if x else None for x in sys.argv[1:4])
+print(json.dumps({"claudeDesktopVersion": d, "claudeCodeInstalledVersion": ci, "claudeCodeLatestVersion": cl}, separators=(",", ":")))' \
+      "${desktop_ver}" "${code_installed_ver}" "${code_latest_ver}"
+  elif command -v jq >/dev/null 2>&1; then
+    jq -cn --arg d "${desktop_ver}" --arg ci "${code_installed_ver}" --arg cl "${code_latest_ver}" \
+      '{claudeDesktopVersion: (if $d == "" then null else $d end), claudeCodeInstalledVersion: (if $ci == "" then null else $ci end), claudeCodeLatestVersion: (if $cl == "" then null else $cl end)}'
+  else
+    local j_d="null" j_ci="null" j_cl="null"
+    [[ -n "${desktop_ver}" ]] && j_d="\"${desktop_ver//\"/\\\"}\""
+    [[ -n "${code_installed_ver}" ]] && j_ci="\"${code_installed_ver//\"/\\\"}\""
+    [[ -n "${code_latest_ver}" ]] && j_cl="\"${code_latest_ver//\"/\\\"}\""
+    printf '{"claudeDesktopVersion":%s,"claudeCodeInstalledVersion":%s,"claudeCodeLatestVersion":%s}\n' "${j_d}" "${j_ci}" "${j_cl}"
+  fi
+}
+
+if [[ "${CHECK_VERSIONS_ONLY}" -eq 1 ]]; then
+  print_guest_versions_json
+  exit 0
+fi
 
 if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 && "${COMPACT_CACHES_ONLY}" -eq 0 && "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
   validate_https_url "ANTHROPIC_APT_KEY_URL" "${ANTHROPIC_APT_KEY_URL}"
@@ -148,6 +284,7 @@ install_base_packages() {
     xauth \
     openbox \
     xterm \
+    x11-utils \
     x11-xserver-utils \
     xclip \
     xdg-utils \
@@ -332,6 +469,34 @@ prepare_golden_template() {
   echo "[claudedeck-guest] Template sealed: /etc/machine-id is 0 bytes and /var/lib/dbus/machine-id removed."
 }
 
+if [[ "${UPGRADE_CLAUDE_ONLY}" -eq 1 ]]; then
+  configure_apt_clean_policy
+  if [[ "${NO_CODE}" -eq 0 ]]; then
+    echo "[claudedeck-guest] Upgrading @anthropic-ai/claude-code CLI to latest..."
+    if ! command -v npm >/dev/null 2>&1; then
+      echo "Error: npm is required to upgrade @anthropic-ai/claude-code." >&2
+      exit 1
+    fi
+    npm install -g --no-audit --no-fund @anthropic-ai/claude-code@latest
+  fi
+  if [[ "${NO_DESKTOP}" -eq 0 && "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]]; then
+    if [[ -f "${ANTHROPIC_SOURCES_PATH}" && -f "${ANTHROPIC_KEYRING_PATH}" ]]; then
+      echo "[claudedeck-guest] Refreshing claude-desktop APT package..."
+      apt-get update
+      apt-get install -y --only-upgrade --no-install-recommends claude-desktop || \
+        apt-get install -y --no-install-recommends claude-desktop
+    else
+      configure_anthropic_desktop_apt_repo
+    fi
+  fi
+  cleanup_guest_caches
+  install -d -m 0755 /etc/claude-vm
+  printf 'v2\n' > /etc/claude-vm/guest-cache-compacted
+  chmod 0644 /etc/claude-vm/guest-cache-compacted
+  echo "[claudedeck-guest] Guest Claude package upgrade complete."
+  exit 0
+fi
+
 if [[ "${ENSURE_CLAUDE_DESKTOP_ONLY}" -eq 1 ]]; then
   configure_apt_clean_policy
   NEED_BASE_TOOLS=0
@@ -363,7 +528,9 @@ fi
 
 if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 ]]; then
   install_base_packages
-  install_claude_code_cli
+  if [[ "${NO_CODE}" -eq 0 ]]; then
+    install_claude_code_cli
+  fi
   if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]] && ! command -v claude-desktop >/dev/null 2>&1; then
     configure_anthropic_desktop_apt_repo
   fi

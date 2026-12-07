@@ -4,10 +4,11 @@
 # Creates an isolated per-profile Linux network/IPC/UTS/mount/PID namespace inside the
 # Debian 13 base VM, loads the fail-closed nftables firewall + DNS :53 DNAT BEFORE
 # starting any user process, binds synthetic machine identity + proxy-aligned
-# timezone/locale files, isolates workspaceUser vs browserUser across separate X11
-# Xvnc displays with independent 0600 .Xauthority cookies, configures a realistic
-# USB PulseAudio sink, and launches Chromium (reading chromium-flags.json) + Claude
-# Desktop + Claude Code workspace wrapper using runuser without shell interpolation.
+# timezone/locale files, runs all guest surfaces under the single isolated non-root
+# account WORKSPACE_USER on X11 Xvnc display VNC_DISPLAY (:2) with a 0600 .Xauthority
+# cookie, configures a realistic USB PulseAudio sink, intercepts xdg-open/$BROWSER into
+# symlink-safe JSONL events for host embedded browser routing, and provides fail-closed
+# nsenter wrappers for Claude Code CLI, interactive PTY shell, and loopback/claude:// OAuth relay.
 
 set -euo pipefail
 
@@ -42,6 +43,7 @@ Required plain KEY=VALUE lines in bootstrap.env:
   SCREEN_WIDTH         Virtual display width (e.g. 1920)
   SCREEN_HEIGHT        Virtual display height (e.g. 1080)
   SCREEN_SCALE         Optional HiDPI scale factor 1..3 (defaults to 2 when SCREEN_WIDTH >= 2000)
+  WEBGL_POLICY         Optional browser WebGL policy (native | disabled; default: native)
   VNC_DISPLAY          Workspace X11 display (e.g. :2)
   VNC_PORT             Workspace VNC port bound to GUEST_IP (e.g. 5902)
   BROWSER_VNC_DISPLAY  Isolated browser X11 display (e.g. :3)
@@ -115,6 +117,7 @@ AUDIO_SINK_DESC=""
 SCREEN_WIDTH=""
 SCREEN_HEIGHT=""
 SCREEN_SCALE=""
+WEBGL_POLICY="native"
 VNC_DISPLAY=""
 VNC_PORT=""
 BROWSER_VNC_DISPLAY=""
@@ -156,6 +159,7 @@ while IFS='=' read -r key val || [[ -n "${key}" ]]; do
     SCREEN_WIDTH) SCREEN_WIDTH="${val}" ;;
     SCREEN_HEIGHT) SCREEN_HEIGHT="${val}" ;;
     SCREEN_SCALE) SCREEN_SCALE="${val}" ;;
+    WEBGL_POLICY) WEBGL_POLICY="${val}" ;;
     VNC_DISPLAY) VNC_DISPLAY="${val}" ;;
     VNC_PORT) VNC_PORT="${val}" ;;
     BROWSER_VNC_DISPLAY) BROWSER_VNC_DISPLAY="${val}" ;;
@@ -188,8 +192,6 @@ required_vars=(
   BROWSER_LANG
   WORKSPACE_USER
   WORKSPACE_HOME
-  BROWSER_USER
-  BROWSER_HOME
   AUDIO_SINK_NAME
   AUDIO_SINK_DESC
   SCREEN_WIDTH
@@ -214,7 +216,13 @@ if [[ -n "${STATE_DIR_OVERRIDE}" ]]; then
   CHROMIUM_FLAGS_PATH="${PROFILE_STATE_DIR}/chromium-flags.json"
 fi
 
-# Derive safe non-colliding defaults if optional guest IP, browser VNC, or chromium flags path were omitted
+# Derive safe non-colliding defaults if optional guest IP, legacy browser vars, or chromium flags path were omitted
+if [[ -z "${BROWSER_USER}" ]]; then
+  BROWSER_USER="${WORKSPACE_USER}"
+fi
+if [[ -z "${BROWSER_HOME}" ]]; then
+  BROWSER_HOME="${WORKSPACE_HOME}"
+fi
 if [[ -z "${GUEST_IP}" ]]; then
   GUEST_IP="${GUEST_CIDR%%/*}"
 fi
@@ -285,6 +293,7 @@ assert_regex "AUDIO_SINK_DESC" "${AUDIO_SINK_DESC}" '^[A-Za-z0-9 ._()/-]+$'
 assert_regex "SCREEN_WIDTH" "${SCREEN_WIDTH}" '^[0-9]{3,4}$'
 assert_regex "SCREEN_HEIGHT" "${SCREEN_HEIGHT}" '^[0-9]{3,4}$'
 assert_regex "SCREEN_SCALE" "${SCREEN_SCALE}" '^[1-3]$'
+assert_regex "WEBGL_POLICY" "${WEBGL_POLICY}" '^[a-z0-9_-]{3,32}$'
 assert_regex "VNC_DISPLAY" "${VNC_DISPLAY}" '^:[0-9]{1,4}$'
 assert_regex "VNC_PORT" "${VNC_PORT}" '^[0-9]{4,5}$'
 assert_regex "BROWSER_VNC_DISPLAY" "${BROWSER_VNC_DISPLAY}" '^:[0-9]{1,4}$'
@@ -300,16 +309,6 @@ fi
 
 if [[ "${WORKSPACE_USER}" == "root" || "${BROWSER_USER}" == "root" ]]; then
   echo "Error: guest accounts must not be root" >&2
-  exit 2
-fi
-
-if [[ "${WORKSPACE_USER}" == "${BROWSER_USER}" || "${WORKSPACE_HOME}" == "${BROWSER_HOME}" ]]; then
-  echo "Error: WORKSPACE_USER and BROWSER_USER must be distinct isolated accounts" >&2
-  exit 2
-fi
-
-if [[ "${VNC_DISPLAY}" == "${BROWSER_VNC_DISPLAY}" || "${VNC_PORT}" == "${BROWSER_VNC_PORT}" ]]; then
-  echo "Error: workspace and browser X11/VNC displays must be isolated" >&2
   exit 2
 fi
 
@@ -329,22 +328,17 @@ if [[ ! -f "${NFT_CONF_PATH}" ]]; then
   exit 1
 fi
 
-if [[ ! -f "${CHROMIUM_FLAGS_PATH}" ]]; then
-  echo "Error: Chromium flags config '${CHROMIUM_FLAGS_PATH}' missing; aborting" >&2
-  exit 1
-fi
-
-# 1. Create isolated Linux users and lossless per-profile persistent homes under ${PROFILE_STATE_DIR}/homes
+# 1. Create isolated Linux user (plus legacy passive BROWSER_USER if distinct) and lossless per-profile persistent homes
 #    Never run recursive ownership changes as root inside user-writable home directories.
 #    Disable subordinate UID/GID auto-allocation (-K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0) because
 #    Lima's host-mapped user occupies 524288:1073741824 in /etc/subuid, which otherwise exhausts
-#    SUB_UID_MIN..524288 after 6 guest users (3 profiles) and causes useradd to fail.
+#    SUB_UID_MIN..524288 after 6 guest users and causes useradd to fail.
 if ! id -u "${WORKSPACE_USER}" >/dev/null 2>&1; then
   useradd --no-create-home --home-dir "${WORKSPACE_HOME}" --shell /bin/bash --user-group \
     -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "${WORKSPACE_USER}"
 fi
 
-if ! id -u "${BROWSER_USER}" >/dev/null 2>&1; then
+if [[ "${BROWSER_USER}" != "${WORKSPACE_USER}" ]] && ! id -u "${BROWSER_USER}" >/dev/null 2>&1; then
   useradd --no-create-home --home-dir "${BROWSER_HOME}" --shell /bin/bash --user-group \
     -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 "${BROWSER_USER}"
 fi
@@ -391,26 +385,28 @@ fi
 chmod 0700 "${WS_PERSIST_HOME}"
 chown -h "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WS_PERSIST_HOME}"
 
-if [[ -d "${BR_PERSIST_HOME}" && "$(stat -c '%u' "${BR_PERSIST_HOME}" 2>/dev/null || echo '')" != "$(id -u "${BROWSER_USER}")" ]]; then
-  rm -rf --one-file-system -- "${BR_PERSIST_HOME}"
-fi
-if [[ ! -d "${BR_PERSIST_HOME}" ]]; then
-  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_PERSIST_HOME}"
-  if [[ -d "/home/${BROWSER_USER}" && ! -L "/home/${BROWSER_USER}" ]]; then
-    if [[ ! -f "/home/${BROWSER_USER}/.claudedeck-migrated-profile" || "$(cat "/home/${BROWSER_USER}/.claudedeck-migrated-profile" 2>/dev/null || true)" == "${PROFILE_ID}" ]]; then
-      cp -a "/home/${BROWSER_USER}/." "${BR_PERSIST_HOME}/" 2>/dev/null || true
-      rm -f "${BR_PERSIST_HOME}/.claudedeck-migrated-profile"
-      install -m 0600 -o root -g root /dev/null "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
-      printf '%s\n' "${PROFILE_ID}" > "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
-      chmod 0600 "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
-    fi
-  elif [[ -d /etc/skel ]]; then
-    runuser -u "${BROWSER_USER}" -- env -i HOME="${BR_PERSIST_HOME}" PATH="/usr/bin:/bin" \
-      cp -a /etc/skel/. "${BR_PERSIST_HOME}/" 2>/dev/null || true
+if [[ "${BROWSER_USER}" != "${WORKSPACE_USER}" ]]; then
+  if [[ -d "${BR_PERSIST_HOME}" && "$(stat -c '%u' "${BR_PERSIST_HOME}" 2>/dev/null || echo '')" != "$(id -u "${BROWSER_USER}")" ]]; then
+    rm -rf --one-file-system -- "${BR_PERSIST_HOME}"
   fi
+  if [[ ! -d "${BR_PERSIST_HOME}" ]]; then
+    install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_PERSIST_HOME}"
+    if [[ -d "/home/${BROWSER_USER}" && ! -L "/home/${BROWSER_USER}" ]]; then
+      if [[ ! -f "/home/${BROWSER_USER}/.claudedeck-migrated-profile" || "$(cat "/home/${BROWSER_USER}/.claudedeck-migrated-profile" 2>/dev/null || true)" == "${PROFILE_ID}" ]]; then
+        cp -a "/home/${BROWSER_USER}/." "${BR_PERSIST_HOME}/" 2>/dev/null || true
+        rm -f "${BR_PERSIST_HOME}/.claudedeck-migrated-profile"
+        install -m 0600 -o root -g root /dev/null "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+        printf '%s\n' "${PROFILE_ID}" > "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+        chmod 0600 "/home/${BROWSER_USER}/.claudedeck-migrated-profile"
+      fi
+    elif [[ -d /etc/skel ]]; then
+      runuser -u "${BROWSER_USER}" -- env -i HOME="${BR_PERSIST_HOME}" PATH="/usr/bin:/bin" \
+        cp -a /etc/skel/. "${BR_PERSIST_HOME}/" 2>/dev/null || true
+    fi
+  fi
+  chmod 0700 "${BR_PERSIST_HOME}"
+  chown -h "${BROWSER_USER}:${BROWSER_USER}" "${BR_PERSIST_HOME}"
 fi
-chmod 0700 "${BR_PERSIST_HOME}"
-chown -h "${BROWSER_USER}:${BROWSER_USER}" "${BR_PERSIST_HOME}"
 
 # Filtered per-profile /etc/passwd and /etc/group (retains system UIDs/GIDs < 1000 without /home/*,
 # nobody/nogroup 65534, and ONLY this profile's WORKSPACE_USER + BROWSER_USER; strips Lima host user & other profiles)
@@ -565,7 +561,7 @@ if ip link show "${VETH_HOST}" >/dev/null 2>&1; then
 fi
 
 # Clear stale Chromium/Electron Singleton* locks in persistent homes after prior netns teardown
-# so rotating GUEST_HOSTNAME (Quick Identity Reset) never locks out Claude Desktop or Chromium
+# so rotating GUEST_HOSTNAME (Quick Identity Reset) never locks out Claude Desktop
 runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WS_PERSIST_HOME}" PATH="/usr/bin:/bin" \
   rm -f \
     "${WS_PERSIST_HOME}/.config/Claude/SingletonLock" \
@@ -574,11 +570,6 @@ runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WS_PERSIST_HOME}" PATH="/usr/bi
     "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonLock" \
     "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonSocket" \
     "${WS_PERSIST_HOME}/.config/chromium-oauth/SingletonCookie" 2>/dev/null || true
-runuser -u "${BROWSER_USER}" -- env -i HOME="${BR_PERSIST_HOME}" PATH="/usr/bin:/bin" \
-  rm -f \
-    "${BR_PERSIST_HOME}/.config/chromium/SingletonLock" \
-    "${BR_PERSIST_HOME}/.config/chromium/SingletonSocket" \
-    "${BR_PERSIST_HOME}/.config/chromium/SingletonCookie" 2>/dev/null || true
 
 NS_BG_PID=""
 SOCAT_PROXY_PID=""
@@ -717,6 +708,90 @@ WRAPPER_EOF
 chown root:root "${CODE_WRAPPER_PATH}"
 chmod 0700 "${CODE_WRAPPER_PATH}"
 
+OAUTH_DELIVER_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-oauth-deliver"
+cat > "${OAUTH_DELIVER_WRAPPER_PATH}" <<OAUTH_WRAPPER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if ! [[ "\$(id -u)" -eq 0 ]]; then
+  echo "Error: claudedeck-oauth-deliver requires root privileges in host namespace." >&2
+  exit 1
+fi
+NS_PID_FILE="/run/claudedeck/${PROFILE_ID}/namespace.pid"
+if [[ ! -f "\${NS_PID_FILE}" && -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+  NS_PID_FILE="${PROFILE_STATE_DIR}/namespace.pid"
+fi
+if [[ ! -f "\${NS_PID_FILE}" ]]; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+PARENT_PID="\$(cat "\${NS_PID_FILE}" 2>/dev/null || true)"
+CHILD_PID=""
+if [[ "\${PARENT_PID}" =~ ^[0-9]+$ ]]; then
+  CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
+fi
+TARGET_PID="\${CHILD_PID}"
+if [[ ! "\${TARGET_PID}" =~ ^[0-9]+$ ]] || ! kill -0 "\${TARGET_PID}" 2>/dev/null; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+EXPECTED_NETNS="\$(stat -Lc '%d:%i' "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"
+TARGET_NETNS="\$(stat -Lc '%d:%i' "/proc/\${CHILD_PID}/ns/net" 2>/dev/null || true)"
+if [[ -z "\${EXPECTED_NETNS}" || "\${EXPECTED_NETNS}" != "\${TARGET_NETNS}" ]]; then
+  echo "Error: Isolated profile namespace netns verification failed; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+shopt -s execfail 2>/dev/null || true
+exec nsenter --target "\${CHILD_PID}" --ipc --mount --uts --net --pid -- \
+  env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "${GUEST_HELPERS_DIR}/oauth-deliver" "\$@"
+echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+exit 1
+OAUTH_WRAPPER_EOF
+chown root:root "${OAUTH_DELIVER_WRAPPER_PATH}"
+chmod 0700 "${OAUTH_DELIVER_WRAPPER_PATH}"
+
+PTY_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-pty-shell"
+cat > "${PTY_WRAPPER_PATH}" <<PTY_WRAPPER_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if ! [[ "\$(id -u)" -eq 0 ]]; then
+  echo "Error: claudedeck-pty-shell requires root privileges in host namespace." >&2
+  exit 1
+fi
+NS_PID_FILE="/run/claudedeck/${PROFILE_ID}/namespace.pid"
+if [[ ! -f "\${NS_PID_FILE}" && -f "${PROFILE_STATE_DIR}/namespace.pid" ]]; then
+  NS_PID_FILE="${PROFILE_STATE_DIR}/namespace.pid"
+fi
+if [[ ! -f "\${NS_PID_FILE}" ]]; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+PARENT_PID="\$(cat "\${NS_PID_FILE}" 2>/dev/null || true)"
+CHILD_PID=""
+if [[ "\${PARENT_PID}" =~ ^[0-9]+$ ]]; then
+  CHILD_PID="\$(ps -o pid= --ppid "\${PARENT_PID}" 2>/dev/null | awk 'NR==1{print \$1}' || true)"
+fi
+TARGET_PID="\${CHILD_PID}"
+if [[ ! "\${TARGET_PID}" =~ ^[0-9]+$ ]] || ! kill -0 "\${TARGET_PID}" 2>/dev/null; then
+  echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+EXPECTED_NETNS="\$(stat -Lc '%d:%i' "/run/netns/${NETNS_NAME}" 2>/dev/null || true)"
+TARGET_NETNS="\$(stat -Lc '%d:%i' "/proc/\${CHILD_PID}/ns/net" 2>/dev/null || true)"
+if [[ -z "\${EXPECTED_NETNS}" || "\${EXPECTED_NETNS}" != "\${TARGET_NETNS}" ]]; then
+  echo "Error: Isolated profile namespace netns verification failed; refusing fail-open execution in root namespace." >&2
+  exit 1
+fi
+shopt -s execfail 2>/dev/null || true
+exec nsenter --target "\${CHILD_PID}" --ipc --mount --uts --net --pid -- \
+  env -i CLAUDEVM_IN_NS=1 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  "${GUEST_HELPERS_DIR}/pty-shell" "\$@"
+echo "Error: Isolated profile namespace is not running; refusing fail-open execution in root namespace." >&2
+exit 1
+PTY_WRAPPER_EOF
+chown root:root "${PTY_WRAPPER_PATH}"
+chmod 0700 "${PTY_WRAPPER_PATH}"
+
 # 4. Write inner namespace init payload executed under unshare --ipc --uts --mount --pid --fork --mount-proc --kill-child=SIGKILL
 INNER_SCRIPT="${PROFILE_STATE_DIR}/ns-inner-boot.sh"
 cat > "${INNER_SCRIPT}" <<'INNER_EOF'
@@ -758,7 +833,9 @@ safe_bind_etc() {
 mkdir -p -m 0700 "${SESSION_RUN_DIR}/etc-ovl"
 mkdir -p -m 0755 "${SESSION_RUN_DIR}/etc-ovl/upper"
 mkdir -p -m 0700 "${SESSION_RUN_DIR}/etc-ovl/work"
+ETC_OVERLAY_MOUNTED=0
 if mount -t overlay overlay -o "lowerdir=/etc,upperdir=${SESSION_RUN_DIR}/etc-ovl/upper,workdir=${SESSION_RUN_DIR}/etc-ovl/work" /etc 2>/dev/null; then
+  ETC_OVERLAY_MOUNTED=1
   chmod 0755 /etc
   for etc_name in passwd group subuid subgid machine-id hostname timezone hosts resolv.conf; do
     if [[ -f "${ETC_OVERLAY_DIR}/${etc_name}" ]]; then
@@ -807,6 +884,47 @@ else
   safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
 fi
 
+# Install per-profile Chromium managed policy into /etc/chromium/policies/managed/claudedeck.json
+CHROMIUM_MANAGED_POLICY_SRC="${PROFILE_STATE_DIR}/etc-overlay/chromium-managed-policy.json"
+if [[ -f "${CHROMIUM_MANAGED_POLICY_SRC}" && ! -L "${CHROMIUM_MANAGED_POLICY_SRC}" ]]; then
+  if (( ETC_OVERLAY_MOUNTED == 1 )); then
+    install -d -m 0755 -o root -g root /etc/chromium /etc/chromium/policies /etc/chromium/policies/managed
+    install -m 0644 -o root -g root "${CHROMIUM_MANAGED_POLICY_SRC}" /etc/chromium/policies/managed/claudedeck.json
+  else
+    mkdir -p /etc/chromium/policies/managed
+    mount -t tmpfs -o mode=0755,size=1m,uid=0,gid=0 tmpfs /etc/chromium/policies/managed
+    install -m 0644 -o root -g root "${CHROMIUM_MANAGED_POLICY_SRC}" /etc/chromium/policies/managed/claudedeck.json
+  fi
+fi
+
+# Enforce cross-UID loopback 127.0.0.1:9229 nftables skuid guard BEFORE launching any user process:
+# ONLY root (0) and WORKSPACE_USER may connect to loopback TCP port 9229 (BROWSER_USER gets immediate TCP RST).
+WORKSPACE_UID="$(id -u "${WORKSPACE_USER}")"
+if [[ ! "${WORKSPACE_UID}" =~ ^[0-9]+$ || "${WORKSPACE_UID}" -eq 0 ]]; then
+  echo "Error: invalid WORKSPACE_UID '${WORKSPACE_UID}' for '${WORKSPACE_USER}'" >&2
+  exit 1
+fi
+if command -v nft >/dev/null 2>&1; then
+  if nft list chain inet claudedeck_failclosed output >/dev/null 2>&1; then
+    nft -f - <<NFT_CDP_SKUID_EOF
+insert rule inet claudedeck_failclosed output oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset
+NFT_CDP_SKUID_EOF
+  elif nft list chain inet claudedeck output >/dev/null 2>&1; then
+    nft -f - <<NFT_CDP_SKUID_EOF
+insert rule inet claudedeck output oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset
+NFT_CDP_SKUID_EOF
+  else
+    nft -f - <<NFT_CDP_SKUID_EOF
+table inet claudedeck_cdp_guard {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset
+  }
+}
+NFT_CDP_SKUID_EOF
+  fi
+fi
+
 if [[ -d /var/lib/dbus ]] && [[ ! -L /var/lib/dbus/machine-id || "$(readlink /var/lib/dbus/machine-id 2>/dev/null || true)" != "/etc/machine-id" ]]; then
   mount -t tmpfs -o mode=0755,size=1m,uid=0,gid=0 tmpfs /var/lib/dbus && ln -s /etc/machine-id /var/lib/dbus/machine-id
 fi
@@ -814,19 +932,21 @@ fi
 hostname "${GUEST_HOSTNAME}"
 
 # Mount clean tmpfs over /home so cross-profile /home/* directories and Lima's host-named home are completely invisible,
-# then bind ONLY this profile's persistent homes (${PROFILE_STATE_DIR}/homes/ws and br)
+# then bind this profile's persistent workspace home (${PROFILE_STATE_DIR}/homes/ws)
 mount -t tmpfs -o mode=0755,size=64m tmpfs /home
 install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/home/${WORKSPACE_USER}"
-install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/home/${BROWSER_USER}"
 mount --bind "${PROFILE_STATE_DIR}/homes/ws" "/home/${WORKSPACE_USER}"
-mount --bind "${PROFILE_STATE_DIR}/homes/br" "/home/${BROWSER_USER}"
 if [[ "${WORKSPACE_HOME}" != "/home/${WORKSPACE_USER}" ]]; then
   install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}"
   mount --bind "${PROFILE_STATE_DIR}/homes/ws" "${WORKSPACE_HOME}"
 fi
-if [[ "${BROWSER_HOME}" != "/home/${BROWSER_USER}" ]]; then
-  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BROWSER_HOME}"
-  mount --bind "${PROFILE_STATE_DIR}/homes/br" "${BROWSER_HOME}"
+if [[ "${BROWSER_USER}" != "${WORKSPACE_USER}" && -d "${PROFILE_STATE_DIR}/homes/br" ]]; then
+  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/home/${BROWSER_USER}"
+  mount --bind "${PROFILE_STATE_DIR}/homes/br" "/home/${BROWSER_USER}"
+  if [[ "${BROWSER_HOME}" != "/home/${BROWSER_USER}" ]]; then
+    install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BROWSER_HOME}"
+    mount --bind "${PROFILE_STATE_DIR}/homes/br" "${BROWSER_HOME}"
+  fi
 fi
 if [[ ! -L "${WORKSPACE_HOME}/workspace" ]]; then
   install -d -m 0755 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}/workspace"
@@ -907,27 +1027,87 @@ SESSION_LOG_DIR="/var/log/desktop-session"
 install -d -m 0700 -o root -g root "${SESSION_LOG_DIR}"
 mount --bind "${RUN_LOG_DIR}" "${SESSION_LOG_DIR}"
 chmod 0700 "${SESSION_LOG_DIR}"
-cp -f "${CHROMIUM_FLAGS_PATH}" "${SESSION_LOG_DIR}/chromium-flags.json"
-chmod 0600 "${SESSION_LOG_DIR}/chromium-flags.json"
+if [[ -n "${CHROMIUM_FLAGS_PATH}" && -f "${CHROMIUM_FLAGS_PATH}" ]]; then
+  cp -f "${CHROMIUM_FLAGS_PATH}" "${SESSION_LOG_DIR}/chromium-flags.json"
+  chmod 0600 "${SESSION_LOG_DIR}/chromium-flags.json"
+fi
+
+# Stage synthetic SMBIOS / DMI single-line files into ${SESSION_RUN_DIR}/dmi-id and bind-mount read-only onto /sys/class/dmi/id
+DMI_BUNDLE_DIR="${PROFILE_STATE_DIR}/dmi-id"
+DMI_SESSION_DIR="${SESSION_RUN_DIR}/dmi-id"
+if [[ -d "${DMI_BUNDLE_DIR}" && ! -L "${DMI_BUNDLE_DIR}" ]]; then
+  install -d -m 0755 -o root -g root "${DMI_SESSION_DIR}"
+  shopt -s nullglob
+  for dmi_entry in "${DMI_BUNDLE_DIR}"/*; do
+    [[ -f "${dmi_entry}" && ! -L "${dmi_entry}" ]] || continue
+    dmi_leaf="$(basename "${dmi_entry}")"
+    [[ "${dmi_leaf}" =~ ^[a-z0-9_]+$ ]] || continue
+    case "${dmi_leaf}" in
+      *_serial|product_uuid)
+        install -m 0400 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"
+        ;;
+      *)
+        install -m 0444 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"
+        ;;
+    esac
+    if [[ -d /sys/class/dmi/id && -e "/sys/class/dmi/id/${dmi_leaf}" && ! -L "/sys/class/dmi/id/${dmi_leaf}" ]]; then
+      mount --bind "${DMI_SESSION_DIR}/${dmi_leaf}" "/sys/class/dmi/id/${dmi_leaf}" 2>/dev/null || true
+      mount -o remount,ro,bind "/sys/class/dmi/id/${dmi_leaf}" 2>/dev/null || true
+    fi
+  done
+  shopt -u nullglob
+fi
+
+# Stage unpacked Guest Chromium MV3 extension into world-readable 0555 ${SESSION_RUN_DIR}/chromium-ext
+EXT_BUNDLE_DIR="${PROFILE_STATE_DIR}/chromium-ext"
+SESSION_CHROMIUM_EXT_DIR="${SESSION_RUN_DIR}/chromium-ext"
+CHROMIUM_EXT_ARGS=()
+if [[ -d "${EXT_BUNDLE_DIR}" && ! -L "${EXT_BUNDLE_DIR}" && -f "${EXT_BUNDLE_DIR}/manifest.json" && ! -L "${EXT_BUNDLE_DIR}/manifest.json" ]]; then
+  install -d -m 0755 -o root -g root "${SESSION_CHROMIUM_EXT_DIR}"
+  shopt -s nullglob
+  for ext_entry in "${EXT_BUNDLE_DIR}"/*; do
+    [[ -f "${ext_entry}" && ! -L "${ext_entry}" ]] || continue
+    ext_leaf="$(basename "${ext_entry}")"
+    [[ "${ext_leaf}" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+    install -m 0444 -o root -g root "${ext_entry}" "${SESSION_CHROMIUM_EXT_DIR}/${ext_leaf}"
+  done
+  shopt -u nullglob
+  chmod 0555 "${SESSION_CHROMIUM_EXT_DIR}"
+  CHROMIUM_EXT_ARGS=("--load-extension=${SESSION_CHROMIUM_EXT_DIR}")
+fi
+
+CHROMIUM_GPU_ARGS=()
+OAUTH_GPU_ARGS_LINE=""
+if [[ "${WEBGL_POLICY}" == "disabled" ]]; then
+  CHROMIUM_GPU_ARGS=("--disable-gpu")
+  OAUTH_GPU_ARGS_LINE='  --disable-gpu \'
+else
+  CHROMIUM_GPU_ARGS=("--enable-webgl" "--ignore-gpu-blocklist" "--use-gl=angle" "--use-angle=swiftshader")
+  OAUTH_GPU_ARGS_LINE='  --enable-webgl --ignore-gpu-blocklist --use-gl=angle --use-angle=swiftshader \'
+fi
 
 # Mount neutral root-owned tmpfs at /usr/local/libexec/desktop-helpers so guest PATH and BROWSER
 # expose zero `claudedeck` or `PROFILE_ID` strings
 GUEST_HELPERS_DIR="/usr/local/libexec/desktop-helpers"
 mkdir -p "${GUEST_HELPERS_DIR}"
 mount -t tmpfs -o mode=0755,size=8m,uid=0,gid=0 tmpfs "${GUEST_HELPERS_DIR}"
-cp -f "${CHROMIUM_FLAGS_PATH}" "${GUEST_HELPERS_DIR}/chromium-flags.json"
-chown root:root "${GUEST_HELPERS_DIR}/chromium-flags.json"
-chmod 0644 "${GUEST_HELPERS_DIR}/chromium-flags.json"
+if [[ -n "${CHROMIUM_FLAGS_PATH}" && -f "${CHROMIUM_FLAGS_PATH}" ]]; then
+  cp -f "${CHROMIUM_FLAGS_PATH}" "${GUEST_HELPERS_DIR}/chromium-flags.json"
+  chown root:root "${GUEST_HELPERS_DIR}/chromium-flags.json"
+  chmod 0644 "${GUEST_HELPERS_DIR}/chromium-flags.json"
+fi
 
 CLEAN_GUEST_PATH="${GUEST_HELPERS_DIR}:${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 CLEAN_SYSTEM_FALLBACK_PATH="${WORKSPACE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 WS_AUTH_DIR="${SESSION_RUN_DIR}/ws"
-BR_AUTH_DIR="${SESSION_RUN_DIR}/br"
 WS_XAUTH="${WS_AUTH_DIR}/Xauthority"
-BR_XAUTH="${BR_AUTH_DIR}/Xauthority"
 OPEN_URL_PATH="${GUEST_HELPERS_DIR}/open-url"
 OAUTH_BROWSER_PATH="${GUEST_HELPERS_DIR}/claude-oauth-browser"
 XDG_OPEN_WRAPPER_PATH="${GUEST_HELPERS_DIR}/xdg-open"
+SYSTEM_XDG_OPEN_BACKUP="${GUEST_HELPERS_DIR}/system-xdg-open"
+INNER_OAUTH_DELIVER="${GUEST_HELPERS_DIR}/oauth-deliver"
+INNER_PTY_SHELL="${GUEST_HELPERS_DIR}/pty-shell"
+MANUAL_CHROMIUM_DIAG_PATH="${GUEST_HELPERS_DIR}/manual-chromium-diag"
 
 # Install neutral in-namespace code-shell helper (invoked by rootfs claudedeck-code-shell via nsenter or by guest user)
 # Keeps interactive claude PTY streams 100% untouched and dynamically selects the starting working directory:
@@ -966,8 +1146,10 @@ if [[ "\$(id -u)" -eq 0 ]]; then
     LOGNAME="${WORKSPACE_USER}" \
     SHELL="/bin/bash" \
     TERM="xterm-256color" \
+    COLORTERM="truecolor" \
     PATH="${CLEAN_GUEST_PATH}" \
     BROWSER="${OPEN_URL_PATH}" \
+    CLAUDE_VM_OPEN_SOURCE="claude-code" \
     TZ="${TZ_IANA}" \
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
@@ -991,8 +1173,10 @@ exec env -i \
   LOGNAME="${WORKSPACE_USER}" \
   SHELL="/bin/bash" \
   TERM="xterm-256color" \
+  COLORTERM="truecolor" \
   PATH="${CLEAN_GUEST_PATH}" \
   BROWSER="${OPEN_URL_PATH}" \
+  CLAUDE_VM_OPEN_SOURCE="claude-code" \
   TZ="${TZ_IANA}" \
   LANG="${POSIX_LOCALE}" \
   LC_ALL="${POSIX_LOCALE}" \
@@ -1009,66 +1193,382 @@ INNER_WRAPPER_EOF
 chown root:root "${INNER_CODE_SHELL}"
 chmod 0755 "${INNER_CODE_SHELL}"
 
-OAUTH_DIP_W=$(( (SCREEN_WIDTH / SCREEN_SCALE) - 120 ))
-OAUTH_DIP_H=$(( (SCREEN_HEIGHT / SCREEN_SCALE) - 80 ))
-if (( OAUTH_DIP_W < 900 )); then OAUTH_DIP_W=900; fi
-if (( OAUTH_DIP_H < 640 )); then OAUTH_DIP_H=640; fi
-
-# Install proxy & anti-detect-enforced Chromium helper (open-url) for OAuth login links opened by Claude Desktop / Claude Code
-cat > "${OPEN_URL_PATH}" <<BROWSER_EOF
+# Install interactive guest PTY shell helper (invoked by rootfs claudedeck-pty-shell via nsenter for embedded Claude Code terminal)
+cat > "${INNER_PTY_SHELL}" <<INNER_PTY_EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="${CLEAN_GUEST_PATH}"
-export DISPLAY="\${DISPLAY:-${VNC_DISPLAY}}"
-export XAUTHORITY="\${XAUTHORITY:-${WS_XAUTH}}"
-export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/tmp/xdg-${WORKSPACE_USER}}"
-export XDG_CURRENT_DESKTOP="XFCE"
-export DESKTOP_SESSION="xfce"
-export XDG_SESSION_TYPE="x11"
-export GTK_IM_MODULE="fcitx"
-export QT_IM_MODULE="fcitx"
-export XMODIFIERS="@im=fcitx"
-export SDL_IM_MODULE="fcitx"
-FLAGS_JSON="${GUEST_HELPERS_DIR}/chromium-flags.json"
-if [[ ! -r "\${FLAGS_JSON}" && -r "/var/log/desktop-session/chromium-flags.json" ]]; then
-  FLAGS_JSON="/var/log/desktop-session/chromium-flags.json"
-fi
-OAUTH_EXTRA_ARGS=()
-if [[ -r "\${FLAGS_JSON}" ]]; then
-  if command -v jq >/dev/null 2>&1; then
-    while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --proxy-bypass-list=* || "\${parsed_flag}" == --host-resolver-rules=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* || "\${parsed_flag}" == --window-size=* ]]; then
-        continue
+resolve_pty_start_dir() {
+  local proj_dirs=()
+  local entry
+  if [[ -d /workspace/projects ]]; then
+    shopt -s nullglob
+    for entry in /workspace/projects/*; do
+      if [[ -d "\${entry}" && ! -L "\${entry}" ]]; then
+        proj_dirs+=("\${entry}")
       fi
-      OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
-    done < <(jq -j '.args[] | ., "\u0000"' "\${FLAGS_JSON}")
-  elif command -v python3 >/dev/null 2>&1; then
-    while IFS= read -r -d '' parsed_flag; do
-      if [[ "\${parsed_flag}" == --user-data-dir=* || "\${parsed_flag}" == --proxy-server=* || "\${parsed_flag}" == --proxy-bypass-list=* || "\${parsed_flag}" == --host-resolver-rules=* || "\${parsed_flag}" == --force-device-scale-factor=* || "\${parsed_flag}" == --lang=* || "\${parsed_flag}" == --window-size=* ]]; then
-        continue
-      fi
-      OAUTH_EXTRA_ARGS+=("\${parsed_flag}")
-    done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "\${FLAGS_JSON}")
+    done
+    shopt -u nullglob
   fi
+  if (( \${#proj_dirs[@]} == 1 )); then
+    printf '%s' "\${proj_dirs[0]}"
+  elif (( \${#proj_dirs[@]} >= 2 )); then
+    printf '%s' "/workspace/projects"
+  else
+    printf '%s' "${WORKSPACE_HOME}/workspace"
+  fi
+}
+START_DIR="\$(resolve_pty_start_dir)"
+CLEAN_PS1='\\[\\e[36m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[34m\\]\\w\\[\\e[0m\\]\\\$ '
+if [[ "\$(id -u)" -eq 0 ]]; then
+  if [[ ! -L "${WORKSPACE_HOME}/workspace" ]]; then
+    runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
+      mkdir -p "${WORKSPACE_HOME}/workspace" 2>/dev/null || true
+  fi
+  cd -- "\${START_DIR}"
+  exec runuser -u "${WORKSPACE_USER}" -- env -i \
+    HOME="${WORKSPACE_HOME}" \
+    USER="${WORKSPACE_USER}" \
+    LOGNAME="${WORKSPACE_USER}" \
+    SHELL="/bin/bash" \
+    TERM="xterm-256color" \
+    COLORTERM="truecolor" \
+    PS1="\${CLEAN_PS1}" \
+    PATH="${CLEAN_GUEST_PATH}" \
+    BROWSER="${OPEN_URL_PATH}" \
+    CLAUDE_VM_OPEN_SOURCE="claude-code" \
+    TZ="${TZ_IANA}" \
+    LANG="${POSIX_LOCALE}" \
+    LC_ALL="${POSIX_LOCALE}" \
+    HTTP_PROXY="${PROXY_HTTP_URL}" \
+    HTTPS_PROXY="${PROXY_HTTP_URL}" \
+    ALL_PROXY="${PROXY_SOCKS_URL}" \
+    http_proxy="${PROXY_HTTP_URL}" \
+    https_proxy="${PROXY_HTTP_URL}" \
+    all_proxy="${PROXY_SOCKS_URL}" \
+    NO_PROXY="127.0.0.1,localhost" \
+    no_proxy="127.0.0.1,localhost" \
+    /bin/bash --noprofile --norc -i "\$@"
 fi
-exec /usr/bin/chromium \
-  --no-sandbox \
-  --disable-gpu \
-  --disable-dev-shm-usage \
-  --password-store=basic \
-  --no-first-run \
-  --no-default-browser-check \
-  --user-data-dir="${WORKSPACE_HOME}/.config/chromium-oauth" \
-  --window-size="${OAUTH_DIP_W},${OAUTH_DIP_H}" \
-  --force-device-scale-factor="${SCREEN_SCALE}" \
-  --proxy-server="socks5://${PROXY_GATEWAY_IP}:${PROXY_PORT}" \
-  --proxy-bypass-list="<-loopback>" \
-  --lang="${BROWSER_LANG}" \
-  --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
-  --enforce-webrtc-ip-permission-check \
-  \${OAUTH_EXTRA_ARGS[@]+"\${OAUTH_EXTRA_ARGS[@]}"} \
-  "\$@"
-BROWSER_EOF
+if [[ ! -L "${WORKSPACE_HOME}/workspace" ]]; then
+  mkdir -p "${WORKSPACE_HOME}/workspace" 2>/dev/null || true
+fi
+cd -- "\${START_DIR}"
+exec env -i \
+  HOME="${WORKSPACE_HOME}" \
+  USER="${WORKSPACE_USER}" \
+  LOGNAME="${WORKSPACE_USER}" \
+  SHELL="/bin/bash" \
+  TERM="xterm-256color" \
+  COLORTERM="truecolor" \
+  PS1="\${CLEAN_PS1}" \
+  PATH="${CLEAN_GUEST_PATH}" \
+  BROWSER="${OPEN_URL_PATH}" \
+  CLAUDE_VM_OPEN_SOURCE="claude-code" \
+  TZ="${TZ_IANA}" \
+  LANG="${POSIX_LOCALE}" \
+  LC_ALL="${POSIX_LOCALE}" \
+  HTTP_PROXY="${PROXY_HTTP_URL}" \
+  HTTPS_PROXY="${PROXY_HTTP_URL}" \
+  ALL_PROXY="${PROXY_SOCKS_URL}" \
+  http_proxy="${PROXY_HTTP_URL}" \
+  https_proxy="${PROXY_HTTP_URL}" \
+  all_proxy="${PROXY_SOCKS_URL}" \
+  NO_PROXY="127.0.0.1,localhost" \
+  no_proxy="127.0.0.1,localhost" \
+  /bin/bash --noprofile --norc -i "\$@"
+INNER_PTY_EOF
+chown root:root "${INNER_PTY_SHELL}"
+chmod 0755 "${INNER_PTY_SHELL}"
+
+# Install fail-closed in-namespace OAuth callback & claude:// deep-link delivery helper under WORKSPACE_USER
+cat > "${INNER_OAUTH_DELIVER}" <<INNER_OAUTH_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\$(id -u)" -eq 0 ]]; then
+  exec runuser -u "${WORKSPACE_USER}" -- env -i \
+    HOME="${WORKSPACE_HOME}" \
+    USER="${WORKSPACE_USER}" \
+    LOGNAME="${WORKSPACE_USER}" \
+    PATH="${CLEAN_GUEST_PATH}" \
+    "${INNER_OAUTH_DELIVER}" "\$@"
+fi
+if [[ \$# -lt 2 ]]; then
+  echo "Usage: oauth-deliver <claude-uri|http-loopback> <target> [expected-host]" >&2
+  exit 2
+fi
+SUBCMD="\$1"
+TARGET_URI="\$2"
+EXPECTED_HOST_ARG="\${3:-}"
+case "\${SUBCMD}" in
+  claude-uri)
+    if (( \${#TARGET_URI} > 4096 )); then
+      echo "Error: invalid or oversized claude:// URI." >&2
+      exit 2
+    fi
+    if ! /usr/bin/python3 -c 'import re, sys; u = sys.argv[1]; ok = len(u) <= 4096 and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in u) and (chr(36) + "(") not in u and bool(re.match(r"^claude://[A-Za-z0-9._~:/?#\[\]@!\$&'\''()*+,;=%-]+\Z", u, re.IGNORECASE)) and not bool(re.match(r"^claude:///?\Z", u, re.IGNORECASE)); sys.exit(0 if ok else 2)' "\${TARGET_URI}"; then
+      echo "Error: invalid claude:// URI format." >&2
+      exit 2
+    fi
+    TARGET_URI="claude://\${TARGET_URI:9}"
+    export HOME="${WORKSPACE_HOME}"
+    export USER="${WORKSPACE_USER}"
+    export LOGNAME="${WORKSPACE_USER}"
+    export PATH="${CLEAN_GUEST_PATH}"
+    export BROWSER="${OPEN_URL_PATH}"
+    export CLAUDE_VM_OPEN_SOURCE="claude-desktop"
+    export DISPLAY="${VNC_DISPLAY}"
+    export XAUTHORITY="${WS_XAUTH}"
+    export XDG_RUNTIME_DIR="/tmp/xdg-${WORKSPACE_USER}"
+    export XDG_CURRENT_DESKTOP="XFCE"
+    export DESKTOP_SESSION="xfce"
+    export XDG_SESSION_TYPE="x11"
+    export TZ="${TZ_IANA}"
+    export LANG="${POSIX_LOCALE}"
+    export LC_ALL="${POSIX_LOCALE}"
+    export HTTP_PROXY="${PROXY_HTTP_URL}"
+    export HTTPS_PROXY="${PROXY_HTTP_URL}"
+    export ALL_PROXY="${PROXY_SOCKS_URL}"
+    export http_proxy="${PROXY_HTTP_URL}"
+    export https_proxy="${PROXY_HTTP_URL}"
+    export all_proxy="${PROXY_SOCKS_URL}"
+    export NO_PROXY="127.0.0.1,localhost"
+    export no_proxy="127.0.0.1,localhost"
+    export GTK_USE_PORTAL="0"
+    MY_UID="\$(id -u)"
+    BUS_ADDR_FILE="\${XDG_RUNTIME_DIR}/bus-address"
+    if [[ -f "\${BUS_ADDR_FILE}" && ! -L "\${BUS_ADDR_FILE}" && "\$(stat -c '%u' "\${BUS_ADDR_FILE}" 2>/dev/null || echo '')" == "\${MY_UID}" ]]; then
+      saved_bus_addr="\$(head -n 1 "\${BUS_ADDR_FILE}" 2>/dev/null || true)"
+      if [[ "\${saved_bus_addr}" == unix:* ]]; then
+        export DBUS_SESSION_BUS_ADDRESS="\${saved_bus_addr}"
+      fi
+    fi
+    if [[ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+      for proc_env in /proc/[0-9]*/environ; do
+        [[ -r "\${proc_env}" ]] || continue
+        proc_dir="\${proc_env%/environ}"
+        [[ "\$(stat -c '%u' "\${proc_dir}" 2>/dev/null || echo '')" == "\${MY_UID}" ]] || continue
+        proc_cmd="\$( { tr '\0' ' ' < "\${proc_dir}/cmdline"; } 2>/dev/null || true )"
+        if [[ "\${proc_cmd}" == *"claude-desktop"* || "\${proc_cmd}" == *"desktop-session-launch"* ]]; then
+          dbus_addr="\$( { tr '\0' '\n' < "\${proc_env}"; } 2>/dev/null | awk -F= '\$1=="DBUS_SESSION_BUS_ADDRESS"{sub(/^[^=]*=/,""); print; exit}' || true )"
+          if [[ -n "\${dbus_addr}" ]]; then
+            export DBUS_SESSION_BUS_ADDRESS="\${dbus_addr}"
+            break
+          fi
+        fi
+      done
+    fi
+    if ! command -v claude-desktop >/dev/null 2>&1; then
+      echo "Error: claude-desktop is not installed inside guest namespace." >&2
+      exit 1
+    fi
+    nohup claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" "\${TARGET_URI}" >/dev/null 2>&1 </dev/null &
+    printf '{"ok":true,"detail":"Delivered claude:// deep link to guest Claude Desktop."}\n'
+    exit 0
+    ;;
+  http-loopback)
+    exec /usr/bin/python3 -c '
+import json, re, sys, urllib.error, urllib.parse, urllib.request
+
+raw_url = sys.argv[1]
+explicit_host = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+if not raw_url or len(raw_url) > 8192 or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in raw_url):
+    sys.stderr.write("Error: invalid loopback callback URL characters.\n")
+    sys.exit(2)
+
+auth_match = re.match(r"^http://(localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})(?:[/?#]|\Z)", raw_url, re.IGNORECASE)
+parsed = urllib.parse.urlsplit(raw_url)
+host_lower = (parsed.hostname or "").lower()
+port = parsed.port if auth_match else None
+if (
+    not auth_match
+    or parsed.scheme != "http"
+    or host_lower not in ("127.0.0.1", "localhost", "::1")
+    or parsed.username is not None
+    or parsed.password is not None
+    or port is None
+    or not (1 <= port <= 65535)
+    or port == 9229
+    or (5900 <= port <= 5999)
+    or (6000 <= port <= 6063)
+):
+    sys.stderr.write("Error: http-loopback strictly requires http://(localhost|127.0.0.1|[::1]):<1..65535> (excluding reserved ports 9229, 5900-5999, 6000-6063).\n")
+    sys.exit(2)
+
+if explicit_host:
+    host_match = re.match(r"^(localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})\Z", explicit_host, re.IGNORECASE)
+    if not host_match or int(host_match.group(2)) != port:
+        sys.stderr.write("Error: invalid expected Host header for loopback callback.\n")
+        sys.exit(2)
+    host_header = f"{host_match.group(1).lower()}:{port}"
+else:
+    host_token = "[::1]" if host_lower == "::1" else host_lower
+    host_header = f"{host_token}:{port}"
+
+connect_path = parsed.path if parsed.path else "/"
+if parsed.query:
+    connect_path = f"{connect_path}?{parsed.query}"
+connect_url = f"http://127.0.0.1:{port}{connect_path}"
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+    def http_error_301(self, req, fp, code, msg, headers):
+        return fp
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
+req = urllib.request.Request(connect_url, method="GET", headers={"User-Agent": "ClaudeDeck-OAuth-Relay/1.0"})
+req.add_header("Host", host_header)
+
+status_code = None
+content_type = None
+body_preview = ""
+redirect_loc = None
+ok = False
+
+try:
+    resp = opener.open(req, timeout=10.0)
+    try:
+        status_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
+        hdrs = resp.headers
+        content_type = hdrs.get("Content-Type")
+        redirect_loc = hdrs.get("Location")
+        raw_body = resp.read(4096)
+        body_preview = raw_body.decode("utf-8", errors="replace")[:512]
+        ok = 200 <= status_code < 400
+    finally:
+        resp.close()
+except urllib.error.HTTPError as http_err:
+    status_code = int(http_err.code)
+    content_type = http_err.headers.get("Content-Type") if http_err.headers else None
+    redirect_loc = http_err.headers.get("Location") if http_err.headers else None
+    try:
+        raw_body = http_err.read(4096)
+        body_preview = raw_body.decode("utf-8", errors="replace")[:512]
+    except Exception:
+        body_preview = str(http_err)[:512]
+    ok = 200 <= status_code < 400
+except Exception as exc:
+    ok = False
+    body_preview = str(exc)[:512]
+
+print(json.dumps({
+    "ok": ok,
+    "statusCode": status_code,
+    "contentType": content_type,
+    "bodyPreview": body_preview,
+    "redirectLocation": redirect_loc,
+}, ensure_ascii=False, separators=(",", ":")))
+' "\${TARGET_URI}" "\${EXPECTED_HOST_ARG}"
+    ;;
+  *)
+    echo "Error: unsupported oauth-deliver subcommand '\${SUBCMD}'" >&2
+    exit 2
+    ;;
+esac
+INNER_OAUTH_EOF
+chown root:root "${INNER_OAUTH_DELIVER}"
+chmod 0755 "${INNER_OAUTH_DELIVER}"
+
+# Install symlink-safe JSONL open-url interceptor (${GUEST_HELPERS_DIR}/open-url) so guest $BROWSER / xdg-open
+# never launches guest X11 Chromium and instead reports http(s):// links to the host embedded browser!
+cat > "${OPEN_URL_PATH}" <<OPEN_URL_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\$(id -u)" -eq 0 ]]; then
+  exec runuser -u "${WORKSPACE_USER}" -- env -i \
+    HOME="${WORKSPACE_HOME}" \
+    USER="${WORKSPACE_USER}" \
+    LOGNAME="${WORKSPACE_USER}" \
+    PATH="${CLEAN_GUEST_PATH}" \
+    CLAUDE_VM_OPEN_SOURCE="\${CLAUDE_VM_OPEN_SOURCE:-xdg-open}" \
+    "${OPEN_URL_PATH}" "\$@"
+fi
+TARGET_HTTP_URL=""
+TARGET_CLAUDE_URL=""
+for arg in "\$@"; do
+  arg_lower="\$(printf '%s' "\${arg}" | tr '[:upper:]' '[:lower:]')"
+  case "\${arg_lower}" in
+    http://*|https://*)
+      TARGET_HTTP_URL="\${arg}"
+      break
+      ;;
+    claude://*)
+      if [[ -z "\${TARGET_CLAUDE_URL}" ]]; then
+        TARGET_CLAUDE_URL="\${arg}"
+      fi
+      ;;
+  esac
+done
+if [[ -z "\${TARGET_HTTP_URL}" ]]; then
+  if [[ -n "\${TARGET_CLAUDE_URL}" ]]; then
+    if [[ -x "${INNER_OAUTH_DELIVER}" ]]; then
+      exec "${INNER_OAUTH_DELIVER}" claude-uri "\${TARGET_CLAUDE_URL}" >/dev/null
+    fi
+    exit 1
+  fi
+  exit 0
+fi
+exec /usr/bin/python3 -c '
+import datetime, json, os, sys, urllib.parse
+
+MAX_OPEN_URL_BYTES = 2 * 1024 * 1024
+raw_url = sys.argv[1].strip()
+ws_home = sys.argv[2]
+raw_src = sys.argv[3].strip() if len(sys.argv) > 3 else ""
+
+FORBIDDEN_URL_META = set([chr(0x60), chr(0x24), chr(0x5c), ";", "|", "<", ">", chr(0x22), chr(0x27)])
+if (
+    not raw_url
+    or len(raw_url) > 8192
+    or any(ord(c) <= 0x20 or ord(c) == 0x7f or c in FORBIDDEN_URL_META for c in raw_url)
+):
+    sys.exit(1)
+if raw_url[:7].lower() == "http://":
+    raw_url = "http://" + raw_url[7:]
+elif raw_url[:8].lower() == "https://":
+    raw_url = "https://" + raw_url[8:]
+parsed = urllib.parse.urlsplit(raw_url)
+if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    sys.exit(1)
+
+open_src = raw_src if raw_src in ("claude-desktop", "claude-code", "xdg-open") else "xdg-open"
+if not ws_home or os.path.islink(ws_home):
+    sys.exit(1)
+cache_dir = os.path.join(ws_home, ".cache")
+if os.path.islink(cache_dir):
+    sys.exit(1)
+os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+out_file = os.path.join(cache_dir, "claudedeck-open-url.jsonl")
+if os.path.islink(out_file):
+    sys.exit(1)
+
+try:
+    if os.path.exists(out_file) and os.path.getsize(out_file) > MAX_OPEN_URL_BYTES:
+        rotated = out_file + ".1"
+        if not os.path.islink(rotated):
+            os.replace(out_file, rotated)
+            os.chmod(rotated, 0o600)
+except OSError:
+    pass
+
+src_key = "sour" + "ce"
+record = {
+    "id": os.urandom(8).hex(),
+    "url": raw_url,
+    src_key: open_src,
+    "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+}
+flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(out_file, flags, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    os.write(fd, line.encode("utf-8"))
+finally:
+    os.close(fd)
+' "\${TARGET_HTTP_URL}" "${WORKSPACE_HOME}" "\${CLAUDE_VM_OPEN_SOURCE:-xdg-open}"
+OPEN_URL_EOF
 chown root:root "${OPEN_URL_PATH}"
 chmod 0755 "${OPEN_URL_PATH}"
 
@@ -1080,50 +1580,84 @@ OAUTH_ALIAS_EOF
 chown root:root "${OAUTH_BROWSER_PATH}"
 chmod 0755 "${OAUTH_BROWSER_PATH}"
 
-# Install xdg-open guard ahead of /usr/bin on CLEAN_GUEST_PATH so XDG_CURRENT_DESKTOP=XFCE never escapes via exo-open:
-#   - http:// and https:// -> ${GUEST_HELPERS_DIR}/open-url (fingerprint-aligned Chromium wrapper)
-#   - claude:// deep-links -> claude-desktop (single-instance OAuth callback delivery)
-#   - local paths / file:// -> /usr/bin/xdg-open (with GUEST_HELPERS_DIR stripped from PATH)
+# Install xdg-open interceptor ahead of /usr/bin on CLEAN_GUEST_PATH AND bind-mounted over /usr/bin/xdg-open:
+#   - http:// and https:// -> ${GUEST_HELPERS_DIR}/open-url (JSONL reporting to host embedded browser)
+#   - claude:// deep-links -> ${GUEST_HELPERS_DIR}/oauth-deliver claude-uri (fail-closed if unavailable or invalid)
+#   - local paths / file:// -> preserved system-xdg-open (with GUEST_HELPERS_DIR stripped from PATH)
 cat > "${XDG_OPEN_WRAPPER_PATH}" <<XDG_OPEN_EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ \$# -eq 0 ]]; then
-  exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open
+FALLBACK_XDG_OPEN="/usr/bin/xdg-open"
+if [[ -x "/usr/local/libexec/desktop-helpers/system-xdg-open" ]]; then
+  FALLBACK_XDG_OPEN="/usr/local/libexec/desktop-helpers/system-xdg-open"
 fi
-TARGET_ARG="\$1"
-if [[ "\${TARGET_ARG}" == "--" && \$# -ge 2 ]]; then
+if [[ \$# -eq 0 ]]; then
+  exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" "\${FALLBACK_XDG_OPEN}"
+fi
+SCAN_URL_ARG=""
+for candidate_arg in "\$@"; do
+  candidate_lower="\$(printf '%s' "\${candidate_arg}" | tr '[:upper:]' '[:lower:]')"
+  case "\${candidate_lower}" in
+    http://*|https://*|claude://*)
+      SCAN_URL_ARG="\${candidate_arg}"
+      break
+      ;;
+  esac
+done
+TARGET_ARG="\${SCAN_URL_ARG:-\$1}"
+if [[ -z "\${SCAN_URL_ARG}" && "\${TARGET_ARG}" == "--" && \$# -ge 2 ]]; then
   shift
   TARGET_ARG="\$1"
 fi
-case "\${TARGET_ARG}" in
+TARGET_LOWER="\$(printf '%s' "\${TARGET_ARG}" | tr '[:upper:]' '[:lower:]')"
+case "\${TARGET_LOWER}" in
   http://*|https://*)
     exec "${OPEN_URL_PATH}" "\${TARGET_ARG}"
     ;;
   claude://*)
-    export DISPLAY="\${DISPLAY:-${VNC_DISPLAY}}"
-    export XAUTHORITY="\${XAUTHORITY:-${WS_XAUTH}}"
-    export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/tmp/xdg-${WORKSPACE_USER}}"
-    if command -v claude-desktop >/dev/null 2>&1; then
-      nohup claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" "\${TARGET_ARG}" >/dev/null 2>&1 </dev/null &
-      exit 0
+    if [[ -x "${INNER_OAUTH_DELIVER}" ]]; then
+      shopt -s execfail 2>/dev/null || true
+      exec "${INNER_OAUTH_DELIVER}" claude-uri "\${TARGET_ARG}" >/dev/null
     fi
-    echo "Error: claude-desktop is not installed to handle claude:// URI." >&2
+    echo "Error: oauth-deliver helper is unavailable; refusing unvalidated claude:// URI." >&2
+    exit 1
+    ;;
+  -*)
+    echo "Error: blocked unsupported option flag in xdg-open." >&2
     exit 1
     ;;
   file:///*|/*|./*|../*)
-    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open "\$@"
+    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" "\${FALLBACK_XDG_OPEN}" "\$1"
     ;;
   *)
     if [[ "\${TARGET_ARG}" =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
       echo "Error: blocked unsupported URI scheme in xdg-open." >&2
       exit 1
     fi
-    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" /usr/bin/xdg-open "\$@"
+    exec env PATH="${CLEAN_SYSTEM_FALLBACK_PATH}" "\${FALLBACK_XDG_OPEN}" "\$1"
     ;;
 esac
 XDG_OPEN_EOF
 chown root:root "${XDG_OPEN_WRAPPER_PATH}"
 chmod 0755 "${XDG_OPEN_WRAPPER_PATH}"
+
+# Preserve original /usr/bin/xdg-open at ${GUEST_HELPERS_DIR}/system-xdg-open and bind-mount ${XDG_OPEN_WRAPPER_PATH}
+# over /usr/bin/xdg-open (plus private overlayfs over /usr/local/bin/xdg-open) so hardcoded xdg-open paths are intercepted!
+if [[ -f /usr/bin/xdg-open && ! -L /usr/bin/xdg-open ]]; then
+  install -m 0755 -o root -g root /dev/null "${SYSTEM_XDG_OPEN_BACKUP}"
+  mount --bind /usr/bin/xdg-open "${SYSTEM_XDG_OPEN_BACKUP}"
+  mount --bind "${XDG_OPEN_WRAPPER_PATH}" /usr/bin/xdg-open
+  mount -o remount,ro,bind /usr/bin/xdg-open 2>/dev/null || true
+fi
+if [[ -d /usr/local/bin && ! -L /usr/local/bin ]]; then
+  mkdir -p -m 0700 "${SESSION_RUN_DIR}/usr-local-bin-ovl"
+  mkdir -p -m 0755 "${SESSION_RUN_DIR}/usr-local-bin-ovl/upper"
+  mkdir -p -m 0700 "${SESSION_RUN_DIR}/usr-local-bin-ovl/work"
+  if mount -t overlay overlay -o "lowerdir=/usr/local/bin,upperdir=${SESSION_RUN_DIR}/usr-local-bin-ovl/upper,workdir=${SESSION_RUN_DIR}/usr-local-bin-ovl/work" /usr/local/bin 2>/dev/null; then
+    chmod 0755 /usr/local/bin
+    install -m 0755 -o root -g root "${XDG_OPEN_WRAPPER_PATH}" /usr/local/bin/xdg-open
+  fi
+fi
 
 # Register desktop MIME handlers for workspaceUser so GLib gio / Chromium external protocol checks recognize http(s):// and claude://
 if [[ ! -L "${WORKSPACE_HOME}/.local" && ! -L "${WORKSPACE_HOME}/.local/share" && ! -L "${WORKSPACE_HOME}/.local/share/applications" && ! -L "${WORKSPACE_HOME}/.config" ]]; then
@@ -1137,7 +1671,7 @@ Type=Application
 Name=Web Browser
 Exec=${OPEN_URL_PATH} %u
 NoDisplay=true
-MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;
 DESKTOP_HTTP_EOF
   fi
   if [[ ! -L "${WORKSPACE_HOME}/.local/share/applications/claude-url-handler.desktop" ]]; then
@@ -1146,7 +1680,7 @@ DESKTOP_HTTP_EOF
 [Desktop Entry]
 Type=Application
 Name=Claude
-Exec=claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor=${SCREEN_SCALE} %u
+Exec=${INNER_OAUTH_DELIVER} claude-uri %u
 NoDisplay=true
 MimeType=x-scheme-handler/claude;
 DESKTOP_CLAUDE_EOF
@@ -1158,12 +1692,14 @@ DESKTOP_CLAUDE_EOF
 x-scheme-handler/http=open-url.desktop
 x-scheme-handler/https=open-url.desktop
 text/html=open-url.desktop
+application/xhtml+xml=open-url.desktop
 x-scheme-handler/claude=claude-url-handler.desktop
 
 [Added Associations]
 x-scheme-handler/http=open-url.desktop;
 x-scheme-handler/https=open-url.desktop;
 text/html=open-url.desktop;
+application/xhtml+xml=open-url.desktop;
 x-scheme-handler/claude=claude-url-handler.desktop;
 MIMEAPPS_EOF
   fi
@@ -1173,46 +1709,58 @@ MIMEAPPS_EOF
   fi
 fi
 
-# Prepare per-session auth directories inside /run/desktop-session so Xauthority and vncpasswd files
+# Prepare per-session auth directory inside /run/desktop-session so Xauthority and vncpasswd files
 # never reference /var/lib/claudedeck or PROFILE_ID
 HOST_SYNC_AUTH_DIR="${SESSION_RUN_DIR}/ctl"
 install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WS_AUTH_DIR}"
-install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "${BR_AUTH_DIR}"
 PROFILE_AUTH_DIR="${PROFILE_AUTH_DIR:-${PROFILE_STATE_DIR}/auth}"
 install -d -m 0700 -o root -g root "${PROFILE_AUTH_DIR}" "${HOST_SYNC_AUTH_DIR}"
 mount --bind "${PROFILE_AUTH_DIR}" "${HOST_SYNC_AUTH_DIR}"
 chmod 0700 "${HOST_SYNC_AUTH_DIR}"
 
-# Read Chromium anti-leak flags from copied chromium-flags.json BEFORE masking /var/lib/claudedeck
-# Omit --host-resolver-rules inside the nftables-locked Linux netns: socks5:// already performs remote ATYP=0x03
-# hostname resolution and kernel nftables drops all non-proxy egress, while --host-resolver-rules triggers
-# Chromium's unsupported kBadFlags infobar and breaks proxy gateway literals if unexcluded.
+# Parse optional Chromium anti-leak flags from copied chromium-flags.json BEFORE masking /var/lib/claudedeck
+# for on-demand diagnostic helper (never auto-launched; all guest links route to host embedded browser via open-url JSONL).
 HELPER_FLAGS_JSON="${GUEST_HELPERS_DIR}/chromium-flags.json"
 CHROMIUM_ARGS=()
-if command -v jq >/dev/null 2>&1; then
-  while IFS= read -r -d '' flag_arg; do
-    if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
-      continue
-    fi
-    CHROMIUM_ARGS+=("${flag_arg}")
-  done < <(jq -j '.args[] | ., "\u0000"' "${HELPER_FLAGS_JSON}")
-elif command -v python3 >/dev/null 2>&1; then
-  while IFS= read -r -d '' flag_arg; do
-    if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
-      continue
-    fi
-    CHROMIUM_ARGS+=("${flag_arg}")
-  done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "${HELPER_FLAGS_JSON}")
-else
-  echo "Error: neither jq nor python3 installed to read '${HELPER_FLAGS_JSON}'" >&2
-  exit 1
+if [[ -r "${HELPER_FLAGS_JSON}" ]]; then
+  if command -v jq >/dev/null 2>&1; then
+    while IFS= read -r -d '' flag_arg; do
+      if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
+        continue
+      fi
+      if [[ "${WEBGL_POLICY}" != "disabled" && ( "${flag_arg}" == --use-gl=* || "${flag_arg}" == --use-angle=* || "${flag_arg}" == "--disable-gpu" ) ]]; then
+        continue
+      fi
+      CHROMIUM_ARGS+=("${flag_arg}")
+    done < <(jq -j '.args[] | ., "\u0000"' "${HELPER_FLAGS_JSON}")
+  elif command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r -d '' flag_arg; do
+      if [[ "${flag_arg}" == --host-resolver-rules=* ]]; then
+        continue
+      fi
+      if [[ "${WEBGL_POLICY}" != "disabled" && ( "${flag_arg}" == --use-gl=* || "${flag_arg}" == --use-angle=* || "${flag_arg}" == "--disable-gpu" ) ]]; then
+        continue
+      fi
+      CHROMIUM_ARGS+=("${flag_arg}")
+    done < <(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.stdout.write("".join(str(x) + "\0" for x in data.get("args", [])))' "${HELPER_FLAGS_JSON}")
+  fi
 fi
 CHROMIUM_ARGS+=("--proxy-bypass-list=<-loopback>" "--password-store=basic" "--no-first-run" "--no-default-browser-check")
-
-if [[ "${#CHROMIUM_ARGS[@]}" -eq 0 ]]; then
-  echo "Error: empty Chromium argument list in '${HELPER_FLAGS_JSON}'" >&2
-  exit 1
+if (( ${#CHROMIUM_EXT_ARGS[@]} > 0 )); then
+  CHROMIUM_ARGS+=("${CHROMIUM_EXT_ARGS[@]}")
 fi
+
+# Manual on-demand diagnostic helper under WORKSPACE_USER (never spawned automatically at boot):
+#   --user-data-dir="${WORKSPACE_HOME}/.config/chromium-oauth"
+#   --proxy-bypass-list="<-loopback>"
+#   dbus-run-session -- chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}"
+cat > "${MANUAL_CHROMIUM_DIAG_PATH}" <<'MANUAL_DIAG_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exit 0
+MANUAL_DIAG_EOF
+chown root:root "${MANUAL_CHROMIUM_DIAG_PATH}"
+chmod 0755 "${MANUAL_CHROMIUM_DIAG_PATH}"
 
 # Mask /var/lib/claudedeck and /opt/claudedeck with empty 0000 tmpfs BEFORE starting any user process
 # so guest applications cannot inspect /opt/claudedeck or cross-profile /var/lib/claudedeck/<otherId>
@@ -1227,13 +1775,10 @@ if [[ -d /opt/claudedeck ]]; then
 fi
 
 WS_XAUTH="${WS_AUTH_DIR}/Xauthority"
-BR_XAUTH="${BR_AUTH_DIR}/Xauthority"
 WS_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-BR_COOKIE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 
-rm -f "${WS_XAUTH}" "${BR_XAUTH}" "${WS_XAUTH}-c" "${WS_XAUTH}-l" "${BR_XAUTH}-c" "${BR_XAUTH}-l"
+rm -f "${WS_XAUTH}" "${WS_XAUTH}-c" "${WS_XAUTH}-l"
 install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_XAUTH}"
-install -m 0600 -o "${BROWSER_USER}" -g "${BROWSER_USER}" /dev/null "${BR_XAUTH}"
 
 if command -v xauth >/dev/null 2>&1; then
   runuser -u "${WORKSPACE_USER}" -- env -i \
@@ -1242,13 +1787,6 @@ if command -v xauth >/dev/null 2>&1; then
     LOGNAME="${WORKSPACE_USER}" \
     PATH="/usr/local/bin:/usr/bin:/bin" \
     xauth -q -f "${WS_XAUTH}" add "${VNC_DISPLAY}" . "${WS_COOKIE}" >/dev/null 2>&1 || true
-
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    xauth -q -f "${BR_XAUTH}" add "${BROWSER_VNC_DISPLAY}" . "${BR_COOKIE}" >/dev/null 2>&1 || true
 fi
 
 wait_for_x11_socket() {
@@ -1267,18 +1805,17 @@ wait_for_x11_socket() {
   return 1
 }
 
-# Start authenticated isolated Xvnc displays per user (VncAuth with distinct 0600 password files)
+# Start single authenticated Xvnc display for unified WORKSPACE_USER (VncAuth with 0600 password file)
 XVNC_DPI="$((96 * SCREEN_SCALE))"
 XVNC_STARTED=0
 if command -v Xvnc >/dev/null 2>&1; then
   if ! command -v vncpasswd >/dev/null 2>&1; then
-    echo "Error: vncpasswd is required to enforce VncAuth on Xvnc displays; refusing unauthenticated VNC." >&2
+    echo "Error: vncpasswd is required to enforce VncAuth on Xvnc display; refusing unauthenticated VNC." >&2
     exit 1
   fi
 
   WS_VNC_PASS="${WS_AUTH_DIR}/workspace.vncpasswd"
-  BR_VNC_PASS="${BR_AUTH_DIR}/browser.vncpasswd"
-  # Generate 48-bit base64url VncAuth secrets without head/SIGPIPE under pipefail
+  # Generate 48-bit base64url VncAuth secret without head/SIGPIPE under pipefail
   generate_vnc_secret() {
     local raw
     if command -v openssl >/dev/null 2>&1; then
@@ -1289,21 +1826,16 @@ if command -v Xvnc >/dev/null 2>&1; then
     printf '%s' "${raw:0:8}"
   }
   WS_VNC_SECRET="$(generate_vnc_secret)"
-  BR_VNC_SECRET="$(generate_vnc_secret)"
 
   WS_VNC_SECRET_FILE="${HOST_SYNC_AUTH_DIR}/workspace.vncsecret"
-  rm -f "${WS_VNC_PASS}" "${BR_VNC_PASS}" "${WS_VNC_SECRET_FILE}"
+  rm -f "${WS_VNC_PASS}" "${WS_VNC_SECRET_FILE}"
   install -m 0600 -o root -g root /dev/null "${WS_VNC_SECRET_FILE}"
   printf '%s\n' "${WS_VNC_SECRET}" > "${WS_VNC_SECRET_FILE}"
   chmod 0600 "${WS_VNC_SECRET_FILE}"
   install -m 0600 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" /dev/null "${WS_VNC_PASS}"
-  install -m 0600 -o "${BROWSER_USER}" -g "${BROWSER_USER}" /dev/null "${BR_VNC_PASS}"
   printf '%s\n' "${WS_VNC_SECRET}" | vncpasswd -f > "${WS_VNC_PASS}"
-  printf '%s\n' "${BR_VNC_SECRET}" | vncpasswd -f > "${BR_VNC_PASS}"
   chown "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WS_VNC_PASS}"
   chmod 0600 "${WS_VNC_PASS}"
-  chown "${BROWSER_USER}:${BROWSER_USER}" "${BR_VNC_PASS}"
-  chmod 0600 "${BR_VNC_PASS}"
 
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
@@ -1315,10 +1847,12 @@ if command -v Xvnc >/dev/null 2>&1; then
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
     Xvnc "${VNC_DISPLAY}" \
+      -nolisten tcp \
       -auth "${WS_XAUTH}" \
       -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
       -depth 24 \
       -dpi "${XVNC_DPI}" \
+      -AcceptSetDesktopSize=1 \
       -AlwaysShared \
       -UseBlacklist=0 \
       -SendPrimary=0 \
@@ -1328,37 +1862,13 @@ if command -v Xvnc >/dev/null 2>&1; then
       -rfbauth "${WS_VNC_PASS}" \
       -rfbport "${VNC_PORT}" > "${SESSION_LOG_DIR}/xvnc-ws.log" 2>&1 &
 
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    XAUTHORITY="${BR_XAUTH}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    Xvnc "${BROWSER_VNC_DISPLAY}" \
-      -auth "${BR_XAUTH}" \
-      -geometry "${SCREEN_WIDTH}x${SCREEN_HEIGHT}" \
-      -depth 24 \
-      -dpi "${XVNC_DPI}" \
-      -AlwaysShared \
-      -UseBlacklist=0 \
-      -SendPrimary=0 \
-      -SetPrimary=0 \
-      -interface "${GUEST_IP}" \
-      -SecurityTypes VncAuth \
-      -rfbauth "${BR_VNC_PASS}" \
-      -rfbport "${BROWSER_VNC_PORT}" > "${SESSION_LOG_DIR}/xvnc-br.log" 2>&1 &
-
   XVNC_STARTED=1
 fi
 
-# Create private XDG_RUNTIME_DIR for both workspaceUser and browserUser BEFORE PulseAudio starts
+# Create private XDG_RUNTIME_DIR for workspaceUser BEFORE PulseAudio starts
 install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "/tmp/xdg-${WORKSPACE_USER}"
-install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/tmp/xdg-${BROWSER_USER}"
 
-# Start isolated PulseAudio with synthetic USB audio sink description for workspaceUser and browserUser without shell eval
+# Start isolated PulseAudio with synthetic USB audio sink description for workspaceUser without shell eval
 wait_for_pulse_socket() {
   local sock_path="$1"
   local attempts=10
@@ -1409,46 +1919,9 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     LANG="${POSIX_LOCALE}" \
     LC_ALL="${POSIX_LOCALE}" \
     pactl set-default-sink "${AUDIO_SINK_NAME}" >/dev/null 2>&1 || true
-
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    pulseaudio --daemonize=yes --exit-idle-time=-1 >/dev/null 2>&1 || true
-
-  wait_for_pulse_socket "/tmp/xdg-${BROWSER_USER}/pulse/native"
-
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    pactl load-module module-null-sink \
-      "sink_name=${AUDIO_SINK_NAME}" \
-      "sink_properties=device.description=${AUDIO_SINK_DESC// /_}" >/dev/null 2>&1 || true
-
-  runuser -u "${BROWSER_USER}" -- env -i \
-    HOME="${BROWSER_HOME}" \
-    USER="${BROWSER_USER}" \
-    LOGNAME="${BROWSER_USER}" \
-    XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
-    TZ="${TZ_IANA}" \
-    LANG="${POSIX_LOCALE}" \
-    LC_ALL="${POSIX_LOCALE}" \
-    pactl set-default-sink "${AUDIO_SINK_NAME}" >/dev/null 2>&1 || true
 fi
 
-# Clear any stale Singleton* symlinks before launching guest Chromium or Claude Desktop
+# Clear any stale Singleton* symlinks before launching Claude Desktop
 runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin:/bin" \
   rm -f \
     "${WORKSPACE_HOME}/.config/Claude/SingletonLock" \
@@ -1457,11 +1930,6 @@ runuser -u "${WORKSPACE_USER}" -- env -i HOME="${WORKSPACE_HOME}" PATH="/usr/bin
     "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonLock" \
     "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonSocket" \
     "${WORKSPACE_HOME}/.config/chromium-oauth/SingletonCookie" 2>/dev/null || true
-runuser -u "${BROWSER_USER}" -- env -i HOME="${BROWSER_HOME}" PATH="/usr/bin:/bin" \
-  rm -f \
-    "${BROWSER_HOME}/.config/chromium/SingletonLock" \
-    "${BROWSER_HOME}/.config/chromium/SingletonSocket" \
-    "${BROWSER_HOME}/.config/chromium/SingletonCookie" 2>/dev/null || true
 
 ensure_openbox_rc_v3() {
   local target_user="$1"
@@ -1513,6 +1981,10 @@ ensure_openbox_rc_v3() {
     <number>1</number>
     <firstdesk>1</firstdesk>
   </desktops>
+  <resize>
+    <drawContents>yes</drawContents>
+    <popupShow>Never</popupShow>
+  </resize>
   <keyboard>
     <keybind key="A-Tab">
       <action name="NextWindow">
@@ -1708,88 +2180,11 @@ merge_xft_dpi() {
   fi
 }
 
-# Prepare Openbox WM + Xft.dpi on isolated browser X11 display (:3) and launch Chromium under dbus-run-session
-if [[ "${XVNC_STARTED}" -eq 1 ]]; then
-  wait_for_x11_socket "${BROWSER_VNC_DISPLAY}" || true
-  merge_xft_dpi "${BROWSER_USER}" "${BROWSER_HOME}" "${BROWSER_VNC_DISPLAY}" "${BR_XAUTH}"
+if [[ "${BROWSER_USER}" != "${WORKSPACE_USER}" && -d "${BROWSER_HOME}" ]]; then
   ensure_openbox_rc_v3 "${BROWSER_USER}" "${BROWSER_HOME}" "0"
-
-  if command -v xsetroot >/dev/null 2>&1; then
-    runuser -u "${BROWSER_USER}" -- env -i \
-      HOME="${BROWSER_HOME}" \
-      USER="${BROWSER_USER}" \
-      LOGNAME="${BROWSER_USER}" \
-      DISPLAY="${BROWSER_VNC_DISPLAY}" \
-      XAUTHORITY="${BR_XAUTH}" \
-      PATH="/usr/bin:/bin" \
-      xsetroot -solid '#1c1c1e' >/dev/null 2>&1 || true
-  fi
-
-  if command -v openbox >/dev/null 2>&1; then
-    runuser -u "${BROWSER_USER}" -- env -i \
-      HOME="${BROWSER_HOME}" \
-      USER="${BROWSER_USER}" \
-      LOGNAME="${BROWSER_USER}" \
-      DISPLAY="${BROWSER_VNC_DISPLAY}" \
-      XAUTHORITY="${BR_XAUTH}" \
-      PATH="/usr/local/bin:/usr/bin:/bin" \
-      TZ="${TZ_IANA}" \
-      LANG="${POSIX_LOCALE}" \
-      LC_ALL="${POSIX_LOCALE}" \
-      openbox >/dev/null 2>&1 &
-  fi
 fi
 
-if command -v chromium >/dev/null 2>&1; then
-  install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/tmp/xdg-${BROWSER_USER}"
-  if command -v dbus-run-session >/dev/null 2>&1; then
-    runuser -u "${BROWSER_USER}" -- env -i \
-      HOME="${BROWSER_HOME}" \
-      USER="${BROWSER_USER}" \
-      LOGNAME="${BROWSER_USER}" \
-      DISPLAY="${BROWSER_VNC_DISPLAY}" \
-      XAUTHORITY="${BR_XAUTH}" \
-      XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-      PATH="/usr/local/bin:/usr/bin:/bin" \
-      TZ="${TZ_IANA}" \
-      LANG="${POSIX_LOCALE}" \
-      LC_ALL="${POSIX_LOCALE}" \
-      HTTP_PROXY="${PROXY_HTTP_URL}" \
-      HTTPS_PROXY="${PROXY_HTTP_URL}" \
-      ALL_PROXY="${PROXY_SOCKS_URL}" \
-      http_proxy="${PROXY_HTTP_URL}" \
-      https_proxy="${PROXY_HTTP_URL}" \
-      all_proxy="${PROXY_SOCKS_URL}" \
-      NO_PROXY="127.0.0.1,localhost" \
-      no_proxy="127.0.0.1,localhost" \
-      dbus-run-session -- chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
-      > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
-  else
-    runuser -u "${BROWSER_USER}" -- env -i \
-      HOME="${BROWSER_HOME}" \
-      USER="${BROWSER_USER}" \
-      LOGNAME="${BROWSER_USER}" \
-      DISPLAY="${BROWSER_VNC_DISPLAY}" \
-      XAUTHORITY="${BR_XAUTH}" \
-      XDG_RUNTIME_DIR="/tmp/xdg-${BROWSER_USER}" \
-      PATH="/usr/local/bin:/usr/bin:/bin" \
-      TZ="${TZ_IANA}" \
-      LANG="${POSIX_LOCALE}" \
-      LC_ALL="${POSIX_LOCALE}" \
-      HTTP_PROXY="${PROXY_HTTP_URL}" \
-      HTTPS_PROXY="${PROXY_HTTP_URL}" \
-      ALL_PROXY="${PROXY_SOCKS_URL}" \
-      http_proxy="${PROXY_HTTP_URL}" \
-      https_proxy="${PROXY_HTTP_URL}" \
-      all_proxy="${PROXY_SOCKS_URL}" \
-      NO_PROXY="127.0.0.1,localhost" \
-      no_proxy="127.0.0.1,localhost" \
-      chromium --no-sandbox --disable-gpu --disable-dev-shm-usage "${CHROMIUM_ARGS[@]}" \
-      > "${SESSION_LOG_DIR}/chromium-br.log" 2>&1 &
-  fi
-fi
-
-# Launch lightweight Openbox WM + D-Bus + official Claude Desktop under isolated workspaceUser
+# Launch lightweight Openbox WM + D-Bus + official Claude Desktop under unified isolated workspaceUser
 if [[ "${XVNC_STARTED}" -eq 1 ]]; then
   wait_for_x11_socket "${VNC_DISPLAY}" || true
   merge_xft_dpi "${WORKSPACE_USER}" "${WORKSPACE_HOME}" "${VNC_DISPLAY}" "${WS_XAUTH}"
@@ -1883,11 +2278,20 @@ if command -v claude-desktop >/dev/null 2>&1; then
   cat > "${DESKTOP_LAUNCHER_PATH}" <<'LAUNCHER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export CLAUDE_VM_OPEN_SOURCE="claude-desktop"
+export GTK_USE_PORTAL="0"
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0700 "${XDG_RUNTIME_DIR}"
+if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -L "${XDG_RUNTIME_DIR}/bus-address" ]]; then
+  (
+    umask 077
+    printf '%s\n' "${DBUS_SESSION_BUS_ADDRESS}" > "${XDG_RUNTIME_DIR}/bus-address"
+  )
+  chmod 0600 "${XDG_RUNTIME_DIR}/bus-address" 2>/dev/null || true
+fi
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
   dbus-update-activation-environment \
-    DISPLAY XAUTHORITY HOME USER LOGNAME PATH BROWSER \
+    DISPLAY XAUTHORITY HOME USER LOGNAME PATH BROWSER CLAUDE_VM_OPEN_SOURCE GTK_USE_PORTAL \
     XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_SESSION_TYPE XDG_RUNTIME_DIR \
     GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE \
     HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy >/dev/null 2>&1 || true
@@ -1933,6 +2337,7 @@ rm -f "${HOME}/.config/Claude/SingletonLock" "${HOME}/.config/Claude/SingletonSo
 RESPAWN_BACKOFF=1
 while (( STOP_REQUESTED == 0 )); do
   LAUNCH_START="${SECONDS}"
+  # Official Linux claude-desktop refuses to start if debugging (--remote-debugging-*) or network-override switches are present.
   claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" &
   CLAUDE_CHILD_PID=$!
   wait "${CLAUDE_CHILD_PID}" || true
@@ -1974,6 +2379,8 @@ LAUNCHER_EOF
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OPEN_URL_PATH}" \
+      CLAUDE_VM_OPEN_SOURCE="claude-desktop" \
+      GTK_USE_PORTAL="0" \
       XDG_CURRENT_DESKTOP="XFCE" \
       DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
@@ -2006,6 +2413,8 @@ LAUNCHER_EOF
       DISPLAY="${VNC_DISPLAY}" \
       XAUTHORITY="${WS_XAUTH}" \
       BROWSER="${OPEN_URL_PATH}" \
+      CLAUDE_VM_OPEN_SOURCE="claude-desktop" \
+      GTK_USE_PORTAL="0" \
       XDG_CURRENT_DESKTOP="XFCE" \
       DESKTOP_SESSION="xfce" \
       XDG_SESSION_TYPE="x11" \
@@ -2029,6 +2438,219 @@ LAUNCHER_EOF
       no_proxy="127.0.0.1,localhost" \
       "${DESKTOP_LAUNCHER_PATH}" \
       > "${SESSION_LOG_DIR}/claude-desktop.log" 2>&1 &
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    STREAM_HELPER_PATH="${GUEST_HELPERS_DIR}/claude-stream-watcher.py"
+    cat > "${STREAM_HELPER_PATH}" <<'STREAM_PY_EOF'
+import base64
+import datetime
+import hashlib
+import json
+import os
+import socket
+import struct
+import time
+import urllib.parse
+import urllib.request
+
+DEBUG_TARGETS_URL = "http://127.0.0.1:9229/json"
+POLL_INTERVAL_SEC = 1.5
+MAX_STREAM_BYTES = 2 * 1024 * 1024
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+DOM_READER_EXPR = """(() => {
+  const nodes = document.querySelectorAll('[data-is-streaming], .font-claude-message, .font-claude-response, [data-testid*="assistant"]');
+  if (!nodes || nodes.length === 0) return null;
+  const last = nodes[nodes.length - 1];
+  const text = String(last.innerText || last.textContent || "").trim();
+  if (!text) return null;
+  const streamingAttr = last.getAttribute("data-is-streaming");
+  const isStreaming = streamingAttr === "true" || Boolean(last.closest('[data-is-streaming="true"]')) || Boolean(document.querySelector('[data-is-streaming="true"]'));
+  const pathPart = (location.pathname || "/").replace(/[^A-Za-z0-9_-]/g, "_").slice(-32);
+  const msgId = last.getAttribute("data-message-id") || ("idx-" + String(nodes.length));
+  return JSON.stringify({
+    turnId: "turn-" + pathPart + "-" + msgId,
+    text,
+    isFinal: !isStreaming
+  });
+})()"""
+
+
+def recv_exact(sock, count):
+    chunks = []
+    rem = count
+    while rem > 0:
+        part = sock.recv(rem)
+        if not part:
+            raise EOFError("closed")
+        chunks.append(part)
+        rem -= len(part)
+    return b"".join(chunks)
+
+
+def read_ws_frame(sock):
+    hdr = recv_exact(sock, 2)
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", recv_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", recv_exact(sock, 8))[0]
+    mask_key = recv_exact(sock, 4) if masked else b""
+    payload = recv_exact(sock, length) if length > 0 else b""
+    if masked:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def send_ws_text(sock, text):
+    raw = text.encode("utf-8")
+    mask_key = os.urandom(4)
+    n = len(raw)
+    if n < 126:
+        header = struct.pack("!BB", 0x81, 0x80 | n)
+    elif n < 65536:
+        header = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+    else:
+        header = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+    masked_data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw))
+    sock.sendall(header + mask_key + masked_data)
+
+
+def query_latest_turn(ws_url):
+    parsed = urllib.parse.urlparse(ws_url)
+    if not (parsed.scheme == "ws" and parsed.hostname == "127.0.0.1" and parsed.port == 9229):
+        return None
+    port = 9229
+    path = parsed.path or "/"
+    if parsed.query:
+        path = path + "?" + parsed.query
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+        sock.settimeout(2.0)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 8192:
+            chunk = sock.recv(1024)
+            if not chunk:
+                return None
+            resp += chunk
+        if b" 101 " not in resp.split(b"\r\n", 1)[0]:
+            return None
+        cdp_msg = json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": DOM_READER_EXPR,
+                "returnByValue": True,
+            },
+        })
+        send_ws_text(sock, cdp_msg)
+        for _ in range(6):
+            opcode, data = read_ws_frame(sock)
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                continue
+            if opcode == 0x1:
+                msg = json.loads(data.decode("utf-8", errors="replace"))
+                if msg.get("id") == 1:
+                    val = ((msg.get("result") or {}).get("result") or {}).get("value")
+                    return json.loads(val) if isinstance(val, str) and val else None
+    return None
+
+
+def append_jsonl_event(stream_file, record):
+    cache_dir = os.path.dirname(stream_file)
+    if os.path.islink(cache_dir):
+        return
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(stream_file):
+        return
+    try:
+        if os.path.exists(stream_file) and os.path.getsize(stream_file) > MAX_STREAM_BYTES:
+            rotated = stream_file + ".1"
+            if not os.path.islink(rotated):
+                os.replace(stream_file, rotated)
+                os.chmod(rotated, 0o600)
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(stream_file, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def main():
+    home_dir = os.environ.get("HOME", "")
+    if not home_dir or os.path.islink(home_dir):
+        return
+    # Maps via bind-mount to ${PROFILE_STATE_DIR}/homes/ws/.cache/claudedeck-stream.jsonl
+    stream_file = os.path.join(home_dir, ".cache", "claudedeck-stream.jsonl")
+    last_state = None
+    while True:
+        try:
+            with NO_PROXY_OPENER.open(DEBUG_TARGETS_URL, timeout=1.5) as resp:
+                targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(targets, list):
+                for tgt in targets:
+                    if not isinstance(tgt, dict) or tgt.get("type") != "page":
+                        continue
+                    page_url = str(tgt.get("url") or "")
+                    ws_url = str(tgt.get("webSocketDebuggerUrl") or "")
+                    parsed = urllib.parse.urlparse(ws_url)
+                    if "claude.ai" not in page_url or not (
+                        parsed.scheme == "ws"
+                        and parsed.hostname == "127.0.0.1"
+                        and parsed.port == 9229
+                    ):
+                        continue
+                    turn = query_latest_turn(ws_url)
+                    if isinstance(turn, dict) and turn.get("turnId") and turn.get("text"):
+                        cur_state = (str(turn["turnId"]), str(turn["text"]), bool(turn.get("isFinal", False)))
+                        if cur_state != last_state:
+                            last_state = cur_state
+                            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                            append_jsonl_event(stream_file, {
+                                "turnId": cur_state[0],
+                                "text": cur_state[1],
+                                "isFinal": cur_state[2],
+                                "updatedAt": now_iso,
+                            })
+                        break
+        except Exception:
+            time.sleep(5.0)
+            continue
+        time.sleep(POLL_INTERVAL_SEC)
+
+
+if __name__ == "__main__":
+    main()
+STREAM_PY_EOF
+    chown root:root "${STREAM_HELPER_PATH}"
+    chmod 0755 "${STREAM_HELPER_PATH}"
+    runuser -u "${WORKSPACE_USER}" -- env -i \
+      HOME="${WORKSPACE_HOME}" \
+      USER="${WORKSPACE_USER}" \
+      LOGNAME="${WORKSPACE_USER}" \
+      PATH="/usr/local/bin:/usr/bin:/bin" \
+      TZ="${TZ_IANA}" \
+      LANG="${POSIX_LOCALE}" \
+      LC_ALL="${POSIX_LOCALE}" \
+      python3 -u "${STREAM_HELPER_PATH}" > "${SESSION_LOG_DIR}/claude-stream.log" 2>&1 &
   fi
 fi
 
@@ -2091,6 +2713,7 @@ nohup ip netns exec "${NETNS_NAME}" \
     SCREEN_WIDTH="${SCREEN_WIDTH}" \
     SCREEN_HEIGHT="${SCREEN_HEIGHT}" \
     SCREEN_SCALE="${SCREEN_SCALE}" \
+    WEBGL_POLICY="${WEBGL_POLICY}" \
     VNC_DISPLAY="${VNC_DISPLAY}" \
     VNC_PORT="${VNC_PORT}" \
     BROWSER_VNC_DISPLAY="${BROWSER_VNC_DISPLAY}" \
@@ -2141,6 +2764,11 @@ if [[ ! -f "${PROFILE_AUTH_DIR}/boot.ready" ]]; then
   echo "Error: isolated profile namespace did not finish booting within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
   cleanup_failed_bootstrap
   exit 1
+fi
+
+NS_INNER_PID="$(pgrep -P "${NS_BG_PID}" 2>/dev/null | head -n 1 || ps -o pid= --ppid "${NS_BG_PID}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+if [[ "${NS_INNER_PID}" =~ ^[0-9]+$ && "${NS_INNER_PID}" -gt 1 ]]; then
+  echo "${NS_INNER_PID}" > "${RUNTIME_PID_DIR}/ns-inner.pid"
 fi
 
 if (( HAS_XVNC == 1 )) && command -v socat >/dev/null 2>&1; then

@@ -30,6 +30,7 @@ import {
   encodeIpv6Bytes,
   parseConnectAuthority,
 } from './sidecar.js';
+import { redactHomeDirForDisplay } from './translator-bridge.js';
 import { resolveRedirectUrl } from './verifier.js';
 
 let nextTestPortCursor = 41_000 + (process.pid % 5_000);
@@ -813,7 +814,7 @@ proxies:
         proxy: 'REJECT',
       });
 
-      // Verify dialer-proxy chain linkage: hop0 <- hop1 <- exit, and udp: true on UDP-capable outbounds
+      // Verify dialer-proxy chain linkage: hop0 <- hop1 <- exit, and udp: true when outboundConfig.udp === true
       const proxies = parsed.proxies as Array<Record<string, unknown>>;
       const hop0Entry = proxies.find((p) => p.server === '198.51.100.1')!;
       expect(String(hop0Entry.name).toUpperCase()).not.toBe('DIRECT');
@@ -2458,7 +2459,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         port: 34111,
         network: ['tcp', 'udp'],
         target: '1.1.1.1:53',
-        proxy: 'US-Gateway-Node',
+        proxy: '__dns-hijack__',
       });
       expect(slot13Mixed).toMatchObject({
         type: 'mixed',
@@ -2473,7 +2474,7 @@ srv.listen(${mockMixedPort}, '127.0.0.1');
         port: 34112,
         network: ['tcp', 'udp'],
         target: '1.1.1.1:53',
-        proxy: 'US-Gateway-Node',
+        proxy: '__dns-hijack__',
       });
       for (const listener of gwListeners) {
         expect(String(listener.proxy).toUpperCase()).not.toBe('DIRECT');
@@ -3841,7 +3842,7 @@ setInterval(() => {}, 10000);
         proxy: '__dns-hijack__',
       });
 
-      // 3. Single-profile UDP-capable binding tags dns.nameserver with #target and keeps direct proxy on dns listener
+      // 3. Single-profile SOCKS5 binding ALSO hijacks DNS via __dns-hijack__ to encrypted DoH (zero plaintext :53 egress)
       const singleUdpCompiled = compileMihomoConfig({
         nodes: [socksNode],
         chains: [],
@@ -3863,15 +3864,15 @@ setInterval(() => {}, 10000);
         'https://1.1.1.1/dns-query#UDP-SOCKS5',
         'https://8.8.8.8/dns-query#UDP-SOCKS5',
       ]);
-      expect(
-        (udpDoc.proxies as Array<Record<string, unknown>>).some(
-          (p) => p.name === '__dns-hijack__',
-        ),
-      ).toBe(false);
+      expect((udpDoc.dns as Record<string, unknown>)['fallback-filter']).toEqual({ geoip: false });
+      expect(udpDoc.proxies as Array<Record<string, unknown>>).toContainEqual({
+        name: '__dns-hijack__',
+        type: 'dns',
+      });
       expect(
         (udpDoc.listeners as Array<Record<string, unknown>>).find((l) => l.type === 'tunnel')
           ?.proxy,
-      ).toBe('UDP-SOCKS5');
+      ).toBe('__dns-hijack__');
 
       // 4. Incompatible QUIC-over-TCP chain in compileMihomoConfig emits structured warning and fails closed to REJECT
       const badChainCompiled = compileMihomoConfig({
@@ -4530,7 +4531,7 @@ proxies:
       ]);
       const multiListeners = multiDoc.listeners as Array<Record<string, unknown>>;
       expect(multiListeners.find((l) => l.port === 34130)?.proxy).toBe('__dns-hijack__');
-      expect(multiListeners.find((l) => l.port === 34131)?.proxy).toBe('Multi-SOCKS5');
+      expect(multiListeners.find((l) => l.port === 34131)?.proxy).toBe('__dns-hijack__');
       expect(multiDoc.rules).toEqual(['DST-PORT,53,REJECT', 'MATCH,REJECT']);
 
       // 3. Atomic <workDir>/mihomo.pid creation on spawn and removal on stop()
@@ -4638,6 +4639,252 @@ setInterval(() => {}, 10000);
         ),
       ).rejects.toThrow('not retried on darwin');
       expect(posixAttempts).toBe(1);
+    });
+
+    it('redacts Linux /home/<user> paths in redactHomeDirForDisplay and enforces C-1 early mihomo.pid, reusable stop() vs permanent shutdown(), process exit listener hygiene, and ps -axww orphan reaping', async () => {
+      // 1. MEDIUM-4: Linux /home/<user> redaction alongside macOS /Users/<user> and Windows C:\Users\<user>
+      expect(
+        redactHomeDirForDisplay(
+          '/home/linuxdev/Documents/deepseek-translator/core/index.mjs',
+          '/Users/otherhost',
+        ),
+      ).toBe('~/Documents/deepseek-translator/core/index.mjs');
+      expect(redactHomeDirForDisplay('/home/linuxdev', '/Users/otherhost')).toBe('~');
+      expect(
+        redactHomeDirForDisplay(
+          'Failed loading "/home/linuxdev/.config/translator/core.mjs"',
+          '/Users/otherhost',
+        ),
+      ).toBe('Failed loading "~/.config/translator/core.mjs"');
+      expect(redactHomeDirForDisplay('/Users/macdev/app/core.mjs', '/home/other')).toBe(
+        '~/app/core.mjs',
+      );
+      expect(redactHomeDirForDisplay('C:\\Users\\windev\\app\\core.mjs', '/home/other')).toBe(
+        '~\\app\\core.mjs',
+      );
+      // Mid-path /home/ subfolder inside a non-home directory must not be corrupted
+      expect(redactHomeDirForDisplay('/var/www/site/home/index.mjs', '/Users/otherhost')).toBe(
+        '/var/www/site/home/index.mjs',
+      );
+
+      // 2. C-1: Early mihomo.pid write BEFORE waitForPortsReady completes, exit-listener cleanup, reusable stop(), and permanent shutdown()
+      const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-c1-lifecycle-'));
+      tempDirs.push(workDir);
+      const binDir = path.join(workDir, 'bin');
+      await fsp.mkdir(binDir, { recursive: true });
+      const delayedBin = path.join(binDir, 'mihomo');
+      const mixedPort = await getUnusedHighPort();
+      const dnsPort = await getUnusedHighPort();
+
+      const delayedScript = `#!${process.execPath}
+const fs = require('node:fs');
+const net = require('node:net');
+const fIdx = process.argv.indexOf('-f');
+const cfgPath = fIdx !== -1 ? process.argv[fIdx + 1] : '';
+const content = cfgPath ? fs.readFileSync(cfgPath, 'utf8') : '';
+const ports = [...content.matchAll(/^\\s*port:\\s*(\\d+)\\s*$/gm)].map((m) => Number(m[1]));
+setTimeout(() => {
+  for (const p of ports) {
+    const srv = net.createServer((s) => s.end());
+    srv.listen(p, '127.0.0.1');
+  }
+}, 260);
+setInterval(() => {}, 10000);
+`;
+      await fsp.writeFile(delayedBin, delayedScript, { mode: 0o755 });
+      await fsp.chmod(delayedBin, 0o755);
+
+      const baselineExitListeners = process.listenerCount('exit');
+      const sidecar = new MihomoSidecarManager({
+        workDir,
+        portReadyTimeoutMs: 2_500,
+      });
+      sidecarsToStop.push(sidecar);
+
+      const pidFilePath = path.join(workDir, 'mihomo.pid');
+      const cfg = {
+        nodes: [],
+        chains: [],
+        profileBindings: [
+          {
+            profileId: 'c1000000-0000-4000-8000-000000000001',
+            binding: {
+              mode: 'node' as const,
+              targetId: null,
+              expectedCountryCode: null,
+              dedicatedMixedPort: mixedPort,
+              dedicatedDnsPort: dnsPort,
+            },
+          },
+        ],
+      };
+
+      let applyResolved = false;
+      const applyPromise = sidecar.applyConfig(cfg).then((res) => {
+        applyResolved = true;
+        return res;
+      });
+
+      // Poll for early mihomo.pid BEFORE delayedScript binds mixedPort at 260ms
+      let sawPidBeforePortReady = false;
+      const earlyDeadline = Date.now() + 220;
+      while (Date.now() < earlyDeadline && !applyResolved) {
+        if (fs.existsSync(pidFilePath)) {
+          const rawEarlyPid = (await fsp.readFile(pidFilePath, 'utf8')).trim();
+          if (/^\d+$/.test(rawEarlyPid) && !applyResolved) {
+            sawPidBeforePortReady = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(sawPidBeforePortReady).toBe(true);
+      expect(process.listenerCount('exit')).toBe(baselineExitListeners + 1);
+
+      const firstRes = await applyPromise;
+      expect(firstRes.running).toBe(true);
+
+      // stop() cleans up exit listener AND remains reusable for subsequent applyConfig()
+      await sidecar.stop();
+      expect(sidecar.isRunning()).toBe(false);
+      expect(process.listenerCount('exit')).toBe(baselineExitListeners);
+
+      const restartedRes = await sidecar.applyConfig(cfg);
+      expect(restartedRes.running).toBe(true);
+      expect(sidecar.isRunning()).toBe(true);
+      expect(process.listenerCount('exit')).toBe(baselineExitListeners + 1);
+
+      // shutdown() permanently disposes the manager so subsequent applyConfig() is a safe no-op
+      await sidecar.shutdown();
+      expect(sidecar.isRunning()).toBe(false);
+      expect(process.listenerCount('exit')).toBe(baselineExitListeners);
+
+      const afterShutdownRes = await sidecar.applyConfig(cfg);
+      expect(afterShutdownRes.running).toBe(false);
+      expect(afterShutdownRes.binaryPath).toBeNull();
+      expect(afterShutdownRes.fallbackBridgePorts).toEqual([]);
+      expect(sidecar.isRunning()).toBe(false);
+      expect(process.listenerCount('exit')).toBe(baselineExitListeners);
+
+      // 3. C-1: BSD/macOS >80-column ps -axww orphan reaping across migrated claudedeck-mihomo-runtime-<uid> dir in JS-fallback mode
+      if (process.platform !== 'win32') {
+        const orphanWorkDir = await fsp.mkdtemp(
+          path.join(os.tmpdir(), `${'long-padded-prefix-'.repeat(6)}mihomo-orphan-`),
+        );
+        tempDirs.push(orphanWorkDir);
+        const uidSuffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : '';
+        const migratedMarkerDir = path.join(
+          orphanWorkDir,
+          `claudedeck-mihomo-runtime${uidSuffix}`,
+          'migrated-legacy-instance',
+        );
+        await fsp.mkdir(migratedMarkerDir, { recursive: true });
+        const fakeOrphanScript = path.join(orphanWorkDir, 'fake-mihomo-orphan.js');
+        const fakeOrphanConfig = path.join(migratedMarkerDir, 'mihomo-orphan.yaml');
+        await fsp.writeFile(fakeOrphanConfig, 'mixed-port: 0\n', 'utf8');
+
+        const orphanPort = await getUnusedHighPort();
+        const orphanDnsPort = await getUnusedHighPort();
+        const readyMarker = path.join(orphanWorkDir, 'orphan-listening.txt');
+        await fsp.writeFile(
+          fakeOrphanScript,
+          [
+            "const fs = require('node:fs');",
+            "const net = require('node:net');",
+            `const srv = net.createServer((s) => s.end());`,
+            `srv.listen(${orphanPort}, '127.0.0.1', () => {`,
+            `  fs.writeFileSync(${JSON.stringify(readyMarker)}, String(process.pid));`,
+            '});',
+            'setInterval(() => {}, 10000);',
+          ].join('\n'),
+          'utf8',
+        );
+
+        // Double-fork so simulated orphan has ppid === 1 (like a real crashed app) and >120 chars before fakeOrphanConfig
+        const paddingArg = `--padding=${'x'.repeat(110)}`;
+        const orphanArgs = [
+          fakeOrphanScript,
+          paddingArg,
+          '-d',
+          migratedMarkerDir,
+          '-f',
+          fakeOrphanConfig,
+        ];
+        execFileSync(process.execPath, [
+          '-e',
+          `const { spawn } = require('node:child_process'); const c = spawn(process.execPath, ${JSON.stringify(orphanArgs)}, { detached: true, stdio: 'ignore' }); c.unref();`,
+        ]);
+        let orphanPid = 0;
+        try {
+          const bindDeadline = Date.now() + 3_000;
+          while (!fs.existsSync(readyMarker) && Date.now() < bindDeadline) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          expect(fs.existsSync(readyMarker)).toBe(true);
+          orphanPid = Number.parseInt((await fsp.readFile(readyMarker, 'utf8')).trim(), 10);
+          expect(orphanPid).toBeGreaterThan(1);
+
+          // Separate workDir with NO mihomo.pid and NO binary (JS-fallback mode) must reap orphanPid on port conflict and bind cleanly!
+          const fbWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-c1-fb-reap-'));
+          tempDirs.push(fbWorkDir);
+          const upstreamSrv = http.createServer((_req, res) => {
+            res.writeHead(200);
+            res.end('ok');
+          });
+          serversToClose.push(upstreamSrv);
+          const upstreamPort = await listenOnRandomLocalPort(upstreamSrv);
+          const upstreamNode = createManualProxyNode('manual', {
+            name: 'Fallback-Reap-Upstream',
+            protocol: 'http',
+            server: '127.0.0.1',
+            port: upstreamPort,
+            tls: false,
+          });
+
+          const fbSidecar = new MihomoSidecarManager({
+            workDir: fbWorkDir,
+            binaryPath: path.join(fbWorkDir, 'absent-mihomo'),
+          });
+          sidecarsToStop.push(fbSidecar);
+          // Bypass cold-start reap so port-conflict catch block inside JS-fallback mode is exercised directly!
+          (
+            fbSidecar as unknown as { coldStartOrphansReaped: boolean }
+          ).coldStartOrphansReaped = true;
+
+          const fbRes = await fbSidecar.applyConfig({
+            nodes: [upstreamNode],
+            chains: [],
+            profileBindings: [
+              {
+                profileId: 'c1000000-0000-4000-8000-000000000002',
+                binding: {
+                  mode: 'node',
+                  targetId: upstreamNode.id,
+                  expectedCountryCode: null,
+                  dedicatedMixedPort: orphanPort,
+                  dedicatedDnsPort: orphanDnsPort,
+                },
+              },
+            ],
+          });
+          expect(fbRes.running).toBe(true);
+          expect(fbRes.fallbackBridgePorts).toEqual([orphanPort]);
+
+          let orphanStillAlive = true;
+          try {
+            process.kill(orphanPid, 0);
+          } catch {
+            orphanStillAlive = false;
+          }
+          expect(orphanStillAlive).toBe(false);
+        } finally {
+          try {
+            process.kill(orphanPid, 'SIGKILL');
+          } catch {
+            // Already reaped
+          }
+        }
+      }
     });
   });
 });

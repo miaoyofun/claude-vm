@@ -1,10 +1,12 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import vm from 'node:vm';
 import {
   MountSecurityError,
   ProfileSchema,
@@ -26,14 +28,19 @@ import {
   DEBIAN_13_PINNED_AMD64_IMAGE,
   DEBIAN_13_PINNED_ARM64_IMAGE,
   DEFAULT_REMOTE_TUNNEL_RESILIENCE,
+  GUEST_PTY_RELAY_PYTHON_SCRIPT,
   PreflightGateError,
   ProfileRuntimeManager,
+  RuntimeManager,
+  buildGuestOAuthDeliverLimaCommand,
+  buildGuestPtyRelayLimaCommand,
   deriveProfileNetworkAllocation,
   detectHostRuntimeCapabilities,
   detectLimactlBinary,
   materializeProfileBundle,
   renderFailClosedNftables,
   runProfilePreflightGate,
+  type GuestOpenUrlEvent,
   type VmStorageFootprint,
   type VmStoragePruneSummary,
 } from './index.js';
@@ -776,11 +783,13 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('install -d -m 0700 -o root -g root "${PROFILE_BIN_DIR}"');
     expect(initScriptContent).toContain('-SecurityTypes VncAuth');
     expect(initScriptContent).toContain('-interface "${GUEST_IP}"');
-    expect(initScriptContent.match(/-interface "\$\{GUEST_IP\}"/g)?.length).toBe(2);
+    expect(initScriptContent.match(/-interface "\$\{GUEST_IP\}"/g)?.length).toBe(1);
     expect(initScriptContent).not.toContain('-localhost');
     expect(initScriptContent).toContain('GUEST_IP="${GUEST_IP}"');
     expect(initScriptContent).toContain('-rfbauth "${WS_VNC_PASS}"');
-    expect(initScriptContent).toContain('-rfbauth "${BR_VNC_PASS}"');
+    expect(initScriptContent).not.toContain('-rfbauth "${BR_VNC_PASS}"');
+    expect(initScriptContent).not.toContain('xvnc-br.log');
+    expect(initScriptContent).not.toContain('chromium-br.log');
     expect(initScriptContent).toContain("openssl rand -base64 9 | tr '+/' '-_' | tr -d '=\\n'");
     expect(initScriptContent).toContain('printf \'%s\' "${raw:0:8}"');
     expect(initScriptContent).toContain('--mount-proc --kill-child=SIGKILL');
@@ -4075,5 +4084,2120 @@ describe('@claudedeck/runtime-driver', () => {
     // Subsequent call when already Stopped returns false without invoking stop again
     expect(await idleMgr.stopBaseVmIfIdle()).toBe(false);
     expect(stopCalls).toHaveLength(1);
+  });
+
+  it('materializes SMBIOS dmi-id/* and deterministic MV3 MAIN-world chromium-ext/*, enforces -AcceptSetDesktopSize=1 only on :2, WebGL policy gating, and live :2 RandR clamping in dropFilesToGuestVnc', async () => {
+    const profileA = createValidTestProfile({
+      fingerprint: {
+        ...createValidTestProfile().fingerprint,
+        machineId: '11223344556677889900aabbccddeeff',
+        hardwareUuid: '123e4567-e89b-12d3-a456-426614174000',
+        smbios: {
+          vendor: 'LENOVO',
+          productModel: 'ThinkStation P3 Tower',
+          systemSerial: 'SN9988776655',
+          boardSerial: 'MB1HF39B01AB',
+          chassisSerial: 'CH9988776655',
+        },
+        browserPolicy: {
+          webgl: 'native',
+          canvas: 'block-readback',
+          graphicsBackend: 'angle-opengl',
+          extensionName: 'Display Metrics Shield',
+          extensionId: 'abcdefghijklmnopabcdefghijklmnop',
+        },
+      },
+    });
+    const profileB = createValidTestProfile({
+      fingerprint: {
+        ...profileA.fingerprint,
+        machineId: 'ffeeddccbbaa00998877665544332211',
+        browserPolicy: {
+          ...profileA.fingerprint.browserPolicy,
+          canvas: 'native',
+        },
+      },
+    });
+
+    const alignedGeo = resolveAlignedGeoLocale(
+      { timezone: 'America/New_York', countryCode: 'US' },
+      'en_US',
+    );
+    const bundleA1 = await materializeProfileBundle(workRootDir, profileA, alignedGeo, {}, {
+      hostHomeDir: fakeHomeDir,
+    });
+    const bundleA2 = await materializeProfileBundle(workRootDir, profileA, alignedGeo, {}, {
+      hostHomeDir: fakeHomeDir,
+    });
+    const bundleB = await materializeProfileBundle(workRootDir, profileB, alignedGeo, {}, {
+      hostHomeDir: fakeHomeDir,
+    });
+
+    // 1. Verify dmi-id/* single-line SMBIOS + hardwareUuid mapping
+    const readDmi = (file: string) =>
+      fs.readFileSync(path.join(bundleA1.dmiIdDir, file), 'utf8');
+    expect(readDmi('sys_vendor')).toBe('LENOVO\n');
+    expect(readDmi('board_vendor')).toBe('LENOVO\n');
+    expect(readDmi('chassis_vendor')).toBe('LENOVO\n');
+    expect(readDmi('product_name')).toBe('ThinkStation P3 Tower\n');
+    expect(readDmi('board_name')).toBe('ThinkStation P3 Tower\n');
+    expect(readDmi('product_serial')).toBe('SN9988776655\n');
+    expect(readDmi('board_serial')).toBe('MB1HF39B01AB\n');
+    expect(readDmi('chassis_serial')).toBe('CH9988776655\n');
+    expect(readDmi('product_uuid')).toBe('123e4567-e89b-12d3-a456-426614174000\n');
+
+    const bootEnvText = fs.readFileSync(bundleA1.bootstrapEnvPath, 'utf8');
+    expect(bootEnvText).toContain('WEBGL_POLICY=native\n');
+
+    // 2. Verify MV3 manifest.json, managed policy JSON, and deterministic MAIN-world inject-main.js execution
+    const managedPolicy = JSON.parse(
+      fs.readFileSync(bundleA1.chromiumManagedPolicyPath, 'utf8'),
+    ) as Record<string, unknown>;
+    expect(managedPolicy.QuicAllowed).toBe(false);
+    expect(managedPolicy.WebRtcIPHandling).toBe('disable_non_proxied_udp');
+    expect(managedPolicy.DnsOverHttpsMode).toBe('off');
+
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(bundleA1.chromiumExtDir, 'manifest.json'), 'utf8'),
+    ) as {
+      manifest_version: number;
+      name: string;
+      description?: string;
+      version: string;
+      content_scripts: Array<{
+        matches: string[];
+        js: string[];
+        run_at: string;
+        all_frames: boolean;
+        match_about_blank?: boolean;
+        world: string;
+      }>;
+    };
+    expect(manifest).toEqual({
+      manifest_version: 3,
+      name: 'Display Metrics Shield',
+      description: 'Display Metrics Shield',
+      version: '1.0.0',
+      content_scripts: [
+        {
+          matches: ['<all_urls>'],
+          js: ['inject-main.js'],
+          run_at: 'document_start',
+          all_frames: true,
+          match_about_blank: true,
+          world: 'MAIN',
+        },
+      ],
+    });
+
+    const injectA1 = fs.readFileSync(
+      path.join(bundleA1.chromiumExtDir, 'inject-main.js'),
+      'utf8',
+    );
+    const injectA2 = fs.readFileSync(
+      path.join(bundleA2.chromiumExtDir, 'inject-main.js'),
+      'utf8',
+    );
+    const injectB = fs.readFileSync(
+      path.join(bundleB.chromiumExtDir, 'inject-main.js'),
+      'utf8',
+    );
+    expect(injectA1).toBe(injectA2);
+    expect(injectA1).not.toBe(injectB);
+    expect(injectA1).not.toContain('Symbol.for');
+    expect(injectB).not.toContain('Symbol.for');
+
+    // Execute inject-main.js inside an isolated VM sandbox and verify runtime overrides
+    class FakeDOMRect {
+      public x: number;
+      public y: number;
+      public width: number;
+      public height: number;
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+      }
+    }
+    const navProto: Record<string, unknown> = {};
+    function FakeNavigator() {}
+    FakeNavigator.prototype = navProto;
+
+    const fontProto = {
+      check: (_font: string) => true,
+    };
+    function FakeFontFaceSet() {}
+    FakeFontFaceSet.prototype = fontProto;
+
+    const elemProto = {
+      getBoundingClientRect: () => new FakeDOMRect(10, 20, 200, 50),
+      getClientRects: () => [new FakeDOMRect(10, 20, 200, 50)],
+    };
+    function FakeElement() {}
+    FakeElement.prototype = elemProto;
+
+    const ctx2dProto = {
+      getImageData: () => ({
+        width: 8,
+        height: 8,
+        data: new Uint8ClampedArray(8 * 8 * 4).fill(120),
+      }),
+      measureText: (txt: string) => ({ width: txt.length * 10 }),
+    };
+    function FakeCanvas2D() {}
+    FakeCanvas2D.prototype = ctx2dProto;
+
+    const audioProto = {
+      getChannelData: function (this: { _buf: Float32Array }) {
+        return this._buf;
+      },
+    };
+    function FakeAudioBuffer() {}
+    FakeAudioBuffer.prototype = audioProto;
+
+    const sandbox: Record<string, unknown> = {
+      Navigator: FakeNavigator,
+      Intl: { DateTimeFormat: Intl.DateTimeFormat },
+      FontFaceSet: FakeFontFaceSet,
+      Element: FakeElement,
+      DOMRect: FakeDOMRect,
+      CanvasRenderingContext2D: FakeCanvas2D,
+      AudioBuffer: FakeAudioBuffer,
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    vm.runInNewContext(injectA1, sandbox);
+
+    // Zero Symbol / Symbol.for markers on window / globalThis + native-code WeakMap toString cloaking
+    expect(vm.runInNewContext('Object.getOwnPropertySymbols(window).length', sandbox)).toBe(0);
+    expect(
+      vm.runInNewContext('CanvasRenderingContext2D.prototype.getImageData.toString()', sandbox),
+    ).toBe('function getImageData() { [native code] }');
+    expect(vm.runInNewContext('Function.prototype.toString.toString()', sandbox)).toBe(
+      'function toString() { [native code] }',
+    );
+
+    const navInst = Object.create(navProto) as {
+      hardwareConcurrency: number;
+      language: string;
+      languages: readonly string[];
+    };
+    expect([4, 8, 12, 16, 24]).toContain(navInst.hardwareConcurrency);
+    expect(navInst.language).toBe('en-US');
+    expect(navInst.languages[0]).toBe('en-US');
+
+    const wrappedDTF = (sandbox.Intl as { DateTimeFormat: typeof Intl.DateTimeFormat }).DateTimeFormat;
+    expect(new wrappedDTF().resolvedOptions().timeZone).toBe('America/New_York');
+
+    const fontSet = Object.create(fontProto) as { check: (f: string) => boolean };
+    expect(fontSet.check('14px "DejaVu Sans"')).toBe(true);
+    expect(fontSet.check('14px "Noto Sans CJK SC"')).toBe(true);
+    expect(fontSet.check('14px "SF Pro Display"')).toBe(false);
+    expect(fontSet.check('14px "Segoe UI"')).toBe(false);
+
+    const elemInst = Object.create(elemProto) as {
+      getBoundingClientRect: () => FakeDOMRect;
+    };
+    const rect1 = elemInst.getBoundingClientRect();
+    const rect2 = elemInst.getBoundingClientRect();
+    expect(rect1.width).toBe(rect2.width);
+    expect(rect1.width).not.toBe(200);
+    expect(Math.abs(rect1.width - 200)).toBeLessThan(0.001);
+
+    // profileA uses canvas: 'block-readback' -> readback pixels are strictly zeroed
+    const ctxInst = Object.create(ctx2dProto) as {
+      getImageData: () => { data: Uint8ClampedArray };
+      measureText: (t: string) => { width: number };
+    };
+    const imgDataBlocked = ctxInst.getImageData().data;
+    expect(Array.from(imgDataBlocked).every((v) => v === 0)).toBe(true);
+    expect(ctxInst.measureText('hello').width).not.toBe(50);
+
+    // profileB uses canvas: 'native' -> deterministic non-zero micro-noise & zero window Symbols
+    const nativeCtx2dProto = {
+      getImageData: () => ({
+        width: 8,
+        height: 8,
+        data: new Uint8ClampedArray(8 * 8 * 4).fill(120),
+      }),
+      measureText: (txt: string) => ({ width: txt.length * 10 }),
+    };
+    function FakeNativeCanvas2D() {}
+    FakeNativeCanvas2D.prototype = nativeCtx2dProto;
+    const sandboxNative: Record<string, unknown> = {
+      CanvasRenderingContext2D: FakeNativeCanvas2D,
+    };
+    sandboxNative.globalThis = sandboxNative;
+    sandboxNative.window = sandboxNative;
+    sandboxNative.self = sandboxNative;
+    vm.runInNewContext(injectB, sandboxNative);
+    expect(
+      vm.runInNewContext('Object.getOwnPropertySymbols(window).length', sandboxNative),
+    ).toBe(0);
+    const nativeCtxInst = Object.create(nativeCtx2dProto) as {
+      getImageData: () => { data: Uint8ClampedArray };
+    };
+    const imgDataNative1 = Array.from(nativeCtxInst.getImageData().data);
+    const imgDataNative2 = Array.from(nativeCtxInst.getImageData().data);
+    expect(imgDataNative1).toEqual(imgDataNative2);
+    expect(imgDataNative1.some((v) => v !== 120)).toBe(true);
+    expect(imgDataNative1.some((v) => v !== 0)).toBe(true);
+
+    const chBuf = new Float32Array(128).fill(0.25);
+    const audioInst = Object.assign(Object.create(audioProto), { _buf: chBuf }) as {
+      getChannelData: (c: number) => Float32Array;
+    };
+    const afterOnce = Float32Array.from(audioInst.getChannelData(0));
+    const afterTwice = Float32Array.from(audioInst.getChannelData(0));
+    expect(Array.from(afterOnce)).toEqual(Array.from(afterTwice));
+    expect(Array.from(afterOnce).some((v) => v !== 0.25)).toBe(true);
+
+    // 3. Verify guest/profile-netns-init.sh DMI bind-mount, 0555 chromium-ext, managed policy, WebGL policy, :2 AcceptSetDesktopSize=1 vs :3 AcceptSetDesktopSize=0, and CDP 9229 skuid guard & port pin
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const installScriptPath = path.resolve(__dirname, '../../../guest/install-claude-guest.sh');
+    if (process.platform !== 'win32') {
+      const [initSyn, installSyn] = await Promise.all([
+        execFileAsync('bash', ['-n', initScriptPath]),
+        execFileAsync('bash', ['-n', installScriptPath]),
+      ]);
+      expect(initSyn.stderr).toBe('');
+      expect(installSyn.stderr).toBe('');
+    }
+
+    const initContent = await fs.promises.readFile(initScriptPath, 'utf8');
+    expect(initContent.match(/-AcceptSetDesktopSize=1/g)?.length).toBe(1);
+    expect(initContent).toContain('Xvnc "${VNC_DISPLAY}"');
+    expect(initContent).not.toContain('-AcceptSetDesktopSize=0');
+    expect(initContent).toContain('install -m 0400 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"');
+    expect(initContent).toContain('install -m 0444 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"');
+    expect(initContent).toContain('mount -o remount,ro,bind "/sys/class/dmi/id/${dmi_leaf}"');
+    expect(initContent).toContain('chmod 0555 "${SESSION_CHROMIUM_EXT_DIR}"');
+    expect(initContent).toContain('--load-extension=${SESSION_CHROMIUM_EXT_DIR}');
+    expect(initContent).toContain('/etc/chromium/policies/managed/claudedeck.json');
+    expect(initContent).toContain(
+      '"--enable-webgl" "--ignore-gpu-blocklist" "--use-gl=angle" "--use-angle=swiftshader"',
+    );
+    // Official Linux claude-desktop rejects --remote-debugging-* / --proxy-server CLI flags; ensure they are absent
+    // while GTK_USE_PORTAL="0" bypasses xdg-desktop-portal AppChooser and routes external links straight to hijacked xdg-open
+    expect(initContent).not.toContain('--remote-debugging-port');
+    expect(initContent).not.toContain('--remote-debugging-address');
+    expect(initContent).toContain('GTK_USE_PORTAL="0"');
+    expect(initContent).toContain('${XDG_RUNTIME_DIR}/bus-address');
+    expect(initContent).toContain(
+      'oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset',
+    );
+    expect(initContent).toContain('parsed.hostname == "127.0.0.1"');
+    expect(initContent).toContain('parsed.port == 9229');
+    expect(initContent).toContain('claudedeck-stream.jsonl');
+
+    // 4. Verify dropFilesToGuestVnc passes raw coordinates + fallback display dims and clamps against live :2 xwininfo geometry
+    const portRes = await reserveDistinctFreeMixedPorts(1, 225);
+    const dropMixedPort = portRes.mixedPorts[0]!;
+    const vncPort = deriveProfileNetworkAllocation(dropMixedPort).workspaceVncPort;
+    const dropProfile = createValidTestProfile({
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-drop-resize',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: dropMixedPort,
+        dedicatedDnsPort: dropMixedPort + 1000,
+      },
+    });
+    const hostDropFile = path.join(projectDir, 'report.txt');
+    await fs.promises.writeFile(hostDropFile, 'hello-drop\n', 'utf8');
+
+    let capturedDropArgs: string[] = [];
+    const simSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simSockets.add(sock);
+      sock.on('close', () => simSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbBound = false;
+
+    try {
+      const limaRoot = path.join(tempRoot, 'drop-resize-lima');
+      const mgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: limaRoot,
+        autoExecLima: true,
+        enableWsVncBridge: false,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async (_bin, args) => {
+          const argv = [...args];
+          if (argv[0] === 'list' && argv[1] === '--json') {
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+              stderr: '',
+            };
+          }
+          if (argv.some((a) => a.includes('READY_NEEDS_COMPACT'))) {
+            return { stdout: 'READY\n', stderr: '' };
+          }
+          if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+            await portRes.releaseAll();
+            if (!simRfbBound) {
+              await new Promise<void>((resolve) => simRfb.listen(vncPort, '127.0.0.1', () => resolve()));
+              simRfbBound = true;
+            }
+            return { stdout: 'started\n', stderr: '' };
+          }
+          if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+            return { stdout: 'DropSec1\n', stderr: '' };
+          }
+          if (argv.some((a) => a.includes('xwininfo -root'))) {
+            capturedDropArgs = argv;
+            return { stdout: 'CLAUDEDECK_DROP_GEOMETRY=2560x1440\nCLAUDEDECK_DROP_COORDS=2350,1300\nCLAUDEDECK_DROP_METHOD=xdnd\n', stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(mgr);
+
+      await portRes.releaseAll();
+      await mgr.start(dropProfile);
+      const dropRes = await mgr.dropFilesToGuestVnc(dropProfile, {
+        profileId: dropProfile.id,
+        dropX: 2350,
+        dropY: 1300,
+        files: [{ name: 'report.txt', hostPath: hostDropFile }],
+      });
+      expect(dropRes.ok).toBe(true);
+      expect(dropRes.method).toBe('xdnd');
+      const dashIdx = capturedDropArgs.lastIndexOf('--');
+      const scriptArgv = capturedDropArgs.slice(dashIdx + 1);
+      // Verify raw 2350,1300 was NOT pre-clamped down to 1908,1068 on host before live :2 xwininfo check!
+      expect(scriptArgv[3]).toBe('2350');
+      expect(scriptArgv[4]).toBe('1300');
+      expect(scriptArgv[5]).toBe('1920');
+      expect(scriptArgv[6]).toBe('1080');
+      await mgr.stop(dropProfile.id);
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simSockets) s.destroy();
+      if (simRfbBound) {
+        await new Promise<void>((resolve) => simRfb.close(() => resolve()));
+      }
+    }
+  });
+
+  it('polls Claude Desktop JSONL stream events (offsets, partial lines, rotation) and probes non-secret auth telemetry without leaking tokens or cookies', async () => {
+    const profile = createValidTestProfile({ runtimeMode: 'preview-sandbox' });
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(mgr);
+
+    // Before ws home exists: stream returns empty & telemetry returns null
+    expect(await mgr.pollGuestClaudeStreamEvents(profile)).toEqual({
+      events: [],
+      nextByteOffset: 0,
+    });
+    expect(await mgr.probeGuestClaudeAuthTelemetry(profile)).toBeNull();
+
+    const wsHome = path.join(workRootDir, 'runtimes', profile.id, 'homes', 'ws');
+    const streamDir = path.join(wsHome, '.cache');
+    const streamFile = path.join(streamDir, 'claudedeck-stream.jsonl');
+    await fs.promises.mkdir(streamDir, { recursive: true });
+
+    const line1 = `${JSON.stringify({
+      turnId: 'turn-chat-1',
+      text: 'Hello',
+      isFinal: false,
+      updatedAt: '2026-12-07T03:00:00Z',
+    })}\n`;
+    const partialLine2 = '{"turnId":"turn-chat-1","text":"Hello world"';
+    await fs.promises.writeFile(streamFile, line1 + partialLine2, 'utf8');
+
+    const poll1 = await mgr.pollGuestClaudeStreamEvents(profile, 0);
+    expect(poll1.events).toHaveLength(1);
+    expect(poll1.events[0]).toEqual({
+      turnId: 'turn-chat-1',
+      text: 'Hello',
+      isFinal: false,
+      updatedAt: '2026-12-07T03:00:00Z',
+    });
+    expect(poll1.nextByteOffset).toBe(Buffer.byteLength(line1, 'utf8'));
+
+    // Complete partial line 2 -> next poll picks up from poll1.nextByteOffset cleanly
+    const completedLine2 = `${partialLine2},"isFinal":true,"updatedAt":"2026-12-07T03:00:02Z"}\n`;
+    await fs.promises.writeFile(streamFile, line1 + completedLine2, 'utf8');
+
+    const poll2 = await mgr.pollGuestClaudeStreamEvents(profile, poll1.nextByteOffset);
+    expect(poll2.events).toHaveLength(1);
+    expect(poll2.events[0]?.text).toBe('Hello world');
+    expect(poll2.events[0]?.isFinal).toBe(true);
+
+    // Simulate >2 MiB log rotation (new file smaller than cursorByteOffset) -> resets offset to 0 automatically
+    const rotatedLine = `${JSON.stringify({
+      turnId: 'turn-chat-2',
+      text: 'Fresh after rotation',
+      isFinal: true,
+      updatedAt: '2026-12-07T03:05:00Z',
+    })}\n`;
+    await fs.promises.writeFile(streamFile, rotatedLine, 'utf8');
+    const pollAfterRotate = await mgr.pollGuestClaudeStreamEvents(profile, 999_999);
+    expect(pollAfterRotate.events).toHaveLength(1);
+    expect(pollAfterRotate.events[0]?.turnId).toBe('turn-chat-2');
+
+    // Populate .claude/.credentials.json, .claude.json, and .config/Claude/config.json with secret canary strings
+    const secretTokenCanary = 'sk-ant-oat01-SUPER_SECRET_TOKEN_DO_NOT_RETURN';
+    const secretCookieCanary = 'sessionKey=sk-ant-sid01-SECRET_COOKIE_VALUE';
+    await fs.promises.mkdir(path.join(wsHome, '.claude'), { recursive: true });
+    await fs.promises.mkdir(path.join(wsHome, '.config', 'Claude'), { recursive: true });
+    await fs.promises.writeFile(
+      path.join(wsHome, '.claude', '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: secretTokenCanary,
+          refreshToken: 'rt-secret-refresh',
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      path.join(wsHome, '.claude.json'),
+      JSON.stringify({
+        oauthAccount: {
+          emailAddress: 'alice.dev@example.com',
+          subscriptionType: 'max',
+          accessToken: secretTokenCanary,
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      path.join(wsHome, '.config', 'Claude', 'config.json'),
+      JSON.stringify({
+        'oauth:tokenCache': secretCookieCanary,
+        sessionAuthenticated: true,
+      }),
+      'utf8',
+    );
+
+    const telemetry = await mgr.probeGuestClaudeAuthTelemetry(profile);
+    expect(telemetry).toEqual({
+      desktopAuthorized: true,
+      codeAuthorized: true,
+      email: 'alice.dev@example.com',
+      plan: 'max',
+    });
+    const serializedTelemetry = JSON.stringify(telemetry);
+    expect(serializedTelemetry).not.toContain(secretTokenCanary);
+    expect(serializedTelemetry).not.toContain(secretCookieCanary);
+  });
+
+  it('enforces strict jailed bidirectional file exchange (push, list, pull to .part + SHA-256, rejecting .., NUL, leading /, and symlinks)', async () => {
+    const profile = createValidTestProfile({ runtimeMode: 'preview-sandbox' });
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(mgr);
+
+    const srcHostFile = path.join(projectDir, 'artifact.bin');
+    const payload = Buffer.from('ClaudeDeck bidirectional jailed outbox payload\n\x00\xff\x42', 'binary');
+    const expectedSha256 = crypto.createHash('sha256').update(payload).digest('hex');
+    await fs.promises.writeFile(srcHostFile, payload);
+
+    // 1. Push -> List -> Pull round-trip with SHA-256 & clean .part atomic rename
+    const pushed = await mgr.pushHostFileToGuest(profile, {
+      hostFilePath: srcHostFile,
+      root: 'downloads',
+      guestFileName: 'exported-artifact.bin',
+    });
+    expect(pushed).toEqual({
+      guestPath: `${profile.fingerprint.guestUsers.workspaceHome}/Downloads/exported-artifact.bin`,
+      bytesWritten: payload.byteLength,
+    });
+
+    const listed = await mgr.listGuestFiles(profile, { root: 'downloads' });
+    expect(listed.root).toBe('downloads');
+    expect(listed.entries).toHaveLength(1);
+    expect(listed.entries[0]?.name).toBe('exported-artifact.bin');
+    expect(listed.entries[0]?.sizeBytes).toBe(payload.byteLength);
+
+    const pullDestDir = path.join(tempRoot, 'pulled-outbox');
+    const pullDestFile = path.join(pullDestDir, 'received.bin');
+    const pulled = await mgr.pullGuestFileToHost(profile, {
+      root: 'downloads',
+      relativePath: 'exported-artifact.bin',
+      destHostFilePath: pullDestFile,
+    });
+    expect(pulled).toEqual({
+      bytesWritten: payload.byteLength,
+      sha256: expectedSha256,
+    });
+    expect(fs.readFileSync(pullDestFile)).toEqual(payload);
+    // Ensure zero leftover .part files remain after atomic rename
+    const destDirEntries = await fs.promises.readdir(pullDestDir);
+    expect(destDirEntries).toEqual(['received.bin']);
+
+    // 2. Reject invalid non-UUID profile.id, '..', NUL, leading '/', and backslashes
+    const badIdProfile = { ...profile, id: 'not-a-uuid' };
+    await expect(mgr.listGuestFiles(badIdProfile)).rejects.toThrow(/strict RFC UUID/i);
+    await expect(
+      mgr.listGuestFiles(profile, { subpath: '../workspace' }),
+    ).rejects.toThrow(/traversal/i);
+    await expect(
+      mgr.pullGuestFileToHost(profile, {
+        relativePath: '../.claude/.credentials.json',
+        destHostFilePath: path.join(pullDestDir, 'leak.json'),
+      }),
+    ).rejects.toThrow(/traversal/i);
+    await expect(
+      mgr.pullGuestFileToHost(profile, {
+        relativePath: '/etc/passwd',
+        destHostFilePath: path.join(pullDestDir, 'passwd'),
+      }),
+    ).rejects.toThrow(/must be relative/i);
+    await expect(
+      mgr.pullGuestFileToHost(profile, {
+        relativePath: 'file\0name.txt',
+        destHostFilePath: path.join(pullDestDir, 'nul.txt'),
+      }),
+    ).rejects.toThrow(/NUL/i);
+
+    // 3. Reject symlink escapes inside guest Downloads jail (Node fs.promises lstat + realpath check) & protected ~/.ssh host files
+    if (process.platform !== 'win32') {
+      const outsideSecret = path.join(tempRoot, 'guest-outside-secret.txt');
+      await fs.promises.writeFile(outsideSecret, 'TOP_SECRET_OUTSIDE_JAIL\n', 'utf8');
+      const guestDownloadsDir = path.join(
+        workRootDir,
+        'runtimes',
+        profile.id,
+        'homes',
+        'ws',
+        'Downloads',
+      );
+      await fs.promises.symlink(outsideSecret, path.join(guestDownloadsDir, 'evil-link.txt'));
+
+      // Symlink is omitted from listGuestFiles and rejected fail-closed on pullGuestFileToHost & pushHostFileToGuest!
+      const listedWithSymlink = await mgr.listGuestFiles(profile, { root: 'downloads' });
+      expect(listedWithSymlink.entries.map((e) => e.name)).toEqual(['exported-artifact.bin']);
+
+      const failedSymlinkDest = path.join(pullDestDir, 'should-not-exist.txt');
+      await expect(
+        mgr.pullGuestFileToHost(profile, {
+          root: 'downloads',
+          relativePath: 'evil-link.txt',
+          destHostFilePath: failedSymlinkDest,
+        }),
+      ).rejects.toThrow(/symlink|outside jailRoot/i);
+      expect(fs.existsSync(failedSymlinkDest)).toBe(false);
+
+      await expect(
+        mgr.pushHostFileToGuest(profile, {
+          hostFilePath: srcHostFile,
+          root: 'downloads',
+          guestFileName: 'evil-link.txt',
+        }),
+      ).rejects.toThrow(/symlink/i);
+
+      // Symlinked limaHomeDir MUST also fail closed via lstat
+      const realLimaTarget = path.join(tempRoot, 'real-lima-target');
+      const symlinkLimaRoot = path.join(tempRoot, 'symlink-lima-root');
+      await fs.promises.mkdir(realLimaTarget, { recursive: true });
+      await fs.promises.symlink(realLimaTarget, symlinkLimaRoot);
+      const badLimaMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: symlinkLimaRoot,
+        autoExecLima: true,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async () => ({ stdout: '', stderr: '' }),
+      });
+      activeManagers.push(badLimaMgr);
+      await expect(
+        badLimaMgr.prepareBaseVm({ installGuestPackages: false }),
+      ).rejects.toThrow(/symbolic link/i);
+    }
+
+    const sshSecret = path.join(fakeHomeDir, '.ssh', 'id_rsa');
+    await fs.promises.writeFile(sshSecret, 'SSH_PRIVATE_KEY\n', 'utf8');
+    await expect(
+      mgr.pushHostFileToGuest(profile, {
+        hostFilePath: sshSecret,
+        root: 'workspace',
+      }),
+    ).rejects.toThrow(/protected host/i);
+  });
+
+  it('enforces fail-closed proxy routing on upgradeGuestPackages, queries getGuestPackageInfo, and validates install-claude-guest.sh CLI flags', async () => {
+    const installScriptPath = path.resolve(__dirname, '../../../guest/install-claude-guest.sh');
+
+    // 1. Live bash validation of install-claude-guest.sh --proxy-url regex guard & --check-versions JSON output
+    if (process.platform !== 'win32') {
+      await expect(
+        execFileAsync('bash', [
+          installScriptPath,
+          '--check-versions',
+          '--proxy-url',
+          'http://127.0.0.1:24100;touch /tmp/pwn',
+        ]),
+      ).rejects.toMatchObject({ code: 2 });
+
+      const fakeBinsDir = path.join(tempRoot, 'fake-guest-pkg-bins');
+      await fs.promises.mkdir(fakeBinsDir, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(fakeBinsDir, 'dpkg-query'),
+        "#!/bin/sh\ncase \"$2\" in *Status-Abbrev*) printf 'ii ' ;; *) printf '0.9.4-1' ;; esac\n",
+        { mode: 0o755 },
+      );
+      await fs.promises.writeFile(
+        path.join(fakeBinsDir, 'claude'),
+        '#!/bin/sh\necho "1.0.58 (Claude Code)"\n',
+        { mode: 0o755 },
+      );
+      await fs.promises.writeFile(
+        path.join(fakeBinsDir, 'npm'),
+        '#!/bin/sh\nexit 1\n',
+        { mode: 0o755 },
+      );
+
+      const { stdout: checkStdout } = await execFileAsync(
+        'bash',
+        [installScriptPath, '--check-versions'],
+        { env: { PATH: `${fakeBinsDir}:/usr/bin:/bin` } },
+      );
+      expect(JSON.parse(checkStdout.trim())).toEqual({
+        claudeDesktopVersion: '0.9.4-1',
+        claudeCodeInstalledVersion: '1.0.58',
+        claudeCodeLatestVersion: null,
+      });
+    }
+
+    // 2. ProfileRuntimeManager.upgradeGuestPackages fails closed without proxyUrl or with unsafe proxyUrl
+    const recordedCmds: string[][] = [];
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: path.join(tempRoot, 'updater-lima-root'),
+      autoExecLima: true,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        recordedCmds.push(argv);
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+          }
+        if (argv.includes('--check-versions')) {
+          const hasProxy = argv.includes('--proxy-url');
+          return {
+            stdout: `${JSON.stringify({
+              claudeDesktopVersion: '0.9.5-1',
+              claudeCodeInstalledVersion: hasProxy ? '1.0.55' : '1.0.60',
+              claudeCodeLatestVersion: hasProxy ? '1.0.60' : null,
+            })}\n`,
+            stderr: '',
+          };
+        }
+        return { stdout: 'ok\n', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    await expect(mgr.upgradeGuestPackages({ proxyUrl: '' })).rejects.toThrow(/Fail-closed/i);
+    await expect(mgr.upgradeGuestPackages({ proxyUrl: '   ' })).rejects.toThrow(/Fail-closed/i);
+    await expect(
+      mgr.upgradeGuestPackages({ proxyUrl: 'http://127.0.0.1:24100/$(whoami)' }),
+    ).rejects.toThrow(/Invalid proxyUrl/i);
+
+    const pkgInfo = await mgr.getGuestPackageInfo({
+      proxyUrl: 'http://192.168.5.2:24100',
+      checkRemoteLatest: true,
+    });
+    expect(pkgInfo).toMatchObject({
+      vmStatus: 'running',
+      claudeDesktopVersion: '0.9.5-1',
+      claudeCodeInstalledVersion: '1.0.55',
+      claudeCodeLatestVersion: '1.0.60',
+      updateAvailable: true,
+    });
+
+    recordedCmds.length = 0;
+    const upgraded = await mgr.upgradeGuestPackages({
+      proxyUrl: 'http://192.168.5.2:24100',
+      proxyExitIp: '198.51.100.42',
+      upgradeClaudeDesktop: false,
+      upgradeClaudeCode: true,
+    });
+    expect(upgraded).toMatchObject({
+      ok: true,
+      proxyUrl: 'http://192.168.5.2:24100',
+      proxyExitIp: '198.51.100.42',
+      upgradedClaudeDesktop: false,
+      upgradedClaudeCode: true,
+      claudeDesktopVersion: '0.9.5-1',
+      claudeCodeInstalledVersion: '1.0.60',
+    });
+    expect(
+      recordedCmds.some(
+        (cmd) =>
+          cmd.includes('/opt/claudedeck/guest/install-claude-guest.sh') &&
+          cmd.includes('--upgrade-claude') &&
+          cmd.includes('--proxy-url') &&
+          cmd.includes('http://192.168.5.2:24100') &&
+          cmd.includes('--no-desktop') &&
+          !cmd.includes('--no-code'),
+      ),
+    ).toBe(true);
+  });
+
+  it('manages stopped-state profile snapshots (create -> list -> restore -> delete), rejects invalid snapshotId traversal, and blocks active profiles fail-closed', async () => {
+    const profile = createValidTestProfile({ runtimeMode: 'preview-sandbox' });
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(mgr);
+
+    // 1. Running profile blocks create, restore, and delete fail-closed!
+    await mgr.start(profile);
+    await expect(
+      mgr.manageProfileSnapshots(profile, { action: 'create', label: 'While Running' }),
+    ).rejects.toThrow(/Fail-closed.*active/i);
+    await expect(
+      mgr.manageProfileSnapshots(profile, { action: 'restore', snapshotId: 'snap-valid123' }),
+    ).rejects.toThrow(/Fail-closed.*active/i);
+    await expect(
+      mgr.manageProfileSnapshots(profile, { action: 'delete', snapshotId: 'snap-valid123' }),
+    ).rejects.toThrow(/Fail-closed.*active/i);
+    await mgr.stop(profile.id);
+
+    // 2. Reject invalid snapshotId traversal attempts
+    await expect(
+      mgr.manageProfileSnapshots(profile, {
+        action: 'create',
+        snapshotId: 'snap-../escape',
+      }),
+    ).rejects.toThrow(/Invalid snapshotId/i);
+    await expect(
+      mgr.manageProfileSnapshots(profile, {
+        action: 'delete',
+        snapshotId: '../outside',
+      }),
+    ).rejects.toThrow(/Invalid snapshotId/i);
+
+    // 3. Full stopped-state checkpoint lifecycle: seed homes/ws -> create -> mutate homes/ws -> restore -> verify restored -> delete
+    const wsMarkerFile = path.join(
+      workRootDir,
+      'runtimes',
+      profile.id,
+      'homes',
+      'ws',
+      '.claude',
+      'state.json',
+    );
+    await fs.promises.mkdir(path.dirname(wsMarkerFile), { recursive: true });
+    await fs.promises.writeFile(wsMarkerFile, '{"checkpoint":"v1-clean"}\n', 'utf8');
+
+    const created = await mgr.manageProfileSnapshots(profile, {
+      action: 'create',
+      snapshotId: 'snap-before-experiment-01',
+      label: 'Clean Auth Checkpoint',
+    });
+    expect(created.action).toBe('create');
+    expect(created.snapshot?.snapshotId).toBe('snap-before-experiment-01');
+    expect(created.snapshot?.label).toBe('Clean Auth Checkpoint');
+    expect(created.snapshot?.sizeBytes).toBeGreaterThan(0);
+    expect(created.snapshots).toHaveLength(1);
+
+    const listed = await mgr.manageProfileSnapshots(profile, { action: 'list' });
+    expect(listed.snapshots.map((s) => s.snapshotId)).toEqual(['snap-before-experiment-01']);
+
+    // Mutate live homes/ws state, then restore checkpoint
+    await fs.promises.writeFile(wsMarkerFile, '{"checkpoint":"v2-corrupted"}\n', 'utf8');
+    const extraFile = path.join(path.dirname(wsMarkerFile), 'unwanted.tmp');
+    await fs.promises.writeFile(extraFile, 'dirty\n', 'utf8');
+
+    const restored = await mgr.manageProfileSnapshots(profile, {
+      action: 'restore',
+      snapshotId: 'snap-before-experiment-01',
+    });
+    expect(restored.action).toBe('restore');
+    expect(fs.readFileSync(wsMarkerFile, 'utf8')).toBe('{"checkpoint":"v1-clean"}\n');
+    expect(fs.existsSync(extraFile)).toBe(false);
+
+    // Delete checkpoint and confirm empty list
+    const deleted = await mgr.manageProfileSnapshots(profile, {
+      action: 'delete',
+      snapshotId: 'snap-before-experiment-01',
+    });
+    expect(deleted.action).toBe('delete');
+    expect(deleted.snapshot?.snapshotId).toBe('snap-before-experiment-01');
+    expect(deleted.snapshots).toEqual([]);
+
+    // 4. Verify Lima VM backend uses /var/lib/claudedeck/profiles/<id>/snapshots/<snapId> and cp -a --reflink=auto
+    let capturedVmSnapScript = '';
+    const vmSnapMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: path.join(tempRoot, 'snap-vm-lima-root'),
+      autoExecLima: true,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('SNAPS_ROOT="/var/lib/claudedeck/profiles/'))) {
+          capturedVmSnapScript = argv[argv.indexOf('-c') + 1] ?? '';
+          const snapId = argv[argv.length - 3]!;
+          const profId = argv[argv.length - 4]!;
+          const meta = {
+            snapshotId: snapId,
+            profileId: profId,
+            label: 'VM Reflink Snap',
+            createdAt: '2026-12-07T03:10:00Z',
+            sizeBytes: 4096,
+          };
+          return {
+            stdout: `${JSON.stringify({
+              action: 'create',
+              profileId: profId,
+              snapshot: meta,
+              snapshots: [meta],
+            })}\n`,
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(vmSnapMgr);
+
+    const vmProfile = createValidTestProfile({ runtimeMode: 'local-vm' });
+    const vmSnapRes = await vmSnapMgr.manageProfileSnapshots(vmProfile, {
+      action: 'create',
+      snapshotId: 'snap-vm-reflink-01',
+      label: 'VM Reflink Snap',
+    });
+    expect(vmSnapRes.snapshot?.snapshotId).toBe('snap-vm-reflink-01');
+    expect(capturedVmSnapScript).toContain(
+      'SNAPS_ROOT="/var/lib/claudedeck/profiles/${PROFILE_ID}/snapshots"',
+    );
+    expect(capturedVmSnapScript).toContain('cp -a --reflink=auto');
+  });
+
+  it('unifies guest execution under WORKSPACE_USER while keeping bootstrap.env backwards-compatible when WORKSPACE_USER == BROWSER_USER', async () => {
+    expect(RuntimeManager).toBe(ProfileRuntimeManager);
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const initScript = await fs.promises.readFile(initScriptPath, 'utf8');
+
+    // No redundant :3 BROWSER_USER Xvnc, second openbox, second pulseaudio, or idle background chromium
+    expect(initScript).not.toContain('Xvnc "${BROWSER_VNC_DISPLAY}"');
+    expect(initScript).not.toContain('xvnc-br.log');
+    expect(initScript).not.toContain('openbox-br.log');
+    expect(initScript).not.toContain('pulse-br.log');
+    expect(initScript).not.toContain('chromium-br.log');
+    expect(initScript).not.toContain('WORKSPACE_USER and BROWSER_USER must be distinct');
+    expect(initScript).not.toContain('WORKSPACE_HOME and BROWSER_HOME must be distinct');
+
+    // Keeps parsing legacy BROWSER_* and CHROMIUM_FLAGS_PATH keys + nftables skuid guard on 127.0.0.1:9229
+    for (const legacyKey of [
+      'BROWSER_USER',
+      'BROWSER_HOME',
+      'BROWSER_VNC_DISPLAY',
+      'BROWSER_VNC_PORT',
+      'CHROMIUM_FLAGS_PATH',
+    ]) {
+      expect(initScript).toContain(legacyKey);
+    }
+    expect(initScript).toContain(
+      'oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset',
+    );
+
+    if (process.platform !== 'win32') {
+      const profile = createValidTestProfile();
+      const preflight = await runProfilePreflightGate(profile, {
+        verifyEgress: async () => createVerifiedEgress(),
+        hostHomeDir: fakeHomeDir,
+        hostUsername: 'testhostuser',
+      });
+      const bundle = await materializeProfileBundle(
+        workRootDir,
+        profile,
+        preflight.alignedGeo,
+        preflight.guestEnv,
+        { stateDirOverride: path.join(workRootDir, 'runtimes', profile.id) },
+      );
+
+      // Rewrite bootstrap.env so WORKSPACE_USER == BROWSER_USER, WORKSPACE_HOME == BROWSER_HOME, and displays match
+      const rawBoot = await fs.promises.readFile(bundle.bootstrapEnvPath, 'utf8');
+      const wsUserMatch = /^WORKSPACE_USER=(.+)$/m.exec(rawBoot);
+      const wsHomeMatch = /^WORKSPACE_HOME=(.+)$/m.exec(rawBoot);
+      expect(wsUserMatch?.[1]).toBeTruthy();
+      expect(wsHomeMatch?.[1]).toBeTruthy();
+
+      const unifiedBoot = rawBoot
+        .replace(/^BROWSER_USER=.+$/m, `BROWSER_USER=${wsUserMatch![1]}`)
+        .replace(/^BROWSER_HOME=.+$/m, `BROWSER_HOME=${wsHomeMatch![1]}`)
+        .replace(/^BROWSER_VNC_DISPLAY=.+$/m, 'BROWSER_VNC_DISPLAY=:2')
+        .replace(/^BROWSER_VNC_PORT=.+$/m, `BROWSER_VNC_PORT=${bundle.vncPort}`);
+      const unifiedEnvPath = path.join(tempRoot, 'unified-bootstrap.env');
+      await fs.promises.writeFile(unifiedEnvPath, unifiedBoot, 'utf8');
+
+      // Validate bootstrap.env parsing succeeds (on macOS/non-root it only stops at root privilege check, NOT code 2 validation error!)
+      if (typeof process.geteuid === 'function' && process.geteuid() !== 0) {
+        let caughtErr: { code?: number; stderr?: string } | null = null;
+        try {
+          await execFileAsync('bash', [initScriptPath, '--env-file', unifiedEnvPath]);
+        } catch (err) {
+          caughtErr = err as { code?: number; stderr?: string };
+        }
+        expect(caughtErr).not.toBeNull();
+        expect(caughtErr?.code).toBe(1);
+        expect(String(caughtErr?.stderr ?? '')).toContain('must run as root');
+      }
+    }
+  });
+
+  it('intercepts xdg-open / $BROWSER http(s) URLs into atomic O_NOFOLLOW JSONL records and polls via pollGuestOpenUrlEvents', async () => {
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const initScript = await fs.promises.readFile(initScriptPath, 'utf8');
+
+    // Verify surface tagging & /usr/bin/xdg-open + /usr/local/bin/xdg-open bind/overlay interception in profile-netns-init.sh
+    expect(initScript).toContain('CLAUDE_VM_OPEN_SOURCE="claude-desktop"');
+    expect(initScript).toContain('CLAUDE_VM_OPEN_SOURCE="claude-code"');
+    expect(initScript).toContain(
+      'DISPLAY XAUTHORITY HOME USER LOGNAME PATH BROWSER CLAUDE_VM_OPEN_SOURCE',
+    );
+    expect(initScript).toContain('mount --bind /usr/bin/xdg-open "${SYSTEM_XDG_OPEN_BACKUP}"');
+    expect(initScript).toContain('mount --bind "${XDG_OPEN_WRAPPER_PATH}" /usr/bin/xdg-open');
+    expect(initScript).toContain('mount -o remount,ro,bind /usr/bin/xdg-open');
+    expect(initScript).toContain(
+      'install -m 0755 -o root -g root "${XDG_OPEN_WRAPPER_PATH}" /usr/local/bin/xdg-open',
+    );
+
+    // Extract real open-url script from guest/profile-netns-init.sh and run it live against Python3
+    if (process.platform !== 'win32') {
+      const openUrlMatch = /cat > "\$\{OPEN_URL_PATH\}" <<OPEN_URL_EOF\n([\s\S]*?)\nOPEN_URL_EOF/.exec(
+        initScript,
+      );
+      expect(openUrlMatch?.[1]).toBeTruthy();
+
+      const liveWsHome = path.join(tempRoot, 'live-open-url-ws-home');
+      await fs.promises.mkdir(liveWsHome, { recursive: true, mode: 0o700 });
+      const renderedOpenUrl = openUrlMatch![1]!
+        .replace(/\\\$/g, '$')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+        .replace(/\\`/g, '`')
+        .replace(/\$\{WORKSPACE_HOME\}/g, liveWsHome);
+
+      const openUrlBin = path.join(tempRoot, 'live-open-url.sh');
+      await fs.promises.writeFile(openUrlBin, renderedOpenUrl, { mode: 0o755 });
+
+      const injectionCanary = path.join(tempRoot, 'open-url-injection-canary');
+      // 1a. MEDIUM-2: Shell metacharacters ($(...), backticks, quotes, semicolons, pipes, whitespace) MUST fail closed in open-url
+      for (const badUrl of [
+        `https://claude.ai/oauth/authorize?client_id=desk&state=$(touch%20${path.basename(injectionCanary)})`,
+        'https://claude.ai/oauth?x=`id`',
+        'https://claude.ai/oauth?x="quoted"',
+        "https://claude.ai/oauth?x='single'",
+        'https://claude.ai/oauth;id',
+        'https://claude.ai/oauth|cat',
+        'https://claude.ai/oauth\\bad',
+        'https://claude.ai/oauth with space',
+      ]) {
+        await expect(
+          execFileAsync('bash', [openUrlBin, '--new-window', badUrl], {
+            env: {
+              PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+              CLAUDE_VM_OPEN_SOURCE: 'claude-desktop',
+            },
+          }),
+        ).rejects.toThrow();
+      }
+      expect(fs.existsSync(injectionCanary)).toBe(false);
+
+      // 1b. Electron/Chromium style flags before clean OAuth URL succeed
+      await execFileAsync(
+        'bash',
+        [
+          openUrlBin,
+          '--new-window',
+          '--ozone-platform=x11',
+          'https://claude.ai/oauth/authorize?client_id=desk&state=st_clean_pkce_01',
+        ],
+        {
+          env: {
+            PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+            CLAUDE_VM_OPEN_SOURCE: 'claude-desktop',
+          },
+        },
+      );
+
+      // 2. Claude Code CLI invocation
+      await execFileAsync(
+        'bash',
+        [openUrlBin, 'http://localhost:54321/oauth/callback?code=cli_123'],
+        {
+          env: {
+            PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+            CLAUDE_VM_OPEN_SOURCE: 'claude-code',
+          },
+        },
+      );
+
+      // 3. Generic xdg-open invocation without CLAUDE_VM_OPEN_SOURCE
+      await execFileAsync('bash', [openUrlBin, 'https://console.anthropic.com/settings/keys'], {
+        env: {
+          PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+        },
+      });
+
+      // 4. Non-HTTP argument (local file) should be ignored with exit 0 and NOT appended
+      await execFileAsync('bash', [openUrlBin, 'file:///tmp/local.pdf'], {
+        env: {
+          PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+        },
+      });
+
+      const jsonlPath = path.join(liveWsHome, '.cache', 'claudedeck-open-url.jsonl');
+      const jsonlStat = await fs.promises.lstat(jsonlPath);
+      expect(jsonlStat.isFile()).toBe(true);
+      expect(jsonlStat.mode & 0o777).toBe(0o600);
+
+      const lines = (await fs.promises.readFile(jsonlPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as GuestOpenUrlEvent);
+      expect(lines).toHaveLength(3);
+      expect(lines[0]?.source).toBe('claude-desktop');
+      expect(lines[0]?.url).toContain('https://claude.ai/oauth/authorize?');
+      expect(lines[0]?.id).toMatch(/^[0-9a-f]{16}$/);
+      expect(lines[0]?.createdAt).toMatch(/Z$/);
+      expect(lines[1]?.source).toBe('claude-code');
+      expect(lines[1]?.url).toBe('http://localhost:54321/oauth/callback?code=cli_123');
+      expect(lines[2]?.source).toBe('xdg-open');
+      expect(lines[2]?.url).toBe('https://console.anthropic.com/settings/keys');
+
+      // 5. Symlink defense: replacing jsonlPath with a symlink fails closed and NEVER writes to symlink target
+      const symlinkVictim = path.join(tempRoot, 'symlink-victim.txt');
+      await fs.promises.writeFile(symlinkVictim, 'UNTOUCHED', 'utf8');
+      await fs.promises.unlink(jsonlPath);
+      await fs.promises.symlink(symlinkVictim, jsonlPath);
+      await expect(
+        execFileAsync('bash', [openUrlBin, 'https://claude.ai/login'], {
+          env: { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin' },
+        }),
+      ).rejects.toThrow();
+      expect(await fs.promises.readFile(symlinkVictim, 'utf8')).toBe('UNTOUCHED');
+    }
+
+    // Test RuntimeManager.pollGuestOpenUrlEvents incremental byte offsets, partial lines, and rotation reset
+    const profile = createValidTestProfile();
+    const mgr = new RuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(mgr);
+
+    const cacheDir = path.join(workRootDir, 'runtimes', profile.id, 'homes', 'ws', '.cache');
+    await fs.promises.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    const streamFile = path.join(cacheDir, 'claudedeck-open-url.jsonl');
+
+    const emptyPoll = await mgr.pollGuestOpenUrlEvents(profile.id, 0);
+    expect(emptyPoll).toEqual({ events: [], nextByteOffset: 0 });
+
+    const rec1 = `${JSON.stringify({
+      id: 'aaaa1111bbbb2222',
+      url: 'https://claude.ai/oauth/authorize?code_challenge=xyz',
+      source: 'claude-desktop',
+      createdAt: '2026-12-07T06:50:00Z',
+    })}\n`;
+    const recInvalidScheme = `${JSON.stringify({
+      id: 'badscheme',
+      url: 'javascript:alert(1)',
+      source: 'xdg-open',
+      createdAt: '2026-12-07T06:50:01Z',
+    })}\n`;
+    const rec2Partial = `{"id":"cccc3333dddd4444","url":"https://console.anthropic.com/login","source":"claude-code"`;
+    await fs.promises.writeFile(streamFile, rec1 + recInvalidScheme + rec2Partial, { mode: 0o600 });
+
+    const poll1 = await mgr.pollGuestOpenUrlEvents(profile.id, 0);
+    expect(poll1.events).toEqual([
+      {
+        id: 'aaaa1111bbbb2222',
+        url: 'https://claude.ai/oauth/authorize?code_challenge=xyz',
+        source: 'claude-desktop',
+        createdAt: '2026-12-07T06:50:00Z',
+      },
+    ]);
+    expect(poll1.nextByteOffset).toBe(Buffer.byteLength(rec1 + recInvalidScheme, 'utf8'));
+
+    // Complete partial trailing record
+    await fs.promises.appendFile(streamFile, `,"createdAt":"2026-12-07T06:50:02Z"}\n`);
+    const poll2 = await mgr.pollGuestOpenUrlEvents(profile.id, poll1.nextByteOffset);
+    expect(poll2.events).toEqual([
+      {
+        id: 'cccc3333dddd4444',
+        url: 'https://console.anthropic.com/login',
+        source: 'claude-code',
+        createdAt: '2026-12-07T06:50:02Z',
+      },
+    ]);
+    expect(poll2.nextByteOffset).toBeGreaterThan(poll1.nextByteOffset);
+
+    // Simulate 2 MiB rotation/truncation where file size < fromByteOffset
+    const recAfterRotate = `${JSON.stringify({
+      id: 'eeee5555ffff6666',
+      url: 'https://claude.ai/new',
+      source: 'xdg-open',
+      createdAt: '2026-12-07T06:51:00Z',
+    })}\n`;
+    await fs.promises.writeFile(streamFile, recAfterRotate, { mode: 0o600 });
+    const poll3 = await mgr.pollGuestOpenUrlEvents(profile.id, poll2.nextByteOffset + 50_000);
+    expect(poll3.events).toHaveLength(1);
+    expect(poll3.events[0]?.id).toBe('eeee5555ffff6666');
+    expect(poll3.nextByteOffset).toBe(Buffer.byteLength(recAfterRotate, 'utf8'));
+  });
+
+  it('enforces fail-closed validation on relayGuestLoopbackOAuthCallback & deliverGuestClaudeProtocolUrl and chains claude:// redirects', async () => {
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const initScript = await fs.promises.readFile(initScriptPath, 'utf8');
+
+    // Verify root-owned 0700 claudedeck-oauth-deliver wrapper with EXPECTED_NETNS == TARGET_NETNS guard
+    expect(initScript).toContain(
+      'OAUTH_DELIVER_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-oauth-deliver"',
+    );
+    expect(initScript).toContain('chmod 0700 "${OAUTH_DELIVER_WRAPPER_PATH}"');
+    expect(initScript).toContain('DBUS_SESSION_BUS_ADDRESS=');
+    expect(initScript).toContain('urllib.request.ProxyHandler({}), NoRedirectHandler');
+    expect(initScript).toContain('req.add_header("Host", host_header)');
+    expect(initScript).toContain('-nolisten tcp');
+    expect(initScript).toContain('application/xhtml+xml=open-url.desktop');
+    expect(initScript).toContain(
+      'TARGET_LOWER="\\$(printf \'%s\' "\\${TARGET_ARG}" | tr \'[:upper:]\' \'[:lower:]\')"',
+    );
+    expect(initScript).toContain(
+      'oauth-deliver helper is unavailable; refusing unvalidated claude:// URI.',
+    );
+
+    // Verify pure Lima command builder uses shell: false and rejects malformed inputs
+    const limaSpec = buildGuestOAuthDeliverLimaCommand({
+      vmName: 'claudedeck-base',
+      profileStateDir: '/var/lib/claudedeck/11111111-2222-4333-8444-555555555555',
+      subcommand: 'claude-uri',
+      targetUrl: 'claude://anthropic.claude-cli/oauth?code=abc123&state=xyz',
+      limactlBinary: '/opt/homebrew/bin/limactl',
+    });
+    expect(limaSpec.requiresShell).toBe(false);
+    expect(limaSpec.args).toEqual([
+      'shell',
+      '--workdir',
+      '/',
+      'claudedeck-base',
+      '--',
+      'sudo',
+      '-n',
+      '/var/lib/claudedeck/11111111-2222-4333-8444-555555555555/bin/claudedeck-oauth-deliver',
+      'claude-uri',
+      'claude://anthropic.claude-cli/oauth?code=abc123&state=xyz',
+    ]);
+
+    // Live local loopback HTTP server test with extracted oauth-deliver http-loopback Python logic
+    const observedRequests: Array<{ host: string | undefined; url: string | undefined }> = [];
+    const oauthServer = http.createServer((req, res) => {
+      observedRequests.push({ host: req.headers.host, url: req.url });
+      if (req.url?.startsWith('/callback-redirect')) {
+        res.writeHead(302, {
+          Location: 'claude://claude.ai/oauth/callback?code=oauth_code_777&state=st_888',
+          'Content-Type': 'text/plain',
+        });
+        res.end('Redirecting to Claude Desktop');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body>Authentication successful. Return to Claude Code.</body></html>');
+    });
+    await new Promise<void>((resolve) => oauthServer.listen(0, '127.0.0.1', () => resolve()));
+    const serverAddr = oauthServer.address() as net.AddressInfo;
+    const loopbackPort = serverAddr.port;
+
+    let simulateMalformedHelperOutput = false;
+    const deliveredCalls: Array<{ subcommand: string; targetUrl: string }> = [];
+    try {
+      const profile = createValidTestProfile({ runtimeMode: 'local-vm' });
+      const mgr = new RuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: path.join(tempRoot, 'oauth-lima-home'),
+        autoExecLima: true,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async (_bin, args) => {
+          const argv = [...args];
+          if (argv[0] === 'list' && argv[1] === '--json') {
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+              stderr: '',
+            };
+          }
+          const wrapperIdx = argv.findIndex((a) => a.endsWith('/bin/claudedeck-oauth-deliver'));
+          if (wrapperIdx >= 0) {
+            const subcommand = argv[wrapperIdx + 1]!;
+            const targetUrl = argv[wrapperIdx + 2]!;
+            deliveredCalls.push({ subcommand, targetUrl });
+
+            if (subcommand === 'http-loopback') {
+              if (simulateMalformedHelperOutput) {
+                return { stdout: 'NON_JSON_FAILURE\n', stderr: '' };
+              }
+              if (process.platform !== 'win32') {
+                // Execute real Python NoRedirectHandler + Host preservation + reserved port logic against our local loopback server!
+                const pyScript = [
+                  'import json, re, sys, urllib.error, urllib.parse, urllib.request',
+                  'u = sys.argv[1]',
+                  'm = re.match(r"^http://(localhost|127\\.0\\.0\\.1|\\[::1\\]):([1-9][0-9]{0,4})(?:[/?#]|\\Z)", u, re.IGNORECASE)',
+                  'p = urllib.parse.urlsplit(u)',
+                  'h = (p.hostname or "").lower()',
+                  'port = p.port if m else None',
+                  'if not m or p.scheme != "http" or h not in ("127.0.0.1", "localhost", "::1") or port is None or port == 9229 or (5900 <= port <= 5999) or (6000 <= port <= 6063):',
+                  '    sys.exit(2)',
+                  'host_token = "[::1]" if h == "::1" else h',
+                  'host_header = f"{host_token}:{port}"',
+                  'cpath = (p.path or "/") + (f"?{p.query}" if p.query else "")',
+                  'connect_url = f"http://127.0.0.1:{port}{cpath}"',
+                  'class _NoRedirect(urllib.request.HTTPRedirectHandler):',
+                  '    def redirect_request(self, req, fp, code, msg, headers, newurl): return None',
+                  'opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())',
+                  'req = urllib.request.Request(connect_url, method="GET", headers={"User-Agent": "ClaudeDeck-OAuthRelay/1.0"})',
+                  'req.add_header("Host", host_header)',
+                  'try:',
+                  '    resp = opener.open(req, timeout=5.0)',
+                  '    status = int(resp.getcode() or 200)',
+                  '    ctype = resp.headers.get("Content-Type")',
+                  '    loc = resp.headers.get("Location")',
+                  '    body = resp.read(16384).decode("utf-8", errors="replace")[:4096]',
+                  'except urllib.error.HTTPError as e:',
+                  '    status = int(e.code)',
+                  '    ctype = e.headers.get("Content-Type") if e.headers else None',
+                  '    loc = e.headers.get("Location") if e.headers else None',
+                  '    body = e.read(16384).decode("utf-8", errors="replace")[:4096]',
+                  'print(json.dumps({"ok": 200 <= status < 400, "statusCode": status, "contentType": ctype, "bodyPreview": body, "redirectLocation": loc}))',
+                ].join('\n');
+                const pyRes = await execFileAsync('python3', ['-c', pyScript, targetUrl]);
+                return { stdout: String(pyRes.stdout), stderr: '' };
+              }
+              return {
+                stdout: `${JSON.stringify({
+                  ok: true,
+                  statusCode: 200,
+                  contentType: 'text/html',
+                  bodyPreview: 'Authentication successful.',
+                  redirectLocation: targetUrl.includes('/callback-redirect')
+                    ? 'claude://claude.ai/oauth/callback?code=oauth_code_777&state=st_888'
+                    : null,
+                })}\n`,
+                stderr: '',
+              };
+            }
+            if (subcommand === 'claude-uri') {
+              return {
+                stdout: `${JSON.stringify({ ok: true, detail: 'Forwarded to guest Claude Desktop.' })}\n`,
+                stderr: '',
+              };
+            }
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(mgr);
+
+      // 1. Connects over 127.0.0.1 while preserving original Host: localhost:<port> and stripping ?code= from detail
+      const resLocalhost = await mgr.relayGuestLoopbackOAuthCallback(profile.id, {
+        url: `http://localhost:${loopbackPort}/callback?code=cli_pkce_01&state=st_01`,
+      });
+      expect(resLocalhost.ok).toBe(true);
+      expect(resLocalhost.statusCode).toBe(200);
+      expect(resLocalhost.rewrittenUrl).toBe(
+        `http://127.0.0.1:${loopbackPort}/callback?code=cli_pkce_01&state=st_01`,
+      );
+      expect(resLocalhost.bodyPreview).toContain('Authentication successful');
+      expect(resLocalhost.deliveredClaudeProtocol).toBe(false);
+      expect(resLocalhost.detail).toContain(`http://localhost:${loopbackPort}/callback`);
+      expect(resLocalhost.detail).not.toContain('cli_pkce_01');
+      expect(resLocalhost.detail).not.toContain('st_01');
+      if (process.platform !== 'win32') {
+        expect(observedRequests[0]?.host).toBe(`localhost:${loopbackPort}`);
+      }
+
+      // 2. Preserves Host: [::1]:<port> while connecting to 127.0.0.1 and auto-chains 302 Location: claude://... without leaking ?code= in detail
+      const resIpv6Redirect = await mgr.relayGuestLoopbackOAuthCallback(profile.id, {
+        url: `http://[::1]:${loopbackPort}/callback-redirect?code=desk_02`,
+      });
+      expect(resIpv6Redirect.ok).toBe(true);
+      expect(resIpv6Redirect.statusCode).toBe(302);
+      expect(resIpv6Redirect.rewrittenUrl).toBe(
+        `http://127.0.0.1:${loopbackPort}/callback-redirect?code=desk_02`,
+      );
+      expect(resIpv6Redirect.redirectLocation).toBe(
+        'claude://claude.ai/oauth/callback?code=oauth_code_777&state=st_888',
+      );
+      expect(resIpv6Redirect.deliveredClaudeProtocol).toBe(true);
+      expect(resIpv6Redirect.detail).toContain(`http://[::1]:${loopbackPort}/callback-redirect`);
+      expect(resIpv6Redirect.detail).not.toContain('desk_02');
+      if (process.platform !== 'win32') {
+        expect(observedRequests[1]?.host).toBe(`[::1]:${loopbackPort}`);
+      }
+      expect(deliveredCalls).toContainEqual({
+        subcommand: 'claude-uri',
+        targetUrl: 'claude://claude.ai/oauth/callback?code=oauth_code_777&state=st_888',
+      });
+
+      // 2b. Malformed non-JSON output error NEVER interpolates ?code= query secrets
+      simulateMalformedHelperOutput = true;
+      let malformedErrMsg = '';
+      try {
+        await mgr.relayGuestLoopbackOAuthCallback(profile.id, {
+          url: `http://localhost:${loopbackPort}/callback?code=never_leak_secret_999&state=secret_st`,
+        });
+      } catch (err) {
+        malformedErrMsg = err instanceof Error ? err.message : String(err);
+      }
+      simulateMalformedHelperOutput = false;
+      expect(malformedErrMsg).toContain(`http://localhost:${loopbackPort}/callback`);
+      expect(malformedErrMsg).not.toContain('never_leak_secret_999');
+      expect(malformedErrMsg).not.toContain('secret_st');
+
+      // 3. Rejects non-loopback hosts, https:, missing/invalid/reserved ports (9229, VNC 5900..5999, X11 6000..6063), userinfo, and subshell payloads
+      for (const badLoopbackUrl of [
+        'http://192.168.1.10:8080/callback?code=1',
+        'http://10.200.1.1:8080/callback?code=1',
+        'http://claude.ai:8080/callback?code=1',
+        'http://127.0.0.2:8080/callback?code=1',
+        `https://localhost:${loopbackPort}/callback?code=1`,
+        'http://localhost/callback?code=1',
+        'http://localhost:0/callback?code=1',
+        'http://localhost:65536/callback?code=1',
+        'http://127.0.0.1:9229/callback?code=1',
+        'http://localhost:5900/callback?code=1',
+        'http://127.0.0.1:5902/callback?code=1',
+        'http://[::1]:5999/callback?code=1',
+        'http://localhost:6000/callback?code=1',
+        'http://127.0.0.1:6002/callback?code=1',
+        'http://[::1]:6063/callback?code=1',
+        `http://admin:secret@localhost:${loopbackPort}/callback`,
+        `http://localhost:${loopbackPort}/callback?code=$(id)`,
+        `http://localhost:${loopbackPort}/callback\nmalicious`,
+      ]) {
+        await expect(
+          mgr.relayGuestLoopbackOAuthCallback(profile.id, { url: badLoopbackUrl }),
+        ).rejects.toThrow();
+      }
+
+      // 4. Rejects invalid or dangerous claude:// URIs
+      for (const badClaudeUri of [
+        '',
+        'https://claude.ai/oauth',
+        'claude://',
+        'claude:///',
+        'claude://oauth/callback?cmd=`touch /tmp/x`',
+        'claude://oauth/callback?cmd=$(whoami)',
+        'claude://oauth/callback with spaces',
+        'claude://oauth/callback\r\nX-Injected: 1',
+      ]) {
+        await expect(
+          mgr.deliverGuestClaudeProtocolUrl(profile.id, badClaudeUri),
+        ).rejects.toThrow();
+      }
+    } finally {
+      await new Promise<void>((resolve) => oauthServer.close(() => resolve()));
+    }
+  });
+
+  it('manages interactive guest PTY sessions (open/write/resize/replay/close + live Python pty.openpty relay + automatic stop cleanup)', async () => {
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const initScript = await fs.promises.readFile(initScriptPath, 'utf8');
+
+    // Verify root-owned 0700 claudedeck-pty-shell and isolated pty-shell environment
+    expect(initScript).toContain('PTY_WRAPPER_PATH="${PROFILE_BIN_DIR}/claudedeck-pty-shell"');
+    expect(initScript).toContain('chmod 0700 "${PTY_WRAPPER_PATH}"');
+    expect(initScript).toContain('INNER_PTY_SHELL="${GUEST_HELPERS_DIR}/pty-shell"');
+    expect(initScript).toContain('/bin/bash --noprofile --norc -i');
+
+    const ptyLimaSpec = buildGuestPtyRelayLimaCommand({
+      vmName: 'claudedeck-base',
+      profileStateDir: '/var/lib/claudedeck/11111111-2222-4333-8444-555555555555',
+      cols: 132,
+      rows: 40,
+      limactlBinary: '/opt/homebrew/bin/limactl',
+    });
+    expect(ptyLimaSpec.requiresShell).toBe(false);
+    expect(ptyLimaSpec.args.slice(-3)).toEqual([
+      '132',
+      '40',
+      '/var/lib/claudedeck/11111111-2222-4333-8444-555555555555/bin/claudedeck-pty-shell',
+    ]);
+
+    // 1. Live Python GUEST_PTY_RELAY_PYTHON_SCRIPT integration test on POSIX hosts
+    if (process.platform !== 'win32') {
+      const liveProfile = createValidTestProfile({ runtimeMode: 'local-vm' });
+      const liveMgr = new RuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        verifyEgress: async () => createVerifiedEgress(),
+        ptySpawner: (ctx) => {
+          const child = spawn(
+            'python3',
+            [
+              '-u',
+              '-c',
+              GUEST_PTY_RELAY_PYTHON_SCRIPT,
+              String(ctx.cols),
+              String(ctx.rows),
+              '/bin/bash',
+              '--noprofile',
+              '--norc',
+              '-i',
+            ],
+            {
+              cwd: tempRoot,
+              env: {
+                HOME: tempRoot,
+                PATH: '/usr/bin:/bin',
+                TERM: 'xterm-256color',
+                PS1: 'pty-test$ ',
+              },
+              shell: false,
+              stdio: ['pipe', 'pipe', 'pipe'],
+            },
+          );
+          child.stdout.on('data', (chunk: Buffer) => ctx.onStdout(chunk));
+          child.once('close', (code) => ctx.onExit(typeof code === 'number' ? code : null));
+          return {
+            writeInput: (data: Buffer) => {
+              child.stdin.write(`${JSON.stringify({ t: 'd', b: data.toString('base64') })}\n`);
+            },
+            resize: (cols: number, rows: number) => {
+              child.stdin.write(`${JSON.stringify({ t: 'r', c: cols, r: rows })}\n`);
+            },
+            close: () => {
+              try {
+                child.stdin.write('{"t":"x"}\n');
+                child.stdin.end();
+              } catch {
+                // ignore
+              }
+              child.kill('SIGTERM');
+            },
+          };
+        },
+      });
+      activeManagers.push(liveMgr);
+
+      let collectedOutput = '';
+      let observedExit: number | null | undefined;
+      const waitForOutput = async (needle: string, timeoutMs = 5_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (collectedOutput.includes(needle)) return;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error(`Timed out waiting for PTY output "${needle}". Got: ${collectedOutput}`);
+      };
+
+      const opened = await liveMgr.openGuestTerminalPty(liveProfile.id, {
+        cols: 100,
+        rows: 30,
+        onData: (chunk) => {
+          collectedOutput += chunk;
+        },
+        onExit: (code) => {
+          observedExit = code;
+        },
+      });
+      expect(opened.running).toBe(true);
+      expect(opened.cols).toBe(100);
+      expect(opened.rows).toBe(30);
+      expect(opened.sessionId).toMatch(/^pty-/);
+
+      // Resize via TIOCSWINSZ and verify live stty size + UTF-8 output inside the real PTY
+      const resized = liveMgr.resizeGuestTerminalPty(
+        liveProfile.id,
+        132,
+        42,
+        opened.sessionId ?? undefined,
+      );
+      expect(resized.cols).toBe(132);
+      expect(resized.rows).toBe(42);
+
+      liveMgr.writeGuestTerminalPty(
+        liveProfile.id,
+        'echo "WINSZ=$(stty size):Claude Code 终端"\n',
+        opened.sessionId ?? undefined,
+      );
+      await waitForOutput('WINSZ=42 132:Claude Code 终端');
+
+      // Re-opening existing session reuses sessionId and returns bufferedOutput for xterm replay
+      const reopened = await liveMgr.openGuestTerminalPty(liveProfile.id);
+      expect(reopened.sessionId).toBe(opened.sessionId);
+      expect(reopened.bufferedOutput).toContain('WINSZ=42 132:Claude Code 终端');
+
+      // Closing tears down the PTY process cleanly
+      const closedSnap = liveMgr.closeGuestTerminalPty(
+        liveProfile.id,
+        opened.sessionId ?? undefined,
+      );
+      expect(closedSnap.running).toBe(false);
+      expect(closedSnap.sessionId).toBeNull();
+      expect(observedExit).not.toBeUndefined();
+
+      // Verify GUEST_PTY_RELAY_PYTHON_SCRIPT caps stdin_buf at 262144 bytes without newline and closes cleanly
+      expect(GUEST_PTY_RELAY_PYTHON_SCRIPT).toContain('262144');
+      const floodChild = spawn(
+        'python3',
+        ['-u', '-c', GUEST_PTY_RELAY_PYTHON_SCRIPT, '80', '24', '/bin/sleep', '30'],
+        {
+          cwd: tempRoot,
+          env: { HOME: tempRoot, PATH: '/usr/bin:/bin', TERM: 'xterm-256color' },
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      );
+      const floodExitPromise = new Promise<number | null>((resolve) => {
+        floodChild.once('close', (code) => resolve(typeof code === 'number' ? code : null));
+      });
+      floodChild.stdin.on('error', () => undefined);
+      floodChild.stdin.write(Buffer.alloc(300_000, 0x61)); // > 262144 bytes with no '\n'
+      const floodExitCode = await floodExitPromise;
+      expect(floodExitCode).not.toBeUndefined();
+    }
+
+    // 2. Verify 64 KiB UTF-8 ring-buffer ceiling + automatic PTY cleanup on RuntimeManager.stop()
+    let spawnerClosed = false;
+    let pushChunk!: (chunk: Buffer) => void;
+    const stopCleanupProfile = createValidTestProfile({ runtimeMode: 'preview-sandbox' });
+    const ringMgr = new RuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+      ptySpawner: (ctx) => {
+        pushChunk = (chunk: Buffer) => ctx.onStdout(chunk);
+        return {
+          writeInput: () => undefined,
+          resize: () => undefined,
+          close: () => {
+            spawnerClosed = true;
+          },
+        };
+      },
+    });
+    activeManagers.push(ringMgr);
+
+    await ringMgr.start(stopCleanupProfile);
+    const snap = await ringMgr.openGuestTerminalPty(stopCleanupProfile.id, {
+      cols: 120,
+      rows: 34,
+    });
+    expect(snap.running).toBe(true);
+
+    // Push > 80 KiB of multi-byte UTF-8 data (including split 3-byte CJK character across chunk boundary)
+    const cjkBlock = Buffer.from('终端隔离验证'.repeat(2500), 'utf8'); // ~45 KiB per push
+    pushChunk(cjkBlock.subarray(0, 10)); // splits 4th 3-byte CJK char at byte 10
+    pushChunk(cjkBlock.subarray(10));
+    pushChunk(cjkBlock);
+
+    const statusDuring = ringMgr.getGuestTerminalPtyStatus(stopCleanupProfile.id);
+    expect(statusDuring.running).toBe(true);
+    expect(Buffer.byteLength(statusDuring.bufferedOutput, 'utf8')).toBeLessThanOrEqual(64 * 1024);
+    expect(statusDuring.bufferedOutput).not.toContain('\uFFFD');
+    expect(statusDuring.bufferedOutput.endsWith('终端隔离验证')).toBe(true);
+
+    // Stopping the profile runtime automatically closes the active guest PTY session
+    await ringMgr.stop(stopCleanupProfile.id);
+    expect(spawnerClosed).toBe(true);
+    expect(ringMgr.getGuestTerminalPtyStatus(stopCleanupProfile.id).running).toBe(false);
+  });
+
+  it('enforces v0.2.0 hardening: C-3 watchGuestOpenUrlEvents stdin/dir exit & stopAll/remove cleanup, MEDIUM-2 URL/xdg-open guards, MEDIUM-5/H-1 fail-closed OAuth protocol delivery, H-3 stream poll fast-path, H-4 proxy-routed initial guest install & ns-inner.pid, and MEDIUM-3 expanded forbidden host paths', async () => {
+    const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
+    const initScript = await fs.promises.readFile(initScriptPath, 'utf8');
+
+    // Verify ns-inner.pid is persisted in /run/claudedeck/${PROFILE_ID}/ns-inner.pid and xdg-open blocks -* options & forwards "$1"
+    expect(initScript).toContain('echo "${NS_INNER_PID}" > "${RUNTIME_PID_DIR}/ns-inner.pid"');
+    expect(initScript).toContain('blocked unsupported option flag in xdg-open');
+    expect(initScript).toContain('"\\${FALLBACK_XDG_OPEN}" "\\$1"');
+    expect(initScript).not.toContain('"\\${FALLBACK_XDG_OPEN}" "\\$@"');
+
+    if (process.platform !== 'win32') {
+      // 1. MEDIUM-2 live xdg-open wrapper verification: blocks leading '-' flags and passes only "$1" (not "$@")
+      const xdgMatch = /cat > "\$\{XDG_OPEN_WRAPPER_PATH\}" <<XDG_OPEN_EOF\n([\s\S]*?)\nXDG_OPEN_EOF/.exec(
+        initScript,
+      );
+      expect(xdgMatch?.[1]).toBeTruthy();
+      const fakeSystemXdg = path.join(tempRoot, 'fake-system-xdg-open.sh');
+      const xdgArgLog = path.join(tempRoot, 'xdg-args.json');
+      await fs.promises.writeFile(
+        fakeSystemXdg,
+        `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${xdgArgLog}"\n`,
+        { mode: 0o755 },
+      );
+      const renderedXdg = xdgMatch![1]!
+        .replace(/\\\$/g, '$')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\')
+        .replace(/\\`/g, '`')
+        .replaceAll('/usr/local/libexec/desktop-helpers/system-xdg-open', fakeSystemXdg)
+        .replaceAll('/usr/bin/xdg-open', fakeSystemXdg)
+        .replace(/\$\{CLEAN_SYSTEM_FALLBACK_PATH\}/g, '/usr/bin:/bin');
+      const liveXdgBin = path.join(tempRoot, 'live-xdg-open.sh');
+      await fs.promises.writeFile(liveXdgBin, renderedXdg, { mode: 0o755 });
+
+      for (const badArgs of [['-evil'], ['--help'], ['--', '-evil'], ['--', '--version']]) {
+        await expect(execFileAsync('bash', [liveXdgBin, ...badArgs])).rejects.toThrow();
+      }
+      expect(fs.existsSync(xdgArgLog)).toBe(false);
+
+      await execFileAsync('bash', [liveXdgBin, '/tmp/report.pdf', '--smuggled-second-arg']);
+      expect((await fs.promises.readFile(xdgArgLog, 'utf8')).trim().split('\n')).toEqual([
+        '/tmp/report.pdf',
+      ]);
+
+      // 2. C-3 & MEDIUM-2: Live watchGuestOpenUrlEvents spawns stdio=['pipe','pipe','ignore'], filters unsafe URLs,
+      //    and self-terminates python3 immediately on stdin EOF (stopAll / removeProfileArtifacts) OR watched dir removal!
+      const watchLimaRoot = path.join(tempRoot, 'watch-open-url-lima');
+      await fs.promises.mkdir(path.join(watchLimaRoot, 'lima', 'claudedeck-base'), {
+        recursive: true,
+      });
+      const pyPidLog = path.join(tempRoot, 'watcher-pids.log');
+      const fakeLimactl = path.join(tempRoot, 'fake-watch-limactl.sh');
+      await fs.promises.writeFile(
+        fakeLimactl,
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          'while [[ $# -gt 0 && "$1" != "/usr/bin/python3" ]]; do shift; done',
+          'shift',
+          `printf '%s\\n' "$$" >> "${pyPidLog}"`,
+          'exec python3 "$@"',
+        ].join('\n') + '\n',
+        { mode: 0o755 },
+      );
+
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const watchProfileA = createValidTestProfile({ runtimeMode: 'local-vm' });
+      const watchProfileB = createValidTestProfile({ runtimeMode: 'local-vm' });
+      const stateDirA = path.join(tempRoot, 'watch-state-a');
+      const stateDirB = path.join(tempRoot, 'watch-state-b');
+      const cacheDirA = path.join(stateDirA, 'homes', 'ws', '.cache');
+      const cacheDirB = path.join(stateDirB, 'homes', 'ws', '.cache');
+      await fs.promises.mkdir(cacheDirA, { recursive: true });
+      await fs.promises.mkdir(cacheDirB, { recursive: true });
+
+      const watchMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: watchLimaRoot,
+        autoExecLima: true,
+        limactlBinaryOverride: fakeLimactl,
+        verifyEgress: async () => createVerifiedEgress(),
+      });
+      activeManagers.push(watchMgr);
+
+      // Seed active bundle stateDir override via runtimes map so watchGuestOpenUrlEvents watches stateDirA / stateDirB
+      const seedFakeStoppedBundle = (prof: Profile, stateDir: string) => {
+        (
+          watchMgr as unknown as {
+            runtimes: Map<string, Record<string, unknown>>;
+          }
+        ).runtimes.set(prof.id, {
+          info: {
+            profileId: prof.id,
+            status: 'stopped',
+            runtimeMode: 'local-vm',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: stateDir,
+            startedAt: null,
+          },
+          bundle: { bundleDir: stateDir, profileStateDir: stateDir },
+          bridge: null,
+          tunnelClient: null,
+          vncBridge: null,
+          limaVmName: null,
+          vncTargetPort: null,
+          consecutiveVncProbeFailures: 0,
+          validatedMounts: [],
+        });
+      };
+      seedFakeStoppedBundle(watchProfileA, stateDirA);
+      seedFakeStoppedBundle(watchProfileB, stateDirB);
+
+      const receivedEventsA: GuestOpenUrlEvent[] = [];
+      const disposeA = watchMgr.watchGuestOpenUrlEvents(watchProfileA.id, {
+        onEvent: (ev) => receivedEventsA.push(ev),
+      });
+      expect(disposeA).toBeTypeOf('function');
+
+      const jsonlA = path.join(cacheDirA, 'claudedeck-open-url.jsonl');
+      await fs.promises.writeFile(
+        jsonlA,
+        [
+          // Blocked by MEDIUM-2: non-loopback http:, userinfo credentials, and shell metacharacters
+          JSON.stringify({
+            id: 'bad-plain-http',
+            url: 'http://evil.example.com/phish',
+            source: 'xdg-open',
+            createdAt: '2026-12-07T10:00:00Z',
+          }),
+          JSON.stringify({
+            id: 'bad-userinfo',
+            url: 'https://user:secret@claude.ai/login',
+            source: 'xdg-open',
+            createdAt: '2026-12-07T10:00:01Z',
+          }),
+          JSON.stringify({
+            id: 'bad-metachar',
+            url: 'https://claude.ai/login?q=`id`',
+            source: 'xdg-open',
+            createdAt: '2026-12-07T10:00:02Z',
+          }),
+          // Allowed: https: and loopback http:
+          JSON.stringify({
+            id: 'ok-https',
+            url: 'https://claude.ai/oauth/authorize?client_id=ok',
+            source: 'claude-desktop',
+            createdAt: '2026-12-07T10:00:03Z',
+          }),
+          JSON.stringify({
+            id: 'ok-loopback',
+            url: 'http://127.0.0.1:43123/callback?code=abc',
+            source: 'claude-code',
+            createdAt: '2026-12-07T10:00:04Z',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const evDeadline = Date.now() + 3_000;
+      while (receivedEventsA.length < 2 && Date.now() < evDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(receivedEventsA.map((e) => e.id)).toEqual(['ok-https', 'ok-loopback']);
+
+      // Verify removeProfileArtifacts tears down watcher A and python3 exits via stdin EOF
+      const recordedPids1 = (await fs.promises.readFile(pyPidLog, 'utf8'))
+        .trim()
+        .split(/\r?\n/)
+        .map(Number);
+      const pyPidA = recordedPids1[0]!;
+      expect(isPidAlive(pyPidA)).toBe(true);
+
+      await watchMgr.removeProfileArtifacts(watchProfileA.id);
+      const exitDeadlineA = Date.now() + 2_000;
+      while (isPidAlive(pyPidA) && Date.now() < exitDeadlineA) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(isPidAlive(pyPidA)).toBe(false);
+
+      // Start watcher B and verify stopAll() tears down watcher B cleanly
+      const disposeB = watchMgr.watchGuestOpenUrlEvents(watchProfileB.id, {
+        onEvent: () => undefined,
+      });
+      expect(disposeB).toBeTypeOf('function');
+      const waitPidBDeadline = Date.now() + 2_000;
+      let pyPidB = 0;
+      while (Date.now() < waitPidBDeadline) {
+        const pids = (await fs.promises.readFile(pyPidLog, 'utf8'))
+          .trim()
+          .split(/\r?\n/)
+          .map(Number);
+        if (pids.length >= 2 && pids[1]! > 0) {
+          pyPidB = pids[1]!;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(pyPidB).toBeGreaterThan(0);
+      await watchMgr.stopAll();
+      const exitDeadlineB = Date.now() + 2_000;
+      while (isPidAlive(pyPidB) && Date.now() < exitDeadlineB) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(isPidAlive(pyPidB)).toBe(false);
+
+      // Also verify self-termination on watched runtime directory removal even when stdin remains open!
+      seedFakeStoppedBundle(watchProfileB, stateDirB);
+      watchMgr.watchGuestOpenUrlEvents(watchProfileB.id, {
+        onEvent: () => undefined,
+      });
+      let pyPidDirWatch = 0;
+      const waitPid3Deadline = Date.now() + 2_000;
+      while (Date.now() < waitPid3Deadline) {
+        const pids = (await fs.promises.readFile(pyPidLog, 'utf8'))
+          .trim()
+          .split(/\r?\n/)
+          .map(Number);
+        if (pids.length >= 3 && pids[2]! > 0) {
+          pyPidDirWatch = pids[2]!;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(pyPidDirWatch).toBeGreaterThan(0);
+      await fs.promises.rm(stateDirB, { recursive: true, force: true });
+      const dirRemovalExitDeadline = Date.now() + 3_000;
+      while (isPidAlive(pyPidDirWatch) && Date.now() < dirRemovalExitDeadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(isPidAlive(pyPidDirWatch)).toBe(false);
+    }
+
+    // 3. MEDIUM-5 & H-1: deliverGuestClaudeProtocolUrl fails closed on non-JSON / missing boolean ok,
+    //    and relayGuestLoopbackOAuthCallback sets ok=false when chained claude:// delivery fails!
+    let claudeUriStdout = 'MALFORMED_NON_JSON_OUTPUT\n';
+    const oauthProfile = createValidTestProfile({ runtimeMode: 'local-vm' });
+    const oauthMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: path.join(tempRoot, 'm5-h1-lima'),
+      autoExecLima: true,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        if (args[0] === 'list' && args[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        const wrapperIdx = args.findIndex((a) => a.endsWith('/bin/claudedeck-oauth-deliver'));
+        if (wrapperIdx >= 0) {
+          const subcmd = args[wrapperIdx + 1];
+          if (subcmd === 'claude-uri') {
+            return { stdout: claudeUriStdout, stderr: '' };
+          }
+          if (subcmd === 'http-loopback') {
+            return {
+              stdout: `${JSON.stringify({
+                ok: true,
+                statusCode: 302,
+                contentType: 'text/plain',
+                bodyPreview: 'Redirecting',
+                redirectLocation: 'claude://claude.ai/oauth/callback?code=c1&state=s1',
+              })}\n`,
+              stderr: '',
+            };
+          }
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(oauthMgr);
+
+    const malformedProtoRes = await oauthMgr.deliverGuestClaudeProtocolUrl(
+      oauthProfile.id,
+      'claude://claude.ai/oauth/callback?code=c1',
+    );
+    expect(malformedProtoRes.ok).toBe(false);
+    expect(malformedProtoRes.detail).toMatch(/malformed non-JSON/i);
+
+    claudeUriStdout = '{"detail":"missing boolean ok field"}\n';
+    const missingBoolOkRes = await oauthMgr.deliverGuestClaudeProtocolUrl(
+      oauthProfile.id,
+      'claude://claude.ai/oauth/callback?code=c1',
+    );
+    expect(missingBoolOkRes.ok).toBe(false);
+
+    // Chained 302 -> claude:// when claude-uri delivery fails MUST report ok: false & deliveredClaudeProtocol: false!
+    const chainedFailRes = await oauthMgr.relayGuestLoopbackOAuthCallback(oauthProfile.id, {
+      url: 'http://localhost:45123/callback?code=pkce_1',
+    });
+    expect(chainedFailRes.statusCode).toBe(302);
+    expect(chainedFailRes.deliveredClaudeProtocol).toBe(false);
+    expect(chainedFailRes.ok).toBe(false);
+
+    claudeUriStdout = '{"ok":true,"detail":"Delivered cleanly."}\n';
+    const chainedSuccessRes = await oauthMgr.relayGuestLoopbackOAuthCallback(oauthProfile.id, {
+      url: 'http://localhost:45123/callback?code=pkce_1',
+    });
+    expect(chainedSuccessRes.deliveredClaudeProtocol).toBe(true);
+    expect(chainedSuccessRes.ok).toBe(true);
+
+    // 4. H-3: pollGuestClaudeStreamEvents passes { assumeRunningIfActive: true } to resolveRunningLimaExecutionContext
+    const resolveCtxSpy = vi
+      .spyOn(
+        oauthMgr as unknown as {
+          resolveRunningLimaExecutionContext: (opts?: {
+            assumeRunningIfActive?: boolean;
+          }) => Promise<unknown>;
+        },
+        'resolveRunningLimaExecutionContext',
+      )
+      .mockResolvedValueOnce(null);
+    await oauthMgr.pollGuestClaudeStreamEvents(oauthProfile, 0);
+    expect(resolveCtxSpy).toHaveBeenCalledWith({ assumeRunningIfActive: true });
+    resolveCtxSpy.mockRestore();
+
+    // 5. H-4: start() passes --proxy-url http://192.168.5.2:<dedicatedMixedPort> during initial guest package provisioning
+    //    AND dropFilesToGuestVnc resolves /run/claudedeck/<id>/ns-inner.pid + pgrep -P fallback!
+    const portRes = await reserveDistinctFreeMixedPorts(1, 232);
+    const [h4MixedPort] = portRes.mixedPorts as [number];
+    const h4VncPort = deriveProfileNetworkAllocation(h4MixedPort).workspaceVncPort;
+    const h4Profile = createValidTestProfile({
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-h4-proxy',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: h4MixedPort,
+        dedicatedDnsPort: h4MixedPort + 1000,
+      },
+    });
+    let capturedInstallCmd: string[] = [];
+    let capturedDropScript = '';
+    const simRfbSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simRfbSockets.add(sock);
+      sock.on('close', () => simRfbSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbListening = false;
+
+    try {
+      const h4Mgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        limaHomeDir: path.join(tempRoot, 'h4-lima-home'),
+        autoExecLima: true,
+        enableWsVncBridge: false,
+        limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+        verifyEgress: async () => createVerifiedEgress(),
+        limaCommandRunner: async (_bin, args) => {
+          const argv = [...args];
+          if (argv[0] === 'list' && argv[1] === '--json') {
+            return {
+              stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+              stderr: '',
+            };
+          }
+          if (argv.some((a) => a.includes('READY_NEEDS_COMPACT'))) {
+            return { stdout: 'MISSING\n', stderr: '' };
+          }
+          if (argv.includes('/opt/claudedeck/guest/install-claude-guest.sh')) {
+            capturedInstallCmd = argv;
+            return { stdout: 'provisioned\n', stderr: '' };
+          }
+          if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+            await portRes.releaseAll();
+            if (!simRfbListening) {
+              await new Promise<void>((r) => simRfb.listen(h4VncPort, '127.0.0.1', () => r()));
+              simRfbListening = true;
+            }
+            return { stdout: 'started\n', stderr: '' };
+          }
+          if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+            return { stdout: 'H4Secret\n', stderr: '' };
+          }
+          if (argv.some((a) => a.includes('xwininfo -root'))) {
+            capturedDropScript = argv[argv.indexOf('-c') + 1] ?? '';
+            return { stdout: 'CLAUDEDECK_DROP_METHOD=xdnd\n', stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      activeManagers.push(h4Mgr);
+
+      await portRes.releaseAll();
+      await h4Mgr.start(h4Profile);
+      expect(capturedInstallCmd).toContain('/opt/claudedeck/guest/install-claude-guest.sh');
+      expect(capturedInstallCmd).toContain('--proxy-url');
+      expect(capturedInstallCmd).toContain(`http://192.168.5.2:${h4MixedPort}`);
+
+      const cleanDropFile = path.join(projectDir, 'clean-drop.txt');
+      await fs.promises.writeFile(cleanDropFile, 'ok\n', 'utf8');
+      await h4Mgr.dropFilesToGuestVnc(h4Profile, {
+        profileId: h4Profile.id,
+        dropX: 400,
+        dropY: 300,
+        files: [{ name: 'clean-drop.txt', hostPath: cleanDropFile }],
+      });
+      expect(capturedDropScript).toContain('/run/claudedeck/${PROFILE_ID}/ns-inner.pid');
+      expect(capturedDropScript).toContain('pgrep -P "${PARENT_NS_PID}"');
+
+      // 6. MEDIUM-3: Expanded isForbiddenHostPath blocks all sensitive dotfiles, keychains, and Claude-VM app data dirs
+      const blockedRelativeFiles = [
+        path.join('.claude', 'credentials.json'),
+        '.claude.json',
+        path.join('.config', 'gh', 'hosts.yml'),
+        '.netrc',
+        '.git-credentials',
+        '.npmrc',
+        '.pypirc',
+        path.join('Library', 'Keychains', 'login.keychain-db'),
+        path.join('Library', 'Application Support', 'Claude-VM', 'state.json'),
+        path.join('Library', 'Application Support', 'claudedeck-desktop', 'state.json'),
+        path.join('AppData', 'Roaming', 'Claude-VM', 'state.json'),
+        path.join('AppData', 'Local', 'Claude-VM', 'state.json'),
+      ];
+      for (const rel of blockedRelativeFiles) {
+        const fullBlockedPath = path.join(fakeHomeDir, rel);
+        await fs.promises.mkdir(path.dirname(fullBlockedPath), { recursive: true });
+        await fs.promises.writeFile(fullBlockedPath, 'SECRET\n', 'utf8');
+
+        await expect(
+          h4Mgr.pushHostFileToGuest(h4Profile, {
+            hostFilePath: fullBlockedPath,
+            root: 'downloads',
+          }),
+        ).rejects.toThrow(/protected host/i);
+
+        await expect(
+          h4Mgr.dropFilesToGuestVnc(h4Profile, {
+            profileId: h4Profile.id,
+            dropX: 200,
+            dropY: 200,
+            files: [{ name: path.basename(fullBlockedPath), hostPath: fullBlockedPath }],
+          }),
+        ).rejects.toThrow(/安全策略拦截/);
+      }
+
+      await h4Mgr.stop(h4Profile.id);
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simRfbSockets) s.destroy();
+      if (simRfbListening) {
+        await new Promise<void>((r) => simRfb.close(() => r()));
+      }
+    }
   });
 });

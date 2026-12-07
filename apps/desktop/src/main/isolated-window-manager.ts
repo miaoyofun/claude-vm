@@ -9,17 +9,23 @@ import type {
   Session as ElectronSession,
 } from 'electron';
 import {
+  buildDeepHardwareParityScript,
+  selectDeterministicHardwareGpuTuple,
+} from '@claudedeck/fingerprint';
+import {
   IsolatedWindowInfoSchema,
   IsolatedWindowTargetSchema,
   OpenIsolatedWindowInputSchema,
   isPrivateOrLocalHostname,
   isValidIanaTimezone,
+  resolveAlignedGeoLocale,
   resolveEffectiveDisplayScale,
   type AlignedGeoLocale,
   type CanvasPolicy,
   type IsolatedWindowInfo,
   type IsolatedWindowTarget,
   type OpenIsolatedWindowInput,
+  type OsPersona,
   type Profile,
   type WebGLPolicy,
 } from '@claudedeck/shared';
@@ -190,6 +196,17 @@ export interface ElectronRuntimeLike {
   };
 }
 
+export interface PassiveAccountTelemetrySignal {
+  profileId: string;
+  email?: string | null;
+  plan?: string | null;
+  fiveHourUsagePercent?: number;
+  sevenDayUsagePercent?: number;
+  quotaResetAt?: string | null;
+  rateLimitedUntil?: string | null;
+  source: 'cdp-headers' | 'web-usage-api';
+}
+
 export interface IsolatedWindowManagerOptions {
   preloadPath?: string;
   electronModule?: ElectronRuntimeLike;
@@ -199,6 +216,8 @@ export interface IsolatedWindowManagerOptions {
   show?: boolean;
   /** Optional lifecycle callback fired once whenever an opened isolated window closes or is destroyed. */
   onWindowClosed?: (profileId: string) => void;
+  /** Optional passive telemetry callback receiving sanitized quota/rate-limit signals from claude.ai/api/* responses. */
+  onAccountTelemetrySignal?: (signal: PassiveAccountTelemetrySignal) => void;
 }
 
 function validateStrictHttpsUrl(rawUrl: string): string {
@@ -232,6 +251,10 @@ function validateStrictHttpsUrl(rawUrl: string): string {
   }
 
   return parsed.href;
+}
+
+export function validateStrictPublicHttpsUrl(rawUrl: string): string {
+  return validateStrictHttpsUrl(rawUrl);
 }
 
 export function isAllowedIsolatedNavigationUrl(rawUrl: string): boolean {
@@ -551,21 +574,81 @@ export function deriveProfileHardwareProfile(machineId: string): ProfileHardware
   };
 }
 
+export function resolveIsolatedOsPersona(
+  explicitPersona?: OsPersona | null,
+  platform: NodeJS.Platform = process.platform,
+): OsPersona {
+  if (explicitPersona === 'macos' || explicitPersona === 'windows' || explicitPersona === 'linux') {
+    return explicitPersona;
+  }
+  if (platform === 'darwin') {
+    return 'macos';
+  }
+  if (platform === 'win32') {
+    return 'windows';
+  }
+  return 'linux';
+}
+
+export function osPersonaToNodePlatform(osPersona: OsPersona): NodeJS.Platform {
+  if (osPersona === 'macos') {
+    return 'darwin';
+  }
+  if (osPersona === 'windows') {
+    return 'win32';
+  }
+  return 'linux';
+}
+
+export function alignUserAgentForOsPersona(cleanUa: string, osPersona: OsPersona): string {
+  const osToken =
+    osPersona === 'macos'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : osPersona === 'windows'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
+  if (/^Mozilla\/5\.0\s*\([^)]+\)/i.test(cleanUa)) {
+    return cleanUa.replace(/^Mozilla\/5\.0\s*\([^)]+\)/i, `Mozilla/5.0 (${osToken})`);
+  }
+  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_FULL_VERSION} Safari/537.36`;
+}
+
 export function deriveProfileWebglIdentity(
   machineId: string,
   graphicsBackend: string,
-  platform: NodeJS.Platform = process.platform,
+  platformOrPersona: NodeJS.Platform | OsPersona = process.platform,
 ): ProfileWebglIdentity {
   const normalizedBackend = graphicsBackend.trim().toLowerCase();
   if (normalizedBackend === 'swiftshader') {
     return { ...SWIFTSHADER_WEBGL_IDENTITY };
   }
 
+  const osPersona: OsPersona =
+    platformOrPersona === 'macos' ||
+    platformOrPersona === 'windows' ||
+    platformOrPersona === 'linux'
+      ? platformOrPersona !== 'linux'
+        ? platformOrPersona
+        : 'linux'
+      : resolveIsolatedOsPersona(undefined, platformOrPersona);
+
+  if ((normalizedBackend === '' || normalizedBackend === 'auto') && osPersona !== 'linux') {
+    try {
+      const tuple = selectDeterministicHardwareGpuTuple(machineId, osPersona);
+      return {
+        vendor: tuple.webglVendor,
+        renderer: tuple.webglRenderer,
+      };
+    } catch {
+      // Fall back to static pool below if machineId is non-standard in unit tests
+    }
+  }
+
   let pool: readonly ProfileWebglIdentity[];
-  if (platform === 'darwin') {
+  if (osPersona === 'macos') {
     pool =
       normalizedBackend === 'angle-opengl' ? DARWIN_OPENGL_WEBGL_POOL : DARWIN_METAL_WEBGL_POOL;
-  } else if (platform === 'win32') {
+  } else if (osPersona === 'windows') {
     if (normalizedBackend === 'angle-vulkan') {
       pool = WIN32_VULKAN_WEBGL_POOL;
     } else if (normalizedBackend === 'angle-opengl') {
@@ -577,7 +660,6 @@ export function deriveProfileWebglIdentity(
     pool =
       normalizedBackend === 'angle-opengl' ? LINUX_OPENGL_WEBGL_POOL : LINUX_VULKAN_WEBGL_POOL;
   }
-
   const digest = crypto.createHash('sha256').update(machineId, 'utf8').digest();
   const selected = pool[digest.readUInt32BE(12) % pool.length]!;
   return {
@@ -630,13 +712,24 @@ export function sanitizeIsolatedUserAgent(rawUa: string, appName?: string): stri
 
 export function isAllowedIsolatedRequestUrl(
   rawUrl: string,
-  allowedSelfTestDataUrl: string | null = null,
+  allowedSelfTestDataUrl: string | ReadonlySet<string> | null = null,
 ): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     return false;
   }
-  if (allowedSelfTestDataUrl !== null && trimmed === allowedSelfTestDataUrl) {
+  const hasAllowedDataUrls =
+    typeof allowedSelfTestDataUrl === 'string'
+      ? allowedSelfTestDataUrl.length > 0
+      : allowedSelfTestDataUrl !== null && allowedSelfTestDataUrl.size > 0;
+  if (typeof allowedSelfTestDataUrl === 'string' && trimmed === allowedSelfTestDataUrl) {
+    return true;
+  }
+  if (
+    allowedSelfTestDataUrl !== null &&
+    typeof allowedSelfTestDataUrl !== 'string' &&
+    allowedSelfTestDataUrl.has(trimmed)
+  ) {
     return true;
   }
 
@@ -648,7 +741,7 @@ export function isAllowedIsolatedRequestUrl(
   }
 
   if (parsed.protocol === 'blob:') {
-    if (allowedSelfTestDataUrl !== null && /^blob:null\/[0-9a-f-]+$/i.test(trimmed)) {
+    if (hasAllowedDataUrls && /^blob:null\/[0-9a-f-]+$/i.test(trimmed)) {
       return true;
     }
     return isAllowedIsolatedHttpsUrl(parsed.pathname);
@@ -4534,6 +4627,84 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
 </html>`;
 }
 
+export function buildSelfTestDataUrl(profile: Profile, alignedGeo: AlignedGeoLocale): string {
+  const hw = deriveProfileHardwareProfile(profile.fingerprint.machineId);
+  const { display, browserPolicy } = profile.fingerprint;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(
+    buildSelfTestHtml({
+      profileName: profile.name,
+      hostname: profile.fingerprint.hostname,
+      expectedTz: alignedGeo.tz,
+      expectedLocale: alignedGeo.browserLang,
+      expectedExitIp: profile.geo.resolvedExitIp,
+      proxyPort: profile.proxy.dedicatedMixedPort,
+      webgl: browserPolicy.webgl,
+      canvas: browserPolicy.canvas,
+      screenWidth: display.screenWidth,
+      screenHeight: display.screenHeight,
+      expectedHardwareConcurrency: hw.hardwareConcurrency,
+      expectedDeviceMemory: hw.deviceMemory,
+    }),
+  )}`;
+}
+
+export function validateReadyProfileEgress(
+  profile: Profile,
+  alignedGeoOverride?: AlignedGeoLocale,
+  surfaceLabel = 'isolated browser',
+): { alignedGeo: AlignedGeoLocale; proxyPort: number } {
+  if (!profile.proxy.targetId) {
+    throw new Error(
+      `Cannot open ${surfaceLabel} for "${profile.name}": no proxy node or chain is bound (fail-closed).`,
+    );
+  }
+
+  let alignedGeo: AlignedGeoLocale;
+  if (alignedGeoOverride !== undefined) {
+    if (!alignedGeoOverride.tz || !isValidIanaTimezone(alignedGeoOverride.tz)) {
+      throw new Error(
+        `Cannot open ${surfaceLabel} for "${profile.name}": missing verified IANA timezone (fail-closed).`,
+      );
+    }
+    alignedGeo = alignedGeoOverride;
+  } else {
+    if (!profile.geo.resolvedExitIp || !profile.geo.resolvedExitIp.trim()) {
+      throw new Error(
+        `Cannot open ${surfaceLabel} for "${profile.name}": proxy egress IP is unverified (fail-closed).`,
+      );
+    }
+    if (!profile.geo.resolvedTimezone || !isValidIanaTimezone(profile.geo.resolvedTimezone)) {
+      throw new Error(
+        `Cannot open ${surfaceLabel} for "${profile.name}": missing verified IANA timezone (fail-closed).`,
+      );
+    }
+    if (
+      profile.proxy.expectedCountryCode &&
+      profile.geo.resolvedCountryCode !== profile.proxy.expectedCountryCode
+    ) {
+      throw new Error(
+        `Cannot open ${surfaceLabel} for "${profile.name}": verified egress country "${profile.geo.resolvedCountryCode ?? 'unknown'}" does not match expected country "${profile.proxy.expectedCountryCode}" (fail-closed).`,
+      );
+    }
+    alignedGeo = resolveAlignedGeoLocale(
+      {
+        timezone: profile.geo.resolvedTimezone,
+        countryCode: profile.geo.resolvedCountryCode,
+      },
+      profile.geo.localeMode,
+    );
+  }
+
+  const proxyPort = profile.proxy.dedicatedMixedPort;
+  if (!Number.isInteger(proxyPort) || proxyPort < 1024 || proxyPort > 65535) {
+    throw new Error(
+      `Cannot open ${surfaceLabel} for "${profile.name}": invalid dedicatedMixedPort ${String(proxyPort)}.`,
+    );
+  }
+
+  return { alignedGeo, proxyPort };
+}
+
 export function computeSideBySideBounds(workArea: Bounds): [Bounds, Bounds] {
   const x = Math.round(workArea.x);
   const y = Math.round(workArea.y);
@@ -4652,15 +4823,1036 @@ function detachDebuggerSafely(win: IsolatedBrowserWindowLike): void {
   }
 }
 
+function isClaudeApiUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() !== 'claude.ai') {
+      return null;
+    }
+    if (!parsed.pathname.startsWith('/api/')) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+const MAX_PASSIVE_TELEMETRY_BODY_BYTES = 256 * 1024;
+const MAX_PENDING_TELEMETRY_REQUESTS = 64;
+const SAFE_EMAIL_TELEMETRY_REGEX = /^[^\s@]{1,64}@[^\s@]{1,180}\.[^\s@]{2,24}$/;
+
+function parseClaudeUtilizationPercent(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return undefined;
+    const scaled = raw <= 1 ? raw * 100 : raw;
+    return Math.min(100, Math.max(0, Math.round(scaled * 100) / 100));
+  }
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.split('\n')[0]!.trim();
+  if (!trimmed || !/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return undefined;
+  }
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return undefined;
+  }
+  const scaled = numeric <= 1 ? numeric * 100 : numeric;
+  return Math.min(100, Math.max(0, Math.round(scaled * 100) / 100));
+}
+
+function parseClaudeResetTimestampIso(
+  raw: unknown,
+  options?: { allowDeltaSeconds?: boolean; nowMs?: number },
+): string | undefined {
+  const nowMs = options?.nowMs ?? Date.now();
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const epochMs =
+      raw >= 100_000_000_000
+        ? Math.trunc(raw)
+        : raw < 1_000_000_000 && options?.allowDeltaSeconds
+          ? Math.trunc(nowMs + raw * 1000)
+          : Math.trunc(raw * 1000);
+    const dt = new Date(epochMs);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
+  }
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.split('\n')[0]!.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      return undefined;
+    }
+    const epochMs =
+      numeric >= 100_000_000_000
+        ? Math.trunc(numeric)
+        : numeric < 1_000_000_000 && options?.allowDeltaSeconds
+          ? Math.trunc(nowMs + numeric * 1000)
+          : numeric >= 1_000_000_000
+            ? Math.trunc(numeric * 1000)
+            : Math.trunc(nowMs + numeric * 1000);
+    const dt = new Date(epochMs);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return undefined;
+  }
+  return new Date(parsedMs).toISOString();
+}
+
+function normalizeClaudePlanTier(rawTier: unknown): string | undefined {
+  if (typeof rawTier !== 'string') {
+    return undefined;
+  }
+  const lower = rawTier.trim().toLowerCase();
+  if (!lower) {
+    return undefined;
+  }
+  if (lower.includes('max_20x') || lower.includes('max 20x') || lower.includes('20x')) {
+    return 'Max 20x';
+  }
+  if (lower.includes('max_5x') || lower.includes('max 5x') || lower.includes('5x')) {
+    return 'Max 5x';
+  }
+  if (lower.includes('claude_max') || lower === 'max') {
+    return 'Max';
+  }
+  if (lower.includes('enterprise')) {
+    return 'Enterprise';
+  }
+  if (lower.includes('team')) {
+    return 'Team';
+  }
+  if (lower.includes('claude_pro') || lower === 'pro') {
+    return 'Pro';
+  }
+  if (lower.includes('free')) {
+    return 'Free';
+  }
+  return undefined;
+}
+
+function extractSanitizedClaudeApiJsonTelemetry(
+  payload: unknown,
+  status: number,
+): Omit<PassiveAccountTelemetrySignal, 'profileId' | 'source'> | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  const root = payload as Record<string, unknown>;
+  let email: string | undefined;
+  let plan: string | undefined;
+  let fiveHourUsagePercent: number | undefined;
+  let sevenDayUsagePercent: number | undefined;
+  let quotaResetAt: string | undefined;
+  let rateLimitedUntil: string | undefined;
+
+  const accountObj =
+    typeof root.account === 'object' && root.account !== null && !Array.isArray(root.account)
+      ? (root.account as Record<string, unknown>)
+      : root;
+  const candidateEmail =
+    typeof accountObj.email_address === 'string'
+      ? accountObj.email_address.trim()
+      : typeof accountObj.email === 'string'
+        ? accountObj.email.trim()
+        : '';
+  if (candidateEmail && SAFE_EMAIL_TELEMETRY_REGEX.test(candidateEmail)) {
+    email = candidateEmail;
+  }
+
+  const tierCandidates: unknown[] = [
+    root.rate_limit_tier,
+    root.billing_type,
+    root.plan,
+    accountObj.rate_limit_tier,
+    accountObj.billing_type,
+  ];
+  const memberships = Array.isArray(accountObj.memberships)
+    ? accountObj.memberships
+    : Array.isArray(root.organizations)
+      ? root.organizations
+      : [];
+  for (const item of memberships) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const org =
+      typeof rec.organization === 'object' && rec.organization !== null && !Array.isArray(rec.organization)
+        ? (rec.organization as Record<string, unknown>)
+        : rec;
+    tierCandidates.push(org.rate_limit_tier, org.billing_type);
+    if (Array.isArray(org.capabilities)) {
+      for (const cap of org.capabilities) {
+        tierCandidates.push(cap);
+      }
+    }
+  }
+  for (const candidate of tierCandidates) {
+    const normalized = normalizeClaudePlanTier(candidate);
+    if (normalized) {
+      plan = normalized;
+      break;
+    }
+  }
+
+  const fiveHourObj =
+    typeof root.five_hour === 'object' && root.five_hour !== null && !Array.isArray(root.five_hour)
+      ? (root.five_hour as Record<string, unknown>)
+      : null;
+  const sevenDayObj =
+    typeof root.seven_day === 'object' && root.seven_day !== null && !Array.isArray(root.seven_day)
+      ? (root.seven_day as Record<string, unknown>)
+      : null;
+  if (fiveHourObj) {
+    const util5h = parseClaudeUtilizationPercent(fiveHourObj.utilization);
+    if (util5h !== undefined) {
+      fiveHourUsagePercent = util5h;
+    }
+    const reset5h = parseClaudeResetTimestampIso(fiveHourObj.resets_at ?? fiveHourObj.resetsAt);
+    if (reset5h) {
+      quotaResetAt = reset5h;
+    }
+  }
+  if (sevenDayObj) {
+    const util7d = parseClaudeUtilizationPercent(sevenDayObj.utilization);
+    if (util7d !== undefined) {
+      sevenDayUsagePercent = util7d;
+    }
+  }
+
+  const errObj =
+    typeof root.error === 'object' && root.error !== null && !Array.isArray(root.error)
+      ? (root.error as Record<string, unknown>)
+      : null;
+  const directReset = parseClaudeResetTimestampIso(
+    root.resets_at ?? root.resetsAt ?? errObj?.resets_at ?? errObj?.resetsAt,
+  );
+  if (directReset) {
+    quotaResetAt = directReset;
+    if (status === 429) {
+      rateLimitedUntil = directReset;
+    }
+  }
+  if (status === 429) {
+    if (fiveHourUsagePercent === undefined) {
+      fiveHourUsagePercent = 100;
+    }
+    if (!rateLimitedUntil && quotaResetAt) {
+      rateLimitedUntil = quotaResetAt;
+    }
+  }
+
+  if (
+    email === undefined &&
+    plan === undefined &&
+    fiveHourUsagePercent === undefined &&
+    sevenDayUsagePercent === undefined &&
+    quotaResetAt === undefined &&
+    rateLimitedUntil === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    ...(email !== undefined ? { email } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(fiveHourUsagePercent !== undefined ? { fiveHourUsagePercent } : {}),
+    ...(sevenDayUsagePercent !== undefined ? { sevenDayUsagePercent } : {}),
+    ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+    ...(rateLimitedUntil !== undefined ? { rateLimitedUntil } : {}),
+  };
+}
+
+function shouldInspectClaudeJsonBody(pathname: string, status: number): boolean {
+  if (status === 429) {
+    return true;
+  }
+  if (status < 200 || status >= 300) {
+    return false;
+  }
+  if (pathname === '/api/bootstrap' || pathname === '/api/account') {
+    return true;
+  }
+  if (
+    pathname === '/api/organizations' ||
+    pathname === '/api/organizations/' ||
+    /^\/api\/organizations\/[^/]+\/(?:usage|rate_limits|settings|subscription)\/?$/i.test(pathname)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const MAX_ALLOWED_GENERATED_DATA_URLS_PER_PARTITION = 64;
+
+export interface PreparedIsolatedProfileSession {
+  profileId: string;
+  partition: string;
+  session: IsolatedWindowSessionLike;
+  proxyPort: number;
+  alignedGeo: AlignedGeoLocale;
+  osPersona: OsPersona;
+  personaPlatform: NodeJS.Platform;
+  navigatorPlatform: 'MacIntel' | 'Win32' | 'Linux x86_64';
+  cleanUa: string;
+  userAgentMetadata: ChromeUserAgentMetadata;
+  hardware: ProfileHardwareProfile;
+  webglIdentity: ProfileWebglIdentity;
+  effectivePixelRatio: 1 | 2;
+  fpPayloadBase64: string;
+  pageWorldScript: string;
+  workerWorldScript: string;
+  allowGeneratedDataUrl(dataUrl: string): void;
+  revokeGeneratedDataUrl(dataUrl: string): void;
+}
+
+export interface AttachIsolatedAntiDetectOptions {
+  /** Optional assertion callback checked after async steps (e.g. closeAll cancellation guard). */
+  assertActive?: () => void;
+  /** Live liveness check for the target container/tab/window. */
+  isTargetDestroyed?: () => boolean;
+  /** Invoked ONLY when CDP detaches unexpectedly (not via handle.detachCleanly()). */
+  onUnexpectedDetach?: () => void;
+  /** Returns true when passive JSON body telemetry inspection has a registered subscriber. */
+  hasTelemetrySubscriber?: () => boolean;
+  /** Receives sanitized passive quota/account signals from claude.ai/api/* responses. */
+  onAccountTelemetrySignal?: (signal: PassiveAccountTelemetrySignal) => void;
+}
+
+export interface AttachedIsolatedAntiDetectHandle {
+  markIntentionalDetach(): void;
+  detachCleanly(): void;
+}
+
+export async function attachIsolatedAntiDetectToWebContents(
+  profile: Profile,
+  prepared: PreparedIsolatedProfileSession,
+  webContents: IsolatedWindowWebContentsLike,
+  options: AttachIsolatedAntiDetectOptions = {},
+): Promise<AttachedIsolatedAntiDetectHandle> {
+  const { display } = profile.fingerprint;
+  const {
+    alignedGeo,
+    cleanUa,
+    navigatorPlatform,
+    userAgentMetadata,
+    hardware: hw,
+    effectivePixelRatio,
+    pageWorldScript,
+    workerWorldScript,
+  } = prepared;
+
+  let intentionalDetach = false;
+  const isTargetDestroyed = (): boolean => Boolean(options.isTargetDestroyed?.());
+
+  const detachCleanly = (): void => {
+    intentionalDetach = true;
+    try {
+      if (webContents?.debugger?.isAttached()) {
+        webContents.debugger.detach();
+      }
+    } catch {
+      // Ignore detach cleanup errors after close/destroy
+    }
+  };
+
+  webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+
+  // Prevent pages from stalling or cancelling programmatic close() via beforeunload.
+  webContents.on('will-prevent-unload', (event) => {
+    const unloadEvent = event as { preventDefault?: () => void } | null | undefined;
+    unloadEvent?.preventDefault?.();
+  });
+
+  // Electron 35+ requires an initialized Blink renderer frame before CDP Emulation commands
+  // resolve; loading strictly local about:blank commits the renderer with zero network I/O.
+  if (typeof webContents.loadURL === 'function') {
+    await webContents.loadURL('about:blank');
+  }
+  options.assertActive?.();
+
+  if (!webContents.debugger.isAttached()) {
+    webContents.debugger.attach('1.3');
+  }
+
+  // Fail-closed kill-switch: notify/destroy target immediately if CDP debugger detaches unexpectedly.
+  webContents.debugger.on?.('detach', () => {
+    if (intentionalDetach) {
+      return;
+    }
+    options.onUnexpectedDetach?.();
+  });
+
+  // Propagate TZ, Locale, and clean UA overrides into every Web Worker / SharedWorker / ServiceWorker / Worklet / Prerender / OOPIF target.
+  const workerChildSessions = new Set<string>();
+  const workerBreakpointBySession = new Map<string, string>();
+  const workerPausedHandledSessions = new Set<string>();
+  const attachedWorkerTargetIds = new Set<string>();
+  const sessionIdToTargetId = new Map<string, string>();
+  const pendingClaudeJsonBodyInspects = new Map<
+    string,
+    { sessionId: string; status: number; pathname: string }
+  >();
+  let ownBrowserContextId: string | null = null;
+  let ownTargetId: string | null = null;
+
+  const emitTelemetry = (signal: PassiveAccountTelemetrySignal): void => {
+    try {
+      options.onAccountTelemetrySignal?.(signal);
+    } catch {
+      // Never allow passive telemetry listener errors to disrupt isolated execution
+    }
+  };
+
+  webContents.debugger.on?.('message', (_event, method, params, maybeSessionId) => {
+    const rec =
+      typeof params === 'object' && params !== null && !Array.isArray(params)
+        ? (params as Record<string, unknown>)
+        : null;
+
+    if (method === 'Network.responseReceived') {
+      const requestId = typeof rec?.requestId === 'string' ? rec.requestId : '';
+      const respObj =
+        typeof rec?.response === 'object' &&
+        rec.response !== null &&
+        !Array.isArray(rec.response)
+          ? (rec.response as Record<string, unknown>)
+          : null;
+      const rawUrl = typeof respObj?.url === 'string' ? respObj.url : '';
+      const claudeApiUrl = rawUrl ? isClaudeApiUrl(rawUrl) : null;
+      if (claudeApiUrl && respObj) {
+        const status =
+          typeof respObj.status === 'number' && Number.isFinite(respObj.status)
+            ? Math.trunc(respObj.status)
+            : 0;
+        const mimeType =
+          typeof respObj.mimeType === 'string' ? respObj.mimeType.toLowerCase() : '';
+        const rawHeaders =
+          typeof respObj.headers === 'object' &&
+          respObj.headers !== null &&
+          !Array.isArray(respObj.headers)
+            ? (respObj.headers as Record<string, unknown>)
+            : {};
+
+        // Case-insensitive lookup restricted strictly to safe rate-limit/content-length headers
+        let util5hRaw: unknown;
+        let util7dRaw: unknown;
+        let resetRaw: unknown;
+        let retryAfterRaw: unknown;
+        let contentLengthRaw: unknown;
+        for (const [hKey, hVal] of Object.entries(rawHeaders)) {
+          const lowerKey = hKey.toLowerCase();
+          if (lowerKey === 'anthropic-ratelimit-unified-5h-utilization') {
+            util5hRaw = hVal;
+          } else if (lowerKey === 'anthropic-ratelimit-unified-7d-utilization') {
+            util7dRaw = hVal;
+          } else if (lowerKey === 'anthropic-ratelimit-unified-reset') {
+            resetRaw = hVal;
+          } else if (lowerKey === 'retry-after') {
+            retryAfterRaw = hVal;
+          } else if (lowerKey === 'content-length') {
+            contentLengthRaw = hVal;
+          }
+        }
+
+        let fiveHourUsagePercent = parseClaudeUtilizationPercent(util5hRaw);
+        const sevenDayUsagePercent = parseClaudeUtilizationPercent(util7dRaw);
+        const quotaResetAt = parseClaudeResetTimestampIso(resetRaw);
+        const retryAfterIso = parseClaudeResetTimestampIso(retryAfterRaw, {
+          allowDeltaSeconds: true,
+        });
+        let rateLimitedUntil: string | undefined;
+        if (status === 429) {
+          if (fiveHourUsagePercent === undefined) {
+            fiveHourUsagePercent = 100;
+          }
+          rateLimitedUntil = retryAfterIso ?? quotaResetAt;
+        }
+
+        if (
+          fiveHourUsagePercent !== undefined ||
+          sevenDayUsagePercent !== undefined ||
+          quotaResetAt !== undefined ||
+          rateLimitedUntil !== undefined
+        ) {
+          emitTelemetry({
+            profileId: profile.id,
+            ...(fiveHourUsagePercent !== undefined ? { fiveHourUsagePercent } : {}),
+            ...(sevenDayUsagePercent !== undefined ? { sevenDayUsagePercent } : {}),
+            ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+            ...(rateLimitedUntil !== undefined ? { rateLimitedUntil } : {}),
+            source: 'cdp-headers',
+          });
+        }
+
+        const hasSub = options.hasTelemetrySubscriber
+          ? options.hasTelemetrySubscriber()
+          : Boolean(options.onAccountTelemetrySignal);
+        if (
+          requestId &&
+          hasSub &&
+          mimeType.includes('json') &&
+          shouldInspectClaudeJsonBody(claudeApiUrl.pathname, status)
+        ) {
+          const declaredBytes =
+            typeof contentLengthRaw === 'string'
+              ? Number.parseInt(contentLengthRaw.trim(), 10)
+              : typeof contentLengthRaw === 'number'
+                ? contentLengthRaw
+                : Number.NaN;
+          if (
+            !Number.isFinite(declaredBytes) ||
+            (declaredBytes >= 0 && declaredBytes <= MAX_PASSIVE_TELEMETRY_BODY_BYTES)
+          ) {
+            const eventSessionId = typeof maybeSessionId === 'string' ? maybeSessionId : '';
+            if (pendingClaudeJsonBodyInspects.size >= MAX_PENDING_TELEMETRY_REQUESTS) {
+              const oldest = pendingClaudeJsonBodyInspects.keys().next().value;
+              if (oldest !== undefined) {
+                pendingClaudeJsonBodyInspects.delete(oldest);
+              }
+            }
+            pendingClaudeJsonBodyInspects.set(requestId, {
+              sessionId: eventSessionId,
+              status,
+              pathname: claudeApiUrl.pathname,
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (method === 'Network.loadingFailed') {
+      const requestId = typeof rec?.requestId === 'string' ? rec.requestId : '';
+      if (requestId) {
+        pendingClaudeJsonBodyInspects.delete(requestId);
+      }
+      return;
+    }
+
+    if (method === 'Network.loadingFinished') {
+      const requestId = typeof rec?.requestId === 'string' ? rec.requestId : '';
+      const pending = requestId ? pendingClaudeJsonBodyInspects.get(requestId) : undefined;
+      if (!pending) {
+        return;
+      }
+      pendingClaudeJsonBodyInspects.delete(requestId);
+      const encodedLength =
+        typeof rec?.encodedDataLength === 'number' ? rec.encodedDataLength : 0;
+      if (encodedLength > MAX_PASSIVE_TELEMETRY_BODY_BYTES) {
+        return;
+      }
+      if (!isTargetDestroyed() && webContents.debugger.isAttached()) {
+        void webContents.debugger
+          .sendCommand(
+            'Network.getResponseBody',
+            { requestId },
+            pending.sessionId ? pending.sessionId : undefined,
+          )
+          .then((bodyResp) => {
+            if (!bodyResp || typeof bodyResp !== 'object' || Array.isArray(bodyResp)) {
+              return;
+            }
+            const bodyRec = bodyResp as Record<string, unknown>;
+            const rawBody = typeof bodyRec.body === 'string' ? bodyRec.body : '';
+            if (!rawBody) {
+              return;
+            }
+            const decodedText =
+              bodyRec.base64Encoded === true
+                ? Buffer.from(rawBody, 'base64').toString('utf8')
+                : rawBody;
+            if (Buffer.byteLength(decodedText, 'utf8') > MAX_PASSIVE_TELEMETRY_BODY_BYTES) {
+              return;
+            }
+            const parsedJson: unknown = JSON.parse(decodedText);
+            const extracted = extractSanitizedClaudeApiJsonTelemetry(
+              parsedJson,
+              pending.status,
+            );
+            if (extracted) {
+              emitTelemetry({
+                profileId: profile.id,
+                ...extracted,
+                source: 'web-usage-api',
+              });
+            }
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    if (method === 'Target.detachedFromTarget') {
+      const detachedSessionId =
+        typeof rec?.sessionId === 'string'
+          ? rec.sessionId
+          : typeof maybeSessionId === 'string'
+            ? maybeSessionId
+            : '';
+      if (detachedSessionId) {
+        workerChildSessions.delete(detachedSessionId);
+        workerBreakpointBySession.delete(detachedSessionId);
+        workerPausedHandledSessions.delete(detachedSessionId);
+        const mappedTargetId = sessionIdToTargetId.get(detachedSessionId);
+        if (mappedTargetId) {
+          sessionIdToTargetId.delete(detachedSessionId);
+          attachedWorkerTargetIds.delete(mappedTargetId);
+        }
+      }
+      return;
+    }
+
+    if (method === 'Target.targetDestroyed') {
+      const destroyedTargetId = typeof rec?.targetId === 'string' ? rec.targetId : '';
+      if (destroyedTargetId) {
+        attachedWorkerTargetIds.delete(destroyedTargetId);
+      }
+      return;
+    }
+
+    if (method === 'Target.targetCreated') {
+      const createdInfo =
+        typeof rec?.targetInfo === 'object' &&
+        rec.targetInfo !== null &&
+        !Array.isArray(rec.targetInfo)
+          ? (rec.targetInfo as Record<string, unknown>)
+          : null;
+      const createdType = typeof createdInfo?.type === 'string' ? createdInfo.type : '';
+      const createdSubtype =
+        typeof createdInfo?.subtype === 'string' ? createdInfo.subtype : '';
+      const createdTargetId =
+        typeof createdInfo?.targetId === 'string' ? createdInfo.targetId : '';
+      const isAttachableCreatedTarget =
+        createdType === 'shared_worker' ||
+        createdType === 'service_worker' ||
+        (createdType === 'page' && createdSubtype === 'prerender');
+      if (
+        isAttachableCreatedTarget &&
+        createdTargetId &&
+        createdTargetId !== ownTargetId &&
+        !attachedWorkerTargetIds.has(createdTargetId)
+      ) {
+        const targetBrowserContextId =
+          typeof createdInfo?.browserContextId === 'string' &&
+          createdInfo.browserContextId.length > 0
+            ? createdInfo.browserContextId
+            : null;
+        const sameContext =
+          ownBrowserContextId !== null
+            ? targetBrowserContextId === ownBrowserContextId
+            : targetBrowserContextId === null;
+        if (sameContext && !isTargetDestroyed() && webContents.debugger.isAttached()) {
+          attachedWorkerTargetIds.add(createdTargetId);
+          void webContents.debugger
+            .sendCommand('Target.attachToTarget', {
+              targetId: createdTargetId,
+              flatten: true,
+            })
+            .catch(() => {
+              attachedWorkerTargetIds.delete(createdTargetId);
+            });
+        }
+      }
+      return;
+    }
+
+    if (method === 'Debugger.paused') {
+      const eventSessionId =
+        typeof maybeSessionId === 'string' && maybeSessionId.length > 0
+          ? maybeSessionId
+          : typeof rec?.sessionId === 'string'
+            ? rec.sessionId
+            : '';
+      if (
+        !eventSessionId ||
+        !workerChildSessions.has(eventSessionId) ||
+        workerPausedHandledSessions.has(eventSessionId)
+      ) {
+        return;
+      }
+      workerPausedHandledSessions.add(eventSessionId);
+      const breakpointId = workerBreakpointBySession.get(eventSessionId) ?? '';
+      workerBreakpointBySession.delete(eventSessionId);
+      const callFrames = Array.isArray(rec?.callFrames) ? rec.callFrames : [];
+      const firstFrame =
+        callFrames.length > 0 &&
+        typeof callFrames[0] === 'object' &&
+        callFrames[0] !== null &&
+        !Array.isArray(callFrames[0])
+          ? (callFrames[0] as Record<string, unknown>)
+          : null;
+      const topCallFrameId =
+        typeof firstFrame?.callFrameId === 'string' && firstFrame.callFrameId.length > 0
+          ? firstFrame.callFrameId
+          : '';
+      if (!isTargetDestroyed() && webContents.debugger.isAttached()) {
+        void (async () => {
+          if (breakpointId) {
+            await webContents.debugger
+              .sendCommand('Debugger.removeBreakpoint', { breakpointId }, eventSessionId)
+              .catch(() => undefined);
+          }
+          if (topCallFrameId) {
+            await webContents.debugger
+              .sendCommand(
+                'Debugger.evaluateOnCallFrame',
+                {
+                  callFrameId: topCallFrameId,
+                  expression: workerWorldScript,
+                  silent: true,
+                },
+                eventSessionId,
+              )
+              .catch(() => undefined);
+          } else {
+            await webContents.debugger
+              .sendCommand(
+                'Runtime.evaluate',
+                {
+                  expression: workerWorldScript,
+                  silent: true,
+                },
+                eventSessionId,
+              )
+              .catch(() => undefined);
+          }
+          await webContents.debugger
+            .sendCommand('Debugger.resume', {}, eventSessionId)
+            .catch(() => undefined);
+          await webContents.debugger
+            .sendCommand('Debugger.disable', {}, eventSessionId)
+            .catch(() => undefined);
+        })();
+      }
+      return;
+    }
+
+    if (method === 'Runtime.executionContextCreated') {
+      const eventSessionId =
+        typeof maybeSessionId === 'string' && maybeSessionId.length > 0
+          ? maybeSessionId
+          : typeof rec?.sessionId === 'string'
+            ? rec.sessionId
+            : '';
+      if (!eventSessionId || !workerChildSessions.has(eventSessionId)) {
+        return;
+      }
+      const ctx =
+        typeof rec?.context === 'object' &&
+        rec.context !== null &&
+        !Array.isArray(rec.context)
+          ? (rec.context as Record<string, unknown>)
+          : null;
+      const contextId = typeof ctx?.id === 'number' ? ctx.id : undefined;
+      if (!isTargetDestroyed() && webContents.debugger.isAttached()) {
+        void webContents.debugger
+          .sendCommand(
+            'Runtime.evaluate',
+            {
+              expression: workerWorldScript,
+              silent: true,
+              ...(contextId !== undefined ? { contextId } : {}),
+            },
+            eventSessionId,
+          )
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    if (method !== 'Target.attachedToTarget') {
+      return;
+    }
+    const childSessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
+    if (!childSessionId) {
+      return;
+    }
+    const targetInfo =
+      typeof rec?.targetInfo === 'object' &&
+      rec.targetInfo !== null &&
+      !Array.isArray(rec.targetInfo)
+        ? (rec.targetInfo as Record<string, unknown>)
+        : null;
+    const targetType = typeof targetInfo?.type === 'string' ? targetInfo.type : '';
+    const attachedTargetId =
+      typeof targetInfo?.targetId === 'string' ? targetInfo.targetId : '';
+    if (attachedTargetId) {
+      attachedWorkerTargetIds.add(attachedTargetId);
+      sessionIdToTargetId.set(childSessionId, attachedTargetId);
+    }
+    const isWorkerTarget =
+      targetType === 'worker' ||
+      targetType === 'shared_worker' ||
+      targetType === 'service_worker' ||
+      targetType === 'other';
+    if (isWorkerTarget) {
+      workerChildSessions.add(childSessionId);
+    }
+
+    void (async () => {
+      try {
+        if (
+          !isTargetDestroyed() &&
+          webContents.debugger.isAttached() &&
+          ISOLATED_CHILD_TARGET_TYPES.has(targetType)
+        ) {
+          await webContents.debugger
+            .sendCommand(
+              'Emulation.setTimezoneOverride',
+              { timezoneId: alignedGeo.tz },
+              childSessionId,
+            )
+            .catch(() => undefined);
+          await webContents.debugger
+            .sendCommand(
+              'Emulation.setLocaleOverride',
+              { locale: alignedGeo.browserLang },
+              childSessionId,
+            )
+            .catch(() => undefined);
+          await webContents.debugger
+            .sendCommand(
+              'Emulation.setUserAgentOverride',
+              {
+                userAgent: cleanUa,
+                acceptLanguage: alignedGeo.acceptLanguage,
+                platform: navigatorPlatform,
+                userAgentMetadata,
+              },
+              childSessionId,
+            )
+            .catch(() => undefined);
+          await webContents.debugger
+            .sendCommand(
+              'Emulation.setHardwareConcurrencyOverride',
+              { hardwareConcurrency: hw.hardwareConcurrency },
+              childSessionId,
+            )
+            .catch(() => undefined);
+          if (isWorkerTarget) {
+            await webContents.debugger
+              .sendCommand(
+                'Target.setAutoAttach',
+                {
+                  autoAttach: true,
+                  waitForDebuggerOnStart: true,
+                  flatten: true,
+                },
+                childSessionId,
+              )
+              .catch(() => undefined);
+            if (rec?.waitingForDebugger === false) {
+              await webContents.debugger
+                .sendCommand(
+                  'Runtime.evaluate',
+                  {
+                    expression: workerWorldScript,
+                    silent: true,
+                  },
+                  childSessionId,
+                )
+                .catch(() => undefined);
+            } else {
+              try {
+                await webContents.debugger.sendCommand('Debugger.enable', {}, childSessionId);
+                const bpResp = await webContents.debugger.sendCommand(
+                  'Debugger.setInstrumentationBreakpoint',
+                  { instrumentation: 'beforeScriptExecution' },
+                  childSessionId,
+                );
+                if (
+                  bpResp &&
+                  typeof bpResp === 'object' &&
+                  !Array.isArray(bpResp) &&
+                  typeof (bpResp as Record<string, unknown>).breakpointId === 'string' &&
+                  ((bpResp as Record<string, unknown>).breakpointId as string).length > 0
+                ) {
+                  workerBreakpointBySession.set(
+                    childSessionId,
+                    (bpResp as Record<string, unknown>).breakpointId as string,
+                  );
+                }
+              } catch {
+                await webContents.debugger
+                  .sendCommand('Runtime.enable', {}, childSessionId)
+                  .catch(() => undefined);
+                await webContents.debugger
+                  .sendCommand(
+                    'Runtime.evaluate',
+                    {
+                      expression: workerWorldScript,
+                      silent: true,
+                    },
+                    childSessionId,
+                  )
+                  .catch(() => undefined);
+                await webContents.debugger
+                  .sendCommand('Runtime.disable', {}, childSessionId)
+                  .catch(() => undefined);
+              }
+            }
+          } else if (targetType === 'iframe' || targetType === 'page') {
+            await webContents.debugger
+              .sendCommand('Network.enable', {}, childSessionId)
+              .catch(() => undefined);
+            await webContents.debugger
+              .sendCommand(
+                'Network.setExtraHTTPHeaders',
+                { headers: { 'Accept-Language': alignedGeo.acceptLanguage } },
+                childSessionId,
+              )
+              .catch(() => undefined);
+            await webContents.debugger
+              .sendCommand(
+                'Emulation.setDeviceMetricsOverride',
+                {
+                  width: 0,
+                  height: 0,
+                  deviceScaleFactor: effectivePixelRatio,
+                  mobile: false,
+                  screenWidth: display.screenWidth,
+                  screenHeight: display.screenHeight,
+                  dontSetVisibleSize: true,
+                  screenOrientation: { type: 'landscapePrimary', angle: 0 },
+                },
+                childSessionId,
+              )
+              .catch(() => undefined);
+            await webContents.debugger
+              .sendCommand('Page.enable', {}, childSessionId)
+              .catch(() => undefined);
+            await webContents.debugger
+              .sendCommand(
+                'Page.addScriptToEvaluateOnNewDocument',
+                { source: pageWorldScript },
+                childSessionId,
+              )
+              .catch(() => undefined);
+            await webContents.debugger
+              .sendCommand(
+                'Target.setAutoAttach',
+                {
+                  autoAttach: true,
+                  waitForDebuggerOnStart: true,
+                  flatten: true,
+                },
+                childSessionId,
+              )
+              .catch(() => undefined);
+          }
+        }
+      } finally {
+        if (!isTargetDestroyed() && webContents.debugger.isAttached()) {
+          await webContents.debugger
+            .sendCommand('Runtime.runIfWaitingForDebugger', {}, childSessionId)
+            .catch(() => undefined);
+        }
+      }
+    })();
+  });
+
+  await webContents.debugger.sendCommand('Emulation.setTimezoneOverride', {
+    timezoneId: alignedGeo.tz,
+  });
+  await webContents.debugger.sendCommand('Emulation.setLocaleOverride', {
+    locale: alignedGeo.browserLang,
+  });
+  await webContents.debugger.sendCommand('Emulation.setUserAgentOverride', {
+    userAgent: cleanUa,
+    acceptLanguage: alignedGeo.acceptLanguage,
+    platform: navigatorPlatform,
+    userAgentMetadata,
+  });
+  await webContents.debugger.sendCommand('Emulation.setHardwareConcurrencyOverride', {
+    hardwareConcurrency: hw.hardwareConcurrency,
+  });
+  await webContents.debugger.sendCommand('Network.enable');
+  await webContents.debugger.sendCommand('Network.setExtraHTTPHeaders', {
+    headers: { 'Accept-Language': alignedGeo.acceptLanguage },
+  });
+  await webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
+    width: 0,
+    height: 0,
+    deviceScaleFactor: effectivePixelRatio,
+    mobile: false,
+    screenWidth: display.screenWidth,
+    screenHeight: display.screenHeight,
+    dontSetVisibleSize: true,
+    screenOrientation: { type: 'landscapePrimary', angle: 0 },
+  });
+  await webContents.debugger.sendCommand('Page.enable');
+  await webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+    source: pageWorldScript,
+  });
+  const selfTargetResp = await webContents.debugger
+    .sendCommand('Target.getTargetInfo')
+    .catch(() => null);
+  if (
+    selfTargetResp &&
+    typeof selfTargetResp === 'object' &&
+    !Array.isArray(selfTargetResp)
+  ) {
+    const selfInfo = (selfTargetResp as Record<string, unknown>).targetInfo;
+    if (selfInfo && typeof selfInfo === 'object' && !Array.isArray(selfInfo)) {
+      const selfRec = selfInfo as Record<string, unknown>;
+      if (typeof selfRec.targetId === 'string' && selfRec.targetId.length > 0) {
+        ownTargetId = selfRec.targetId;
+      }
+      if (
+        typeof selfRec.browserContextId === 'string' &&
+        selfRec.browserContextId.length > 0
+      ) {
+        ownBrowserContextId = selfRec.browserContextId;
+      }
+    }
+  }
+  await webContents.debugger.sendCommand('Target.setAutoAttach', {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+  });
+  await webContents.debugger
+    .sendCommand('Target.setDiscoverTargets', { discover: true })
+    .catch(() => undefined);
+  options.assertActive?.();
+
+  return {
+    markIntentionalDetach: () => {
+      intentionalDetach = true;
+    },
+    detachCleanly,
+  };
+}
+
 export class IsolatedWindowManager {
   private readonly preloadPath: string;
   private readonly customElectron: ElectronRuntimeLike | null;
   private readonly userDataDir: string | null;
   private readonly showWindows: boolean;
   private readonly onWindowClosed?: (profileId: string) => void;
+  private onAccountTelemetrySignal?: (signal: PassiveAccountTelemetrySignal) => void;
   private readonly windows = new Map<string, TrackedIsolatedWindow>();
   private readonly profileLocks = new Map<string, Promise<void>>();
   private readonly instantiatedPartitions = new Set<string>();
+  private readonly allowedDataUrlsByPartition = new Map<string, Set<string>>();
+  private readonly externalSenderFrameResolvers = new Set<
+    (senderFrame: unknown) => { profileId: string; currentUrl: string } | null
+  >();
+  private readonly externalProfileCleanupHandlers = new Set<
+    (profileId: string) => Promise<void> | void
+  >();
   private closeAllGeneration = 0;
   private companionWindowFactory:
     | ((
@@ -4679,6 +5871,21 @@ export class IsolatedWindowManager {
         : null;
     this.showWindows = options.show ?? true;
     this.onWindowClosed = options.onWindowClosed;
+    this.onAccountTelemetrySignal = options.onAccountTelemetrySignal;
+  }
+
+  public setOnAccountTelemetrySignal(
+    handler: ((signal: PassiveAccountTelemetrySignal) => void) | undefined,
+  ): void {
+    this.onAccountTelemetrySignal = handler;
+  }
+
+  private emitAccountTelemetrySignal(signal: PassiveAccountTelemetrySignal): void {
+    try {
+      this.onAccountTelemetrySignal?.(signal);
+    } catch {
+      // Never allow passive telemetry listener errors to disrupt isolated window execution
+    }
   }
 
   private async getElectron(): Promise<ElectronRuntimeLike> {
@@ -4704,6 +5911,28 @@ export class IsolatedWindowManager {
     return result;
   }
 
+  public getPreloadPath(): string {
+    return this.preloadPath;
+  }
+
+  public registerExternalSenderFrameResolver(
+    resolver: (senderFrame: unknown) => { profileId: string; currentUrl: string } | null,
+  ): () => void {
+    this.externalSenderFrameResolvers.add(resolver);
+    return () => {
+      this.externalSenderFrameResolvers.delete(resolver);
+    };
+  }
+
+  public registerExternalProfileCleanupHandler(
+    handler: (profileId: string) => Promise<void> | void,
+  ): () => void {
+    this.externalProfileCleanupHandlers.add(handler);
+    return () => {
+      this.externalProfileCleanupHandlers.delete(handler);
+    };
+  }
+
   public resolveIsolatedSenderFrame(
     senderFrame: unknown,
   ): { profileId: string; currentUrl: string } | null {
@@ -4727,7 +5956,207 @@ export class IsolatedWindowManager {
         return { profileId, currentUrl };
       }
     }
+    for (const resolver of this.externalSenderFrameResolvers) {
+      try {
+        const match = resolver(senderFrame);
+        if (match) {
+          return match;
+        }
+      } catch {
+        // Ignore auxiliary resolver errors
+      }
+    }
     return null;
+  }
+
+  public async prepareProfileIsolatedSession(
+    profile: Profile,
+    alignedGeoOverride?: AlignedGeoLocale,
+    options?: {
+      initialAllowedDataUrl?: string | null;
+      surfaceLabel?: string;
+      assertActive?: () => void;
+    },
+  ): Promise<PreparedIsolatedProfileSession> {
+    const surfaceLabel = options?.surfaceLabel ?? 'isolated browser';
+    const { alignedGeo, proxyPort } = validateReadyProfileEgress(
+      profile,
+      alignedGeoOverride,
+      surfaceLabel,
+    );
+
+    const electron = await this.getElectron();
+    options?.assertActive?.();
+
+    const partition = `persist:claudedeck-p-${profile.id}`;
+    const ses = electron.session.fromPartition(partition);
+    this.instantiatedPartitions.add(partition);
+
+    const proxyRules = `http=http://127.0.0.1:${proxyPort};https=http://127.0.0.1:${proxyPort};socks=socks5://127.0.0.1:${proxyPort}`;
+    await ses.setProxy({
+      mode: 'fixed_servers',
+      proxyRules,
+      proxyBypassRules: '<-loopback>',
+    });
+    options?.assertActive?.();
+
+    // Block geolocation, camera, mic, notifications, and all permission leaks.
+    ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+    if (typeof ses.setPermissionCheckHandler === 'function') {
+      ses.setPermissionCheckHandler(() => false);
+    }
+
+    const { display, browserPolicy } = profile.fingerprint;
+    const effectivePixelRatio = resolveEffectiveDisplayScale(display);
+    const osPersona = resolveIsolatedOsPersona(profile.fingerprint.osPersona);
+    const personaPlatform = osPersonaToNodePlatform(osPersona);
+    const hw = deriveProfileHardwareProfile(profile.fingerprint.machineId);
+    const webglIdentity = deriveProfileWebglIdentity(
+      profile.fingerprint.machineId,
+      browserPolicy.graphicsBackend,
+      osPersona,
+    );
+
+    const rawUa = typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '';
+    const baseCleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
+    const cleanUa =
+      profile.fingerprint.osPersona !== undefined
+        ? alignUserAgentForOsPersona(baseCleanUa, osPersona)
+        : baseCleanUa;
+    const navigatorPlatform = resolveIsolatedNavigatorPlatform(personaPlatform);
+    const effectiveArch = personaPlatform === process.platform ? process.arch : 'x64';
+    const userAgentMetadata = buildChromeUserAgentMetadata(
+      cleanUa,
+      personaPlatform,
+      effectiveArch,
+      browserPolicy.webgl === 'disabled' ? null : webglIdentity.renderer,
+    );
+    if (typeof ses.setUserAgent === 'function') {
+      ses.setUserAgent(cleanUa, alignedGeo.acceptLanguage);
+    }
+
+    let allowedDataUrls = this.allowedDataUrlsByPartition.get(partition);
+    if (!allowedDataUrls) {
+      allowedDataUrls = new Set<string>();
+      this.allowedDataUrlsByPartition.set(partition, allowedDataUrls);
+    }
+    const allowGeneratedDataUrl = (dataUrl: string): void => {
+      if (!dataUrl) {
+        return;
+      }
+      if (
+        !allowedDataUrls.has(dataUrl) &&
+        allowedDataUrls.size >= MAX_ALLOWED_GENERATED_DATA_URLS_PER_PARTITION
+      ) {
+        const oldest = allowedDataUrls.keys().next().value;
+        if (oldest !== undefined) {
+          allowedDataUrls.delete(oldest);
+        }
+      }
+      allowedDataUrls.add(dataUrl);
+    };
+    const revokeGeneratedDataUrl = (dataUrl: string): void => {
+      if (dataUrl) {
+        allowedDataUrls.delete(dataUrl);
+      }
+    };
+    if (options?.initialAllowedDataUrl) {
+      allowGeneratedDataUrl(options.initialAllowedDataUrl);
+    }
+
+    // Block loopback, private, and non-HTTPS/non-WSS subresources & iframes at the session level.
+    // Only allow exact generated self-test / OAuth confirmation data URLs registered for this partition, plus public https:/wss:.
+    ses.webRequest?.onBeforeRequest((details, callback) => {
+      const allowed = isAllowedIsolatedRequestUrl(details.url, allowedDataUrls);
+      callback({ cancel: !allowed });
+    });
+
+    const realmGuardToken = crypto.randomBytes(16).toString('hex');
+    const audioSinkName = profile.fingerprint.audioDevice.sinkName;
+    const audioMaxChannels = resolveAudioMaxChannels(audioSinkName);
+    const fpPayload = {
+      screenWidth: display.screenWidth,
+      screenHeight: display.screenHeight,
+      pixelRatio: effectivePixelRatio,
+      webgl: browserPolicy.webgl,
+      canvas: browserPolicy.canvas,
+      browserLang: alignedGeo.browserLang,
+      acceptLanguage: alignedGeo.acceptLanguage,
+      hardwareConcurrency: hw.hardwareConcurrency,
+      deviceMemory: hw.deviceMemory,
+      noiseSeed: hw.noiseSeed,
+      webglVendor: webglIdentity.vendor,
+      webglRenderer: webglIdentity.renderer,
+      realmGuardToken,
+      audioSinkName,
+      audioMaxChannels,
+    };
+    const fpPayloadBase64 = Buffer.from(JSON.stringify(fpPayload), 'utf8').toString('base64');
+
+    const worldScriptParams: IsolatedWorldScriptParams = {
+      screenWidth: display.screenWidth,
+      screenHeight: display.screenHeight,
+      pixelRatio: effectivePixelRatio,
+      webgl: browserPolicy.webgl,
+      canvas: browserPolicy.canvas,
+      browserLang: alignedGeo.browserLang,
+      acceptLanguage: alignedGeo.acceptLanguage,
+      hardwareConcurrency: hw.hardwareConcurrency,
+      deviceMemory: hw.deviceMemory,
+      noiseSeed: hw.noiseSeed,
+      webglVendor: webglIdentity.vendor,
+      webglRenderer: webglIdentity.renderer,
+      realmGuardToken,
+      audioSinkName,
+      audioMaxChannels,
+    };
+    const deepParityScript = buildDeepHardwareParityScript({
+      machineId: profile.fingerprint.machineId,
+      osPersona,
+      webglPolicy: browserPolicy.webgl,
+      canvasPolicy: browserPolicy.canvas,
+      webglVendorOverride: webglIdentity.vendor,
+      webglRendererOverride: webglIdentity.renderer,
+    });
+    const pageWorldScript = `${buildIsolatedPageWorldScript(worldScriptParams)}\n;\n${deepParityScript}`;
+    const workerWorldScript = `${buildIsolatedWorkerWorldScript(worldScriptParams)}\n;\n${deepParityScript}`;
+
+    return {
+      profileId: profile.id,
+      partition,
+      session: ses,
+      proxyPort,
+      alignedGeo,
+      osPersona,
+      personaPlatform,
+      navigatorPlatform,
+      cleanUa,
+      userAgentMetadata,
+      hardware: hw,
+      webglIdentity,
+      effectivePixelRatio,
+      fpPayloadBase64,
+      pageWorldScript,
+      workerWorldScript,
+      allowGeneratedDataUrl,
+      revokeGeneratedDataUrl,
+    };
+  }
+
+  public async attachAntiDetectToWebContents(
+    profile: Profile,
+    prepared: PreparedIsolatedProfileSession,
+    webContents: IsolatedWindowWebContentsLike,
+    options: Omit<
+      AttachIsolatedAntiDetectOptions,
+      'hasTelemetrySubscriber' | 'onAccountTelemetrySignal'
+    > = {},
+  ): Promise<AttachedIsolatedAntiDetectHandle> {
+    return attachIsolatedAntiDetectToWebContents(profile, prepared, webContents, {
+      ...options,
+      hasTelemetrySubscriber: () => Boolean(this.onAccountTelemetrySignal),
+      onAccountTelemetrySignal: (signal) => this.emitAccountTelemetrySignal(signal),
+    });
   }
 
   public setCompanionWindowFactory(
@@ -4993,55 +6422,19 @@ export class IsolatedWindowManager {
     }
 
     // Fail-closed preconditions: never launch without a bound proxy and verified IANA timezone.
-    if (!profile.proxy.targetId) {
-      throw new Error(
-        `Cannot open isolated window for "${profile.name}": no proxy node or chain is bound (fail-closed).`,
-      );
-    }
-    if (!alignedGeo.tz || !isValidIanaTimezone(alignedGeo.tz)) {
-      throw new Error(
-        `Cannot open isolated window for "${profile.name}": missing verified IANA timezone (fail-closed).`,
-      );
-    }
-    const proxyPort = profile.proxy.dedicatedMixedPort;
-    if (!Number.isInteger(proxyPort) || proxyPort < 1024 || proxyPort > 65535) {
-      throw new Error(
-        `Cannot open isolated window for "${profile.name}": invalid dedicatedMixedPort ${String(proxyPort)}.`,
-      );
-    }
+    const { proxyPort } = validateReadyProfileEgress(profile, alignedGeo, 'isolated window');
 
     const resolvedTarget = resolveIsolatedTargetUrl(parsedInput.target, parsedInput.customUrl);
-    const { display, browserPolicy } = profile.fingerprint;
-    const effectivePixelRatio = resolveEffectiveDisplayScale(display);
-    const hw = deriveProfileHardwareProfile(profile.fingerprint.machineId);
-    const webglIdentity = deriveProfileWebglIdentity(
-      profile.fingerprint.machineId,
-      browserPolicy.graphicsBackend,
-    );
-
+    const { display } = profile.fingerprint;
     const selfTestDataUrl =
-      resolvedTarget === 'self-test'
-        ? `data:text/html;charset=utf-8,${encodeURIComponent(
-            buildSelfTestHtml({
-              profileName: profile.name,
-              hostname: profile.fingerprint.hostname,
-              expectedTz: alignedGeo.tz,
-              expectedLocale: alignedGeo.browserLang,
-              expectedExitIp: profile.geo.resolvedExitIp,
-              proxyPort,
-              webgl: browserPolicy.webgl,
-              canvas: browserPolicy.canvas,
-              screenWidth: display.screenWidth,
-              screenHeight: display.screenHeight,
-              expectedHardwareConcurrency: hw.hardwareConcurrency,
-              expectedDeviceMemory: hw.deviceMemory,
-            }),
-          )}`
-        : null;
+      resolvedTarget === 'self-test' ? buildSelfTestDataUrl(profile, alignedGeo) : null;
     const loadTargetUrl = selfTestDataUrl ?? resolvedTarget;
 
     const openGeneration = this.closeAllGeneration;
-    const assertGenerationActive = (winToCleanup?: IsolatedBrowserWindowLike): void => {
+    const assertGenerationActive = (
+      winToCleanup?: IsolatedBrowserWindowLike,
+      antiDetectHandle?: AttachedIsolatedAntiDetectHandle | null,
+    ): void => {
       if (this.closeAllGeneration === openGeneration) {
         return;
       }
@@ -5051,6 +6444,7 @@ export class IsolatedWindowManager {
           this.windows.delete(profile.id);
           closeTrackedCompanion(current);
         }
+        antiDetectHandle?.markIntentionalDetach();
         if (!winToCleanup.isDestroyed()) {
           winToCleanup.destroy();
         }
@@ -5074,63 +6468,14 @@ export class IsolatedWindowManager {
       assertGenerationActive();
 
       const partition = `persist:claudedeck-p-${profile.id}`;
-      const ses = electron.session.fromPartition(partition);
-      this.instantiatedPartitions.add(partition);
-
-      const proxyRules = `http=http://127.0.0.1:${proxyPort};https=http://127.0.0.1:${proxyPort};socks=socks5://127.0.0.1:${proxyPort}`;
-      await ses.setProxy({
-        mode: 'fixed_servers',
-        proxyRules,
-        proxyBypassRules: '<-loopback>',
+      // Clear stale single-window self-test URLs for this profile before configuring new target
+      this.allowedDataUrlsByPartition.get(partition)?.clear();
+      const prepared = await this.prepareProfileIsolatedSession(profile, alignedGeo, {
+        initialAllowedDataUrl: selfTestDataUrl,
+        surfaceLabel: 'isolated window',
+        assertActive: () => assertGenerationActive(),
       });
-      assertGenerationActive();
-
-      // Block geolocation, camera, mic, notifications, and all permission leaks.
-      ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-      if (typeof ses.setPermissionCheckHandler === 'function') {
-        ses.setPermissionCheckHandler(() => false);
-      }
-      const rawUa = typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '';
-      const cleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
-      const navigatorPlatform = resolveIsolatedNavigatorPlatform();
-      const userAgentMetadata = buildChromeUserAgentMetadata(
-        rawUa || cleanUa,
-        process.platform,
-        process.arch,
-        browserPolicy.webgl === 'disabled' ? null : webglIdentity.renderer,
-      );
-      if (typeof ses.setUserAgent === 'function') {
-        ses.setUserAgent(cleanUa, alignedGeo.acceptLanguage);
-      }
-
-      // Block loopback, private, and non-HTTPS/non-WSS subresources & iframes at the session level.
-      // Only allow the exact generated selfTestDataUrl when target === 'self-test', plus public https:/wss:.
-      ses.webRequest?.onBeforeRequest((details, callback) => {
-        const allowed = isAllowedIsolatedRequestUrl(details.url, selfTestDataUrl);
-        callback({ cancel: !allowed });
-      });
-
-      const realmGuardToken = crypto.randomBytes(16).toString('hex');
-      const audioSinkName = profile.fingerprint.audioDevice.sinkName;
-      const audioMaxChannels = resolveAudioMaxChannels(audioSinkName);
-      const fpPayload = {
-        screenWidth: display.screenWidth,
-        screenHeight: display.screenHeight,
-        pixelRatio: effectivePixelRatio,
-        webgl: browserPolicy.webgl,
-        canvas: browserPolicy.canvas,
-        browserLang: alignedGeo.browserLang,
-        acceptLanguage: alignedGeo.acceptLanguage,
-        hardwareConcurrency: hw.hardwareConcurrency,
-        deviceMemory: hw.deviceMemory,
-        noiseSeed: hw.noiseSeed,
-        webglVendor: webglIdentity.vendor,
-        webglRenderer: webglIdentity.renderer,
-        realmGuardToken,
-        audioSinkName,
-        audioMaxChannels,
-      };
-      const fpB64 = Buffer.from(JSON.stringify(fpPayload), 'utf8').toString('base64');
+      const { session: ses, hardware: hw, effectivePixelRatio } = prepared;
 
       const win = new electron.BrowserWindow({
         width: display.windowWidth,
@@ -5149,16 +6494,8 @@ export class IsolatedWindowManager {
           webSecurity: true,
           devTools: false,
           spellcheck: false,
-          additionalArguments: [`--claudedeck-fp-b64=${fpB64}`],
+          additionalArguments: [`--claudedeck-fp-b64=${prepared.fpPayloadBase64}`],
         },
-      });
-
-      win.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-
-      // Prevent pages from stalling or cancelling programmatic close() via beforeunload.
-      win.webContents.on('will-prevent-unload', (event) => {
-        const unloadEvent = event as { preventDefault?: () => void } | null | undefined;
-        unloadEvent?.preventDefault?.();
       });
 
       // Enforce strict HTTPS public-origin navigation & redirect isolation across main frame and iframes.
@@ -5179,26 +6516,6 @@ export class IsolatedWindowManager {
         return { action: 'deny' };
       });
 
-      const worldScriptParams: IsolatedWorldScriptParams = {
-        screenWidth: display.screenWidth,
-        screenHeight: display.screenHeight,
-        pixelRatio: effectivePixelRatio,
-        webgl: browserPolicy.webgl,
-        canvas: browserPolicy.canvas,
-        browserLang: alignedGeo.browserLang,
-        acceptLanguage: alignedGeo.acceptLanguage,
-        hardwareConcurrency: hw.hardwareConcurrency,
-        deviceMemory: hw.deviceMemory,
-        noiseSeed: hw.noiseSeed,
-        webglVendor: webglIdentity.vendor,
-        webglRenderer: webglIdentity.renderer,
-        realmGuardToken,
-        audioSinkName,
-        audioMaxChannels,
-      };
-      const pageWorldScript = buildIsolatedPageWorldScript(worldScriptParams);
-      const workerWorldScript = buildIsolatedWorkerWorldScript(worldScriptParams);
-
       let openSucceeded = false;
       let closeNotified = false;
       const notifyClosedOnce = (): void => {
@@ -5214,487 +6531,31 @@ export class IsolatedWindowManager {
       };
 
       let cdpOverridesApplied = false;
+      let antiDetectHandle: AttachedIsolatedAntiDetectHandle | null = null;
       try {
-        // Electron 35+ requires an initialized Blink renderer frame before CDP Emulation commands
-        // resolve; loading strictly local about:blank commits the renderer with zero network I/O.
-        if (typeof win.webContents.loadURL === 'function') {
-          await win.webContents.loadURL('about:blank');
-        }
-        assertGenerationActive(win);
-        if (!win.webContents.debugger.isAttached()) {
-          win.webContents.debugger.attach('1.3');
-        }
-        // Fail-closed kill-switch: destroy window immediately if CDP debugger detaches unexpectedly.
-        win.webContents.debugger.on?.('detach', () => {
-          const current = this.windows.get(profile.id);
-          if (current && current.window === win) {
-            this.windows.delete(profile.id);
-            closeTrackedCompanion(current);
-          }
-          if (!win.isDestroyed()) {
-            win.destroy();
-          }
-          notifyClosedOnce();
-        });
-        // Propagate TZ, Locale, and clean UA overrides into every Web Worker / SharedWorker / ServiceWorker / Worklet / Prerender / OOPIF target.
-        const workerChildSessions = new Set<string>();
-        const workerBreakpointBySession = new Map<string, string>();
-        const workerPausedHandledSessions = new Set<string>();
-        const attachedWorkerTargetIds = new Set<string>();
-        const sessionIdToTargetId = new Map<string, string>();
-        let ownBrowserContextId: string | null = null;
-        let ownTargetId: string | null = null;
-
-        win.webContents.debugger.on?.(
-          'message',
-          (_event, method, params, maybeSessionId) => {
-            const rec =
-              typeof params === 'object' && params !== null && !Array.isArray(params)
-                ? (params as Record<string, unknown>)
-                : null;
-
-            if (method === 'Target.detachedFromTarget') {
-              const detachedSessionId =
-                typeof rec?.sessionId === 'string'
-                  ? rec.sessionId
-                  : typeof maybeSessionId === 'string'
-                    ? maybeSessionId
-                    : '';
-              if (detachedSessionId) {
-                workerChildSessions.delete(detachedSessionId);
-                workerBreakpointBySession.delete(detachedSessionId);
-                workerPausedHandledSessions.delete(detachedSessionId);
-                const mappedTargetId = sessionIdToTargetId.get(detachedSessionId);
-                if (mappedTargetId) {
-                  sessionIdToTargetId.delete(detachedSessionId);
-                  attachedWorkerTargetIds.delete(mappedTargetId);
-                }
+        antiDetectHandle = await this.attachAntiDetectToWebContents(
+          profile,
+          prepared,
+          win.webContents,
+          {
+            assertActive: () => assertGenerationActive(win, antiDetectHandle),
+            isTargetDestroyed: () => win.isDestroyed(),
+            onUnexpectedDetach: () => {
+              const current = this.windows.get(profile.id);
+              if (current && current.window === win) {
+                this.windows.delete(profile.id);
+                closeTrackedCompanion(current);
               }
-              return;
-            }
-
-            if (method === 'Target.targetDestroyed') {
-              const destroyedTargetId =
-                typeof rec?.targetId === 'string' ? rec.targetId : '';
-              if (destroyedTargetId) {
-                attachedWorkerTargetIds.delete(destroyedTargetId);
+              if (!win.isDestroyed()) {
+                win.destroy();
               }
-              return;
-            }
-
-            if (method === 'Target.targetCreated') {
-              const createdInfo =
-                typeof rec?.targetInfo === 'object' &&
-                rec.targetInfo !== null &&
-                !Array.isArray(rec.targetInfo)
-                  ? (rec.targetInfo as Record<string, unknown>)
-                  : null;
-              const createdType =
-                typeof createdInfo?.type === 'string' ? createdInfo.type : '';
-              const createdSubtype =
-                typeof createdInfo?.subtype === 'string' ? createdInfo.subtype : '';
-              const createdTargetId =
-                typeof createdInfo?.targetId === 'string' ? createdInfo.targetId : '';
-              const isAttachableCreatedTarget =
-                createdType === 'shared_worker' ||
-                createdType === 'service_worker' ||
-                (createdType === 'page' && createdSubtype === 'prerender');
-              if (
-                isAttachableCreatedTarget &&
-                createdTargetId &&
-                createdTargetId !== ownTargetId &&
-                !attachedWorkerTargetIds.has(createdTargetId)
-              ) {
-                const targetBrowserContextId =
-                  typeof createdInfo?.browserContextId === 'string' &&
-                  createdInfo.browserContextId.length > 0
-                    ? createdInfo.browserContextId
-                    : null;
-                const sameContext =
-                  ownBrowserContextId !== null
-                    ? targetBrowserContextId === ownBrowserContextId
-                    : targetBrowserContextId === null;
-                if (sameContext && !win.isDestroyed() && win.webContents.debugger.isAttached()) {
-                  attachedWorkerTargetIds.add(createdTargetId);
-                  void win.webContents.debugger
-                    .sendCommand('Target.attachToTarget', {
-                      targetId: createdTargetId,
-                      flatten: true,
-                    })
-                    .catch(() => {
-                      attachedWorkerTargetIds.delete(createdTargetId);
-                    });
-                }
-              }
-              return;
-            }
-
-            if (method === 'Debugger.paused') {
-              const eventSessionId =
-                typeof maybeSessionId === 'string' && maybeSessionId.length > 0
-                  ? maybeSessionId
-                  : typeof rec?.sessionId === 'string'
-                    ? rec.sessionId
-                    : '';
-              if (
-                !eventSessionId ||
-                !workerChildSessions.has(eventSessionId) ||
-                workerPausedHandledSessions.has(eventSessionId)
-              ) {
-                return;
-              }
-              workerPausedHandledSessions.add(eventSessionId);
-              const breakpointId = workerBreakpointBySession.get(eventSessionId) ?? '';
-              workerBreakpointBySession.delete(eventSessionId);
-              const callFrames = Array.isArray(rec?.callFrames) ? rec.callFrames : [];
-              const firstFrame =
-                callFrames.length > 0 &&
-                typeof callFrames[0] === 'object' &&
-                callFrames[0] !== null &&
-                !Array.isArray(callFrames[0])
-                  ? (callFrames[0] as Record<string, unknown>)
-                  : null;
-              const topCallFrameId =
-                typeof firstFrame?.callFrameId === 'string' && firstFrame.callFrameId.length > 0
-                  ? firstFrame.callFrameId
-                  : '';
-              if (!win.isDestroyed() && win.webContents.debugger.isAttached()) {
-                void (async () => {
-                  if (breakpointId) {
-                    await win.webContents.debugger
-                      .sendCommand('Debugger.removeBreakpoint', { breakpointId }, eventSessionId)
-                      .catch(() => undefined);
-                  }
-                  if (topCallFrameId) {
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Debugger.evaluateOnCallFrame',
-                        {
-                          callFrameId: topCallFrameId,
-                          expression: workerWorldScript,
-                          silent: true,
-                        },
-                        eventSessionId,
-                      )
-                      .catch(() => undefined);
-                  } else {
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Runtime.evaluate',
-                        {
-                          expression: workerWorldScript,
-                          silent: true,
-                        },
-                        eventSessionId,
-                      )
-                      .catch(() => undefined);
-                  }
-                  await win.webContents.debugger
-                    .sendCommand('Debugger.resume', {}, eventSessionId)
-                    .catch(() => undefined);
-                  await win.webContents.debugger
-                    .sendCommand('Debugger.disable', {}, eventSessionId)
-                    .catch(() => undefined);
-                })();
-              }
-              return;
-            }
-
-            if (method === 'Runtime.executionContextCreated') {
-              const eventSessionId =
-                typeof maybeSessionId === 'string' && maybeSessionId.length > 0
-                  ? maybeSessionId
-                  : typeof rec?.sessionId === 'string'
-                    ? rec.sessionId
-                    : '';
-              if (!eventSessionId || !workerChildSessions.has(eventSessionId)) {
-                return;
-              }
-              const ctx =
-                typeof rec?.context === 'object' &&
-                rec.context !== null &&
-                !Array.isArray(rec.context)
-                  ? (rec.context as Record<string, unknown>)
-                  : null;
-              const contextId = typeof ctx?.id === 'number' ? ctx.id : undefined;
-              if (!win.isDestroyed() && win.webContents.debugger.isAttached()) {
-                void win.webContents.debugger
-                  .sendCommand(
-                    'Runtime.evaluate',
-                    {
-                      expression: workerWorldScript,
-                      silent: true,
-                      ...(contextId !== undefined ? { contextId } : {}),
-                    },
-                    eventSessionId,
-                  )
-                  .catch(() => undefined);
-              }
-              return;
-            }
-
-            if (method !== 'Target.attachedToTarget') {
-              return;
-            }
-            const childSessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : '';
-            if (!childSessionId) {
-              return;
-            }
-            const targetInfo =
-              typeof rec?.targetInfo === 'object' &&
-              rec.targetInfo !== null &&
-              !Array.isArray(rec.targetInfo)
-                ? (rec.targetInfo as Record<string, unknown>)
-                : null;
-            const targetType = typeof targetInfo?.type === 'string' ? targetInfo.type : '';
-            const attachedTargetId =
-              typeof targetInfo?.targetId === 'string' ? targetInfo.targetId : '';
-            if (attachedTargetId) {
-              attachedWorkerTargetIds.add(attachedTargetId);
-              sessionIdToTargetId.set(childSessionId, attachedTargetId);
-            }
-            const isWorkerTarget =
-              targetType === 'worker' ||
-              targetType === 'shared_worker' ||
-              targetType === 'service_worker' ||
-              targetType === 'other';
-            if (isWorkerTarget) {
-              workerChildSessions.add(childSessionId);
-            }
-
-            void (async () => {
-              try {
-                if (
-                  !win.isDestroyed() &&
-                  win.webContents.debugger.isAttached() &&
-                  ISOLATED_CHILD_TARGET_TYPES.has(targetType)
-                ) {
-                  await win.webContents.debugger
-                    .sendCommand(
-                      'Emulation.setTimezoneOverride',
-                      { timezoneId: alignedGeo.tz },
-                      childSessionId,
-                    )
-                    .catch(() => undefined);
-                  await win.webContents.debugger
-                    .sendCommand(
-                      'Emulation.setLocaleOverride',
-                      { locale: alignedGeo.browserLang },
-                      childSessionId,
-                    )
-                    .catch(() => undefined);
-                  await win.webContents.debugger
-                    .sendCommand(
-                      'Emulation.setUserAgentOverride',
-                      {
-                        userAgent: cleanUa,
-                        acceptLanguage: alignedGeo.acceptLanguage,
-                        platform: navigatorPlatform,
-                        userAgentMetadata,
-                      },
-                      childSessionId,
-                    )
-                    .catch(() => undefined);
-                  await win.webContents.debugger
-                    .sendCommand(
-                      'Emulation.setHardwareConcurrencyOverride',
-                      { hardwareConcurrency: hw.hardwareConcurrency },
-                      childSessionId,
-                    )
-                    .catch(() => undefined);
-                  if (isWorkerTarget) {
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Target.setAutoAttach',
-                        {
-                          autoAttach: true,
-                          waitForDebuggerOnStart: true,
-                          flatten: true,
-                        },
-                        childSessionId,
-                      )
-                      .catch(() => undefined);
-                    if (rec?.waitingForDebugger === false) {
-                      await win.webContents.debugger
-                        .sendCommand(
-                          'Runtime.evaluate',
-                          {
-                            expression: workerWorldScript,
-                            silent: true,
-                          },
-                          childSessionId,
-                        )
-                        .catch(() => undefined);
-                    } else {
-                      try {
-                        await win.webContents.debugger.sendCommand(
-                          'Debugger.enable',
-                          {},
-                          childSessionId,
-                        );
-                        const bpResp = await win.webContents.debugger.sendCommand(
-                          'Debugger.setInstrumentationBreakpoint',
-                          { instrumentation: 'beforeScriptExecution' },
-                          childSessionId,
-                        );
-                        if (
-                          bpResp &&
-                          typeof bpResp === 'object' &&
-                          !Array.isArray(bpResp) &&
-                          typeof (bpResp as Record<string, unknown>).breakpointId === 'string' &&
-                          ((bpResp as Record<string, unknown>).breakpointId as string).length > 0
-                        ) {
-                          workerBreakpointBySession.set(
-                            childSessionId,
-                            (bpResp as Record<string, unknown>).breakpointId as string,
-                          );
-                        }
-                      } catch {
-                        await win.webContents.debugger
-                          .sendCommand('Runtime.enable', {}, childSessionId)
-                          .catch(() => undefined);
-                        await win.webContents.debugger
-                          .sendCommand(
-                            'Runtime.evaluate',
-                            {
-                              expression: workerWorldScript,
-                              silent: true,
-                            },
-                            childSessionId,
-                          )
-                          .catch(() => undefined);
-                        await win.webContents.debugger
-                          .sendCommand('Runtime.disable', {}, childSessionId)
-                          .catch(() => undefined);
-                      }
-                    }
-                  } else if (targetType === 'iframe' || targetType === 'page') {
-                    await win.webContents.debugger
-                      .sendCommand('Network.enable', {}, childSessionId)
-                      .catch(() => undefined);
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Network.setExtraHTTPHeaders',
-                        { headers: { 'Accept-Language': alignedGeo.acceptLanguage } },
-                        childSessionId,
-                      )
-                      .catch(() => undefined);
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Emulation.setDeviceMetricsOverride',
-                        {
-                          width: 0,
-                          height: 0,
-                          deviceScaleFactor: effectivePixelRatio,
-                          mobile: false,
-                          screenWidth: display.screenWidth,
-                          screenHeight: display.screenHeight,
-                          dontSetVisibleSize: true,
-                          screenOrientation: { type: 'landscapePrimary', angle: 0 },
-                        },
-                        childSessionId,
-                      )
-                      .catch(() => undefined);
-                    await win.webContents.debugger
-                      .sendCommand('Page.enable', {}, childSessionId)
-                      .catch(() => undefined);
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Page.addScriptToEvaluateOnNewDocument',
-                        { source: pageWorldScript },
-                        childSessionId,
-                      )
-                      .catch(() => undefined);
-                    await win.webContents.debugger
-                      .sendCommand(
-                        'Target.setAutoAttach',
-                        {
-                          autoAttach: true,
-                          waitForDebuggerOnStart: true,
-                          flatten: true,
-                        },
-                        childSessionId,
-                      )
-                      .catch(() => undefined);
-                  }
-                }
-              } finally {
-                if (!win.isDestroyed() && win.webContents.debugger.isAttached()) {
-                  await win.webContents.debugger
-                    .sendCommand('Runtime.runIfWaitingForDebugger', {}, childSessionId)
-                    .catch(() => undefined);
-                }
-              }
-            })();
+              notifyClosedOnce();
+            },
           },
         );
-
-        await win.webContents.debugger.sendCommand('Emulation.setTimezoneOverride', {
-          timezoneId: alignedGeo.tz,
-        });
-        await win.webContents.debugger.sendCommand('Emulation.setLocaleOverride', {
-          locale: alignedGeo.browserLang,
-        });
-        await win.webContents.debugger.sendCommand('Emulation.setUserAgentOverride', {
-          userAgent: cleanUa,
-          acceptLanguage: alignedGeo.acceptLanguage,
-          platform: navigatorPlatform,
-          userAgentMetadata,
-        });
-        await win.webContents.debugger.sendCommand('Emulation.setHardwareConcurrencyOverride', {
-          hardwareConcurrency: hw.hardwareConcurrency,
-        });
-        await win.webContents.debugger.sendCommand('Network.enable');
-        await win.webContents.debugger.sendCommand('Network.setExtraHTTPHeaders', {
-          headers: { 'Accept-Language': alignedGeo.acceptLanguage },
-        });
-        await win.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', {
-          width: 0,
-          height: 0,
-          deviceScaleFactor: effectivePixelRatio,
-          mobile: false,
-          screenWidth: display.screenWidth,
-          screenHeight: display.screenHeight,
-          dontSetVisibleSize: true,
-          screenOrientation: { type: 'landscapePrimary', angle: 0 },
-        });
-        await win.webContents.debugger.sendCommand('Page.enable');
-        await win.webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-          source: pageWorldScript,
-        });
-        const selfTargetResp = await win.webContents.debugger
-          .sendCommand('Target.getTargetInfo')
-          .catch(() => null);
-        if (
-          selfTargetResp &&
-          typeof selfTargetResp === 'object' &&
-          !Array.isArray(selfTargetResp)
-        ) {
-          const selfInfo = (selfTargetResp as Record<string, unknown>).targetInfo;
-          if (selfInfo && typeof selfInfo === 'object' && !Array.isArray(selfInfo)) {
-            const selfRec = selfInfo as Record<string, unknown>;
-            if (typeof selfRec.targetId === 'string' && selfRec.targetId.length > 0) {
-              ownTargetId = selfRec.targetId;
-            }
-            if (
-              typeof selfRec.browserContextId === 'string' &&
-              selfRec.browserContextId.length > 0
-            ) {
-              ownBrowserContextId = selfRec.browserContextId;
-            }
-          }
-        }
-        await win.webContents.debugger.sendCommand('Target.setAutoAttach', {
-          autoAttach: true,
-          waitForDebuggerOnStart: true,
-          flatten: true,
-        });
-        await win.webContents.debugger
-          .sendCommand('Target.setDiscoverTargets', { discover: true })
-          .catch(() => undefined);
-        assertGenerationActive(win);
         cdpOverridesApplied = true;
       } catch (err) {
+        antiDetectHandle?.markIntentionalDetach();
         if (!win.isDestroyed()) {
           win.destroy();
         }
@@ -5802,10 +6663,36 @@ export class IsolatedWindowManager {
     });
   }
 
+  public async closeAllConnectionsForProfile(profileId: string): Promise<void> {
+    const trimmed = typeof profileId === 'string' ? profileId.trim() : '';
+    if (!trimmed) {
+      return;
+    }
+    const partition = `persist:claudedeck-p-${trimmed}`;
+    try {
+      const electron = await this.getElectron();
+      const ses = electron.session.fromPartition(partition);
+      this.instantiatedPartitions.add(partition);
+      if (typeof ses.closeAllConnections === 'function') {
+        await ses.closeAllConnections();
+      }
+    } catch {
+      // Safe no-op when Electron runtime or partition is unavailable
+    }
+  }
+
   public async clearProfilePartition(profileId: string): Promise<void> {
+    for (const handler of this.externalProfileCleanupHandlers) {
+      try {
+        await handler(profileId);
+      } catch {
+        // Ignore auxiliary cleanup errors so partition clear still proceeds
+      }
+    }
     await this.runExclusiveForProfile(profileId, async () => {
       await this.closeWindowUnlocked(profileId);
       const partition = `persist:claudedeck-p-${profileId}`;
+      this.allowedDataUrlsByPartition.delete(partition);
       const safeFolderName = /^[A-Za-z0-9_-]+$/.test(profileId)
         ? `claudedeck-p-${profileId}`
         : null;

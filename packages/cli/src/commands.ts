@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildChromiumFingerprintArgs } from '@claudedeck/fingerprint';
 import {
+  MihomoSidecarManager,
   createProfileProxyFetch,
   loadTranslatorCoreModule,
   verifyExitThroughProxy,
@@ -16,17 +17,28 @@ import {
   type TranslatorCoreSource,
 } from '@claudedeck/proxy-core';
 import {
+  ProfileRuntimeManager,
   buildClaudeCodeLaunchCommand,
   deriveProfileNetworkAllocation,
   detectLimactlBinary,
   materializeProfileBundle,
   renderFailClosedNftables,
   selectNextClaudeAccount,
+  type GuestFileEntry,
+  type GuestFileExchangeRoot,
+  type GuestPackageInfoResult,
+  type LimaExecCommandFn,
+  type ListGuestFilesResult,
+  type ManageProfileSnapshotsResult,
+  type ProfileSnapshotAction,
+  type ProfileSnapshotMetadata,
+  type UpgradeGuestPackagesResult,
 } from '@claudedeck/runtime-driver';
 import {
   AccountDispatchStrategySchema,
   DeckStateSchema,
   MAX_BACKUP_PAYLOAD_BYTES,
+  ProxyNodeSchema,
   SCRYPT_N_V3,
   TranslationDirectionSchema,
   TranslationSettingsSchema,
@@ -68,7 +80,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const FALLBACK_CLI_VERSION = '0.1.7';
+const FALLBACK_CLI_VERSION = '0.2.0';
 
 function resolveCliPackageVersion(): string {
   try {
@@ -275,6 +287,15 @@ export interface ParsedCliArgs {
   noTranslateInput: boolean;
   noTranslateOutput: boolean;
   bilingual: boolean;
+  root?: GuestFileExchangeRoot;
+  subpath?: string;
+  guestFileName?: string;
+  snapshotId?: string;
+  label?: string;
+  proxyProfile?: string;
+  checkOnly: boolean;
+  noDesktop: boolean;
+  noCode: boolean;
   help: boolean;
   version: boolean;
   errors: string[];
@@ -325,6 +346,7 @@ export type CliSpawnInteractiveFn = (
 
 export interface CliRunOptions {
   dataDir?: string;
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
@@ -334,6 +356,10 @@ export interface CliRunOptions {
   limaHomeDir?: string;
   limaVmName?: string;
   limactlPath?: string;
+  autoExecLima?: boolean;
+  limaCommandRunner?: LimaExecCommandFn;
+  mihomoBinaryPath?: string;
+  runtimeManager?: ProfileRuntimeManager;
   doctorBinDirs?: readonly string[];
   windowsSystem32Dir?: string;
   verifyExitFn?: typeof verifyExitThroughProxy;
@@ -614,6 +640,65 @@ export interface CliExecReport {
   error?: string;
 }
 
+export interface CliFilesReport {
+  ok: boolean;
+  profileId: string;
+  profileName: string;
+  root: GuestFileExchangeRoot;
+  subpath: string;
+  jailRoot: string;
+  count: number;
+  entries: GuestFileEntry[];
+  error?: string;
+}
+
+export interface CliPullReport {
+  ok: boolean;
+  profileId: string;
+  profileName: string;
+  root: GuestFileExchangeRoot;
+  relativePath: string;
+  outputPath: string;
+  bytesWritten: number;
+  sha256: string;
+  error?: string;
+}
+
+export interface CliPushReport {
+  ok: boolean;
+  profileId: string;
+  profileName: string;
+  root: GuestFileExchangeRoot;
+  sourcePath: string;
+  guestPath: string;
+  bytesWritten: number;
+  error?: string;
+}
+
+export interface CliSnapshotReport {
+  ok: boolean;
+  action: ProfileSnapshotAction;
+  profileId: string;
+  profileName: string;
+  snapshot: ProfileSnapshotMetadata | null;
+  snapshots: ProfileSnapshotMetadata[];
+  error?: string;
+}
+
+export interface CliUpgradeGuestReport {
+  ok: boolean;
+  checkOnly: boolean;
+  profileId: string;
+  profileName: string;
+  dedicatedMixedPort: number;
+  proxyUrl: string;
+  proxyExitIp: string | null;
+  proxyCountryCode: string | null;
+  packageInfo?: GuestPackageInfoResult;
+  upgradeResult?: UpgradeGuestPackagesResult;
+  error?: string;
+}
+
 export function formatCliHelp(version = CLI_VERSION): string {
   return [
     `Claude-VM CLI v${version} — Anti-Detect Profile Fleet, Isolation & Dispatch Tool`,
@@ -637,6 +722,16 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '                                             Enter profile clean-room Claude Code shell (fail-closed proxy check, untouched PTY)',
     '  exec <profileIdOrName> [--json] -- <cmd> [args...]',
     '                                             Execute command inside profile clean-room namespace (shell: false, untouched PTY)',
+    '  files <profileIdOrName> [--root downloads|workspace] [--subpath <dir>] [--json]',
+    '                                             List jailed guest files inside profile Downloads or workspace root',
+    '  pull <profileIdOrName> <guestRelativePath> [--out <hostFilePath>] [--root downloads|workspace] [--json]',
+    '                                             Pull a jailed guest file to host (mode 0600, SHA-256 verified, rejects sensitive paths)',
+    '  push <profileIdOrName> <hostFilePath> [--root downloads|workspace] [--name <guestFileName>] [--json]',
+    '                                             Push a regular non-symlink host file into profile Downloads or workspace root',
+    '  snapshot <list|create|restore|delete> <profileIdOrName> [--id <snapshotId>] [--label <label>] [--json]',
+    '                                             Manage stopped profile home checkpoints (list, create, restore, delete)',
+    '  upgrade-guest --proxy-profile <profileIdOrName> [--check-only] [--no-desktop] [--no-code] [--json]',
+    '                                             Verify egress via temporary Mihomo sidecar & check or upgrade guest Claude packages',
     '  prune [--dry-run] [--yes] [--include-browser-cache] [--data-dir <path>] [--json]',
     '                                             Preview or reclaim orphaned runtimes, stale Mihomo/temp dirs & optional browser caches',
     '  backup export --out <file> [--profile <idOrName>]... (--passphrase-file <path> | --passphrase-env <VAR>) [--json]',
@@ -662,6 +757,17 @@ export function formatCliHelp(version = CLI_VERSION): string {
     '  --no-translate-input                       Send prompt verbatim to guest Claude Code without host input translation',
     '  --no-translate-output                      Return guest Claude Code stdout verbatim without host output translation',
     '  --bilingual                                Print both English original and Chinese translation in claude-vm ask',
+    '',
+    'File Exchange, Snapshot & Guest Upgrade Options:',
+    '  --root <downloads|workspace>               Guest jailed root for files/pull/push (default: downloads)',
+    '  --subpath <dir>                            Relative directory inside guest root for claude-vm files',
+    '  --name <guestFileName>                     Destination filename inside guest root for claude-vm push',
+    '  --id <snapshotId>                          Snapshot identifier (snap-...) for snapshot create/restore/delete',
+    '  --label <label>                            Human-readable checkpoint label for snapshot create',
+    '  --proxy-profile <profileIdOrName>          Profile whose dedicated proxy routes claude-vm upgrade-guest',
+    '  --check-only                               Check installed & latest guest Claude versions without upgrading',
+    '  --no-desktop                               Skip upgrading Claude Desktop during claude-vm upgrade-guest',
+    '  --no-code                                  Skip upgrading Claude Code CLI during claude-vm upgrade-guest',
     '',
     'Prune Options:',
     '  --dry-run                                  Preview reclaimable bytes without deleting anything (default unless --yes is passed)',
@@ -727,6 +833,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     noTranslateInput: false,
     noTranslateOutput: false,
     bilingual: false,
+    checkOnly: false,
+    noDesktop: false,
+    noCode: false,
     help: false,
     version: false,
     errors: [],
@@ -994,6 +1103,64 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         }
         break;
       }
+      case '--root': {
+        const val = readFlagValue('--root', inlineValue, indexRef);
+        if (val !== undefined) {
+          const lower = val.trim().toLowerCase();
+          if (lower === 'downloads' || lower === 'workspace') {
+            result.root = lower;
+          } else {
+            result.errors.push(
+              `Flag --root must be "downloads" or "workspace", got "${val}".`,
+            );
+          }
+        }
+        break;
+      }
+      case '--subpath': {
+        const val = readFlagValue('--subpath', inlineValue, indexRef);
+        if (val !== undefined) {
+          result.subpath = val;
+        }
+        break;
+      }
+      case '--name': {
+        const val = readFlagValue('--name', inlineValue, indexRef);
+        if (val !== undefined) {
+          result.guestFileName = val;
+        }
+        break;
+      }
+      case '--id': {
+        const val = readFlagValue('--id', inlineValue, indexRef);
+        if (val !== undefined) {
+          result.snapshotId = val;
+        }
+        break;
+      }
+      case '--label': {
+        const val = readFlagValue('--label', inlineValue, indexRef);
+        if (val !== undefined) {
+          result.label = val;
+        }
+        break;
+      }
+      case '--proxy-profile': {
+        const val = readFlagValue('--proxy-profile', inlineValue, indexRef);
+        if (val !== undefined) {
+          result.proxyProfile = val;
+        }
+        break;
+      }
+      case '--check-only':
+        result.checkOnly = true;
+        break;
+      case '--no-desktop':
+        result.noDesktop = true;
+        break;
+      case '--no-code':
+        result.noCode = true;
+        break;
       default:
         result.errors.push(`Unknown flag "${flag}".`);
         break;
@@ -1023,6 +1190,9 @@ function toAuditProxyNodes(nodes: readonly SanitizedProxyNode[]): ProxyNode[] {
     secretRefId: null,
     latencyMs: node.latencyMs,
     lastError: node.lastError,
+    verifiedExitIp: null,
+    verifiedCountryCode: null,
+    verifiedTimezone: null,
   }));
 }
 
@@ -4836,21 +5006,51 @@ function resolveCliLimaDirectories(
       limaHome: path.join(rootDir, 'lima'),
     };
   }
-  const rootDir = path.join(options.tmpDir ?? os.tmpdir(), 'claudedeck-lima-home');
+  const dirName =
+    typeof process.getuid === 'function'
+      ? `claudedeck-lima-home-${String(process.getuid())}`
+      : 'claudedeck-lima-home';
+  const rootDir = path.join(options.tmpDir ?? os.tmpdir(), dirName);
   return {
     rootDir,
     limaHome: path.join(rootDir, 'lima'),
   };
 }
 
-function buildCleanLimaHostEnv(params: {
+async function prepareCliLimaDirectories(
+  options: CliRunOptions,
+  platform: NodeJS.Platform,
+): Promise<{ rootDir: string; limaHome: string }> {
+  const { rootDir, limaHome } = resolveCliLimaDirectories(options, platform);
+  const tmpDir = path.join(rootDir, 'tmp');
+  const ensureSafeOwnedLimaDir = async (dirPath: string, label: string): Promise<void> => {
+    await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+    const st = await fs.promises.lstat(dirPath);
+    if (
+      st.isSymbolicLink() ||
+      !st.isDirectory() ||
+      (typeof process.getuid === 'function' && st.uid !== process.getuid())
+    ) {
+      throw new Error(
+        `Security violation: ${label} is a symbolic link, non-directory, or owned by another user.`,
+      );
+    }
+    await fs.promises.chmod(dirPath, 0o700);
+  };
+  await ensureSafeOwnedLimaDir(rootDir, 'Lima root directory');
+  await ensureSafeOwnedLimaDir(limaHome, 'Lima home directory');
+  await ensureSafeOwnedLimaDir(tmpDir, 'Lima scratch tmp directory');
+  return { rootDir, limaHome };
+}
+
+async function buildCleanLimaHostEnv(params: {
   options: CliRunOptions;
   platform: NodeJS.Platform;
   effectiveHomeDir: string;
   profile: Profile;
   dataDir?: string;
-}): { limaEnv: Record<string, string>; limaHome: string } {
-  const { rootDir, limaHome } = resolveCliLimaDirectories(params.options, params.platform);
+}): Promise<{ limaEnv: Record<string, string>; limaHome: string }> {
+  const { rootDir, limaHome } = await prepareCliLimaDirectories(params.options, params.platform);
   const candidateTz =
     params.profile.geo.resolvedTimezone && isValidIanaTimezone(params.profile.geo.resolvedTimezone)
       ? params.profile.geo.resolvedTimezone
@@ -5520,7 +5720,7 @@ async function handleAskCommand(
       hasInjectedGuestRunner,
       state.dataDir,
     );
-    const { limaEnv } = buildCleanLimaHostEnv({
+    const { limaEnv } = await buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
@@ -5715,7 +5915,7 @@ async function handleShellCommand(
       options.spawnImpl !== undefined,
       state.dataDir,
     );
-    const { limaEnv } = buildCleanLimaHostEnv({
+    const { limaEnv } = await buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
@@ -5864,7 +6064,7 @@ async function handleExecCommand(
       hasInjectedRunner,
       state.dataDir,
     );
-    const { limaEnv } = buildCleanLimaHostEnv({
+    const { limaEnv } = await buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
@@ -6015,6 +6215,1262 @@ async function handleExecCommand(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Operator Commands: File Exchange, Snapshots & Guest Package Upgrade
+// (`claude-vm files`, `claude-vm pull`, `claude-vm push`, `claude-vm snapshot`, `claude-vm upgrade-guest`)
+// ---------------------------------------------------------------------------
+
+const SENSITIVE_HOME_REL_PATHS: readonly string[] = [
+  '.ssh',
+  '.gnupg',
+  '.claude',
+  '.claude.json',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+  path.join('.config', 'Claude'),
+  path.join('.config', 'gcloud'),
+  path.join('.config', 'gh'),
+  path.join('Library', 'Keychains'),
+];
+
+const SENSITIVE_SYSTEM_ROOT_PATHS: readonly string[] = [
+  '/etc',
+  '/private/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/System',
+  '/Library',
+  'C:\\Windows',
+];
+
+function createCliRuntimeManager(
+  state: CliDeckState,
+  options: CliRunOptions,
+  effectiveHomeDir: string,
+  platform: NodeJS.Platform,
+): ProfileRuntimeManager {
+  if (options.runtimeManager) {
+    return options.runtimeManager;
+  }
+  const managedLimaBinDirs = resolveSafeManagedLimaBinDirs(state.dataDir, platform);
+  const limaHomeRoot =
+    options.limaHomeDir && options.limaHomeDir.trim().length > 0
+      ? resolveCliLimaDirectories(options, platform).rootDir
+      : undefined;
+  const limactlOverride =
+    options.limactlPath !== undefined
+      ? options.limactlPath
+      : options.limaCommandRunner !== undefined
+        ? platform === 'win32'
+          ? 'limactl.exe'
+          : 'limactl'
+        : undefined;
+  const verifyFn = options.verifyExitFn ?? verifyExitThroughProxy;
+
+  return new ProfileRuntimeManager({
+    workRootDir: state.dataDir,
+    verifyEgress: (profile) =>
+      verifyFn({
+        proxyHost: '127.0.0.1',
+        mixedPort: profile.proxy.dedicatedMixedPort,
+        proxyProtocol: 'http',
+        expectedCountryCode: profile.proxy.expectedCountryCode,
+        localeMode: profile.geo.localeMode,
+      }),
+    autoExecLima: options.autoExecLima ?? true,
+    extraBinDirs: managedLimaBinDirs,
+    ...(limaHomeRoot !== undefined ? { limaHomeDir: limaHomeRoot } : {}),
+    limaVmName: options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME,
+    hostHomeDir: effectiveHomeDir,
+    hostUsername: getSafeHostUsername(),
+    ...(limactlOverride !== undefined ? { limactlBinaryOverride: limactlOverride } : {}),
+    ...(options.limaCommandRunner !== undefined
+      ? { limaCommandRunner: options.limaCommandRunner }
+      : {}),
+    healthMonitorIntervalMs: 0,
+  });
+}
+
+function resolveRealPathThroughExistingAncestor(targetPath: string): string {
+  const absTarget = path.resolve(targetPath);
+  const trailingSegments: string[] = [];
+  let cursor = absTarget;
+
+  for (;;) {
+    try {
+      const realExisting = fs.realpathSync(cursor);
+      return trailingSegments.length > 0
+        ? path.join(realExisting, ...trailingSegments.reverse())
+        : realExisting;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return absTarget;
+      }
+      trailingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isPathEqualOrInside(
+  candidatePath: string,
+  protectedPrefix: string,
+  caseInsensitive: boolean,
+): boolean {
+  const normCandidate = candidatePath.replace(/[\\/]+$/, '');
+  const normPrefix = protectedPrefix.replace(/[\\/]+$/, '');
+  if (!normCandidate || !normPrefix) return false;
+  const lhs = caseInsensitive ? normCandidate.toLowerCase() : normCandidate;
+  const rhs = caseInsensitive ? normPrefix.toLowerCase() : normPrefix;
+  if (lhs === rhs) return true;
+  return lhs.startsWith(`${rhs}${path.sep}`) || lhs.startsWith(`${rhs}/`);
+}
+
+function assertSafeHostOperatorPath(params: {
+  targetPath: string;
+  mode: 'pull-dest' | 'push-src';
+  state: CliDeckState;
+  options: CliRunOptions;
+  effectiveHomeDir: string;
+}): void {
+  const { targetPath, mode, state, options, effectiveHomeDir } = params;
+  const platform = options.platform ?? process.platform;
+  const caseInsensitive = platform === 'win32' || platform === 'darwin';
+  const resolvedTarget = path.resolve(targetPath);
+  const canonicalTarget = resolveRealPathThroughExistingAncestor(resolvedTarget);
+  const displayPath = redactHostHome(resolvedTarget, effectiveHomeDir);
+
+  const parsedRoot = path.parse(resolvedTarget).root;
+  if (resolvedTarget === parsedRoot || canonicalTarget === path.parse(canonicalTarget).root) {
+    throw new Error(`Security violation: refusing to access filesystem root "${displayPath}".`);
+  }
+
+  const addResolvedAndReal = (bucket: Set<string>, rawDir: string) => {
+    const abs = path.resolve(rawDir);
+    bucket.add(abs);
+    try {
+      bucket.add(fs.realpathSync(abs));
+    } catch {
+      // Directory may not exist yet in tests
+    }
+  };
+
+  const homeBases = new Set<string>();
+  addResolvedAndReal(homeBases, effectiveHomeDir);
+  if (options.homeDir === undefined) {
+    addResolvedAndReal(homeBases, os.homedir());
+  }
+
+  for (const hb of homeBases) {
+    const cmpHb = caseInsensitive ? hb.toLowerCase() : hb;
+    for (const candidate of [resolvedTarget, canonicalTarget]) {
+      const cmpCand = caseInsensitive ? candidate.toLowerCase() : candidate;
+      if (cmpCand === cmpHb) {
+        throw new Error(
+          `Security violation: refusing to target host home directory "${displayPath}" directly.`,
+        );
+      }
+    }
+    for (const relSensitive of SENSITIVE_HOME_REL_PATHS) {
+      const sensitivePrefix = path.join(hb, relSensitive);
+      if (
+        isPathEqualOrInside(resolvedTarget, sensitivePrefix, caseInsensitive) ||
+        isPathEqualOrInside(canonicalTarget, sensitivePrefix, caseInsensitive)
+      ) {
+        throw new Error(
+          `Security violation: refusing to access sensitive host path "${displayPath}".`,
+        );
+      }
+    }
+  }
+
+  const dataDirBases = new Set<string>();
+  addResolvedAndReal(dataDirBases, state.dataDir);
+  for (const db of dataDirBases) {
+    if (
+      isPathEqualOrInside(resolvedTarget, db, caseInsensitive) ||
+      isPathEqualOrInside(canonicalTarget, db, caseInsensitive)
+    ) {
+      throw new Error(
+        `Security violation: refusing to target Claude-VM data directory "${displayPath}".`,
+      );
+    }
+  }
+
+  for (const sysRoot of SENSITIVE_SYSTEM_ROOT_PATHS) {
+    if (
+      isPathEqualOrInside(resolvedTarget, sysRoot, caseInsensitive) ||
+      isPathEqualOrInside(canonicalTarget, sysRoot, caseInsensitive)
+    ) {
+      throw new Error(
+        `Security violation: refusing to target protected system path "${displayPath}".`,
+      );
+    }
+  }
+
+  if (mode === 'pull-dest') {
+    for (const checkCandidate of new Set([resolvedTarget, canonicalTarget])) {
+      let existingStat: fs.Stats | null = null;
+      try {
+        existingStat = fs.lstatSync(checkCandidate);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (existingStat !== null) {
+        if (existingStat.isSymbolicLink()) {
+          throw new Error(
+            `Security violation: refusing to overwrite symbolic link "${displayPath}".`,
+          );
+        }
+        if (existingStat.isDirectory()) {
+          throw new Error(`Security violation: refusing to overwrite directory "${displayPath}".`);
+        }
+        if (!existingStat.isFile()) {
+          throw new Error(
+            `Security violation: destination "${displayPath}" exists and is not a regular file.`,
+          );
+        }
+      }
+    }
+  }
+}
+
+function normalizeAndValidateCliGuestRelPath(rawRelPath: string): {
+  normalized: string;
+  baseName: string;
+} {
+  if (rawRelPath.includes('\0') || rawRelPath.includes('\r') || rawRelPath.includes('\n')) {
+    throw new Error('Security violation: guestRelativePath contains control or NUL characters.');
+  }
+  if (rawRelPath.includes('\\')) {
+    throw new Error('Security violation: guestRelativePath must not contain backslashes.');
+  }
+  const trimmed = rawRelPath.trim();
+  if (!trimmed) {
+    throw new Error('guestRelativePath must be a non-empty relative path.');
+  }
+  if (trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error('Security violation: guestRelativePath must be relative, not absolute.');
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..')) {
+    throw new Error(
+      'Security violation: guestRelativePath must not contain empty, ".", or ".." traversal segments.',
+    );
+  }
+  const baseName = segments[segments.length - 1]!;
+  if (!baseName || baseName === '.' || baseName === '..') {
+    throw new Error('Invalid guestRelativePath basename.');
+  }
+  return {
+    normalized: segments.join('/'),
+    baseName,
+  };
+}
+
+export async function handleFilesCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions = {},
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm files <profileIdOrName> [--root downloads|workspace] [--subpath <dir>] [--json]\n';
+  const selector = args.positionals[0];
+  if (!selector || args.positionals.length > 1) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const effectiveRoot: GuestFileExchangeRoot = args.root ?? 'downloads';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  try {
+    const runtimeManager = createCliRuntimeManager(state, options, effectiveHomeDir, platform);
+    const listed: ListGuestFilesResult = await runtimeManager.listGuestFiles(profile, {
+      root: effectiveRoot,
+      ...(args.subpath !== undefined ? { subpath: args.subpath } : {}),
+    });
+    const safeJailRoot = redactHostPaths(
+      listed.jailRoot,
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+
+    const report: CliFilesReport = {
+      ok: true,
+      profileId: profile.id,
+      profileName: profile.name,
+      root: listed.root,
+      subpath: listed.subpath,
+      jailRoot: safeJailRoot,
+      count: listed.entries.length,
+      entries: listed.entries,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      `Profile:   ${profile.name} (${profile.id.slice(0, 8)})`,
+      `Root:      ${listed.root}${listed.subpath ? `/${listed.subpath}` : ''} (${safeJailRoot})`,
+    ];
+
+    if (listed.entries.length === 0) {
+      lines.push('', '(empty — 0 entries)');
+    } else {
+      lines.push('');
+      const headers = ['TYPE', 'SIZE', 'MODIFIED', 'PATH'];
+      const rows = listed.entries.map((entry) => [
+        entry.kind === 'directory' ? 'dir' : 'file',
+        entry.kind === 'directory' ? '-' : formatByteSize(entry.sizeBytes),
+        entry.modifiedAt,
+        entry.relativePath,
+      ]);
+      lines.push(formatAsciiTable(headers, rows));
+    }
+
+    return {
+      exitCode: 0,
+      stdout: `${lines.join('\n')}\n`,
+      stderr: '',
+    };
+  } catch (err) {
+    const safeErr = redactHostPaths(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliFilesReport = {
+        ok: false,
+        profileId: profile.id,
+        profileName: profile.name,
+        root: effectiveRoot,
+        subpath: args.subpath ?? '',
+        jailRoot: '',
+        count: 0,
+        entries: [],
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+}
+
+export async function handlePullCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions = {},
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm pull <profileIdOrName> <guestRelativePath> [--out <hostFilePath>] [--root downloads|workspace] [--json]\n';
+  const selector = args.positionals[0];
+  const rawGuestRel = args.positionals[1];
+  if (!selector || !rawGuestRel || args.positionals.length > 2) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const effectiveCwd = options.cwd ?? process.cwd();
+  const platform = options.platform ?? process.platform;
+  const effectiveRoot: GuestFileExchangeRoot = args.root ?? 'downloads';
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  let displayOutPath = args.outFile
+    ? redactHostHome(path.resolve(effectiveCwd, args.outFile), effectiveHomeDir)
+    : '';
+
+  try {
+    const { normalized: normalizedRelPath, baseName } =
+      normalizeAndValidateCliGuestRelPath(rawGuestRel);
+    const resolvedOut =
+      args.outFile !== undefined
+        ? path.resolve(effectiveCwd, args.outFile)
+        : path.resolve(effectiveCwd, baseName);
+    displayOutPath = redactHostHome(resolvedOut, effectiveHomeDir);
+
+    assertSafeHostOperatorPath({
+      targetPath: resolvedOut,
+      mode: 'pull-dest',
+      state,
+      options,
+      effectiveHomeDir,
+    });
+
+    const runtimeManager = createCliRuntimeManager(state, options, effectiveHomeDir, platform);
+    const pulled = await runtimeManager.pullGuestFileToHost(profile, {
+      root: effectiveRoot,
+      relativePath: normalizedRelPath,
+      destHostFilePath: resolvedOut,
+    });
+
+    const report: CliPullReport = {
+      ok: true,
+      profileId: profile.id,
+      profileName: profile.name,
+      root: effectiveRoot,
+      relativePath: normalizedRelPath,
+      outputPath: displayOutPath,
+      bytesWritten: pulled.bytesWritten,
+      sha256: pulled.sha256,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      'Pulled Guest File to Host',
+      `Profile:       ${profile.name} (${profile.id.slice(0, 8)})`,
+      `Guest Source:  ${effectiveRoot}/${normalizedRelPath}`,
+      `Output Path:   ${displayOutPath}`,
+      `Bytes Written: ${pulled.bytesWritten} (${formatByteSize(pulled.bytesWritten)})`,
+      `SHA-256:       ${pulled.sha256}`,
+    ];
+
+    return {
+      exitCode: 0,
+      stdout: `${lines.join('\n')}\n`,
+      stderr: '',
+    };
+  } catch (err) {
+    const safeErr = redactHostPaths(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliPullReport = {
+        ok: false,
+        profileId: profile.id,
+        profileName: profile.name,
+        root: effectiveRoot,
+        relativePath: rawGuestRel,
+        outputPath: displayOutPath,
+        bytesWritten: 0,
+        sha256: '',
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+}
+
+export async function handlePushCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions = {},
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm push <profileIdOrName> <hostFilePath> [--root downloads|workspace] [--name <guestFileName>] [--json]\n';
+  const selector = args.positionals[0];
+  const rawHostPath = args.positionals[1];
+  if (!selector || !rawHostPath || args.positionals.length > 2) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const effectiveCwd = options.cwd ?? process.cwd();
+  const platform = options.platform ?? process.platform;
+  const effectiveRoot: GuestFileExchangeRoot = args.root ?? 'downloads';
+  const resolvedHostFile = path.resolve(effectiveCwd, rawHostPath);
+  const displaySourcePath = redactHostHome(resolvedHostFile, effectiveHomeDir);
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  try {
+    assertSafeHostOperatorPath({
+      targetPath: resolvedHostFile,
+      mode: 'push-src',
+      state,
+      options,
+      effectiveHomeDir,
+    });
+
+    const runtimeManager = createCliRuntimeManager(state, options, effectiveHomeDir, platform);
+    const pushed = await runtimeManager.pushHostFileToGuest(profile, {
+      hostFilePath: resolvedHostFile,
+      root: effectiveRoot,
+      ...(args.guestFileName !== undefined ? { guestFileName: args.guestFileName } : {}),
+    });
+
+    const report: CliPushReport = {
+      ok: true,
+      profileId: profile.id,
+      profileName: profile.name,
+      root: effectiveRoot,
+      sourcePath: displaySourcePath,
+      guestPath: pushed.guestPath,
+      bytesWritten: pushed.bytesWritten,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      'Pushed Host File to Guest',
+      `Profile:       ${profile.name} (${profile.id.slice(0, 8)})`,
+      `Host Source:   ${displaySourcePath}`,
+      `Guest Path:    ${pushed.guestPath}`,
+      `Bytes Written: ${pushed.bytesWritten} (${formatByteSize(pushed.bytesWritten)})`,
+    ];
+
+    return {
+      exitCode: 0,
+      stdout: `${lines.join('\n')}\n`,
+      stderr: '',
+    };
+  } catch (err) {
+    const safeErr = redactHostPaths(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliPushReport = {
+        ok: false,
+        profileId: profile.id,
+        profileName: profile.name,
+        root: effectiveRoot,
+        sourcePath: displaySourcePath,
+        guestPath: '',
+        bytesWritten: 0,
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+}
+
+export async function handleSnapshotCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions = {},
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm snapshot <list|create|restore|delete> <profileIdOrName> [--id <snapshotId>] [--label <label>] [--json]\n';
+  const rawAction = args.positionals[0]?.trim().toLowerCase();
+  const selector = args.positionals[1];
+
+  if (
+    rawAction !== 'list' &&
+    rawAction !== 'create' &&
+    rawAction !== 'restore' &&
+    rawAction !== 'delete'
+  ) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `${rawAction ? `Unknown snapshot subcommand "${rawAction}".\n` : 'Missing snapshot subcommand (expected list, create, restore, or delete).\n'}${usageLine}`,
+    };
+  }
+  const action: ProfileSnapshotAction = rawAction;
+
+  if (!selector || args.positionals.length > 2) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+
+  if (
+    (action === 'restore' || action === 'delete') &&
+    (!args.snapshotId || args.snapshotId.trim().length === 0)
+  ) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `Missing required flag --id <snapshotId> for "snapshot ${action}".\n${usageLine}`,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, selector);
+  } catch (err) {
+    const safeMsg = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  try {
+    if (action !== 'list' && ACTIVE_PRUNE_BLOCKING_STATUSES.has(profile.status)) {
+      throw new Error(
+        `Fail-closed: Cannot ${action} snapshot for profile "${profile.name}" (${profile.id.slice(0, 8)}) while its status is "${profile.status}". Stop the profile runtime first.`,
+      );
+    }
+
+    const runtimeManager = createCliRuntimeManager(state, options, effectiveHomeDir, platform);
+    const snapRes: ManageProfileSnapshotsResult = await runtimeManager.manageProfileSnapshots(
+      profile,
+      {
+        action,
+        ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+        ...(args.label !== undefined ? { label: args.label } : {}),
+      },
+    );
+
+    const report: CliSnapshotReport = {
+      ok: true,
+      action: snapRes.action,
+      profileId: profile.id,
+      profileName: profile.name,
+      snapshot: snapRes.snapshot,
+      snapshots: snapRes.snapshots,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      `Profile Snapshot — ${action.toUpperCase()}`,
+      `Profile:       ${profile.name} (${profile.id.slice(0, 8)})`,
+    ];
+
+    if (snapRes.snapshot) {
+      lines.push(
+        `Snapshot ID:   ${snapRes.snapshot.snapshotId}`,
+        `Label:         ${snapRes.snapshot.label}`,
+        `Size:          ${formatByteSize(snapRes.snapshot.sizeBytes)}`,
+        `Created At:    ${snapRes.snapshot.createdAt}`,
+      );
+    } else if (action === 'delete' && args.snapshotId) {
+      lines.push(`Deleted ID:    ${args.snapshotId}`);
+    }
+
+    lines.push(`Total Stored:  ${snapRes.snapshots.length}`);
+    if (snapRes.snapshots.length === 0) {
+      lines.push('', '(no snapshots)');
+    } else {
+      lines.push('');
+      const headers = ['SNAPSHOT ID', 'LABEL', 'SIZE', 'CREATED AT'];
+      const rows = snapRes.snapshots.map((s) => [
+        s.snapshotId,
+        s.label,
+        formatByteSize(s.sizeBytes),
+        s.createdAt,
+      ]);
+      lines.push(formatAsciiTable(headers, rows));
+    }
+
+    return {
+      exitCode: 0,
+      stdout: `${lines.join('\n')}\n`,
+      stderr: '',
+    };
+  } catch (err) {
+    const safeErr = redactHostPaths(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliSnapshotReport = {
+        ok: false,
+        action,
+        profileId: profile.id,
+        profileName: profile.name,
+        snapshot: null,
+        snapshots: [],
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  }
+}
+
+function decodeVaultFieldBytes(raw: string, expectedBytes?: number): Buffer {
+  const trimmed = raw.trim();
+  if (
+    /^[0-9a-fA-F]+$/.test(trimmed) &&
+    trimmed.length % 2 === 0 &&
+    (expectedBytes === undefined || trimmed.length === expectedBytes * 2)
+  ) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  return Buffer.from(trimmed, 'base64');
+}
+
+function loadRawProxyNodesForTemporarySidecar(dataDir: string): {
+  nodes: ProxyNode[];
+  secretStringsToScrub: string[];
+} {
+  const stateFilePath = path.join(dataDir, 'state.json');
+  const secretStringsToScrub: string[] = [];
+
+  let stateStat: fs.Stats | null = null;
+  try {
+    stateStat = fs.lstatSync(stateFilePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { nodes: [], secretStringsToScrub };
+    }
+    throw err;
+  }
+  if (!stateStat || stateStat.isSymbolicLink() || !stateStat.isFile()) {
+    throw new Error('Refusing to load proxy nodes from symlink or non-regular state.json.');
+  }
+
+  const parsedState: unknown = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+  if (!isPlainObject(parsedState) || !Array.isArray(parsedState.proxyNodes)) {
+    return { nodes: [], secretStringsToScrub };
+  }
+
+  let vaultRecords: Record<string, unknown> | null = null;
+  let vaultKeyBuf: Buffer | null = null;
+
+  try {
+    const vaultFilePath = path.join(dataDir, 'secrets.enc.json');
+    const keyFilePath = path.join(dataDir, '.vault.key');
+    if (fs.existsSync(vaultFilePath) && fs.existsSync(keyFilePath)) {
+      const vStat = fs.lstatSync(vaultFilePath);
+      const kStat = fs.lstatSync(keyFilePath);
+      if (
+        !vStat.isSymbolicLink() &&
+        vStat.isFile() &&
+        !kStat.isSymbolicLink() &&
+        kStat.isFile() &&
+        kStat.size === 32
+      ) {
+        const parsedVault: unknown = JSON.parse(fs.readFileSync(vaultFilePath, 'utf8'));
+        if (isPlainObject(parsedVault) && isPlainObject(parsedVault.records)) {
+          vaultRecords = parsedVault.records;
+          vaultKeyBuf = fs.readFileSync(keyFilePath);
+        }
+      }
+    }
+
+    const collectSecretLiterals = (val: unknown): void => {
+      if (typeof val === 'string' && val.trim().length >= 6) {
+        secretStringsToScrub.push(val);
+      } else if (Array.isArray(val)) {
+        for (const item of val) collectSecretLiterals(item);
+      } else if (isPlainObject(val)) {
+        for (const v of Object.values(val)) collectSecretLiterals(v);
+      }
+    };
+
+    const nodes: ProxyNode[] = parsedState.proxyNodes.map((rawEntry) => {
+      const node = ProxyNodeSchema.parse(rawEntry);
+      let outboundConfig = { ...node.outboundConfig };
+      if (
+        Object.keys(outboundConfig).length === 0 &&
+        node.secretRefId &&
+        vaultRecords &&
+        vaultKeyBuf &&
+        vaultKeyBuf.length === 32
+      ) {
+        const rec = vaultRecords[node.secretRefId];
+        if (
+          isPlainObject(rec) &&
+          rec.scheme === 'aes-256-gcm' &&
+          typeof rec.iv === 'string' &&
+          typeof rec.tag === 'string' &&
+          typeof rec.payload === 'string'
+        ) {
+          const ivBuf = decodeVaultFieldBytes(rec.iv, 12);
+          const tagBuf = decodeVaultFieldBytes(rec.tag, 16);
+          const cipherBuf = Buffer.from(rec.payload.trim(), 'base64');
+          const decipher = crypto.createDecipheriv('aes-256-gcm', vaultKeyBuf, ivBuf);
+          decipher.setAuthTag(tagBuf);
+          const plainJson = Buffer.concat([decipher.update(cipherBuf), decipher.final()]).toString(
+            'utf8',
+          );
+          const parsedSecret: unknown = JSON.parse(plainJson);
+          if (isPlainObject(parsedSecret)) {
+            outboundConfig = parsedSecret;
+          }
+        }
+      }
+      collectSecretLiterals(outboundConfig);
+      return {
+        ...node,
+        outboundConfig,
+      };
+    });
+
+    return { nodes, secretStringsToScrub };
+  } finally {
+    if (vaultKeyBuf) {
+      vaultKeyBuf.fill(0);
+    }
+  }
+}
+
+function resolveSafeManagedMihomoBinary(
+  dataDir: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const isWin = platform === 'win32';
+  if (!isWin && isPosixGroupOrWorldWritable(dataDir)) {
+    return undefined;
+  }
+  const exeName = isWin ? 'mihomo.exe' : 'mihomo';
+  const mihomoRoot = path.join(dataDir, 'mihomo');
+  const mihomoBinDir = path.join(mihomoRoot, 'bin');
+  if (
+    isWin ||
+    (!isPosixGroupOrWorldWritable(mihomoRoot) && !isPosixGroupOrWorldWritable(mihomoBinDir))
+  ) {
+    const candidate = path.join(mihomoBinDir, exeName);
+    if (isExecutableFileSync(candidate, platform)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export async function handleUpgradeGuestCommand(
+  state: CliDeckState,
+  args: ParsedCliArgs,
+  options: CliRunOptions = {},
+): Promise<CliCommandResult> {
+  const usageLine =
+    'Usage: claude-vm upgrade-guest --proxy-profile <profileIdOrName> [--check-only] [--no-desktop] [--no-code] [--json]\n';
+  if (!args.proxyProfile || args.proxyProfile.trim().length === 0 || args.positionals.length > 0) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: usageLine,
+    };
+  }
+  if (!args.checkOnly && args.noDesktop && args.noCode) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `Cannot combine --no-desktop and --no-code without --check-only (at least one guest package must remain enabled).\n${usageLine}`,
+    };
+  }
+
+  const effectiveHomeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+
+  let profile: Profile;
+  try {
+    profile = resolveProfileByIdOrName(state.profiles, args.proxyProfile);
+  } catch (err) {
+    const safeMsg = redactHostHome(
+      err instanceof Error ? err.message : String(err),
+      effectiveHomeDir,
+    );
+    if (args.json) {
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify({ ok: false, error: safeMsg }, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeMsg}\n`,
+    };
+  }
+
+  const mixedPort = profile.proxy.dedicatedMixedPort;
+  const guestProxyHost = platform === 'darwin' ? '192.168.5.2' : '127.0.0.1';
+  const proxyUrl = `http://${guestProxyHost}:${mixedPort}`;
+  const proxyHost = args.proxyHost ?? '127.0.0.1';
+  const boundProxy = describeBoundProxy(profile, state);
+
+  const emitUpgradeFailure = (
+    rawError: string,
+    secretsToScrub: ReadonlyArray<string | undefined> = [],
+    exitIp: string | null = null,
+    countryCode: string | null = null,
+  ): CliCommandResult => {
+    const safeErr = scrubTranslatorSecretsFromError(
+      rawError,
+      secretsToScrub,
+      effectiveHomeDir,
+      profile.authorizedMounts,
+    );
+    if (args.json) {
+      const failReport: CliUpgradeGuestReport = {
+        ok: false,
+        checkOnly: args.checkOnly,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: mixedPort,
+        proxyUrl,
+        proxyExitIp: exitIp,
+        proxyCountryCode: countryCode,
+        error: safeErr,
+      };
+      return {
+        exitCode: 1,
+        stdout: `${JSON.stringify(failReport, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `${safeErr}\n`,
+    };
+  };
+
+  if (!boundProxy.bound || profile.proxy.targetId === null) {
+    return emitUpgradeFailure(
+      `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) has no bound proxy node or chain. Direct guest package downloads are forbidden.`,
+    );
+  }
+  if (boundProxy.missingTarget) {
+    return emitUpgradeFailure(
+      `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) references missing proxy ${boundProxy.mode} "${boundProxy.targetId ?? ''}". Re-bind a valid proxy first.`,
+    );
+  }
+  if (!Number.isInteger(mixedPort) || mixedPort <= 0) {
+    return emitUpgradeFailure(
+      `Fail-closed: Profile "${profile.name}" (${profile.id.slice(0, 8)}) does not have a valid dedicatedMixedPort.`,
+    );
+  }
+
+  let tempSidecar: MihomoSidecarManager | null = null;
+  let tempSidecarWorkDir: string | null = null;
+  let secretsToScrub: string[] = [];
+  let observedExitIp: string | null = null;
+  let observedCountryCode: string | null = null;
+
+  try {
+    const probeTimeoutMs = Math.min(
+      Math.max(args.timeoutMs ?? DEFAULT_PROXY_TCP_PROBE_TIMEOUT_MS, 100),
+      10_000,
+    );
+    const probeFn = options.probeProxyPortFn ?? defaultProbeTcpPortReachable;
+    const alreadyListening = await probeFn(proxyHost, mixedPort, probeTimeoutMs);
+
+    if (!alreadyListening) {
+      const loadedNodes = loadRawProxyNodesForTemporarySidecar(state.dataDir);
+      secretsToScrub = loadedNodes.secretStringsToScrub;
+
+      tempSidecarWorkDir = await fs.promises.mkdtemp(
+        path.join(options.tmpDir ?? os.tmpdir(), 'claudedeck-cli-upgrade-mihomo-'),
+      );
+      const mihomoBinPath =
+        options.mihomoBinaryPath !== undefined
+          ? options.mihomoBinaryPath
+          : resolveSafeManagedMihomoBinary(state.dataDir, platform);
+
+      tempSidecar = new MihomoSidecarManager({
+        workDir: tempSidecarWorkDir,
+        ...(mihomoBinPath !== undefined ? { binaryPath: mihomoBinPath } : {}),
+      });
+
+      const listenAddress = '127.0.0.1';
+      const applyRes = await tempSidecar.applyConfig({
+        nodes: loadedNodes.nodes,
+        chains: state.proxyChains,
+        listenAddress,
+        profileBindings: [
+          {
+            profileId: profile.id,
+            binding: profile.proxy,
+            listenAddress,
+            primaryVerifiedCountryCode: profile.geo.resolvedCountryCode,
+            primaryVerifiedTimezone: profile.geo.resolvedTimezone,
+          },
+        ],
+      });
+
+      const listenerStarted =
+        applyRes.running || applyRes.fallbackBridgePorts.includes(mixedPort);
+      if (!listenerStarted) {
+        throw new Error(
+          `Fail-closed: Dedicated Mihomo sidecar failed to start listener on ${listenAddress}:${mixedPort}.`,
+        );
+      }
+    }
+
+    const verifyFn = options.verifyExitFn ?? verifyExitThroughProxy;
+    const egress = await verifyFn({
+      proxyHost,
+      mixedPort,
+      proxyProtocol: args.proxyProtocol ?? 'http',
+      expectedCountryCode: profile.proxy.expectedCountryCode,
+      localeMode: profile.geo.localeMode,
+      timeoutMs: args.timeoutMs,
+      endpointUrls: args.endpoint ? [args.endpoint] : undefined,
+    });
+
+    observedExitIp = egress.exitIp ?? null;
+    observedCountryCode = egress.countryCode?.trim().toUpperCase() ?? null;
+
+    if (!egress.ok) {
+      throw new Error(
+        egress.error ?? 'Fail-closed: Egress verification failed before guest package upgrade.',
+      );
+    }
+
+    const expectedCc = profile.proxy.expectedCountryCode?.trim().toUpperCase() ?? null;
+    if (expectedCc && observedCountryCode !== expectedCc) {
+      throw new Error(
+        `Fail-closed: Exit country mismatch: expected "${expectedCc}", but proxy exited in "${observedCountryCode ?? 'UNKNOWN'}"${observedExitIp ? ` (IP ${observedExitIp})` : ''}.`,
+      );
+    }
+
+    const runtimeManager = createCliRuntimeManager(state, options, effectiveHomeDir, platform);
+
+    if (args.checkOnly) {
+      const packageInfo = await runtimeManager.getGuestPackageInfo({
+        proxyUrl,
+        checkRemoteLatest: true,
+      });
+
+      const report: CliUpgradeGuestReport = {
+        ok: true,
+        checkOnly: true,
+        profileId: profile.id,
+        profileName: profile.name,
+        dedicatedMixedPort: mixedPort,
+        proxyUrl,
+        proxyExitIp: observedExitIp,
+        proxyCountryCode: observedCountryCode,
+        packageInfo,
+      };
+
+      if (args.json) {
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify(report, null, 2)}\n`,
+          stderr: '',
+        };
+      }
+
+      const lines: string[] = [
+        `Guest Package Check (via ${profile.name} / ${proxyUrl})`,
+        `Proxy Exit:      ${observedExitIp ?? '-'}${observedCountryCode ? ` (${observedCountryCode})` : ''}`,
+        `VM Status:       ${packageInfo.vmStatus}`,
+        `Claude Desktop:  ${packageInfo.claudeDesktopVersion ?? 'not installed'}`,
+        `Claude Code:     ${packageInfo.claudeCodeInstalledVersion ?? 'not installed'} (latest: ${packageInfo.claudeCodeLatestVersion ?? 'unknown'})`,
+        `Update Status:   ${packageInfo.updateAvailable ? 'UPDATE AVAILABLE' : 'up to date'}`,
+      ];
+
+      return {
+        exitCode: 0,
+        stdout: `${lines.join('\n')}\n`,
+        stderr: '',
+      };
+    }
+
+    const upgradeResult = await runtimeManager.upgradeGuestPackages({
+      proxyUrl,
+      proxyExitIp: observedExitIp,
+      upgradeClaudeDesktop: !args.noDesktop,
+      upgradeClaudeCode: !args.noCode,
+    });
+
+    const report: CliUpgradeGuestReport = {
+      ok: upgradeResult.ok,
+      checkOnly: false,
+      profileId: profile.id,
+      profileName: profile.name,
+      dedicatedMixedPort: mixedPort,
+      proxyUrl: upgradeResult.proxyUrl,
+      proxyExitIp: upgradeResult.proxyExitIp,
+      proxyCountryCode: observedCountryCode,
+      upgradeResult,
+    };
+
+    if (args.json) {
+      return {
+        exitCode: upgradeResult.ok ? 0 : 1,
+        stdout: `${JSON.stringify(report, null, 2)}\n`,
+        stderr: '',
+      };
+    }
+
+    const lines: string[] = [
+      `Guest Packages Upgraded (via ${profile.name} / ${upgradeResult.proxyUrl})`,
+      `Proxy Exit:      ${upgradeResult.proxyExitIp ?? '-'}${observedCountryCode ? ` (${observedCountryCode})` : ''}`,
+      `Claude Desktop:  ${upgradeResult.claudeDesktopVersion ?? '-'} (${upgradeResult.upgradedClaudeDesktop ? 'upgraded' : 'skipped'})`,
+      `Claude Code:     ${upgradeResult.claudeCodeInstalledVersion ?? '-'} (${upgradeResult.upgradedClaudeCode ? 'upgraded' : 'skipped'})`,
+      `Upgraded At:     ${upgradeResult.upgradedAt}`,
+    ];
+
+    return {
+      exitCode: upgradeResult.ok ? 0 : 1,
+      stdout: `${lines.join('\n')}\n`,
+      stderr: '',
+    };
+  } catch (err) {
+    return emitUpgradeFailure(
+      err instanceof Error ? err.message : String(err),
+      secretsToScrub,
+      observedExitIp,
+      observedCountryCode,
+    );
+  } finally {
+    if (tempSidecar) {
+      await tempSidecar.stop().catch(() => undefined);
+    }
+    if (tempSidecarWorkDir) {
+      await fs.promises.rm(tempSidecarWorkDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 /**
  * Pure, testable CLI command runner that parses arguments, reads state.json without
  * exposing secrets, executes the requested subcommand, and returns `{ exitCode, stdout, stderr }`.
@@ -6066,6 +7522,11 @@ export async function runCliCommand(
     'ask',
     'shell',
     'exec',
+    'files',
+    'pull',
+    'push',
+    'snapshot',
+    'upgrade-guest',
     'prune',
     'backup',
     'inspect',
@@ -6127,6 +7588,16 @@ export async function runCliCommand(
       return handleShellCommand(state, parsed, options);
     case 'exec':
       return handleExecCommand(state, parsed, options);
+    case 'files':
+      return handleFilesCommand(state, parsed, options);
+    case 'pull':
+      return handlePullCommand(state, parsed, options);
+    case 'push':
+      return handlePushCommand(state, parsed, options);
+    case 'snapshot':
+      return handleSnapshotCommand(state, parsed, options);
+    case 'upgrade-guest':
+      return handleUpgradeGuestCommand(state, parsed, options);
     case 'inspect':
       return handleInspectCommand(state, parsed, options);
     case 'dispatch':

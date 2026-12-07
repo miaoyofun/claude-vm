@@ -1,20 +1,49 @@
 import {
+  AppUpdateStatusSchema,
+  CheckAppUpdatesInputSchema,
   DropVncFilesInputSchema,
   DropVncFilesResultSchema,
+  EgressWatchdogStateSchema,
+  EmbeddedBrowserStateSnapshotSchema,
+  ExportTranslationHistoryInputSchema,
+  ExportTranslationHistoryResultSchema,
+  GetGuestPackageInfoInputSchema,
+  GuestPackageInfoResultSchema,
+  GuestTerminalOutputEventSchema,
+  GuestTerminalSessionSnapshotSchema,
+  HandoffAccountSessionInputSchema,
+  HandoffAccountSessionResultSchema,
+  InstallAppUpdateInputSchema,
+  InstallAppUpdateResultSchema,
   LimaInstallInfoSchema,
   LimaInstallResultSchema,
+  ListGuestFilesInputSchema,
+  ListGuestFilesResultSchema,
+  ManageEgressWatchdogInputSchema,
+  ManageEmbeddedBrowserInputSchema,
+  ManageGuestTerminalInputSchema,
+  ManageProfileSnapshotsInputSchema,
+  ManageProfileSnapshotsResultSchema,
   OpenHostTerminalResultSchema,
   PrepareBaseVmInputSchema,
   PrepareBaseVmResultSchema,
   ProfileTranslationStreamSnapshotSchema,
+  ProvisionRemoteVpsInputSchema,
+  ProvisionRemoteVpsResultSchema,
+  PullGuestFileInputSchema,
+  PullGuestFileResultSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
   TranslatedStreamBlockSchema,
   TranslationSettingsSchema,
   TranslationStateSnapshotSchema,
+  UpdateProxySourceInputSchema,
   UpdateTranslationSettingsInputSchema,
+  UpgradeGuestPackagesInputSchema,
+  UpgradeGuestPackagesResultSchema,
   VncTranslatorControlCommandSchema,
   VncTranslatorControlResultSchema,
+  WorkbenchNavigationEventSchema,
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
   getDefaultLocaleForMode,
@@ -23,9 +52,11 @@ import {
   resolveAlignedGeoLocale,
   type AccountDispatchDecision,
   type AddManualProxyInput,
+  type AppUpdateStatus,
   type AuthorizedMount,
   type BaseVmStatus,
   type BatchProfileEgressEntry,
+  type CheckAppUpdatesInput,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type CustomTranslationChannel,
@@ -33,22 +64,48 @@ import {
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
+  type EgressWatchdogAlert,
+  type EgressWatchdogState,
+  type EmbeddedBrowserBounds,
+  type EmbeddedBrowserRedirectSource,
+  type EmbeddedBrowserStateSnapshot,
+  type EmbeddedBrowserTab,
+  type EmbeddedOAuthRelayEvent,
   type ExportProfilesBackupInput,
+  type ExportTranslationHistoryInput,
+  type ExportTranslationHistoryResult,
   type FingerprintIdentity,
   type FleetAuditFinding,
   type FleetAuditReport,
+  type GetGuestPackageInfoInput,
+  type GuestFileEntry,
+  type GuestPackageInfoResult,
+  type GuestTerminalOutputEvent,
+  type GuestTerminalSessionSnapshot,
+  type HandoffAccountSessionInput,
+  type HandoffAccountSessionResult,
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallAppUpdateInput,
+  type InstallAppUpdateResult,
   type InstallLimaInput,
   type InstallMihomoInput,
   type IsolatedWindowInfo,
+  type IsolatedWindowTarget,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
   type LimaInstallInfo,
   type LimaInstallResult,
+  type ListGuestFilesInput,
+  type ListGuestFilesResult,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
+  type ManageEgressWatchdogInput,
+  type ManageEmbeddedBrowserInput,
+  type ManageGuestTerminalInput,
+  type ManageProfileSnapshotsInput,
+  type ManageProfileSnapshotsResult,
   type MihomoInstallInfo,
   type MihomoInstallResult,
   type OpenHostTerminalResult,
@@ -57,13 +114,18 @@ import {
   type PrepareBaseVmResult,
   type Profile,
   type ProfileDiagnosticsReport,
+  type ProfileSnapshotEntry,
   type ProfileTranslationStreamSnapshot,
+  type ProvisionRemoteVpsInput,
+  type ProvisionRemoteVpsResult,
   type ProxiesStateSnapshot,
   type ProxyChain,
   type ProxyNode,
   type ProxySource,
   type PruneCachesInput,
   type PruneCachesResult,
+  type PullGuestFileInput,
+  type PullGuestFileResult,
   type ReadJailedMountFileInput,
   type RefreshProxySourceResult,
   type ResetIdentityMode,
@@ -71,6 +133,7 @@ import {
   type SaveProxyChainInput,
   type StorageCategoryEntry,
   type StorageDiagnosticsReport,
+  type SubscriptionQuotaInfo,
   type TranslateTextInput,
   type TranslateTextResult,
   type TranslatedStreamBlock,
@@ -78,12 +141,17 @@ import {
   type TranslationStateSnapshot,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type UpdateProxySourceInput,
   type UpdateTranslationSettingsInput,
+  type UpgradeGuestPackagesInput,
+  type UpgradeGuestPackagesResult,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
   type VncTranslatorControlCommand,
   type VncTranslatorControlResult,
+  type WorkbenchNavigationEvent,
   type WorkbenchSurface,
+  type WorkbenchViewId,
 } from '@claudedeck/shared';
 import {
   validateMountPathClientPreview,
@@ -177,6 +245,7 @@ function synthesizeMockFingerprint(
     hardwareUuid: globalThis.crypto.randomUUID(),
     macAddress: mac1,
     gatewayMacAddress: mac2,
+    ...(overrides?.osPersona ? { osPersona: overrides.osPersona } : {}),
     smbios: {
       vendor: hw.vendor,
       productModel: hw.model,
@@ -553,6 +622,21 @@ const MOCK_PINNED_MIHOMO_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const MOCK_PINNED_LIMA_SHA256 =
   '8f4d9c7e2b1a6f3058d2e1c4a9b7f6e50123456789abcdef0123456789abcdef';
+const MOCK_PINNED_APP_UPDATE_SHA256 =
+  '4a7c8b2e9f1d603582c1e7a9b4d8f2061234567890abcdef1234567890abcdef';
+
+function buildMockSubscriptionQuota(refreshSeq = 0): SubscriptionQuotaInfo {
+  const uploadBytes = 4_294_967_296 + refreshSeq * 67_108_864;
+  const downloadBytes = 38_654_705_664 + refreshSeq * 268_435_456;
+  const totalBytes = 214_748_364_800; // 200 GiB
+  const expireAt = new Date(Date.now() + 42 * 86_400_000).toISOString();
+  return {
+    uploadBytes,
+    downloadBytes,
+    totalBytes,
+    expireAt,
+  };
+}
 
 function getMockLocalDateKey(now = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -869,8 +953,258 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     string,
     { blocks: TranslatedStreamBlock[]; updatedAt: string }
   >();
+  const mockDroppedGuestFilesByProfile = new Map<string, GuestFileEntry[]>();
+  const mockSnapshotsByProfile = new Map<
+    string,
+    Array<{ entry: ProfileSnapshotEntry; state: Profile }>
+  >();
+  let mockClaudeDesktopVersion = '0.9.2';
+  let mockClaudeCodeVersion = '1.0.24';
+  const mockClaudeCodeLatestVersion = '1.0.27';
+  let mockCurrentAppVersion = '0.2.0';
+  const mockLatestAppVersion = '0.2.1';
+  let mockWatchdogTotalSweeps = 0;
+  let mockWatchdogLastSweepAt: string | null = null;
+  let mockWatchdogTotalSeveredCount = 0;
+  let mockWatchdogAlerts: EgressWatchdogAlert[] = [];
   const stateListeners = new Set<() => void>();
   const vncControlListeners = new Set<(cmd: VncTranslatorControlCommand) => void>();
+  const embeddedBrowserListeners = new Set<(state: EmbeddedBrowserStateSnapshot) => void>();
+  const workbenchNavigateListeners = new Set<(event: WorkbenchNavigationEvent) => void>();
+  const guestTerminalListeners = new Set<(event: GuestTerminalOutputEvent) => void>();
+
+  interface MockEmbeddedTabInternal extends EmbeddedBrowserTab {
+    history: string[];
+    historyIndex: number;
+  }
+
+  interface MockEmbeddedBrowserSession {
+    activeTabId: string | null;
+    viewportVisible: boolean;
+    bounds: EmbeddedBrowserBounds;
+    tabs: MockEmbeddedTabInternal[];
+    lastOAuthEvent: EmbeddedOAuthRelayEvent | null;
+  }
+
+  interface MockGuestTerminalSession {
+    sessionId: string | null;
+    running: boolean;
+    cols: number;
+    rows: number;
+    bufferedOutput: string;
+    lineBuffer: string;
+  }
+
+  const mockEmbeddedBrowsers = new Map<string, MockEmbeddedBrowserSession>();
+  const mockGuestTerminals = new Map<string, MockGuestTerminalSession>();
+
+  const emitEmbeddedBrowserState = (snapshot: EmbeddedBrowserStateSnapshot): void => {
+    for (const listener of embeddedBrowserListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  };
+
+  const emitWorkbenchNavigation = (event: WorkbenchNavigationEvent): void => {
+    const validated = WorkbenchNavigationEventSchema.parse(event);
+    for (const listener of workbenchNavigateListeners) {
+      try {
+        listener(validated);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  };
+
+  const emitGuestTerminalEvent = (event: GuestTerminalOutputEvent): void => {
+    const validated = GuestTerminalOutputEventSchema.parse(event);
+    for (const listener of guestTerminalListeners) {
+      try {
+        listener(validated);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  };
+
+  const getOrCreateMockEmbeddedBrowserSession = (profileId: string): MockEmbeddedBrowserSession => {
+    let session = mockEmbeddedBrowsers.get(profileId);
+    if (!session) {
+      session = {
+        activeTabId: null,
+        viewportVisible: false,
+        bounds: { x: 0, y: 0, width: 0, height: 0 },
+        tabs: [],
+        lastOAuthEvent: null,
+      };
+      mockEmbeddedBrowsers.set(profileId, session);
+    }
+    return session;
+  };
+
+  const buildMockEmbeddedBrowserSnapshot = (profile: Profile): EmbeddedBrowserStateSnapshot => {
+    const session = getOrCreateMockEmbeddedBrowserSession(profile.id);
+    const countryGuardOk =
+      !profile.proxy.expectedCountryCode ||
+      profile.geo.resolvedCountryCode === profile.proxy.expectedCountryCode;
+    const cdpOverridesApplied = Boolean(
+      profile.proxy.targetId &&
+        profile.geo.resolvedExitIp &&
+        profile.geo.resolvedTimezone &&
+        countryGuardOk,
+    );
+    const tabs: EmbeddedBrowserTab[] = session.tabs.map((tab) => ({
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      isLoading: tab.isLoading,
+      canGoBack: tab.historyIndex > 0,
+      canGoForward: tab.historyIndex < tab.history.length - 1,
+      unreadRedirect: tab.unreadRedirect,
+      redirectSource: tab.redirectSource,
+      createdAt: tab.createdAt,
+    }));
+    const unreadRedirectCount = tabs.filter((t) => t.unreadRedirect).length;
+
+    return EmbeddedBrowserStateSnapshotSchema.parse({
+      profileId: profile.id,
+      partition: `persist:claudedeck-${profile.id}`,
+      proxyPort: profile.proxy.dedicatedMixedPort,
+      appliedTz: profile.geo.resolvedTimezone,
+      appliedLocale: profile.geo.resolvedBrowserLang,
+      cdpOverridesApplied,
+      activeTabId: session.activeTabId,
+      unreadRedirectCount,
+      viewportVisible: session.viewportVisible,
+      tabs,
+      lastOAuthEvent: session.lastOAuthEvent,
+    });
+  };
+
+  const deriveMockPageTitle = (url: string): string => {
+    if (url === 'self-test' || url.startsWith('claudedeck://self-test')) {
+      return 'Anti-Detect Fingerprint Self-Test';
+    }
+    if (url.startsWith('claude://')) {
+      return 'Claude Desktop OAuth Handoff';
+    }
+    try {
+      const u = new URL(url);
+      if (u.hostname === 'www.google.com' || u.hostname === 'google.com') {
+        return u.pathname === '/search' ? 'Google Search' : 'Google';
+      }
+      if (u.hostname.includes('claude.ai')) {
+        return u.pathname.includes('oauth') ? 'Claude OAuth Authorization' : 'Claude';
+      }
+      if (u.hostname.includes('ip.sb')) {
+        return 'Exit IP Geo Check (ip.sb)';
+      }
+      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+        return `OAuth Callback (${u.host})`;
+      }
+      return u.hostname;
+    } catch {
+      return url.slice(0, 48) || 'New Tab';
+    }
+  };
+
+  const normalizeMockBrowserUrl = (
+    rawUrl?: string,
+    target?: IsolatedWindowTarget,
+  ): string => {
+    const trimmed = rawUrl?.trim() ?? '';
+    if (trimmed) {
+      if (/^(?:https?:|claude:|claudedeck:|data:|about:)/i.test(trimmed)) {
+        return trimmed;
+      }
+      if (/^(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(trimmed)) {
+        return `http://${trimmed}`;
+      }
+      return `https://${trimmed}`;
+    }
+    if (target === 'ip-check') {
+      return 'https://api.ip.sb/geoip';
+    }
+    if (target === 'self-test') {
+      return 'claudedeck://self-test';
+    }
+    if (target === 'claude-web') {
+      return 'https://claude.ai/';
+    }
+    return 'https://www.google.com/';
+  };
+
+  const detectAndRelayMockOAuthCallback = (
+    profile: Profile,
+    session: MockEmbeddedBrowserSession,
+    tab: MockEmbeddedTabInternal,
+    url: string,
+  ): WorkbenchNavigationEvent | null => {
+    const nowIso = new Date().toISOString();
+    if (url.startsWith('claude://')) {
+      const targetView: WorkbenchViewId =
+        tab.redirectSource === 'claude-code' ? 'claude-code' : 'claude-desktop';
+      session.lastOAuthEvent = {
+        kind: 'claude-protocol',
+        callbackOrigin: 'claude://oauth-callback',
+        ok: true,
+        statusCode: null,
+        targetView,
+        detail: 'Relayed claude:// deep-link callback into isolated Guest VM.',
+        completedAt: nowIso,
+      };
+      return {
+        profileId: profile.id,
+        targetView,
+        reason: 'oauth-callback-complete',
+        url,
+        tabId: tab.tabId,
+        source: 'claude-protocol',
+        message: 'OAuth claude:// callback relayed to isolated Guest runtime.',
+        timestamp: nowIso,
+      };
+    }
+
+    try {
+      const parsed = new URL(url);
+      const isLoopback =
+        parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+      const looksLikeOAuth =
+        isLoopback &&
+        (/(?:callback|oauth|auth)/i.test(parsed.pathname) ||
+          parsed.searchParams.has('code') ||
+          parsed.searchParams.has('state'));
+      if (looksLikeOAuth) {
+        const targetView: WorkbenchViewId =
+          tab.redirectSource === 'claude-code' ? 'claude-code' : 'claude-desktop';
+        session.lastOAuthEvent = {
+          kind: 'loopback-http',
+          callbackOrigin: parsed.origin,
+          ok: true,
+          statusCode: 200,
+          targetView,
+          detail: `Relayed loopback OAuth callback (${parsed.origin}) into isolated Guest netns.`,
+          completedAt: nowIso,
+        };
+        return {
+          profileId: profile.id,
+          targetView,
+          reason: 'oauth-callback-complete',
+          url,
+          tabId: tab.tabId,
+          source: tab.redirectSource === 'claude-code' ? 'claude-code' : 'claude-desktop',
+          message: 'Loopback OAuth callback relayed into isolated Guest runtime.',
+          timestamp: nowIso,
+        };
+      }
+    } catch {
+      // Non-standard URL
+    }
+    return null;
+  };
 
   const notifyMockStateChanged = (): void => {
     for (const listener of stateListeners) {
@@ -1087,6 +1421,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           mode: input.proxyMode ?? 'node',
           targetId: input.proxyTargetId ?? null,
           expectedCountryCode: input.expectedCountryCode ?? null,
+          egressLockMode: input.egressLockMode ?? 'strict-asn-tz',
+          enableSameTzFailover: input.enableSameTzFailover ?? false,
+          standbyNodeIds: input.standbyNodeIds ? [...input.standbyNodeIds] : [],
           dedicatedMixedPort: mixedPort,
           dedicatedDnsPort: dnsPort,
         },
@@ -1108,6 +1445,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           fiveHourUsagePercent: 0,
           sevenDayUsagePercent: 0,
           quotaResetAt: null,
+          rateLimitedUntil: null,
+          lastTelemetryAt: null,
+          telemetrySource: 'manual',
           activeSessionCount: 0,
         },
         status: 'stopped',
@@ -1153,12 +1493,20 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           : input.display.screenWidth !== existing.fingerprint.display.screenWidth ||
             input.display.screenHeight !== existing.fingerprint.display.screenHeight ||
             input.display.pixelRatio !== existing.fingerprint.display.pixelRatio);
+      const nextOsPersona =
+        input.osPersona === null
+          ? undefined
+          : input.osPersona !== undefined
+            ? input.osPersona
+            : existing.fingerprint.osPersona;
+      const osPersonaChanging = nextOsPersona !== existing.fingerprint.osPersona;
       const securityFieldChanging =
         nextProxyMode !== existing.proxy.mode ||
         nextProxyTargetId !== existing.proxy.targetId ||
         nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
         nextLocaleMode !== existing.geo.localeMode ||
         nextRuntimeMode !== existing.runtimeMode ||
+        osPersonaChanging ||
         displayChanging ||
         remoteVpsChanging;
 
@@ -1206,7 +1554,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               localeMode: nextLocaleMode,
             };
 
-      const nextFingerprint: Profile['fingerprint'] =
+      const baseNextFingerprint: Profile['fingerprint'] =
         input.display === null
           ? {
               ...existing.fingerprint,
@@ -1244,6 +1592,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               }
             : existing.fingerprint;
 
+      let nextFingerprint: Profile['fingerprint'] = baseNextFingerprint;
+      if (input.osPersona === null) {
+        const { osPersona: _removedPersona, ...restFp } = baseNextFingerprint;
+        nextFingerprint = restFp;
+      } else if (input.osPersona !== undefined) {
+        nextFingerprint = { ...baseNextFingerprint, osPersona: input.osPersona };
+      }
+
       const updated: Profile = {
         ...existing,
         name: input.name ?? existing.name,
@@ -1259,6 +1615,11 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           mode: nextProxyMode,
           targetId: nextProxyTargetId,
           expectedCountryCode: nextExpectedCountryCode,
+          egressLockMode: input.egressLockMode ?? existing.proxy.egressLockMode,
+          enableSameTzFailover: input.enableSameTzFailover ?? existing.proxy.enableSameTzFailover,
+          standbyNodeIds: input.standbyNodeIds
+            ? [...input.standbyNodeIds]
+            : existing.proxy.standbyNodeIds,
         },
         remoteVps:
           input.remoteVps === null
@@ -1282,6 +1643,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       isolatedWindows.delete(profileId);
       lastEgressMap.delete(profileId);
       mockStreamByProfile.delete(profileId);
+      mockDroppedGuestFilesByProfile.delete(profileId);
+      mockSnapshotsByProfile.delete(profileId);
+      mockEmbeddedBrowsers.delete(profileId);
+      mockGuestTerminals.delete(profileId);
       profiles = profiles.filter((p) => p.id !== profileId);
     },
 
@@ -1328,6 +1693,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           fiveHourUsagePercent: 0,
           sevenDayUsagePercent: 0,
           quotaResetAt: null,
+          rateLimitedUntil: null,
+          lastTelemetryAt: null,
+          telemetrySource: 'manual',
           activeSessionCount: 0,
         },
         status: 'stopped',
@@ -1385,6 +1753,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                 fiveHourUsagePercent: 0,
                 sevenDayUsagePercent: 0,
                 quotaResetAt: null,
+                rateLimitedUntil: null,
+                lastTelemetryAt: null,
+                telemetrySource: 'manual',
                 activeSessionCount: 0,
               }
             : existing.claudeAccount,
@@ -1557,6 +1928,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             secretRefId: `sec_${randomHex(8)}`,
             latencyMs: 38 + ((parsedNodes.length * 17) % 90),
             lastError: null,
+            verifiedExitIp: null,
+            verifiedCountryCode: null,
+            verifiedTimezone: null,
           });
         }
 
@@ -1622,6 +1996,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                 secretRefId: `sec_${randomHex(8)}`,
                 latencyMs: 34 + ((parsedNodes.length * 13) % 70),
                 lastError: null,
+                verifiedExitIp: null,
+                verifiedCountryCode: null,
+                verifiedTimezone: null,
               });
               continue;
             }
@@ -1652,6 +2029,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 38 + ((parsedNodes.length * 17) % 90),
               lastError: null,
+              verifiedExitIp: null,
+              verifiedCountryCode: null,
+              verifiedTimezone: null,
             });
           }
         }
@@ -1681,6 +2061,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 42,
               lastError: null,
+              verifiedExitIp: null,
+              verifiedCountryCode: null,
+              verifiedTimezone: null,
             },
             {
               id: `node_${randomHex(8)}`,
@@ -1702,6 +2085,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
               secretRefId: `sec_${randomHex(8)}`,
               latencyMs: 29,
               lastError: null,
+              verifiedExitIp: null,
+              verifiedCountryCode: null,
+              verifiedTimezone: null,
             },
           );
         }
@@ -1715,6 +2101,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           kind: input.kind,
           nodeCount: parsedNodes.length,
           secretRefId: input.kind === 'subscription-url' ? `sec_${randomHex(8)}` : null,
+          autoRefreshMinutes: input.autoRefreshMinutes ?? 0,
+          lastRefreshError: null,
+          subscriptionQuota:
+            input.kind === 'subscription-url' ? buildMockSubscriptionQuota(0) : null,
           updatedAt: new Date().toISOString(),
         },
       ];
@@ -1731,6 +2121,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           kind: 'manual',
           nodeCount: 0,
           secretRefId: null,
+          autoRefreshMinutes: 0,
+          lastRefreshError: null,
+          subscriptionQuota: null,
           updatedAt: new Date().toISOString(),
         };
         sources = [...sources, manualSrc];
@@ -1775,6 +2168,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           : null,
         latencyMs: 24,
         lastError: null,
+        verifiedExitIp: null,
+        verifiedCountryCode: null,
+        verifiedTimezone: null,
       };
       nodes = [...nodes, newNode];
       manualSrc.nodeCount = nodes.filter((n) => n.sourceId === manualSrc!.id).length;
@@ -1797,18 +2193,48 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       nodes = nodes.filter((n) => n.sourceId !== sourceId);
       chains = chains.filter((c) => !removedChainIds.has(c.id));
       profiles = profiles.map((p) => {
+        const prevStandbys = p.proxy.standbyNodeIds ?? [];
+        const nextStandbyNodeIds = prevStandbys.filter((id) => !removedNodeIds.has(id));
+        const standbyChanged = nextStandbyNodeIds.length !== prevStandbys.length;
         const affected =
           (p.proxy.mode === 'node' && p.proxy.targetId && removedNodeIds.has(p.proxy.targetId)) ||
           (p.proxy.mode === 'chain' && p.proxy.targetId && removedChainIds.has(p.proxy.targetId));
-        if (!affected) return p;
+        if (!affected && !standbyChanged) return p;
+        if (!affected) {
+          return {
+            ...p,
+            proxy: { ...p.proxy, standbyNodeIds: nextStandbyNodeIds },
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        const wasRunning = runtimes.get(p.id)?.status === 'running' || p.status === 'running';
+        const hadWindow = isolatedWindows.delete(p.id);
         runtimes.delete(p.id);
-        isolatedWindows.delete(p.id);
         lastEgressMap.delete(p.id);
+        const existingBrowser = mockEmbeddedBrowsers.get(p.id);
+        const hadEmbeddedTabs = Boolean(existingBrowser && existingBrowser.tabs.length > 0);
+        if (existingBrowser && existingBrowser.tabs.length > 0) {
+          existingBrowser.tabs = [];
+          existingBrowser.activeTabId = null;
+          existingBrowser.viewportVisible = false;
+        }
+        const closedSessions =
+          (wasRunning ? 1 : 0) + (hadWindow ? 1 : 0) + (hadEmbeddedTabs ? 1 : 0);
         return {
           ...p,
           status: p.status === 'running' ? 'stopped' : p.status,
           geo: clearStaleGeoVerification(p.geo),
-          proxy: { ...p.proxy, targetId: null },
+          proxy: { ...p.proxy, targetId: null, standbyNodeIds: nextStandbyNodeIds },
+          claudeAccount:
+            closedSessions > 0
+              ? {
+                  ...p.claudeAccount,
+                  activeSessionCount: Math.max(
+                    0,
+                    p.claudeAccount.activeSessionCount - closedSessions,
+                  ),
+                }
+              : p.claudeAccount,
           updatedAt: new Date().toISOString(),
         };
       });
@@ -1895,14 +2321,21 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       }
 
       let exitServer = 'us-sjc.isp.net';
+      let verifiedNodeId: string | null = null;
       if (profile.proxy.mode === 'node') {
         const node = nodes.find((n) => n.id === profile.proxy.targetId);
-        if (node) exitServer = node.server;
+        if (node) {
+          exitServer = node.server;
+          verifiedNodeId = node.id;
+        }
       } else {
         const chain = chains.find((c) => c.id === profile.proxy.targetId);
         const lastHopId = chain?.hopNodeIds[chain.hopNodeIds.length - 1];
         const exitNode = nodes.find((n) => n.id === lastHopId);
-        if (exitNode) exitServer = exitNode.server;
+        if (exitNode) {
+          exitServer = exitNode.server;
+          verifiedNodeId = exitNode.id;
+        }
       }
 
       const geoInfo = inferMockGeoFromServer(exitServer);
@@ -1955,6 +2388,18 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         checkedAt,
         error: null,
       };
+      if (verifiedNodeId) {
+        nodes = nodes.map((n) =>
+          n.id === verifiedNodeId
+            ? {
+                ...n,
+                verifiedExitIp: geoInfo.ip,
+                verifiedCountryCode: geoInfo.cc,
+                verifiedTimezone: geoInfo.tz,
+              }
+            : n,
+        );
+      }
       lastEgressMap.set(profileId, okRes);
       profiles[idx] = {
         ...profile,
@@ -2006,6 +2451,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const prevEphemeralId = ephemeralSyncedNodeIds.get(source.id) ?? null;
       let removedCount = 0;
       let updatedCount = 0;
+      let preservedBindingsCount = 0;
       const warnings: string[] = [];
 
       const nextNodes: ProxyNode[] = [];
@@ -2019,9 +2465,12 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             removedCount += 1;
             continue;
           }
+          preservedBindingsCount += 1;
           warnings.push(
             `保留了已被环境或链路绑定的旧节点 "${node.name}" 以防止断开连接。`,
           );
+        } else if (boundNodeIds.has(node.id)) {
+          preservedBindingsCount += 1;
         }
         updatedCount += 1;
         nextNodes.push({
@@ -2091,6 +2540,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         secretRefId: `sec_${randomHex(8)}`,
         latencyMs: tpl.latencyMs,
         lastError: null,
+        verifiedExitIp: null,
+        verifiedCountryCode: null,
+        verifiedTimezone: null,
       };
       nextNodes.push(addedNode);
       ephemeralSyncedNodeIds.set(source.id, addedNode.id);
@@ -2102,6 +2554,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       sources[srcIdx] = {
         ...source,
         nodeCount: sourceNodeCount,
+        lastRefreshError: null,
+        subscriptionQuota: source.subscriptionQuota
+          ? {
+              ...source.subscriptionQuota,
+              downloadBytes:
+                (source.subscriptionQuota.downloadBytes ?? 0) + 67_108_864,
+            }
+          : buildMockSubscriptionQuota(refreshSeq),
         updatedAt: new Date(nextMs).toISOString(),
       };
 
@@ -2111,8 +2571,30 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         addedCount: 1,
         updatedCount,
         removedCount,
+        preservedBindingsCount,
+        deferredActiveProfileIds: [],
         warnings,
       };
+    },
+
+    async updateProxySource(rawInput: UpdateProxySourceInput): Promise<ProxiesStateSnapshot> {
+      const parsed = UpdateProxySourceInputSchema.parse(rawInput);
+      const srcIdx = sources.findIndex((s) => s.id === parsed.sourceId.trim());
+      if (srcIdx === -1) {
+        throw new Error(`Proxy source "${parsed.sourceId}" not found.`);
+      }
+      const existing = sources[srcIdx]!;
+      sources[srcIdx] = {
+        ...existing,
+        name: parsed.name !== undefined ? parsed.name.trim() : existing.name,
+        autoRefreshMinutes:
+          parsed.autoRefreshMinutes !== undefined
+            ? parsed.autoRefreshMinutes
+            : existing.autoRefreshMinutes,
+        updatedAt: new Date().toISOString(),
+      };
+      notifyMockStateChanged();
+      return snapshotProxies();
     },
 
     async verifyAllProfilesEgress(
@@ -2233,8 +2715,20 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         startedAt: new Date().toISOString(),
       };
 
+      const wasRunning =
+        runtimes.get(profileId)?.status === 'running' || profile.status === 'running';
       runtimes.set(profileId, instance);
-      profiles[idx] = { ...profile, status: 'running', lastError: null };
+      profiles[idx] = {
+        ...profile,
+        status: 'running',
+        lastError: null,
+        claudeAccount: wasRunning
+          ? profile.claudeAccount
+          : {
+              ...profile.claudeAccount,
+              activeSessionCount: profile.claudeAccount.activeSessionCount + 1,
+            },
+      };
       return structuredClone(instance);
     },
 
@@ -2242,9 +2736,48 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       const idx = profiles.findIndex((p) => p.id === profileId);
       if (idx === -1) throw new Error('Profile not found.');
       const profile = profiles[idx]!;
-      isolatedWindows.delete(profileId);
+      const hadWindow = isolatedWindows.delete(profileId);
+      const wasRunning =
+        runtimes.get(profileId)?.status === 'running' || profile.status === 'running';
       runtimes.delete(profileId);
-      profiles[idx] = { ...profile, status: 'stopped' };
+      const existingTerm = mockGuestTerminals.get(profileId);
+      if (existingTerm?.running && existingTerm.sessionId) {
+        const closedSessionId = existingTerm.sessionId;
+        existingTerm.running = false;
+        existingTerm.sessionId = null;
+        emitGuestTerminalEvent({
+          profileId,
+          sessionId: closedSessionId,
+          kind: 'exit',
+          exitCode: 0,
+        });
+      }
+      const existingBrowser = mockEmbeddedBrowsers.get(profileId);
+      const hadEmbeddedTabs = Boolean(existingBrowser && existingBrowser.tabs.length > 0);
+      if (existingBrowser && existingBrowser.tabs.length > 0) {
+        existingBrowser.tabs = [];
+        existingBrowser.activeTabId = null;
+        existingBrowser.viewportVisible = false;
+      }
+      const closedSessions =
+        (wasRunning ? 1 : 0) + (hadWindow ? 1 : 0) + (hadEmbeddedTabs ? 1 : 0);
+      profiles[idx] = {
+        ...profile,
+        status: 'stopped',
+        claudeAccount:
+          closedSessions > 0
+            ? {
+                ...profile.claudeAccount,
+                activeSessionCount: Math.max(
+                  0,
+                  profile.claudeAccount.activeSessionCount - closedSessions,
+                ),
+              }
+            : profile.claudeAccount,
+      };
+      if (hadEmbeddedTabs) {
+        emitEmbeddedBrowserState(buildMockEmbeddedBrowserSnapshot(profiles[idx]!));
+      }
       return {
         profileId,
         status: 'stopped',
@@ -2447,6 +2980,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         secretRefId: `sec_${randomHex(8)}`,
         latencyMs: 28 + idx * 14,
         lastError: null,
+        verifiedExitIp: null,
+        verifiedCountryCode: null,
+        verifiedTimezone: null,
       }));
 
       sources = [
@@ -2457,6 +2993,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           kind: 'local-client',
           nodeCount: importedNodes.length,
           secretRefId: null,
+          autoRefreshMinutes: 0,
+          lastRefreshError: null,
+          subscriptionQuota: null,
           updatedAt: new Date().toISOString(),
         },
       ];
@@ -2738,11 +3277,37 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         openedAt: new Date().toISOString(),
       };
       isolatedWindows.set(profile.id, info);
+      if (!existing) {
+        const profIdx = profiles.findIndex((p) => p.id === profile.id);
+        if (profIdx !== -1) {
+          const current = profiles[profIdx]!;
+          profiles[profIdx] = {
+            ...current,
+            claudeAccount: {
+              ...current.claudeAccount,
+              activeSessionCount: current.claudeAccount.activeSessionCount + 1,
+            },
+          };
+        }
+      }
       return structuredClone(info);
     },
 
     async closeIsolatedWindow(profileId: string): Promise<void> {
-      isolatedWindows.delete(profileId);
+      const hadWindow = isolatedWindows.delete(profileId);
+      if (hadWindow) {
+        const profIdx = profiles.findIndex((p) => p.id === profileId);
+        if (profIdx !== -1) {
+          const current = profiles[profIdx]!;
+          profiles[profIdx] = {
+            ...current,
+            claudeAccount: {
+              ...current.claudeAccount,
+              activeSessionCount: Math.max(0, current.claudeAccount.activeSessionCount - 1),
+            },
+          };
+        }
+      }
     },
 
     async tileIsolatedWindows(profileIds: [string, string]): Promise<IsolatedWindowInfo[]> {
@@ -3247,6 +3812,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                 ? raw.claudeAccount.sevenDayUsagePercent
                 : 0,
             quotaResetAt: raw.claudeAccount?.quotaResetAt ?? null,
+            rateLimitedUntil: raw.claudeAccount?.rateLimitedUntil ?? null,
+            lastTelemetryAt: raw.claudeAccount?.lastTelemetryAt ?? null,
+            telemetrySource: raw.claudeAccount?.telemetrySource ?? 'manual',
             activeSessionCount:
               typeof raw.claudeAccount?.activeSessionCount === 'number'
                 ? raw.claudeAccount.activeSessionCount
@@ -3330,6 +3898,39 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         }
       }
 
+      let nextRateLimitedUntil = existing.claudeAccount.rateLimitedUntil;
+      if (input.rateLimitedUntil !== undefined) {
+        if (input.rateLimitedUntil === null) {
+          nextRateLimitedUntil = null;
+        } else if (Number.isNaN(Date.parse(input.rateLimitedUntil))) {
+          throw new Error('rateLimitedUntil must be a valid ISO-8601 datetime string.');
+        } else {
+          nextRateLimitedUntil = new Date(input.rateLimitedUntil).toISOString();
+        }
+      }
+
+      let nextLastTelemetryAt = existing.claudeAccount.lastTelemetryAt;
+      if (input.lastTelemetryAt !== undefined) {
+        if (input.lastTelemetryAt === null) {
+          nextLastTelemetryAt = null;
+        } else if (Number.isNaN(Date.parse(input.lastTelemetryAt))) {
+          throw new Error('lastTelemetryAt must be a valid ISO-8601 datetime string.');
+        } else {
+          nextLastTelemetryAt = new Date(input.lastTelemetryAt).toISOString();
+        }
+      } else if (
+        input.fiveHourUsagePercent !== undefined ||
+        input.sevenDayUsagePercent !== undefined ||
+        input.quotaResetAt !== undefined ||
+        input.rateLimitedUntil !== undefined ||
+        input.telemetrySource !== undefined
+      ) {
+        nextLastTelemetryAt = new Date().toISOString();
+      }
+
+      const nextTelemetrySource =
+        input.telemetrySource ?? existing.claudeAccount.telemetrySource ?? 'manual';
+
       const updated: Profile = {
         ...existing,
         claudeAccount: {
@@ -3342,6 +3943,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           fiveHourUsagePercent: Math.round(nextFiveHour * 10) / 10,
           sevenDayUsagePercent: Math.round(nextSevenDay * 10) / 10,
           quotaResetAt: nextQuotaResetAt,
+          rateLimitedUntil: nextRateLimitedUntil,
+          lastTelemetryAt: nextLastTelemetryAt,
+          telemetrySource: nextTelemetrySource,
           activeSessionCount: nextActiveSessions,
         },
         updatedAt: new Date().toISOString(),
@@ -3468,7 +4072,18 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           continue;
         }
 
-        // 7. Rolling 5h and weekly 7d quota guardrails
+        // 7. Rolling 5h, weekly 7d, and active rate-limit cooldown guardrails
+        if (p.claudeAccount.rateLimitedUntil) {
+          const cooldownMs = Date.parse(p.claudeAccount.rateLimitedUntil);
+          if (Number.isFinite(cooldownMs) && cooldownMs > nowMs) {
+            skippedProfiles.push({
+              profileId: p.id,
+              profileName: p.name,
+              reason: `Rate-limited cooldown active until ${p.claudeAccount.rateLimitedUntil}`,
+            });
+            continue;
+          }
+        }
         const effectiveFiveHour = getEffectiveMockFiveHourUsagePercent(p, nowMs);
         if (effectiveFiveHour >= maxFiveHourPercent) {
           skippedProfiles.push({
@@ -3947,6 +4562,23 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         throw new Error(`Profile "${parsed.profileId}" not found.`);
       }
       const wsHome = profile.fingerprint.guestUsers.workspaceHome;
+      const nowIso = new Date().toISOString();
+      const prevDropped = mockDroppedGuestFilesByProfile.get(parsed.profileId) ?? [];
+      const nextDropped = [...prevDropped];
+      for (const f of parsed.files) {
+        const cleanName = f.name.split(/[\\/]/).pop() || 'dropped-file.bin';
+        const filtered = nextDropped.filter((item) => item.name !== cleanName);
+        filtered.push({
+          name: cleanName,
+          relativePath: cleanName,
+          root: 'downloads',
+          kind: 'file',
+          sizeBytes: f.base64Data ? Math.max(1, Math.floor((f.base64Data.length * 3) / 4)) : 1024,
+          modifiedAt: nowIso,
+        });
+        nextDropped.splice(0, nextDropped.length, ...filtered);
+      }
+      mockDroppedGuestFilesByProfile.set(parsed.profileId, nextDropped);
       const guestPaths = parsed.files.map((f) => `${wsHome}/Downloads/${f.name}`);
       return DropVncFilesResultSchema.parse({
         ok: true,
@@ -3954,6 +4586,1014 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         guestPaths,
         method: 'xdnd',
       });
+    },
+
+    async handoffAccountSession(
+      rawInput: HandoffAccountSessionInput,
+    ): Promise<HandoffAccountSessionResult> {
+      const parsed = HandoffAccountSessionInputSchema.parse(rawInput);
+      const srcIdx = profiles.findIndex((p) => p.id === parsed.sourceProfileId);
+      if (srcIdx === -1) {
+        throw new Error(`Source profile "${parsed.sourceProfileId}" not found.`);
+      }
+      const sourceProfile = profiles[srcIdx]!;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      let targetProfile: Profile | undefined;
+      if (parsed.targetProfileId) {
+        if (parsed.targetProfileId === parsed.sourceProfileId) {
+          throw new Error('Target profile must be distinct from source profile.');
+        }
+        targetProfile = profiles.find((p) => p.id === parsed.targetProfileId);
+        if (!targetProfile) {
+          throw new Error(`Target profile "${parsed.targetProfileId}" not found.`);
+        }
+      } else {
+        const decision = await this.dispatchNextClaudeAccount({
+          strategy: parsed.strategy,
+          requireVerifiedEgress: false,
+          excludeProfileIds: [parsed.sourceProfileId],
+        });
+        if (decision.selectedProfileId) {
+          targetProfile = profiles.find((p) => p.id === decision.selectedProfileId);
+        }
+        if (!targetProfile) {
+          const fallbackCandidates = profiles
+            .filter((p) => {
+              if (p.id === parsed.sourceProfileId) return false;
+              if (p.status === 'error' || p.status === 'stopping') return false;
+              if (parsed.launchTargetSurface !== 'none' && !p.proxy.targetId) return false;
+              if (p.claudeAccount.rateLimitedUntil) {
+                const cd = Date.parse(p.claudeAccount.rateLimitedUntil);
+                if (Number.isFinite(cd) && cd > nowMs) return false;
+              }
+              return true;
+            })
+            .sort((a, b) => computeMockBalancedLoadScore(a, nowMs) - computeMockBalancedLoadScore(b, nowMs));
+          targetProfile = fallbackCandidates[0];
+        }
+        if (!targetProfile) {
+          throw new Error(
+            'No eligible standby Claude account available for clean-room handoff.',
+          );
+        }
+      }
+
+      if (parsed.markSourceRateLimited) {
+        const existingCooldownMs = sourceProfile.claudeAccount.rateLimitedUntil
+          ? Date.parse(sourceProfile.claudeAccount.rateLimitedUntil)
+          : Number.NaN;
+        const nextCooldownIso =
+          Number.isFinite(existingCooldownMs) && existingCooldownMs > nowMs
+            ? sourceProfile.claudeAccount.rateLimitedUntil
+            : new Date(nowMs + 2 * 3_600_000).toISOString();
+        profiles[srcIdx] = {
+          ...sourceProfile,
+          claudeAccount: {
+            ...sourceProfile.claudeAccount,
+            fiveHourUsagePercent: Math.max(sourceProfile.claudeAccount.fiveHourUsagePercent, 95),
+            rateLimitedUntil: nextCooldownIso,
+            lastTelemetryAt: nowIso,
+          },
+          updatedAt: nowIso,
+        };
+      }
+
+      let copiedMountCount = 0;
+      const targetIdx = profiles.findIndex((p) => p.id === targetProfile!.id);
+      if (parsed.copyAuthorizedMounts && targetIdx !== -1 && sourceProfile.authorizedMounts.length > 0) {
+        const currentTarget = profiles[targetIdx]!;
+        const mergedMounts = [...currentTarget.authorizedMounts];
+        for (const srcMount of sourceProfile.authorizedMounts) {
+          const conflict = validateMountPathClientPreview(
+            srcMount.hostPath,
+            srcMount.guestAlias,
+            mergedMounts,
+          );
+          if (!conflict && mergedMounts.length < 16) {
+            mergedMounts.push({
+              id: globalThis.crypto.randomUUID(),
+              hostPath: srcMount.hostPath,
+              guestAlias: srcMount.guestAlias,
+              readOnly: srcMount.readOnly,
+            });
+            copiedMountCount += 1;
+          }
+        }
+        if (copiedMountCount > 0) {
+          profiles[targetIdx] = {
+            ...currentTarget,
+            authorizedMounts: mergedMounts,
+            updatedAt: nowIso,
+          };
+          targetProfile = profiles[targetIdx]!;
+        }
+      }
+
+      const rawCustomSummary = redactMockHomeForDisplay(parsed.contextSummary.trim());
+      const streamBlocks = mockStreamByProfile.get(sourceProfile.id)?.blocks ?? [];
+      const autoStreamSummary =
+        streamBlocks.length > 0
+          ? streamBlocks
+              .slice(-3)
+              .map(
+                (b) =>
+                  `- [${b.direction.toUpperCase()} · ${b.surface}] ${redactMockHomeForDisplay(b.originalText).slice(0, 240)}`,
+              )
+              .join('\n')
+          : 'Continue the engineering task cleanly in this isolated workspace.';
+      const effectiveSummary = rawCustomSummary || autoStreamSummary;
+      const latestTarget = profiles.find((p) => p.id === targetProfile!.id) ?? targetProfile;
+      const mountLines =
+        latestTarget.authorizedMounts.length > 0
+          ? latestTarget.authorizedMounts
+              .map((m) => `- /workspace/projects/${m.guestAlias}${m.readOnly ? ' (read-only)' : ''}`)
+              .join('\n')
+          : '- (No project mounts attached)';
+
+      const stagedPromptText = [
+        '# Clean-Room Session Handoff Brief',
+        'Zero cookies, session tokens, or device fingerprints were transferred.',
+        '',
+        '## Authorized Workspace Mounts',
+        mountLines,
+        '',
+        '## Redacted Context Summary',
+        effectiveSummary,
+      ].join('\n');
+
+      if (parsed.launchTargetSurface === 'isolated-web') {
+        await this.openIsolatedWindow({
+          profileId: latestTarget.id,
+          target: 'claude-web',
+        });
+      } else if (
+        parsed.launchTargetSurface === 'claude-desktop' ||
+        parsed.launchTargetSurface === 'claude-code'
+      ) {
+        const existingRt = runtimes.get(latestTarget.id);
+        if (!existingRt || existingRt.status !== 'running') {
+          await this.startProfileRuntime(latestTarget.id);
+        }
+        await this.openWorkbenchSurface(latestTarget.id, parsed.launchTargetSurface);
+      }
+
+      notifyMockStateChanged();
+      return HandoffAccountSessionResultSchema.parse({
+        sourceProfileId: parsed.sourceProfileId,
+        targetProfileId: latestTarget.id,
+        targetProfileName: latestTarget.name,
+        copiedMountCount,
+        stagedPromptText,
+        launchedSurface: parsed.launchTargetSurface,
+        handedOffAt: nowIso,
+      });
+    },
+
+    async listGuestFiles(
+      rawInput: Partial<ListGuestFilesInput> & { profileId: string },
+    ): Promise<ListGuestFilesResult> {
+      const parsed = ListGuestFilesInputSchema.parse(rawInput);
+      const profile = profiles.find((p) => p.id === parsed.profileId);
+      if (!profile) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const cleanSubpath = parsed.subpath.replace(/^\/+|\/+$/g, '');
+      if (cleanSubpath.split('/').some((seg) => seg === '..')) {
+        throw new Error('Path traversal outside guest root is strictly forbidden.');
+      }
+
+      const nowIso = new Date().toISOString();
+      let entries: GuestFileEntry[] = [];
+      if (parsed.root === 'downloads') {
+        const dropped = mockDroppedGuestFilesByProfile.get(parsed.profileId) ?? [];
+        const defaults: GuestFileEntry[] = cleanSubpath
+          ? []
+          : [
+              {
+                name: 'session-report.md',
+                relativePath: 'session-report.md',
+                root: 'downloads',
+                kind: 'file',
+                sizeBytes: 2_048,
+                modifiedAt: nowIso,
+              },
+              {
+                name: 'artifacts',
+                relativePath: 'artifacts',
+                root: 'downloads',
+                kind: 'dir',
+                sizeBytes: 0,
+                modifiedAt: nowIso,
+              },
+            ];
+        const byName = new Map<string, GuestFileEntry>();
+        for (const item of [...defaults, ...(cleanSubpath ? [] : dropped)]) {
+          byName.set(item.name, item);
+        }
+        entries = Array.from(byName.values());
+      } else {
+        entries = cleanSubpath
+          ? [
+              {
+                name: 'README.md',
+                relativePath: `${cleanSubpath}/README.md`,
+                root: 'workspace',
+                kind: 'file',
+                sizeBytes: 512,
+                modifiedAt: nowIso,
+              },
+            ]
+          : profile.authorizedMounts.map((m) => ({
+              name: m.guestAlias,
+              relativePath: `projects/${m.guestAlias}`,
+              root: 'workspace' as const,
+              kind: 'dir' as const,
+              sizeBytes: 0,
+              modifiedAt: nowIso,
+            }));
+      }
+
+      return ListGuestFilesResultSchema.parse({
+        profileId: parsed.profileId,
+        root: parsed.root,
+        subpath: cleanSubpath,
+        entries,
+        listedAt: nowIso,
+      });
+    },
+
+    async pullGuestFile(
+      rawInput: Partial<PullGuestFileInput> & { profileId: string; relativePath: string },
+    ): Promise<PullGuestFileResult> {
+      const parsed = PullGuestFileInputSchema.parse(rawInput);
+      const profile = profiles.find((p) => p.id === parsed.profileId);
+      if (!profile) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const cleanRel = parsed.relativePath.replace(/^\/+|\/+$/g, '');
+      if (!cleanRel || cleanRel.split('/').some((seg) => seg === '..')) {
+        throw new Error('Invalid or forbidden guest relative file path.');
+      }
+      const savedFileName = cleanRel.split('/').pop() || 'guest-export.bin';
+      const dropped = (mockDroppedGuestFilesByProfile.get(parsed.profileId) ?? []).find(
+        (f) => f.relativePath === cleanRel || f.name === savedFileName,
+      );
+      return PullGuestFileResultSchema.parse({
+        ok: true,
+        savedFileName,
+        bytesWritten: dropped?.sizeBytes ?? 2_048,
+        sha256: randomHex(64),
+        revealedInFolder: parsed.revealInFolder,
+        pulledAt: new Date().toISOString(),
+      });
+    },
+
+    async getGuestPackageInfo(
+      rawInput?: Partial<GetGuestPackageInfoInput>,
+    ): Promise<GuestPackageInfoResult> {
+      const parsed = GetGuestPackageInfoInputSchema.parse(rawInput ?? {});
+      const proxyRouted = parsed.proxyProfileId
+        ? Boolean(profiles.find((p) => p.id === parsed.proxyProfileId)?.proxy.targetId)
+        : false;
+      return GuestPackageInfoResultSchema.parse({
+        vmStatus: mockBaseVmStatus,
+        claudeDesktopInstalledVersion: mockClaudeDesktopVersion,
+        claudeCodeInstalledVersion: mockClaudeCodeVersion,
+        claudeCodeLatestVersion: parsed.checkRemoteLatest
+          ? mockClaudeCodeLatestVersion
+          : mockClaudeCodeVersion,
+        proxyRouted,
+        checkedAt: new Date().toISOString(),
+      });
+    },
+
+    async upgradeGuestPackages(
+      rawInput: UpgradeGuestPackagesInput,
+    ): Promise<UpgradeGuestPackagesResult> {
+      const parsed = UpgradeGuestPackagesInputSchema.parse(rawInput);
+      const proxyProfile = profiles.find((p) => p.id === parsed.proxyProfileId);
+      if (!proxyProfile) {
+        throw new Error(`Proxy routing profile "${parsed.proxyProfileId}" not found.`);
+      }
+      if (!proxyProfile.proxy.targetId) {
+        throw new Error(
+          'Fail-Closed Gate: Proxy routing profile must have a bound proxy before upgrading guest packages.',
+        );
+      }
+      const egress = await this.verifyProfileEgress(proxyProfile.id);
+      if (!egress.ok) {
+        throw new Error(egress.error ?? 'Fail-Closed Gate: Proxy egress verification failed.');
+      }
+      if (parsed.upgradeClaudeDesktop) {
+        mockClaudeDesktopVersion = '0.9.4';
+      }
+      if (parsed.upgradeClaudeCode) {
+        mockClaudeCodeVersion = mockClaudeCodeLatestVersion;
+      }
+      notifyMockStateChanged();
+      return UpgradeGuestPackagesResultSchema.parse({
+        ok: true,
+        claudeDesktopVersion: mockClaudeDesktopVersion,
+        claudeCodeVersion: mockClaudeCodeVersion,
+        proxyExitIp: egress.exitIp,
+        upgradedAt: new Date().toISOString(),
+        detail: `Upgraded guest packages exclusively via proxy exit ${egress.exitIp ?? 'verified'} (Desktop v${mockClaudeDesktopVersion}, Code v${mockClaudeCodeVersion}).`,
+      });
+    },
+
+    async manageProfileSnapshots(
+      rawInput: ManageProfileSnapshotsInput,
+    ): Promise<ManageProfileSnapshotsResult> {
+      const parsed = ManageProfileSnapshotsInputSchema.parse(rawInput);
+      const profIdx = profiles.findIndex((p) => p.id === parsed.profileId);
+      if (profIdx === -1) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const currentProfile = profiles[profIdx]!;
+      const currentList = mockSnapshotsByProfile.get(parsed.profileId) ?? [];
+
+      if (parsed.action === 'list') {
+        return ManageProfileSnapshotsResultSchema.parse({
+          profileId: parsed.profileId,
+          snapshots: currentList.map((item) => structuredClone(item.entry)),
+          activeAction: 'list',
+          detail: `${currentList.length} snapshot(s) available for "${currentProfile.name}".`,
+        });
+      }
+
+      if (parsed.action === 'create') {
+        const snapEntry: ProfileSnapshotEntry = {
+          snapshotId: `snap_${randomHex(10)}`,
+          profileId: parsed.profileId,
+          label: parsed.label.trim() || 'Manual Checkpoint',
+          sizeBytes: 38_797_312 + currentList.length * 4_194_304,
+          createdAt: new Date().toISOString(),
+        };
+        const nextList = [
+          { entry: snapEntry, state: structuredClone(currentProfile) },
+          ...currentList,
+        ];
+        mockSnapshotsByProfile.set(parsed.profileId, nextList);
+        notifyMockStateChanged();
+        return ManageProfileSnapshotsResultSchema.parse({
+          profileId: parsed.profileId,
+          snapshots: nextList.map((item) => structuredClone(item.entry)),
+          activeAction: 'create',
+          detail: `Created checkpoint "${snapEntry.label}" (${snapEntry.snapshotId}).`,
+        });
+      }
+
+      if (parsed.action === 'restore') {
+        if (
+          currentProfile.status === 'running' ||
+          runtimes.get(parsed.profileId)?.status === 'running' ||
+          isolatedWindows.has(parsed.profileId)
+        ) {
+          throw new Error(
+            'Stop the profile runtime and close its isolated window before restoring a snapshot.',
+          );
+        }
+        const found = currentList.find((item) => item.entry.snapshotId === parsed.snapshotId);
+        if (!found) {
+          throw new Error(`Snapshot "${parsed.snapshotId}" not found.`);
+        }
+        profiles[profIdx] = {
+          ...structuredClone(found.state),
+          status: 'stopped',
+          updatedAt: new Date().toISOString(),
+        };
+        notifyMockStateChanged();
+        return ManageProfileSnapshotsResultSchema.parse({
+          profileId: parsed.profileId,
+          snapshots: currentList.map((item) => structuredClone(item.entry)),
+          activeAction: 'restore',
+          detail: `Restored profile "${currentProfile.name}" from snapshot "${found.entry.label}".`,
+        });
+      }
+
+      // action === 'delete'
+      const nextList = currentList.filter((item) => item.entry.snapshotId !== parsed.snapshotId);
+      if (nextList.length === currentList.length) {
+        throw new Error(`Snapshot "${parsed.snapshotId}" not found.`);
+      }
+      mockSnapshotsByProfile.set(parsed.profileId, nextList);
+      notifyMockStateChanged();
+      return ManageProfileSnapshotsResultSchema.parse({
+        profileId: parsed.profileId,
+        snapshots: nextList.map((item) => structuredClone(item.entry)),
+        activeAction: 'delete',
+        detail: `Deleted snapshot "${parsed.snapshotId}".`,
+      });
+    },
+
+    async provisionRemoteVps(
+      rawInput: ProvisionRemoteVpsInput,
+    ): Promise<ProvisionRemoteVpsResult> {
+      const parsed = ProvisionRemoteVpsInputSchema.parse(rawInput);
+      const cleanHost = parsed.host.trim();
+      const seedBytes = new TextEncoder().encode(`ssh-ed25519:${cleanHost}:${parsed.sshPort}`);
+      const h1 = fnv1a32(seedBytes, 0x811c9dc5).toString(16).padStart(8, '0');
+      const h2 = fnv1a32(seedBytes, 0x9e3779b9).toString(16).padStart(8, '0');
+      const h3 = fnv1a32(seedBytes, 0x85ebca6b).toString(16).padStart(8, '0');
+      const h4 = fnv1a32(seedBytes, 0xc2b2ae35).toString(16).padStart(8, '0');
+      const hostKeySha256 = `SHA256:${h1}${h2}${h3}${h4}`;
+
+      if (parsed.action === 'probe-host-key') {
+        return ProvisionRemoteVpsResultSchema.parse({
+          action: 'probe-host-key',
+          host: cleanHost,
+          sshPort: parsed.sshPort,
+          hostKeyType: 'ssh-ed25519',
+          hostKeySha256,
+          endpointUrl: null,
+          pinnedCertSha256: null,
+          credentialToken: null,
+          detail: `Probed SSH host key (${hostKeySha256}) from ${cleanHost}:${parsed.sshPort}.`,
+        });
+      }
+
+      if (parsed.expectedHostKeySha256.trim() !== hostKeySha256) {
+        throw new Error(
+          `SSH host key mismatch: expected "${parsed.expectedHostKeySha256}", got "${hostKeySha256}".`,
+        );
+      }
+
+      const pinnedCertSha256 = `${h1}${h2}${h3}${h4}${h4}${h3}${h2}${h1}`;
+      const credentialToken = `cdvps_${randomHex(24)}`;
+      return ProvisionRemoteVpsResultSchema.parse({
+        action: 'provision',
+        host: cleanHost,
+        sshPort: parsed.sshPort,
+        hostKeyType: 'ssh-ed25519',
+        hostKeySha256,
+        endpointUrl: `wss://${cleanHost}:${parsed.tunnelPort}/claudedeck`,
+        pinnedCertSha256,
+        credentialToken,
+        detail: `Provisioned encrypted WSS tunnel on ${cleanHost}:${parsed.tunnelPort} with pinned TLS certificate.`,
+      });
+    },
+
+    async exportTranslationHistory(
+      rawInput: Partial<ExportTranslationHistoryInput> & { profileId: string },
+    ): Promise<ExportTranslationHistoryResult> {
+      const parsed = ExportTranslationHistoryInputSchema.parse(rawInput);
+      const stream = mockStreamByProfile.get(parsed.profileId);
+      const q = parsed.query.trim().toLowerCase();
+      const blocks = (stream?.blocks ?? []).filter((b) => {
+        if (!q) return true;
+        return (
+          b.originalText.toLowerCase().includes(q) ||
+          b.translatedText.toLowerCase().includes(q) ||
+          b.surface.toLowerCase().includes(q) ||
+          b.engine.toLowerCase().includes(q)
+        );
+      });
+      const exportedAt = new Date().toISOString();
+      const content =
+        parsed.format === 'json'
+          ? JSON.stringify(
+              {
+                profileId: parsed.profileId,
+                exportedAt,
+                matchedCount: blocks.length,
+                blocks,
+              },
+              null,
+              2,
+            )
+          : [
+              `# Translation Stream Export (${parsed.profileId})`,
+              `Exported at: ${exportedAt} · Matched blocks: ${blocks.length}`,
+              '',
+              ...blocks.map(
+                (b, idx) =>
+                  `## #${idx + 1} [${b.direction.toUpperCase()} · ${b.surface} · ${b.engine}]\n**Original:**\n${b.originalText}\n\n**Translated:**\n${b.translatedText}\n`,
+              ),
+            ].join('\n');
+
+      return ExportTranslationHistoryResultSchema.parse({
+        profileId: parsed.profileId,
+        matchedCount: blocks.length,
+        format: parsed.format,
+        content,
+        saved: parsed.saveToDisk,
+        exportedAt,
+      });
+    },
+
+    async checkAppUpdates(rawInput?: Partial<CheckAppUpdatesInput>): Promise<AppUpdateStatus> {
+      CheckAppUpdatesInputSchema.parse(rawInput ?? {});
+      const updateAvailable = mockCurrentAppVersion !== mockLatestAppVersion;
+      const assetName = `Claude-VM-${mockLatestAppVersion}-arm64.dmg`;
+      return AppUpdateStatusSchema.parse({
+        currentVersion: mockCurrentAppVersion,
+        latestVersion: mockLatestAppVersion,
+        updateAvailable,
+        platform: 'darwin',
+        arch: 'arm64',
+        assetName,
+        assetDownloadUrl: `https://github.com/claudedeck/claude-vm/releases/download/v${mockLatestAppVersion}/${assetName}`,
+        expectedSha256: MOCK_PINNED_APP_UPDATE_SHA256,
+        releaseNotes: [
+          '• 实时多账号额度感知与一键纯净切号接力 (Clean-Room Session Handoff)',
+          '• 订阅源 Subscription-Userinfo 流量进度条与定时自动刷新',
+          '• 实时出口漂移与同 IP 碰撞熔断监控 (Egress Drift Watchdog)',
+          '• SHA-256 常量时间供应链校验应用内自动更新',
+        ].join('\n'),
+        releaseHtmlUrl: `https://github.com/claudedeck/claude-vm/releases/tag/v${mockLatestAppVersion}`,
+        canAutoInstall: updateAvailable,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      });
+    },
+
+    async installAppUpdate(
+      rawInput?: Partial<InstallAppUpdateInput>,
+    ): Promise<InstallAppUpdateResult> {
+      const parsed = InstallAppUpdateInputSchema.parse(rawInput ?? {});
+      if (parsed.expectedVersion && parsed.expectedVersion !== mockLatestAppVersion) {
+        throw new Error(
+          `Expected update version "${parsed.expectedVersion}" does not match latest release "${mockLatestAppVersion}".`,
+        );
+      }
+      const assetName = `Claude-VM-${mockLatestAppVersion}-arm64.dmg`;
+      mockCurrentAppVersion = mockLatestAppVersion;
+      notifyMockStateChanged();
+      return InstallAppUpdateResultSchema.parse({
+        ok: true,
+        installedVersion: mockLatestAppVersion,
+        assetName,
+        sha256: MOCK_PINNED_APP_UPDATE_SHA256,
+        bytesDownloaded: 98_566_144,
+        installMethod: 'macos-dmg-app-swap',
+        relaunchScheduled: parsed.relaunchAfterInstall,
+        detail: parsed.relaunchAfterInstall
+          ? `SHA-256 verified (${MOCK_PINNED_APP_UPDATE_SHA256.slice(0, 12)}…) and scheduled relaunch into v${mockLatestAppVersion}.`
+          : `SHA-256 verified (${MOCK_PINNED_APP_UPDATE_SHA256.slice(0, 12)}…) and installed v${mockLatestAppVersion}; relaunch when ready.`,
+        installedAt: new Date().toISOString(),
+      });
+    },
+
+    async manageEgressWatchdog(
+      rawInput?: Partial<ManageEgressWatchdogInput>,
+    ): Promise<EgressWatchdogState> {
+      const parsed = ManageEgressWatchdogInputSchema.parse(rawInput ?? {});
+      const getMonitoredProfileIds = (): string[] =>
+        profiles
+          .filter(
+            (p) =>
+              p.status === 'running' ||
+              runtimes.get(p.id)?.status === 'running' ||
+              isolatedWindows.has(p.id),
+          )
+          .map((p) => p.id);
+
+      if (parsed.action === 'clear-alerts') {
+        mockWatchdogAlerts = [];
+        notifyMockStateChanged();
+      } else if (parsed.action === 'probe-now') {
+        const nowIso = new Date().toISOString();
+        mockWatchdogTotalSweeps += 1;
+        mockWatchdogLastSweepAt = nowIso;
+        const activeIds = getMonitoredProfileIds();
+        const ipOwners = new Map<string, Profile>();
+
+        for (const pid of activeIds) {
+          const idx = profiles.findIndex((p) => p.id === pid);
+          if (idx === -1) continue;
+          const prof = profiles[idx]!;
+          const prevIp = prof.geo.resolvedExitIp;
+          const prevAsn = prof.geo.resolvedAsn;
+          const prevCountry = prof.geo.resolvedCountryCode;
+          const prevTz = prof.geo.resolvedTimezone;
+
+          const check = await this.verifyProfileEgress(pid);
+          const refreshed = profiles[idx]!;
+
+          let severReason: EgressWatchdogAlert['reason'] | null = null;
+          let collidingProfileId: string | null = null;
+          let detail = '';
+
+          if (!check.ok || !check.exitIp) {
+            severReason = 'probe-failed';
+            detail = `Live egress probe failed (${check.error ?? 'unreachable proxy'}); runtime severed fail-closed.`;
+          } else if (prevCountry && check.countryCode && prevCountry !== check.countryCode) {
+            severReason = 'country-or-tz-changed';
+            detail = `Exit country drifted from ${prevCountry} to ${check.countryCode}; runtime severed fail-closed.`;
+          } else if (prevTz && check.timezone && prevTz !== check.timezone) {
+            severReason = 'country-or-tz-changed';
+            detail = `Exit timezone drifted from ${prevTz} to ${check.timezone}; runtime severed fail-closed.`;
+          } else if (
+            prof.proxy.egressLockMode === 'strict-ip' &&
+            prevIp &&
+            check.exitIp !== prevIp
+          ) {
+            severReason = 'ip-changed';
+            detail = `Strict IP lock triggered: exit IP changed (${prevIp} -> ${check.exitIp}).`;
+          } else if (
+            prof.proxy.egressLockMode !== 'country-tz' &&
+            prevAsn &&
+            check.asn &&
+            prevAsn !== check.asn
+          ) {
+            severReason = 'asn-changed';
+            detail = `Exit ASN drifted (${prevAsn} -> ${check.asn}); runtime severed fail-closed.`;
+          } else if (ipOwners.has(check.exitIp)) {
+            const owner = ipOwners.get(check.exitIp)!;
+            severReason = 'fleet-ip-collision';
+            collidingProfileId = owner.id;
+            detail = `Concurrent active exit IP collision (${check.exitIp}) with "${owner.name}"; colliding session severed.`;
+          } else {
+            ipOwners.set(check.exitIp, refreshed);
+          }
+
+          if (severReason) {
+            runtimes.delete(pid);
+            isolatedWindows.delete(pid);
+            profiles[idx] = {
+              ...refreshed,
+              status: 'error',
+              lastError: detail,
+              updatedAt: nowIso,
+            };
+            mockWatchdogTotalSeveredCount += 1;
+            mockWatchdogAlerts = [
+              {
+                id: `wd_${randomHex(8)}`,
+                profileId: pid,
+                profileName: refreshed.name,
+                reason: severReason,
+                previousExitIp: prevIp,
+                currentExitIp: check.exitIp,
+                previousAsn: prevAsn,
+                currentAsn: check.asn,
+                collidingProfileId,
+                severedAt: nowIso,
+                detail,
+              },
+              ...mockWatchdogAlerts,
+            ].slice(0, 50);
+          }
+        }
+        notifyMockStateChanged();
+      }
+
+      const monitoredProfileIds = getMonitoredProfileIds();
+      return EgressWatchdogStateSchema.parse({
+        running: monitoredProfileIds.length > 0,
+        monitoredProfileIds,
+        lastSweepAt: mockWatchdogLastSweepAt,
+        totalSweeps: mockWatchdogTotalSweeps,
+        totalSeveredCount: mockWatchdogTotalSeveredCount,
+        alerts: structuredClone(mockWatchdogAlerts),
+      });
+    },
+
+    async manageEmbeddedBrowser(
+      rawInput: ManageEmbeddedBrowserInput,
+    ): Promise<EmbeddedBrowserStateSnapshot> {
+      const parsed = ManageEmbeddedBrowserInputSchema.parse(rawInput);
+      let profile = profiles.find((p) => p.id === parsed.profileId);
+      if (!profile) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const session = getOrCreateMockEmbeddedBrowserSession(profile.id);
+
+      if (parsed.action === 'get-state') {
+        return buildMockEmbeddedBrowserSnapshot(profile);
+      }
+
+      if (parsed.action === 'set-viewport') {
+        const prevVisible = session.viewportVisible;
+        session.viewportVisible = parsed.visible;
+        session.bounds = { ...parsed.bounds };
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        if (prevVisible !== parsed.visible) {
+          emitEmbeddedBrowserState(snap);
+        }
+        return snap;
+      }
+
+      if (parsed.action === 'mark-read') {
+        let changed = false;
+        for (const tab of session.tabs) {
+          if ((!parsed.tabId || tab.tabId === parsed.tabId) && tab.unreadRedirect) {
+            tab.unreadRedirect = false;
+            changed = true;
+          }
+        }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        if (changed) {
+          emitEmbeddedBrowserState(snap);
+        }
+        return snap;
+      }
+
+      if (parsed.action === 'activate-tab') {
+        const found = session.tabs.find((t) => t.tabId === parsed.tabId);
+        if (!found) {
+          throw new Error(`Embedded browser tab "${parsed.tabId}" not found.`);
+        }
+        session.activeTabId = found.tabId;
+        found.unreadRedirect = false;
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'close-tab') {
+        const idx = session.tabs.findIndex((t) => t.tabId === parsed.tabId);
+        if (idx !== -1) {
+          session.tabs.splice(idx, 1);
+          if (session.activeTabId === parsed.tabId) {
+            const fallback = session.tabs[Math.min(idx, session.tabs.length - 1)] ?? null;
+            session.activeTabId = fallback ? fallback.tabId : null;
+          }
+        }
+        if (session.tabs.length === 0) {
+          session.viewportVisible = false;
+        }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      // Enforce Fail-Closed Egress Gate for open-tab and navigate
+      if (!profile.proxy.targetId) {
+        throw new Error(
+          'Fail-Closed Gate: Bind a proxy node or chain before opening an embedded browser tab.',
+        );
+      }
+      const countryGuardOk =
+        !profile.proxy.expectedCountryCode ||
+        profile.geo.resolvedCountryCode === profile.proxy.expectedCountryCode;
+      if (!profile.geo.resolvedTimezone || !profile.geo.lastVerifiedAt || !countryGuardOk) {
+        const check = await this.verifyProfileEgress(profile.id);
+        if (!check.ok || !check.timezone) {
+          throw new Error(check.error ?? 'Fail-Closed Gate: Proxy egress verification failed.');
+        }
+        profile = profiles.find((p) => p.id === parsed.profileId)!;
+      }
+
+      if (parsed.action === 'open-tab') {
+        const nowIso = new Date().toISOString();
+        const resolvedUrl = normalizeMockBrowserUrl(parsed.url, parsed.target);
+        const redirectSource: EmbeddedBrowserRedirectSource = parsed.fromGuestRedirect
+          ? parsed.redirectSource === 'manual'
+            ? 'xdg-open'
+            : parsed.redirectSource
+          : parsed.redirectSource;
+        const newTab: MockEmbeddedTabInternal = {
+          tabId: `tab_${randomHex(8)}`,
+          url: resolvedUrl,
+          title: deriveMockPageTitle(resolvedUrl),
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          unreadRedirect: Boolean(parsed.fromGuestRedirect),
+          redirectSource,
+          createdAt: nowIso,
+          history: [resolvedUrl],
+          historyIndex: 0,
+        };
+        session.tabs.push(newTab);
+        if (parsed.activate || !session.activeTabId) {
+          session.activeTabId = newTab.tabId;
+        }
+        const oauthNavEvent = detectAndRelayMockOAuthCallback(
+          profile,
+          session,
+          newTab,
+          resolvedUrl,
+        );
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        if (oauthNavEvent) {
+          emitWorkbenchNavigation(oauthNavEvent);
+        } else if (parsed.fromGuestRedirect) {
+          emitWorkbenchNavigation({
+            profileId: profile.id,
+            targetView: 'browser',
+            reason: 'guest-open-url',
+            url: resolvedUrl,
+            tabId: newTab.tabId,
+            source: redirectSource,
+            message: `Intercepted Guest link (${resolvedUrl})`,
+            timestamp: nowIso,
+          });
+        }
+        return snap;
+      }
+
+      // action === 'navigate'
+      const targetTabId = parsed.tabId ?? session.activeTabId;
+      const tab = targetTabId
+        ? session.tabs.find((t) => t.tabId === targetTabId)
+        : session.tabs[0];
+      if (!tab) {
+        throw new Error('No active embedded browser tab available to navigate.');
+      }
+
+      let oauthNavEvent: WorkbenchNavigationEvent | null = null;
+      if (parsed.navAction === 'goto') {
+        const nextUrl = normalizeMockBrowserUrl(parsed.url);
+        tab.history = tab.history.slice(0, tab.historyIndex + 1);
+        tab.history.push(nextUrl);
+        tab.historyIndex = tab.history.length - 1;
+        tab.url = nextUrl;
+        tab.title = deriveMockPageTitle(nextUrl);
+        tab.isLoading = false;
+        oauthNavEvent = detectAndRelayMockOAuthCallback(profile, session, tab, nextUrl);
+      } else if (parsed.navAction === 'back' && tab.historyIndex > 0) {
+        tab.historyIndex -= 1;
+        tab.url = tab.history[tab.historyIndex]!;
+        tab.title = deriveMockPageTitle(tab.url);
+        tab.isLoading = false;
+      } else if (parsed.navAction === 'forward' && tab.historyIndex < tab.history.length - 1) {
+        tab.historyIndex += 1;
+        tab.url = tab.history[tab.historyIndex]!;
+        tab.title = deriveMockPageTitle(tab.url);
+        tab.isLoading = false;
+      } else if (parsed.navAction === 'reload') {
+        tab.isLoading = false;
+      } else if (parsed.navAction === 'stop') {
+        tab.isLoading = false;
+      }
+
+      const snap = buildMockEmbeddedBrowserSnapshot(profile);
+      emitEmbeddedBrowserState(snap);
+      if (oauthNavEvent) {
+        emitWorkbenchNavigation(oauthNavEvent);
+      }
+      return snap;
+    },
+
+    async manageGuestTerminal(
+      rawInput: ManageGuestTerminalInput,
+    ): Promise<GuestTerminalSessionSnapshot> {
+      const parsed = ManageGuestTerminalInputSchema.parse(rawInput);
+      const profile = profiles.find((p) => p.id === parsed.profileId);
+      if (!profile) {
+        throw new Error(`Profile "${parsed.profileId}" not found.`);
+      }
+      const workspaceUser = profile.fingerprint.guestUsers.workspaceUser;
+      const hostname = profile.fingerprint.hostname;
+      let termSession = mockGuestTerminals.get(profile.id);
+      if (!termSession) {
+        termSession = {
+          sessionId: null,
+          running: false,
+          cols: 100,
+          rows: 28,
+          bufferedOutput: '',
+          lineBuffer: '',
+        };
+        mockGuestTerminals.set(profile.id, termSession);
+      }
+
+      const toSnapshot = (): GuestTerminalSessionSnapshot =>
+        GuestTerminalSessionSnapshotSchema.parse({
+          profileId: profile.id,
+          sessionId: termSession.sessionId,
+          running: termSession.running,
+          cols: termSession.cols,
+          rows: termSession.rows,
+          workspaceUser,
+          bufferedOutput: termSession.bufferedOutput,
+        });
+
+      if (parsed.action === 'status') {
+        return toSnapshot();
+      }
+
+      if (parsed.action === 'close') {
+        const prevSessionId = termSession.sessionId;
+        termSession.running = false;
+        termSession.sessionId = null;
+        termSession.lineBuffer = '';
+        if (prevSessionId) {
+          emitGuestTerminalEvent({
+            profileId: profile.id,
+            sessionId: prevSessionId,
+            kind: 'exit',
+            exitCode: 0,
+          });
+        }
+        return toSnapshot();
+      }
+
+      if (profile.status !== 'running' && !runtimes.has(profile.id)) {
+        throw new Error(
+          `Profile "${profile.name}" is not running. Start the isolated runtime before opening Guest terminal.`,
+        );
+      }
+
+      if (parsed.action === 'open') {
+        termSession.cols = parsed.cols;
+        termSession.rows = parsed.rows;
+        if (!termSession.running || !termSession.sessionId) {
+          termSession.sessionId = `pty_${randomHex(8)}`;
+          termSession.running = true;
+          const tz = profile.geo.resolvedTimezone ?? 'UTC';
+          const welcome = [
+            `[Claude-VM Clean-Room PTY] Isolated netns · TZ=${tz} · Proxy=127.0.0.1:${profile.proxy.dedicatedMixedPort}`,
+            `${workspaceUser}@${hostname}:/workspace/projects$ `,
+          ].join('\r\n');
+          termSession.bufferedOutput = welcome;
+        }
+        return toSnapshot();
+      }
+
+      if (parsed.action === 'resize') {
+        termSession.cols = parsed.cols;
+        termSession.rows = parsed.rows;
+        return toSnapshot();
+      }
+
+      // action === 'write'
+      if (!termSession.running || !termSession.sessionId) {
+        throw new Error('No active Guest PTY session. Open a terminal session first.');
+      }
+      const activeSessionId = termSession.sessionId;
+      let outputChunk = '';
+      for (const ch of parsed.data) {
+        if (ch === '\r' || ch === '\n') {
+          const cmd = termSession.lineBuffer.trim();
+          termSession.lineBuffer = '';
+          if (cmd === 'claude' || cmd.startsWith('claude ')) {
+            outputChunk += [
+              '\r\n╭─── Claude Code Clean-Room CLI ───╮',
+              `│ User: ${workspaceUser}@${hostname} · Proxy :${profile.proxy.dedicatedMixedPort} │`,
+              '╰──────────────────────────────────╯',
+              `> `,
+            ].join('\r\n');
+          } else if (cmd === 'clear') {
+            termSession.bufferedOutput = '';
+            outputChunk += `\x1bc${workspaceUser}@${hostname}:/workspace/projects$ `;
+          } else if (cmd.length > 0) {
+            outputChunk += `\r\n[clean-room] executed: ${cmd}\r\n${workspaceUser}@${hostname}:/workspace/projects$ `;
+          } else {
+            outputChunk += `\r\n${workspaceUser}@${hostname}:/workspace/projects$ `;
+          }
+        } else if (ch === '\u007f' || ch === '\b') {
+          if (termSession.lineBuffer.length > 0) {
+            termSession.lineBuffer = termSession.lineBuffer.slice(0, -1);
+            outputChunk += '\b \b';
+          }
+        } else {
+          termSession.lineBuffer += ch;
+          outputChunk += ch;
+        }
+      }
+
+      if (outputChunk) {
+        termSession.bufferedOutput = (termSession.bufferedOutput + outputChunk).slice(-32768);
+        emitGuestTerminalEvent({
+          profileId: profile.id,
+          sessionId: activeSessionId,
+          kind: 'data',
+          data: outputChunk,
+        });
+      }
+      return toSnapshot();
+    },
+
+    onEmbeddedBrowserState(
+      listener: (state: EmbeddedBrowserStateSnapshot) => void,
+    ): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      embeddedBrowserListeners.add(listener);
+      return () => {
+        embeddedBrowserListeners.delete(listener);
+      };
+    },
+
+    onWorkbenchNavigate(
+      listener: (event: WorkbenchNavigationEvent) => void,
+    ): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      workbenchNavigateListeners.add(listener);
+      return () => {
+        workbenchNavigateListeners.delete(listener);
+      };
+    },
+
+    onGuestTerminalEvent(
+      listener: (event: GuestTerminalOutputEvent) => void,
+    ): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      guestTerminalListeners.add(listener);
+      return () => {
+        guestTerminalListeners.delete(listener);
+      };
     },
 
     onVncControlCommand(

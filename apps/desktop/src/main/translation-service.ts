@@ -50,11 +50,17 @@ export const TRANSLATION_SECRET_IDS = {
   },
 } as const;
 
-const MAX_STREAM_BLOCKS_PER_PROFILE = 80;
+export const MAX_PERSISTED_BLOCKS_PER_PROFILE = 300;
+export const MAX_STREAM_BLOCKS_PER_PROFILE = 332;
 const MAX_ACTIVE_STREAM_TRANSLATORS_PER_PROFILE = 32;
+const DEFAULT_HISTORY_PERSIST_DEBOUNCE_MS = 250;
+const MAX_RECENT_GUEST_STREAM_HASHES_PER_PROFILE = 512;
+const DEFAULT_GUEST_STREAM_DEDUP_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_OLLAMA_PORT = 11434;
 const FORBIDDEN_PROTO_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
 const SAFE_CHANNEL_ID_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
+const STRICT_PROFILE_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PushIncrementalStreamInputSchema = z.object({
   profileId: z.string().uuid(),
@@ -64,12 +70,47 @@ const PushIncrementalStreamInputSchema = z.object({
   isStreaming: z.boolean(),
 });
 
+const IngestGuestDesktopStreamEventInputSchema = z.object({
+  profileId: z.string().uuid(),
+  turnId: z.string().trim().min(1).max(128),
+  text: z.string().max(131072),
+  isFinal: z.boolean(),
+});
+
+const ExportProfileHistoryInputSchema = z.object({
+  profileId: z.string().uuid(),
+  query: z.string().max(4096).optional(),
+  format: z.enum(['markdown', 'json']).default('markdown'),
+});
+
 export interface PushIncrementalStreamParams {
   profileId: string;
   surface: TranslationSurface;
   streamKey: string;
   fullText: string;
   isStreaming: boolean;
+}
+
+export interface IngestGuestDesktopStreamEventParams {
+  profileId: string;
+  turnId: string;
+  text: string;
+  isFinal: boolean;
+}
+
+export type TranslationHistoryExportFormat = 'markdown' | 'json';
+
+export interface ExportProfileHistoryInput {
+  profileId: string;
+  query?: string;
+  format?: TranslationHistoryExportFormat;
+}
+
+export interface ExportProfileHistoryResult {
+  matchedCount: number;
+  format: TranslationHistoryExportFormat;
+  content: string;
+  exportedAt: string;
 }
 
 export interface TranslationServiceOptions {
@@ -82,12 +123,59 @@ export interface TranslationServiceOptions {
   allowHostAutoDiscovery?: boolean;
   allowPrivateTestUpstream?: boolean;
   streamDebounceMs?: number;
+  historyPersistDebounceMs?: number;
+  guestStreamDedupTtlMs?: number;
   loadCoreModuleFn?: (options?: ResolveTranslatorCoreOptions) => Promise<LoadedTranslatorCoreModule>;
 }
 
 interface PersistedUsageEnvelope {
   version: 1;
   entries: Record<string, unknown>;
+}
+
+interface PersistedProfileHistoryEnvelope {
+  version: 1;
+  profileId: string;
+  updatedAt: string;
+  blocks: TranslatedStreamBlock[];
+}
+
+function assertValidProfileId(rawProfileId: unknown): string {
+  if (
+    typeof rawProfileId !== 'string' ||
+    rawProfileId.length !== 36 ||
+    !STRICT_PROFILE_UUID_REGEX.test(rawProfileId)
+  ) {
+    throw new Error(
+      `Invalid profileId "${String(rawProfileId)}": expected strict RFC-4122/UUID hex identifier.`,
+    );
+  }
+  return rawProfileId;
+}
+
+function normalizeProfileKey(validProfileId: string): string {
+  return validProfileId.toLowerCase();
+}
+
+function normalizeTextForGuestStreamHash(rawText: string): string {
+  return rawText.replace(/\r\n?/g, '\n').trim();
+}
+
+function sha256TextHex(normalizedText: string): string {
+  return crypto.createHash('sha256').update(normalizedText, 'utf8').digest('hex');
+}
+
+function computeMarkdownFence(content: string): string {
+  let maxRun = 2;
+  const matches = content.match(/`+/g);
+  if (matches) {
+    for (const run of matches) {
+      if (run.length > maxRun) {
+        maxRun = run.length;
+      }
+    }
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1));
 }
 
 function getNoFollowFlag(): number {
@@ -388,6 +476,8 @@ interface TrackedStreamTranslator {
 }
 
 export class TranslationService {
+  private readonly dataDir: string;
+  private readonly translationsDir: string;
   private readonly store: DeckStateStore;
   private readonly vault: SecretVault;
   private readonly usageStore: PersistentTranslationUsageStore;
@@ -399,6 +489,8 @@ export class TranslationService {
   private readonly allowHostAutoDiscovery: boolean;
   private readonly allowPrivateTestUpstream: boolean;
   private readonly streamDebounceMs?: number;
+  private readonly historyPersistDebounceMs: number;
+  private readonly guestStreamDedupTtlMs: number;
   private readonly loadCoreModuleFn: (
     options?: ResolveTranslatorCoreOptions,
   ) => Promise<LoadedTranslatorCoreModule>;
@@ -413,17 +505,30 @@ export class TranslationService {
     string,
     Map<string, TrackedStreamTranslator>
   >();
+  private readonly dirtyHistoryProfiles = new Set<string>();
+  private readonly historyPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly recentGuestStreamHashesByProfile = new Map<string, Map<string, number>>();
 
   constructor(options: TranslationServiceOptions) {
+    this.dataDir = path.resolve(options.dataDir);
+    this.translationsDir = path.join(this.dataDir, 'translations');
     this.store = options.store;
     this.vault = options.vault;
-    this.usageStore = new PersistentTranslationUsageStore(options.dataDir);
+    this.usageStore = new PersistentTranslationUsageStore(this.dataDir);
     this.resolveProfileMixedPort = options.resolveProfileMixedPort;
     this.onStateChanged = options.onStateChanged;
     this.homeDir = options.homeDir ? path.resolve(options.homeDir) : os.homedir();
     this.allowHostAutoDiscovery = options.allowHostAutoDiscovery ?? true;
     this.allowPrivateTestUpstream = options.allowPrivateTestUpstream === true;
     this.streamDebounceMs = options.streamDebounceMs;
+    this.historyPersistDebounceMs = Math.max(
+      0,
+      options.historyPersistDebounceMs ?? DEFAULT_HISTORY_PERSIST_DEBOUNCE_MS,
+    );
+    this.guestStreamDedupTtlMs = Math.max(
+      1_000,
+      options.guestStreamDedupTtlMs ?? DEFAULT_GUEST_STREAM_DEDUP_TTL_MS,
+    );
     this.loadCoreModuleFn = options.loadCoreModuleFn ?? loadTranslatorCoreModule;
   }
 
@@ -607,16 +712,39 @@ export class TranslationService {
   }
 
   public async translateText(rawInput: TranslateTextInput): Promise<TranslateTextResult> {
+    assertValidProfileId(rawInput?.profileId);
     const input = TranslateTextInputSchema.parse(rawInput);
     const recordInStream = input.recordInStream !== false;
     const settings = this.getSettings();
     const effectiveEngine = input.engine ?? settings.engine;
+
+    if (recordInStream) {
+      this.ensureProfileStreamBuffer(input.profileId);
+    }
 
     const directionEnabled =
       settings.enabled &&
       (input.direction === 'input' ? settings.inputEnabled : settings.outputEnabled);
 
     if (!directionEnabled || input.text.trim().length === 0) {
+      return TranslateTextResultSchema.parse({
+        text: input.text,
+        originalText: input.text,
+        translated: false,
+        skipped: true,
+        protectedCount: 0,
+        engine: 'none',
+        direction: input.direction,
+        warnings: [],
+      });
+    }
+
+    if (
+      recordInStream &&
+      input.surface === 'vnc' &&
+      input.direction === 'output' &&
+      this.isRecentGuestDesktopStreamText(input.profileId, input.text)
+    ) {
       return TranslateTextResultSchema.parse({
         text: input.text,
         originalText: input.text,
@@ -702,72 +830,165 @@ export class TranslationService {
   public async pushIncrementalStream(
     rawParams: PushIncrementalStreamParams,
   ): Promise<ProfileTranslationStreamSnapshot> {
+    assertValidProfileId(rawParams?.profileId);
     const params = PushIncrementalStreamInputSchema.parse(rawParams);
+    this.ensureProfileStreamBuffer(params.profileId);
     const settings = this.getSettings();
 
     if (!settings.enabled || !settings.outputEnabled || params.fullText.trim().length === 0) {
       return this.getProfileStream(params.profileId);
     }
 
-    const core = await this.getOrCreateProfileCore(params.profileId);
-    const blockId = `stream:${params.surface}:${params.streamKey}`;
-    const tracked = this.getOrCreateTrackedStreamTranslator({
+    return this.runIncrementalOutputTranslation({
       profileId: params.profileId,
       surface: params.surface,
       streamKey: params.streamKey,
-      core,
-      defaultEngine: settings.engine,
-      blockId,
+      fullText: params.fullText,
+      isStreaming: params.isStreaming,
+      engine: settings.engine,
     });
-    tracked.isStreaming = params.isStreaming;
+  }
 
-    try {
-      const snap = await tracked.translator.push(params.fullText, {
-        final: !params.isStreaming,
-        engine: settings.engine,
-      });
-      this.applyIncrementalSnapshotToBlock({
-        profileId: params.profileId,
-        surface: params.surface,
-        blockId,
-        engine: settings.engine,
-        isStreaming: params.isStreaming,
-        snapshot: snap,
-      });
-    } catch (err) {
-      const sanitizedMsg = sanitizeTranslationError(err, this.homeDir);
-      const existing = this.findStreamBlock(params.profileId, blockId);
-      this.upsertStreamBlock(
-        params.profileId,
-        TranslatedStreamBlockSchema.parse({
-          id: blockId,
-          profileId: params.profileId,
-          surface: params.surface,
-          direction: 'output',
-          originalText: params.fullText.replace(/\r\n/g, '\n'),
-          translatedText: existing?.translatedText ?? '',
-          engine: settings.engine,
-          status: 'error',
-          error: sanitizedMsg,
-          updatedAt: new Date().toISOString(),
-        }),
-      );
-      this.notifyStateChanged(`translation-stream-error:${params.profileId}`);
+  public async pushStreamChunk(
+    rawParams: PushIncrementalStreamParams,
+  ): Promise<ProfileTranslationStreamSnapshot> {
+    return this.pushIncrementalStream(rawParams);
+  }
+
+  public async ingestGuestDesktopStreamEvent(
+    rawParams: IngestGuestDesktopStreamEventParams,
+  ): Promise<ProfileTranslationStreamSnapshot | null> {
+    assertValidProfileId(rawParams?.profileId);
+    const params = IngestGuestDesktopStreamEventInputSchema.parse(rawParams);
+    const settings = this.getSettings();
+
+    if (!settings.enabled || !settings.outputEnabled) {
+      return null;
     }
 
-    return this.getProfileStream(params.profileId);
+    this.ensureProfileStreamBuffer(params.profileId);
+    this.recordGuestDesktopStreamHashes(params.profileId, params.text);
+
+    const blockId = `stream:vnc:${params.turnId}`;
+    if (params.text.trim().length === 0 && !this.findStreamBlock(params.profileId, blockId)) {
+      return this.getProfileStream(params.profileId);
+    }
+
+    return this.runIncrementalOutputTranslation({
+      profileId: params.profileId,
+      surface: 'vnc',
+      streamKey: params.turnId,
+      fullText: params.text,
+      isStreaming: !params.isFinal,
+      engine: settings.engine,
+    });
+  }
+
+  public isRecentGuestDesktopStreamText(rawProfileId: string, rawText: string): boolean {
+    const profileId = assertValidProfileId(rawProfileId);
+    const normalized = normalizeTextForGuestStreamHash(rawText);
+    if (!normalized) {
+      return false;
+    }
+    const profileKey = normalizeProfileKey(profileId);
+    const map = this.recentGuestStreamHashesByProfile.get(profileKey);
+    if (!map || map.size === 0) {
+      return false;
+    }
+    const now = Date.now();
+    this.pruneExpiredGuestStreamHashes(map, now);
+    const hash = sha256TextHex(normalized);
+    const recordedAt = map.get(hash);
+    if (recordedAt === undefined) {
+      return false;
+    }
+    if (now - recordedAt > this.guestStreamDedupTtlMs) {
+      map.delete(hash);
+      return false;
+    }
+    return true;
+  }
+
+  public exportProfileHistory(rawInput: ExportProfileHistoryInput): ExportProfileHistoryResult {
+    assertValidProfileId(rawInput?.profileId);
+    const input = ExportProfileHistoryInputSchema.parse(rawInput);
+    const allBlocks = this.getMergedProfileHistoryBlocks(input.profileId);
+    const trimmedQuery = (input.query ?? '').trim();
+    const needle = trimmedQuery.toLowerCase();
+
+    const matchedBlocks =
+      needle.length === 0
+        ? allBlocks
+        : allBlocks.filter(
+            (block) =>
+              block.originalText.toLowerCase().includes(needle) ||
+              block.translatedText.toLowerCase().includes(needle) ||
+              block.surface.toLowerCase().includes(needle),
+          );
+
+    const exportedAt = new Date().toISOString();
+    const format: TranslationHistoryExportFormat = input.format;
+
+    if (format === 'json') {
+      const payload = {
+        profileId: input.profileId,
+        exportedAt,
+        query: trimmedQuery.length > 0 ? trimmedQuery : null,
+        matchedCount: matchedBlocks.length,
+        blocks: matchedBlocks,
+      };
+      return {
+        matchedCount: matchedBlocks.length,
+        format: 'json',
+        content: `${JSON.stringify(payload, null, 2)}\n`,
+        exportedAt,
+      };
+    }
+
+    const lines: string[] = [
+      '# Claude-VM 双语翻译记录',
+      '',
+      `- **Profile ID**: \`${input.profileId}\``,
+      `- **Exported At**: \`${exportedAt}\``,
+      ...(trimmedQuery.length > 0 ? [`- **Filter Query**: \`${trimmedQuery}\``] : []),
+      `- **Matched Blocks**: ${matchedBlocks.length}`,
+      '',
+    ];
+
+    if (matchedBlocks.length === 0) {
+      lines.push('_No matching bilingual translation records found._', '');
+    } else {
+      matchedBlocks.forEach((block, index) => {
+        const directionLabel = block.direction === 'input' ? 'input (输入)' : 'output (输出)';
+        lines.push(
+          `## #${index + 1} · \`${block.updatedAt}\` · [${directionLabel}] [${block.surface}] (${block.engine} · ${block.status})`,
+          '',
+          '### 原文 (Original)',
+        );
+        const origFence = computeMarkdownFence(block.originalText);
+        lines.push(`${origFence}text`, block.originalText, origFence, '');
+
+        lines.push('### 译文 (Translation)');
+        const txFence = computeMarkdownFence(block.translatedText);
+        lines.push(`${txFence}text`, block.translatedText, txFence, '');
+
+        if (block.error) {
+          lines.push(`> **Error**: ${block.error}`, '');
+        }
+      });
+    }
+
+    return {
+      matchedCount: matchedBlocks.length,
+      format: 'markdown',
+      content: lines.join('\n'),
+      exportedAt,
+    };
   }
 
   public getProfileStream(rawProfileId: string): ProfileTranslationStreamSnapshot {
-    const profileId = z.string().uuid().parse(rawProfileId);
-    const buffer = this.streamBlocksByProfile.get(profileId);
-    if (!buffer) {
-      return ProfileTranslationStreamSnapshotSchema.parse({
-        profileId,
-        blocks: [],
-        updatedAt: new Date().toISOString(),
-      });
-    }
+    const profileId = assertValidProfileId(rawProfileId);
+    const buffer = this.ensureProfileStreamBuffer(profileId);
     return ProfileTranslationStreamSnapshotSchema.parse({
       profileId,
       blocks: buffer.blocks,
@@ -776,25 +997,56 @@ export class TranslationService {
   }
 
   public clearProfileStream(rawProfileId: string, clearCache = false): void {
-    const profileId = z.string().uuid().parse(rawProfileId);
-    this.disposeProfileStreamTranslators(profileId);
-    this.streamBlocksByProfile.set(profileId, {
+    const profileId = assertValidProfileId(rawProfileId);
+    const profileKey = normalizeProfileKey(profileId);
+    this.cancelScheduledHistoryPersist(profileKey);
+    this.disposeProfileStreamTranslators(profileKey);
+    this.recentGuestStreamHashesByProfile.delete(profileKey);
+    this.streamBlocksByProfile.set(profileKey, {
       blocks: [],
       updatedAt: new Date().toISOString(),
     });
+    this.deletePersistedProfileHistoryFileSync(profileId);
     if (clearCache) {
-      this.coresByProfile.get(profileId)?.clearCache();
-      this.coresByProfile.delete(profileId);
+      this.coresByProfile.get(profileKey)?.clearCache();
+      this.coresByProfile.delete(profileKey);
     }
     this.notifyStateChanged(`translation-stream-cleared:${profileId}`);
   }
 
+  public deleteProfileHistory(rawProfileId: string): void {
+    const profileId = assertValidProfileId(rawProfileId);
+    const profileKey = normalizeProfileKey(profileId);
+    this.cancelScheduledHistoryPersist(profileKey);
+    this.disposeProfileStreamTranslators(profileKey);
+    this.recentGuestStreamHashesByProfile.delete(profileKey);
+    this.streamBlocksByProfile.delete(profileKey);
+    this.coresByProfile.get(profileKey)?.clearCache();
+    this.coresByProfile.delete(profileKey);
+    this.deletePersistedProfileHistoryFileSync(profileId);
+  }
+
+  public flushPersistedStreamsSync(): void {
+    for (const timer of this.historyPersistTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.historyPersistTimers.clear();
+
+    const dirtyKeys = Array.from(this.dirtyHistoryProfiles);
+    this.dirtyHistoryProfiles.clear();
+    for (const profileKey of dirtyKeys) {
+      this.persistProfileHistorySync(profileKey);
+    }
+  }
+
   public dispose(): void {
-    for (const profileId of this.streamTranslatorsByProfile.keys()) {
-      this.disposeProfileStreamTranslators(profileId);
+    for (const profileKey of Array.from(this.streamTranslatorsByProfile.keys())) {
+      this.disposeProfileStreamTranslators(profileKey);
     }
     this.streamTranslatorsByProfile.clear();
+    this.flushPersistedStreamsSync();
     this.coresByProfile.clear();
+    this.recentGuestStreamHashesByProfile.clear();
   }
 
   private applySecretFieldUpdate(secretId: string, value: string | null | undefined): boolean {
@@ -809,8 +1061,8 @@ export class TranslationService {
   }
 
   private invalidateAllCachedProfileCores(): void {
-    for (const profileId of this.streamTranslatorsByProfile.keys()) {
-      this.disposeProfileStreamTranslators(profileId);
+    for (const profileKey of Array.from(this.streamTranslatorsByProfile.keys())) {
+      this.disposeProfileStreamTranslators(profileKey);
     }
     this.streamTranslatorsByProfile.clear();
     for (const core of this.coresByProfile.values()) {
@@ -903,11 +1155,13 @@ export class TranslationService {
     };
   }
 
-  private async getOrCreateProfileCore(profileId: string): Promise<TranslatorCore> {
+  private async getOrCreateProfileCore(rawProfileId: string): Promise<TranslatorCore> {
+    const profileId = assertValidProfileId(rawProfileId);
+    const profileKey = normalizeProfileKey(profileId);
     const settings = this.getSettings();
     const loaded = await this.ensureCoreLoaded(settings.externalCorePath);
 
-    const existing = this.coresByProfile.get(profileId);
+    const existing = this.coresByProfile.get(profileKey);
     if (existing) {
       return existing;
     }
@@ -928,8 +1182,65 @@ export class TranslationService {
       getConfig: () => this.buildTranslatorCoreConfig(loaded),
     });
 
-    this.coresByProfile.set(profileId, core);
+    this.coresByProfile.set(profileKey, core);
     return core;
+  }
+
+  private async runIncrementalOutputTranslation(params: {
+    profileId: string;
+    surface: TranslationSurface;
+    streamKey: string;
+    fullText: string;
+    isStreaming: boolean;
+    engine: string;
+  }): Promise<ProfileTranslationStreamSnapshot> {
+    const core = await this.getOrCreateProfileCore(params.profileId);
+    const blockId = `stream:${params.surface}:${params.streamKey}`;
+    const tracked = this.getOrCreateTrackedStreamTranslator({
+      profileId: params.profileId,
+      surface: params.surface,
+      streamKey: params.streamKey,
+      core,
+      defaultEngine: params.engine,
+      blockId,
+    });
+    tracked.isStreaming = params.isStreaming;
+
+    try {
+      const snap = await tracked.translator.push(params.fullText, {
+        final: !params.isStreaming,
+        engine: params.engine,
+      });
+      this.applyIncrementalSnapshotToBlock({
+        profileId: params.profileId,
+        surface: params.surface,
+        blockId,
+        engine: params.engine,
+        isStreaming: params.isStreaming,
+        snapshot: snap,
+      });
+    } catch (err) {
+      const sanitizedMsg = sanitizeTranslationError(err, this.homeDir);
+      const existing = this.findStreamBlock(params.profileId, blockId);
+      this.upsertStreamBlock(
+        params.profileId,
+        TranslatedStreamBlockSchema.parse({
+          id: blockId,
+          profileId: params.profileId,
+          surface: params.surface,
+          direction: 'output',
+          originalText: params.fullText.replace(/\r\n/g, '\n'),
+          translatedText: existing?.translatedText ?? '',
+          engine: params.engine,
+          status: 'error',
+          error: sanitizedMsg,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      this.notifyStateChanged(`translation-stream-error:${params.profileId}`);
+    }
+
+    return this.getProfileStream(params.profileId);
   }
 
   private getOrCreateTrackedStreamTranslator(params: {
@@ -940,10 +1251,11 @@ export class TranslationService {
     defaultEngine: string;
     blockId: string;
   }): TrackedStreamTranslator {
-    let profileMap = this.streamTranslatorsByProfile.get(params.profileId);
+    const profileKey = normalizeProfileKey(assertValidProfileId(params.profileId));
+    let profileMap = this.streamTranslatorsByProfile.get(profileKey);
     if (!profileMap) {
       profileMap = new Map<string, TrackedStreamTranslator>();
-      this.streamTranslatorsByProfile.set(params.profileId, profileMap);
+      this.streamTranslatorsByProfile.set(profileKey, profileMap);
     }
 
     const compositeKey = `${params.surface}\0${params.streamKey}`;
@@ -1057,14 +1369,18 @@ export class TranslationService {
     }
   }
 
-  private findStreamBlock(profileId: string, blockId: string): TranslatedStreamBlock | undefined {
-    return this.streamBlocksByProfile.get(profileId)?.blocks.find((b) => b.id === blockId);
+  private findStreamBlock(rawProfileId: string, blockId: string): TranslatedStreamBlock | undefined {
+    const buffer = this.ensureProfileStreamBuffer(rawProfileId);
+    return buffer.blocks.find((b) => b.id === blockId);
   }
 
-  private upsertStreamBlock(profileId: string, block: TranslatedStreamBlock): void {
-    const existing = this.streamBlocksByProfile.get(profileId);
-    const blocks = existing ? [...existing.blocks] : [];
+  private upsertStreamBlock(rawProfileId: string, block: TranslatedStreamBlock): void {
+    const profileId = assertValidProfileId(rawProfileId);
+    const profileKey = normalizeProfileKey(profileId);
+    const existing = this.ensureProfileStreamBuffer(profileId);
+    const blocks = [...existing.blocks];
     const idx = blocks.findIndex((b) => b.id === block.id);
+    const prevBlock = idx >= 0 ? blocks[idx] : undefined;
     if (idx >= 0) {
       blocks[idx] = block;
     } else {
@@ -1074,10 +1390,369 @@ export class TranslationService {
       blocks.length > MAX_STREAM_BLOCKS_PER_PROFILE
         ? blocks.slice(blocks.length - MAX_STREAM_BLOCKS_PER_PROFILE)
         : blocks;
-    this.streamBlocksByProfile.set(profileId, {
+    this.streamBlocksByProfile.set(profileKey, {
       blocks: capped,
       updatedAt: block.updatedAt,
     });
+
+    if (block.status !== 'translating' || (prevBlock && prevBlock.status !== 'translating')) {
+      this.scheduleProfileHistoryPersist(profileKey);
+    }
+  }
+
+  private recordGuestDesktopStreamHashes(rawProfileId: string, rawText: string): void {
+    const profileId = assertValidProfileId(rawProfileId);
+    const normalizedFull = normalizeTextForGuestStreamHash(rawText);
+    if (!normalizedFull) {
+      return;
+    }
+    const profileKey = normalizeProfileKey(profileId);
+    let map = this.recentGuestStreamHashesByProfile.get(profileKey);
+    if (!map) {
+      map = new Map<string, number>();
+      this.recentGuestStreamHashesByProfile.set(profileKey, map);
+    }
+    const now = Date.now();
+    this.pruneExpiredGuestStreamHashes(map, now);
+
+    const candidates = new Set<string>([normalizedFull]);
+    for (const paragraph of normalizedFull.split(/\n{2,}/)) {
+      const trimmedPara = paragraph.trim();
+      if (trimmedPara.length > 0) {
+        candidates.add(trimmedPara);
+      }
+    }
+    const fencedRegex = /```[^\n]*\n([\s\S]*?)```/g;
+    let match: RegExpExecArray | null;
+    while ((match = fencedRegex.exec(normalizedFull)) !== null) {
+      const innerCode = (match[1] ?? '').trim();
+      if (innerCode.length > 0) {
+        candidates.add(innerCode);
+      }
+    }
+
+    for (const segment of candidates) {
+      const hash = sha256TextHex(segment);
+      map.delete(hash);
+      map.set(hash, now);
+    }
+
+    while (map.size > MAX_RECENT_GUEST_STREAM_HASHES_PER_PROFILE) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      map.delete(oldest);
+    }
+  }
+
+  private pruneExpiredGuestStreamHashes(map: Map<string, number>, nowMs: number): void {
+    for (const [hash, ts] of map.entries()) {
+      if (nowMs - ts > this.guestStreamDedupTtlMs) {
+        map.delete(hash);
+      }
+    }
+  }
+
+  private resolveSafeProfileHistoryFilePath(rawProfileId: string): string {
+    const validId = assertValidProfileId(rawProfileId);
+    const fileName = `${normalizeProfileKey(validId)}.json`;
+    const resolved = path.resolve(this.translationsDir, fileName);
+    if (path.dirname(resolved) !== this.translationsDir || path.basename(resolved) !== fileName) {
+      throw new Error('Refusing out-of-bounds translation history file path.');
+    }
+    return resolved;
+  }
+
+  private assertSafeTranslationsDir(requireExists = false): boolean {
+    try {
+      const dataStat = fs.lstatSync(this.dataDir);
+      if (dataStat.isSymbolicLink() || !dataStat.isDirectory()) {
+        throw new Error(
+          `Refusing unsafe or symlink translation dataDir at "${this.dataDir}" (O_NOFOLLOW security policy).`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+      if (requireExists) {
+        return false;
+      }
+    }
+
+    try {
+      const dirStat = fs.lstatSync(this.translationsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error(
+          `Refusing unsafe or symlink translations directory at "${this.translationsDir}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private ensureSafeTranslationsDir(): void {
+    this.assertSafeTranslationsDir(false);
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.translationsDir, { recursive: true, mode: 0o700 });
+    if (!this.assertSafeTranslationsDir(true)) {
+      throw new Error(`Failed to create translations directory at "${this.translationsDir}".`);
+    }
+    if (process.platform !== 'win32') {
+      fs.chmodSync(this.translationsDir, 0o700);
+    }
+  }
+
+  private assertRegularHistoryFileOrMissing(targetPath: string): boolean {
+    try {
+      const st = fs.lstatSync(targetPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `Refusing symbolic link for profile translation history at "${targetPath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      if (!st.isFile()) {
+        throw new Error(
+          `Invalid profile translation history at "${targetPath}": expected regular file.`,
+        );
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private ensureProfileStreamBuffer(rawProfileId: string): ProfileStreamBuffer {
+    const profileId = assertValidProfileId(rawProfileId);
+    const profileKey = normalizeProfileKey(profileId);
+    const existing = this.streamBlocksByProfile.get(profileKey);
+    if (existing) {
+      return existing;
+    }
+    const loaded = this.loadPersistedProfileHistorySync(profileId);
+    this.streamBlocksByProfile.set(profileKey, loaded);
+    return loaded;
+  }
+
+  private getMergedProfileHistoryBlocks(rawProfileId: string): TranslatedStreamBlock[] {
+    const profileId = assertValidProfileId(rawProfileId);
+    const inMemory = this.ensureProfileStreamBuffer(profileId).blocks;
+    const persisted = this.loadPersistedProfileHistorySync(profileId).blocks;
+    if (persisted.length === 0) {
+      return [...inMemory];
+    }
+    const mergedById = new Map<string, TranslatedStreamBlock>();
+    for (const block of persisted) {
+      mergedById.set(block.id, block);
+    }
+    for (const block of inMemory) {
+      mergedById.set(block.id, block);
+    }
+    return Array.from(mergedById.values());
+  }
+
+  private loadPersistedProfileHistorySync(rawProfileId: string): ProfileStreamBuffer {
+    const profileId = assertValidProfileId(rawProfileId);
+    const historyFilePath = this.resolveSafeProfileHistoryFilePath(profileId);
+    const fallbackNow = new Date().toISOString();
+
+    if (!this.assertSafeTranslationsDir(false)) {
+      return { blocks: [], updatedAt: fallbackNow };
+    }
+    if (!this.assertRegularHistoryFileOrMissing(historyFilePath)) {
+      return { blocks: [], updatedAt: fallbackNow };
+    }
+
+    let fd: number;
+    try {
+      fd = fs.openSync(historyFilePath, fs.constants.O_RDONLY | getNoFollowFlag());
+    } catch (err) {
+      const errno = err as NodeJS.ErrnoException;
+      if (errno?.code === 'ENOENT') {
+        return { blocks: [], updatedAt: fallbackNow };
+      }
+      if (errno?.code === 'ELOOP') {
+        throw new Error(
+          `Refusing symbolic link for profile translation history at "${historyFilePath}" (O_NOFOLLOW security policy).`,
+        );
+      }
+      throw err;
+    }
+
+    let raw = '';
+    try {
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile()) {
+        throw new Error(
+          `Invalid profile translation history at "${historyFilePath}": expected regular file.`,
+        );
+      }
+      raw = fs.readFileSync(fd, 'utf8');
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as
+        | Partial<PersistedProfileHistoryEnvelope>
+        | TranslatedStreamBlock[];
+      const rawBlocks = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray(parsed.blocks)
+          ? parsed.blocks
+          : [];
+      const validBlocks: TranslatedStreamBlock[] = [];
+      for (const item of rawBlocks) {
+        const res = TranslatedStreamBlockSchema.safeParse(item);
+        if (res.success && res.data.status !== 'translating') {
+          validBlocks.push(res.data);
+        }
+      }
+      const capped =
+        validBlocks.length > MAX_PERSISTED_BLOCKS_PER_PROFILE
+          ? validBlocks.slice(validBlocks.length - MAX_PERSISTED_BLOCKS_PER_PROFILE)
+          : validBlocks;
+      const updatedAt =
+        !Array.isArray(parsed) &&
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.updatedAt === 'string' &&
+        parsed.updatedAt.length > 0
+          ? parsed.updatedAt
+          : (capped[capped.length - 1]?.updatedAt ?? fallbackNow);
+      return {
+        blocks: capped,
+        updatedAt,
+      };
+    } catch {
+      return { blocks: [], updatedAt: fallbackNow };
+    }
+  }
+
+  private scheduleProfileHistoryPersist(profileKey: string): void {
+    const validKey = normalizeProfileKey(assertValidProfileId(profileKey));
+    this.dirtyHistoryProfiles.add(validKey);
+    const existingTimer = this.historyPersistTimers.get(validKey);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+    }
+    const timer = setTimeout(() => {
+      this.historyPersistTimers.delete(validKey);
+      if (!this.dirtyHistoryProfiles.delete(validKey)) {
+        return;
+      }
+      try {
+        this.persistProfileHistorySync(validKey);
+      } catch {
+        // Avoid unhandled exception in async timer; synchronous flush/tests surface filesystem policy errors
+      }
+    }, this.historyPersistDebounceMs);
+    timer.unref?.();
+    this.historyPersistTimers.set(validKey, timer);
+  }
+
+  private cancelScheduledHistoryPersist(profileKey: string): void {
+    const existingTimer = this.historyPersistTimers.get(profileKey);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      this.historyPersistTimers.delete(profileKey);
+    }
+    this.dirtyHistoryProfiles.delete(profileKey);
+  }
+
+  private persistProfileHistorySync(profileKey: string): void {
+    const validKey = normalizeProfileKey(assertValidProfileId(profileKey));
+    const buffer = this.streamBlocksByProfile.get(validKey);
+    if (!buffer) {
+      return;
+    }
+
+    const settledBlocks = buffer.blocks.filter((b) => b.status !== 'translating');
+    const persistedBlocks =
+      settledBlocks.length > MAX_PERSISTED_BLOCKS_PER_PROFILE
+        ? settledBlocks.slice(settledBlocks.length - MAX_PERSISTED_BLOCKS_PER_PROFILE)
+        : settledBlocks;
+
+    const targetPath = this.resolveSafeProfileHistoryFilePath(validKey);
+    this.ensureSafeTranslationsDir();
+    this.assertRegularHistoryFileOrMissing(targetPath);
+
+    const envelope: PersistedProfileHistoryEnvelope = {
+      version: 1,
+      profileId: validKey,
+      updatedAt: buffer.updatedAt,
+      blocks: persistedBlocks,
+    };
+    const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
+    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | getNoFollowFlag(),
+        0o600,
+      );
+      fs.writeFileSync(fd, serialized, 'utf8');
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // Ignore on filesystems without fchmodSync
+      }
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      if (process.platform !== 'win32') {
+        fs.chmodSync(tmpPath, 0o600);
+      }
+      this.assertRegularHistoryFileOrMissing(targetPath);
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore rm error
+      }
+      throw err;
+    }
+  }
+
+  private deletePersistedProfileHistoryFileSync(rawProfileId: string): void {
+    const targetPath = this.resolveSafeProfileHistoryFilePath(rawProfileId);
+    if (!this.assertSafeTranslationsDir(false)) {
+      return;
+    }
+    try {
+      const st = fs.lstatSync(targetPath);
+      if (st.isDirectory()) {
+        throw new Error(`Expected file for profile history at "${targetPath}", found directory.`);
+      }
+      fs.unlinkSync(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return;
+      }
+      throw err;
+    }
   }
 
   private notifyStateChanged(reason: string): void {

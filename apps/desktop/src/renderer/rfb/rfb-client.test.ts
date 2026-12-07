@@ -7,9 +7,11 @@ import {
   MAX_CUT_TEXT_BYTES,
   MAX_FRAMEBUFFER_PIXELS,
   RETAINED_HIGH_WATER_BYTES,
+  RFB_CLIENT_SET_DESKTOP_SIZE,
   RFB_ENCODING_COPY_RECT,
   RFB_ENCODING_DESKTOP_SIZE,
   RFB_ENCODING_EXTENDED_CLIPBOARD,
+  RFB_ENCODING_EXTENDED_DESKTOP_SIZE,
   RFB_ENCODING_HEXTILE,
   RFB_ENCODING_RAW,
   RFB_EXT_CLIP_ACTION_CAPS,
@@ -30,12 +32,15 @@ import {
   encodeExtendedClipboardCaps,
   encodeKeyEvent,
   encodePointerEvent,
+  encodeSetDesktopSize,
+  encodeSetEncodings,
   encryptVncAuthChallenge,
   fillOpaqueRgbaAlpha,
   mapDomKeyToX11Keysym,
   normalizeClipboardLineEndings,
   zlibWrapStored,
   type RfbCopyRect,
+  type RfbDesktopResizeInfo,
   type RfbFramebufferInit,
   type RfbRawRect,
 } from './rfb-client.js';
@@ -249,15 +254,16 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
     expect(setPixelFormat[16]).toBe(16); // bShift
 
     const setEncodings = sent[4]!;
-    expect(setEncodings.byteLength).toBe(24);
+    expect(setEncodings.byteLength).toBe(28);
     const encView = new DataView(setEncodings.buffer);
     expect(setEncodings[0]).toBe(2); // SetEncodings
-    expect(encView.getUint16(2, false)).toBe(5);
+    expect(encView.getUint16(2, false)).toBe(6);
     expect(encView.getInt32(4, false)).toBe(RFB_ENCODING_COPY_RECT);
     expect(encView.getInt32(8, false)).toBe(RFB_ENCODING_HEXTILE);
     expect(encView.getInt32(12, false)).toBe(RFB_ENCODING_RAW);
     expect(encView.getInt32(16, false)).toBe(RFB_ENCODING_DESKTOP_SIZE);
-    expect(encView.getInt32(20, false)).toBe(RFB_ENCODING_EXTENDED_CLIPBOARD);
+    expect(encView.getInt32(20, false)).toBe(RFB_ENCODING_EXTENDED_DESKTOP_SIZE);
+    expect(encView.getInt32(24, false)).toBe(RFB_ENCODING_EXTENDED_CLIPBOARD);
 
     const fbReq = sent[5]!;
     expect(fbReq.byteLength).toBe(10);
@@ -1867,5 +1873,283 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
 
     await client.waitForIdleForTests();
     client.close();
+  });
+
+  it('encodes 24-byte RFC 6143 SetDesktopSize (251) with even-integer clamping in [640..3840]x[480..2400]', () => {
+    expect(RFB_ENCODING_EXTENDED_DESKTOP_SIZE).toBe(-308);
+    expect(RFB_ENCODING_EXTENDED_DESKTOP_SIZE >>> 0).toBe(0xfffffecc);
+    expect(RFB_CLIENT_SET_DESKTOP_SIZE).toBe(251);
+
+    // Default SetEncodings helper advertises both DesktopSize (-223) and ExtendedDesktopSize (-308)
+    const defaultEnc = encodeSetEncodings();
+    const defaultEncView = new DataView(defaultEnc.buffer);
+    const advertised: number[] = [];
+    for (let i = 0; i < defaultEncView.getUint16(2, false); i += 1) {
+      advertised.push(defaultEncView.getInt32(4 + i * 4, false));
+    }
+    expect(advertised).toContain(RFB_ENCODING_DESKTOP_SIZE);
+    expect(advertised).toContain(RFB_ENCODING_EXTENDED_DESKTOP_SIZE);
+
+    // Exact 24-byte layout check
+    const msg = encodeSetDesktopSize(1921, 1081, 0x12345678, 0x00000004);
+    expect(msg.byteLength).toBe(24);
+    expect(Array.from(msg)).toEqual([
+      251, // message-type
+      0, // padding
+      1920 >> 8,
+      1920 & 0xff, // clamped even width = 1920
+      1080 >> 8,
+      1080 & 0xff, // clamped even height = 1080
+      1, // numScreens = 1
+      0, // padding
+      0x12,
+      0x34,
+      0x56,
+      0x78, // screenId (u32be)
+      0,
+      0, // x = 0 (u16be)
+      0,
+      0, // y = 0 (u16be)
+      1920 >> 8,
+      1920 & 0xff, // screen width (u16be)
+      1080 >> 8,
+      1080 & 0xff, // screen height (u16be)
+      0x00,
+      0x00,
+      0x00,
+      0x04, // flags (u32be)
+    ]);
+
+    // Lower bound clamping (< 640x480 and odd near minimum)
+    const minMsg = encodeSetDesktopSize(320, 200);
+    const minView = new DataView(minMsg.buffer);
+    expect(minView.getUint16(2, false)).toBe(640);
+    expect(minView.getUint16(4, false)).toBe(480);
+    expect(minView.getUint16(16, false)).toBe(640);
+    expect(minView.getUint16(18, false)).toBe(480);
+
+    const nearMinOdd = encodeSetDesktopSize(641, 481);
+    const nearMinView = new DataView(nearMinOdd.buffer);
+    expect(nearMinView.getUint16(2, false)).toBe(640);
+    expect(nearMinView.getUint16(4, false)).toBe(480);
+
+    // Upper bound clamping (> 3840x2400)
+    const maxMsg = encodeSetDesktopSize(7680, 4320);
+    const maxView = new DataView(maxMsg.buffer);
+    expect(maxView.getUint16(2, false)).toBe(3840);
+    expect(maxView.getUint16(4, false)).toBe(2400);
+    expect(maxView.getUint16(16, false)).toBe(3840);
+    expect(maxView.getUint16(18, false)).toBe(2400);
+  });
+
+  it('parses chunked ExtendedDesktopSize (-308) rectangles, preserves dimensions on statusCode !== 0, and gates requestDesktopSize with 150ms deduplication', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-01T00:00:00.000Z'));
+    try {
+      const sent: Uint8Array[] = [];
+      const resizes: Array<{ width: number; height: number; info?: RfbDesktopResizeInfo }> = [];
+      const extEvents: RfbDesktopResizeInfo[] = [];
+      let bells = 0;
+      const errors: Error[] = [];
+
+      const buildExtendedDesktopSizeRect = (opts: {
+        reason: number;
+        statusCode: number;
+        width: number;
+        height: number;
+        screens: ReadonlyArray<{
+          id: number;
+          x?: number;
+          y?: number;
+          width: number;
+          height: number;
+          flags: number;
+        }>;
+      }): Uint8Array => {
+        const out = new Uint8Array(12 + 4 + opts.screens.length * 16);
+        const view = new DataView(out.buffer);
+        view.setUint16(0, opts.reason, false); // x = reason
+        view.setUint16(2, opts.statusCode, false); // y = statusCode
+        view.setUint16(4, opts.width, false);
+        view.setUint16(6, opts.height, false);
+        view.setInt32(8, RFB_ENCODING_EXTENDED_DESKTOP_SIZE, false);
+        out[12] = opts.screens.length;
+        // bytes 13..15 = padding 0
+        opts.screens.forEach((scr, idx) => {
+          const base = 16 + idx * 16;
+          view.setUint32(base, scr.id >>> 0, false);
+          view.setUint16(base + 4, scr.x ?? 0, false);
+          view.setUint16(base + 6, scr.y ?? 0, false);
+          view.setUint16(base + 8, scr.width, false);
+          view.setUint16(base + 10, scr.height, false);
+          view.setUint32(base + 12, scr.flags >>> 0, false);
+        });
+        return out;
+      };
+
+      const client = new RfbClient({
+        send: (d) => sent.push(new Uint8Array(d)),
+        onDesktopResize: (width, height, info) => resizes.push({ width, height, info }),
+        onExtendedDesktopSize: (info) => extEvents.push(info),
+        onBell: () => {
+          bells += 1;
+        },
+        onError: (e) => errors.push(e),
+      });
+
+      // Before connected -> requestDesktopSize returns false
+      expect(client.supportsExtendedDesktopSize).toBe(false);
+      expect(client.requestDesktopSize(1440, 900)).toBe(false);
+      expect(sent).toHaveLength(0);
+
+      client.feed(
+        concatBytes(
+          asciiBytes('RFB 003.008\n'),
+          new Uint8Array([1, 1]),
+          new Uint8Array([0, 0, 0, 0]),
+          buildServerInit(1280, 720, 'ExtDesktopSize-Xvnc'),
+        ),
+      );
+      expect(client.getState()).toBe('connected');
+      sent.length = 0;
+
+      // Connected, but server has NOT yet sent ExtendedDesktopSize (-308) -> returns false
+      expect(client.supportsExtendedDesktopSize).toBe(false);
+      expect(client.requestDesktopSize(1440, 900)).toBe(false);
+      expect(sent).toHaveLength(0);
+
+      // 1. Feed initial ExtendedDesktopSize (2 screens = 48 bytes) fragmented 1 byte at a time + trailing Bell!
+      const initExtRect = buildExtendedDesktopSizeRect({
+        reason: 0,
+        statusCode: 0,
+        width: 1280,
+        height: 720,
+        screens: [
+          { id: 0x00000042, width: 1280, height: 720, flags: 0x00000002 },
+          { id: 0x00000043, x: 1280, y: 0, width: 0, height: 0, flags: 0 },
+        ],
+      });
+      const chunkedAnnouncement = concatBytes(
+        buildFramebufferUpdate(initExtRect),
+        new Uint8Array([2]), // Bell right after to verify exact 12+4+2*16 consumption
+      );
+
+      // Feed only partial header + 1 screen (28 bytes of 52-byte FramebufferUpdate) -> must wait without consuming rect!
+      client.feed(chunkedAnnouncement.subarray(0, 28));
+      expect(client.supportsExtendedDesktopSize).toBe(false);
+      expect(resizes).toHaveLength(0);
+      expect(bells).toBe(0);
+
+      // Feed remainder 1 byte at a time
+      feedFragmented(client, chunkedAnnouncement.subarray(28), [1]);
+      expect(errors).toHaveLength(0);
+      expect(client.supportsExtendedDesktopSize).toBe(true);
+      expect(bells).toBe(1);
+      expect(resizes).toHaveLength(1);
+      expect(resizes[0]).toEqual({
+        width: 1280,
+        height: 720,
+        info: {
+          width: 1280,
+          height: 720,
+          screenId: 0x42,
+          flags: 0x02,
+          reason: 0,
+          statusCode: 0,
+        },
+      });
+      sent.length = 0;
+
+      // 2. Requesting current framebuffer dimensions (or odd dims clamping to 1280x720) returns false
+      expect(client.requestDesktopSize(1280, 720)).toBe(false);
+      expect(client.requestDesktopSize(1281, 721)).toBe(false);
+      expect(sent).toHaveLength(0);
+
+      // 3. Valid resize request -> sends 24-byte SetDesktopSize echoing screenId=0x42, flags=0x02
+      expect(client.requestDesktopSize(1601, 901)).toBe(true);
+      expect(sent).toHaveLength(1);
+      expect(Array.from(sent[0]!)).toEqual(
+        Array.from(encodeSetDesktopSize(1600, 900, 0x42, 0x02)),
+      );
+
+      // Duplicate in-flight request within 150ms (at +80ms) is suppressed
+      vi.advanceTimersByTime(80);
+      expect(client.requestDesktopSize(1600, 900)).toBe(false);
+      expect(sent).toHaveLength(1);
+
+      // Different target size within 150ms IS sent immediately
+      expect(client.requestDesktopSize(1720, 960)).toBe(true);
+      expect(sent).toHaveLength(2);
+
+      // Same size after >= 150ms window can retry if server hasn't acknowledged yet
+      vi.advanceTimersByTime(160);
+      expect(client.requestDesktopSize(1720, 960)).toBe(true);
+      expect(sent).toHaveLength(3);
+
+      // 4. Server responds with error statusCode = 3 (Invalid screen layout) and bogus 0x0 or 999x999 dims:
+      //    MUST NOT corrupt framebuffer dimensions or fire onDesktopResize, and session MUST stay connected!
+      sent.length = 0;
+      const errRect = buildExtendedDesktopSizeRect({
+        reason: 1,
+        statusCode: 3,
+        width: 0,
+        height: 0,
+        screens: [{ id: 0x42, width: 1280, height: 720, flags: 0x02 }],
+      });
+      const errRectNonZero = buildExtendedDesktopSizeRect({
+        reason: 1,
+        statusCode: 1, // Administratively prohibited
+        width: 999,
+        height: 777,
+        screens: [{ id: 0x42, width: 1280, height: 720, flags: 0x02 }],
+      });
+      feedFragmented(client, buildFramebufferUpdate(errRect, errRectNonZero), [5, 7]);
+      expect(errors).toHaveLength(0);
+      expect(client.getState()).toBe('connected');
+      expect(client.getFramebufferSize()).toEqual({ width: 1280, height: 720 });
+      expect(resizes).toHaveLength(1); // unchanged!
+      expect(extEvents.at(-1)?.statusCode).toBe(1);
+
+      // 5. Server acknowledges resize to 1720x960 with statusCode = 0 -> updates fbWidth/fbHeight & requests full refresh
+      sent.length = 0;
+      const okResizeRect = buildExtendedDesktopSizeRect({
+        reason: 1,
+        statusCode: 0,
+        width: 1720,
+        height: 960,
+        screens: [{ id: 0x42, width: 1720, height: 960, flags: 0x02 }],
+      });
+      feedFragmented(client, buildFramebufferUpdate(okResizeRect), [3, 9]);
+      expect(client.getFramebufferSize()).toEqual({ width: 1720, height: 960 });
+      expect(resizes).toHaveLength(2);
+      expect(resizes[1]).toEqual({
+        width: 1720,
+        height: 960,
+        info: {
+          width: 1720,
+          height: 960,
+          screenId: 0x42,
+          flags: 0x02,
+          reason: 1,
+          statusCode: 0,
+        },
+      });
+      // Non-incremental full FramebufferUpdateRequest sent for 1720x960
+      expect(sent).toHaveLength(1);
+      expect(sent[0]![0]).toBe(3);
+      expect(sent[0]![1]).toBe(0); // incremental = 0
+      expect(new DataView(sent[0]!.buffer).getUint16(6, false)).toBe(1720);
+      expect(new DataView(sent[0]!.buffer).getUint16(8, false)).toBe(960);
+
+      // Now requesting 1720x960 returns false because framebuffer is already 1720x960
+      expect(client.requestDesktopSize(1720, 960)).toBe(false);
+
+      // After close(), supportsExtendedDesktopSize resets and requestDesktopSize returns false
+      client.close();
+      expect(client.supportsExtendedDesktopSize).toBe(false);
+      expect(client.requestDesktopSize(1920, 1080)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

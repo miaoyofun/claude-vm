@@ -1,22 +1,48 @@
 import YAML from 'yaml';
 import {
   computeProfileSubnetSlot,
+  isValidIanaTimezone,
   type ProxyBinding,
   type ProxyChain,
   type ProxyNode,
 } from '@claudedeck/shared';
 
+export type CompileProfileBindingInput = Omit<
+  ProxyBinding,
+  'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds'
+> &
+  Partial<Pick<ProxyBinding, 'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds'>>;
+
+export interface ProfileProxyAssignment {
+  profileId: string;
+  binding: CompileProfileBindingInput;
+  listenAddress?: string;
+  enableSameTzFailover?: boolean;
+  standbyNodeIds?: readonly string[];
+  primaryVerifiedCountryCode?: string | null;
+  primaryVerifiedTimezone?: string | null;
+}
+
 export interface CompileMihomoParams {
   nodes: readonly ProxyNode[];
   chains: readonly ProxyChain[];
-  profileBindings: ReadonlyArray<{
-    profileId: string;
-    binding: ProxyBinding;
-    listenAddress?: string;
-  }>;
+  profileBindings: ReadonlyArray<ProfileProxyAssignment>;
   listenAddress?: string;
   controlPort?: number;
   secret?: string;
+}
+
+export interface SelectSafeSameTzStandbyNodesParams {
+  primaryNodeId: string;
+  primaryCountryCode: string | null | undefined;
+  primaryTimezone: string | null | undefined;
+  candidateNodeIds: readonly string[];
+  nodesById: ReadonlyMap<string, ProxyNode>;
+}
+
+export interface SelectSafeSameTzStandbyNodesResult {
+  acceptedNodes: ProxyNode[];
+  rejected: Array<{ nodeId: string; reason: string }>;
 }
 
 export type CompileMihomoConfigParams = CompileMihomoParams;
@@ -104,11 +130,14 @@ function allocateUniqueProxyName(
   desiredName: string,
   fallbackSuffix: string,
   usedNames: Set<string>,
+  options?: { allowFailoverGroupPrefix?: boolean },
 ): string {
   const trimmed = desiredName.trim() || `proxy-${fallbackSuffix}`;
-  const safeBase = RESERVED_MIHOMO_OUTBOUNDS.has(trimmed.toLowerCase())
-    ? `node-${fallbackSuffix}`
-    : trimmed;
+  const lower = trimmed.toLowerCase();
+  const isReserved =
+    RESERVED_MIHOMO_OUTBOUNDS.has(lower) ||
+    (!options?.allowFailoverGroupPrefix && lower.startsWith('fg-'));
+  const safeBase = isReserved ? `node-${fallbackSuffix}` : trimmed;
 
   if (!usedNames.has(safeBase)) {
     usedNames.add(safeBase);
@@ -231,7 +260,9 @@ function buildMihomoProxyObject(
     }
   }
 
-  if (entry.udp === undefined && node.protocol !== 'http' && node.protocol !== 'ssh') {
+  if (node.protocol === 'socks5') {
+    entry.udp = node.outboundConfig.udp === true;
+  } else if (entry.udp === undefined && node.protocol !== 'http' && node.protocol !== 'ssh') {
     entry.udp = true;
   }
 
@@ -292,6 +323,133 @@ export function validateProxyChainCompatibility(
   return { valid: true };
 }
 
+function normalizeNodeEndpointKey(server: string, port: number): string {
+  const cleanedHost = server.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  return `${cleanedHost}:${port}`;
+}
+
+export function selectSafeSameTzStandbyNodes(
+  params: SelectSafeSameTzStandbyNodesParams,
+): SelectSafeSameTzStandbyNodesResult {
+  const acceptedNodes: ProxyNode[] = [];
+  const rejected: Array<{ nodeId: string; reason: string }> = [];
+
+  const normPrimaryCountry =
+    typeof params.primaryCountryCode === 'string'
+      ? params.primaryCountryCode.trim().toUpperCase()
+      : '';
+  const normPrimaryTimezone =
+    typeof params.primaryTimezone === 'string' ? params.primaryTimezone.trim() : '';
+
+  if (
+    !/^[A-Z]{2}$/.test(normPrimaryCountry) ||
+    !normPrimaryTimezone ||
+    !isValidIanaTimezone(normPrimaryTimezone)
+  ) {
+    const missingReason = !/^[A-Z]{2}$/.test(normPrimaryCountry)
+      ? 'Primary verified country code is missing or invalid'
+      : 'Primary verified IANA timezone is missing or invalid';
+    for (const candidateId of params.candidateNodeIds) {
+      rejected.push({ nodeId: candidateId, reason: missingReason });
+    }
+    return { acceptedNodes, rejected };
+  }
+
+  const seenNodeIds = new Set<string>([params.primaryNodeId]);
+  const seenEndpoints = new Set<string>();
+  const primaryNode = params.nodesById.get(params.primaryNodeId);
+  const primaryEndpointKey = primaryNode
+    ? normalizeNodeEndpointKey(primaryNode.server, primaryNode.port)
+    : null;
+  if (primaryEndpointKey !== null) {
+    seenEndpoints.add(primaryEndpointKey);
+  }
+
+  for (const rawNodeId of params.candidateNodeIds) {
+    const nodeId = rawNodeId.trim();
+    if (!nodeId) {
+      rejected.push({ nodeId: rawNodeId, reason: 'Empty standby node ID' });
+      continue;
+    }
+    if (nodeId === params.primaryNodeId) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: 'Standby node cannot be identical to primary node',
+      });
+      continue;
+    }
+    if (seenNodeIds.has(nodeId)) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: 'Duplicate standby node ID',
+      });
+      continue;
+    }
+
+    const candidate = params.nodesById.get(nodeId);
+    if (!candidate) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: 'Standby node not found',
+      });
+      continue;
+    }
+
+    const endpointKey = normalizeNodeEndpointKey(candidate.server, candidate.port);
+    if (primaryEndpointKey !== null && endpointKey === primaryEndpointKey) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: `Standby node shares primary server:port (${endpointKey})`,
+      });
+      continue;
+    }
+    if (seenEndpoints.has(endpointKey)) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: `Duplicate standby server:port (${endpointKey})`,
+      });
+      continue;
+    }
+
+    const candCountry =
+      typeof candidate.verifiedCountryCode === 'string'
+        ? candidate.verifiedCountryCode.trim().toUpperCase()
+        : '';
+    const candTimezone =
+      typeof candidate.verifiedTimezone === 'string'
+        ? candidate.verifiedTimezone.trim()
+        : '';
+
+    if (!candCountry || !candTimezone || !isValidIanaTimezone(candTimezone)) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: 'Standby node country code or IANA timezone is unverified',
+      });
+      continue;
+    }
+    if (candCountry !== normPrimaryCountry) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: `Standby country "${candCountry}" does not match primary "${normPrimaryCountry}"`,
+      });
+      continue;
+    }
+    if (candTimezone !== normPrimaryTimezone) {
+      rejected.push({
+        nodeId: rawNodeId,
+        reason: `Standby timezone "${candTimezone}" does not match primary "${normPrimaryTimezone}"`,
+      });
+      continue;
+    }
+
+    seenNodeIds.add(nodeId);
+    seenEndpoints.add(endpointKey);
+    acceptedNodes.push(candidate);
+  }
+
+  return { acceptedNodes, rejected };
+}
+
 export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoResult {
   const warnings: string[] = [];
   const usedProxyNames = new Set<string>();
@@ -311,7 +469,6 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
   }
 
   const chainExitProxyNameById = new Map<string, string>();
-  const chainHasTcpOnlyHopById = new Map<string, boolean>();
   for (const chain of params.chains) {
     if (chain.hopNodeIds.length < 2) {
       warnings.push(
@@ -366,10 +523,6 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     }
 
     chainExitProxyNameById.set(chain.id, previousHopProxyName);
-    chainHasTcpOnlyHopById.set(
-      chain.id,
-      resolvedHops.some((hop) => isTcpOnlyProxyNode(hop)),
-    );
   }
 
   const defaultListenAddress = params.listenAddress?.trim() || '127.0.0.1';
@@ -377,12 +530,14 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
   const usedMixedPorts = new Set<number>();
   const usedDnsPorts = new Set<number>();
   const listeners: Array<Record<string, unknown>> = [];
+  const failoverProxyGroups: Array<Record<string, unknown>> = [];
   const activeTargetSet = new Set<string>();
   const activeTargetNames: string[] = [];
   let needsDnsHijackOutbound = false;
 
   for (let i = 0; i < params.profileBindings.length; i++) {
-    const { profileId, binding, listenAddress } = params.profileBindings[i]!;
+    const pb = params.profileBindings[i]!;
+    const { profileId, binding, listenAddress } = pb;
     const effectiveListenAddress = listenAddress?.trim() || defaultListenAddress;
 
     if (
@@ -441,20 +596,70 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     usedListenerNames.add(dnsListenerName);
 
     let resolvedTarget = 'REJECT';
-    let targetLacksEndToEndUdp = false;
     if (binding.targetId) {
       if (binding.mode === 'chain') {
         const exitName = chainExitProxyNameById.get(binding.targetId);
         if (exitName) {
           resolvedTarget = exitName;
-          targetLacksEndToEndUdp = chainHasTcpOnlyHopById.get(binding.targetId) ?? false;
         }
       } else {
         const proxyName = nodeProxyNameById.get(binding.targetId);
         const targetNode = nodeById.get(binding.targetId);
         if (proxyName && targetNode) {
           resolvedTarget = proxyName;
-          targetLacksEndToEndUdp = isTcpOnlyProxyNode(targetNode);
+
+          const effectiveEnableFailover =
+            pb.enableSameTzFailover ?? binding.enableSameTzFailover ?? false;
+          const candidateNodeIds = pb.standbyNodeIds ?? binding.standbyNodeIds ?? [];
+
+          if (effectiveEnableFailover && candidateNodeIds.length > 0) {
+            const primaryCountryCode =
+              pb.primaryVerifiedCountryCode !== undefined
+                ? pb.primaryVerifiedCountryCode
+                : (targetNode.verifiedCountryCode ?? null);
+            const primaryTimezone =
+              pb.primaryVerifiedTimezone !== undefined
+                ? pb.primaryVerifiedTimezone
+                : (targetNode.verifiedTimezone ?? null);
+
+            const standbySelection = selectSafeSameTzStandbyNodes({
+              primaryNodeId: targetNode.id,
+              primaryCountryCode,
+              primaryTimezone,
+              candidateNodeIds,
+              nodesById: nodeById,
+            });
+
+            for (const rej of standbySelection.rejected) {
+              warnings.push(
+                `Rejected standby node "${rej.nodeId}" for profile "${profileId}": ${rej.reason}.`,
+              );
+            }
+
+            const acceptedStandbyProxyNames = standbySelection.acceptedNodes
+              .map((n) => nodeProxyNameById.get(n.id))
+              .filter((name): name is string => typeof name === 'string' && name.length > 0);
+
+            if (acceptedStandbyProxyNames.length > 0) {
+              const safeFailoverId =
+                profileId.replace(/[^a-zA-Z0-9_-]/g, '') || sanitizedId;
+              const failoverGroupName = allocateUniqueProxyName(
+                `fg-${safeFailoverId}`,
+                sanitizedId,
+                usedProxyNames,
+                { allowFailoverGroupPrefix: true },
+              );
+              failoverProxyGroups.push({
+                name: failoverGroupName,
+                type: 'fallback',
+                proxies: [proxyName, ...acceptedStandbyProxyNames],
+                url: 'https://cp.cloudflare.com/generate_204',
+                interval: 60,
+                lazy: false,
+              });
+              resolvedTarget = failoverGroupName;
+            }
+          }
         }
       }
     }
@@ -462,19 +667,17 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     // Enforce fail-closed: listener proxy must NEVER be DIRECT
     if (resolvedTarget.toUpperCase() === 'DIRECT') {
       resolvedTarget = 'REJECT';
-      targetLacksEndToEndUdp = false;
     }
 
-    let dnsListenerProxy = resolvedTarget;
+    let dnsListenerProxy = 'REJECT';
     if (resolvedTarget !== 'REJECT') {
       if (!activeTargetSet.has(resolvedTarget)) {
         activeTargetSet.add(resolvedTarget);
         activeTargetNames.push(resolvedTarget);
       }
-      if (targetLacksEndToEndUdp) {
-        needsDnsHijackOutbound = true;
-        dnsListenerProxy = '__dns-hijack__';
-      }
+      // Always hijack every active profile's DNS listener into Mihomo's encrypted DoH resolver
+      needsDnsHijackOutbound = true;
+      dnsListenerProxy = '__dns-hijack__';
     }
 
     listeners.push({
@@ -505,8 +708,9 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
   }
 
   const hasActiveProxyEgress = activeTargetNames.length > 0;
-  const proxyGroups: Array<Record<string, unknown>> =
-    activeTargetNames.length >= 2
+  const proxyGroups: Array<Record<string, unknown>> = [
+    ...failoverProxyGroups,
+    ...(activeTargetNames.length >= 2
       ? [
           {
             name: '__dns-egress__',
@@ -516,7 +720,8 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
             interval: 300,
           },
         ]
-      : [];
+      : []),
+  ];
 
   const dnsEgressTarget =
     activeTargetNames.length >= 2
@@ -553,6 +758,7 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
       'use-hosts': false,
       'use-system-hosts': false,
       'respect-rules': true,
+      'fallback-filter': { geoip: false },
       'default-nameserver': hasActiveProxyEgress
         ? ['1.1.1.1', '8.8.8.8', '9.9.9.9']
         : ['127.0.0.1'],

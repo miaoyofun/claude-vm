@@ -9,21 +9,32 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ClaudeDeckBridgeApi,
   ProfileTranslationStreamSnapshot,
+  ProxyNode,
   RuntimeInstanceInfo,
   TranslatedStreamBlock,
   TranslationStateSnapshot,
   VncTranslatorControlCommand,
 } from '@claudedeck/shared';
+import { getBridgeApi, resetMockBridgeForTesting } from '../bridge/mock-bridge.js';
 import { LocaleProvider, UI_LANG_STORAGE_KEY } from '../i18n/LocaleContext.js';
-import { TranslationDrawer, TranslatorCompanionView } from './TranslationDrawer.js';
+import { ProfileFormModal } from './ProfileFormModal.js';
 import {
+  TranslationDrawer,
+  TranslatorCompanionView,
+  formatBridgeErrorMessage,
+} from './TranslationDrawer.js';
+import { GuestFileOutboxDrawer } from './VncPopoutView.js';
+import {
+  RFB_CLIENT_SET_DESKTOP_SIZE,
   RFB_ENCODING_DESKTOP_SIZE,
+  RFB_ENCODING_EXTENDED_DESKTOP_SIZE,
   RFB_EXT_CLIP_ACTION_CAPS,
   RFB_EXT_CLIP_ACTION_NOTIFY,
   RFB_EXT_CLIP_ACTION_PROVIDE,
   RFB_EXT_CLIP_ACTION_REQUEST,
   RFB_EXT_CLIP_FORMAT_UTF8,
   RFB_SECURITY_TYPE_VNC_AUTH,
+  RfbClient,
   decodeExtendedClipboardUtf8Provide,
   encodeClientCutText,
   encryptVncAuthChallenge,
@@ -3543,6 +3554,1061 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       vi.useRealTimers();
       mockWs.restore();
       (window as unknown as { claudedeck: unknown }).claudedeck = originalClaudeDeck;
+    }
+  });
+
+  it('auto-resizes guest Xvnc via ExtendedDesktopSize (-308) on initial connect (~250ms), debounces ResizeObserver events (180ms) with Retina scaling & 3840x2400 cap, and honors the 自适应 / 固定分辨率 toggle', () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const originalResizeObserver = (globalThis as Record<string, unknown>).ResizeObserver;
+    const resizeCallbacks: Array<() => void> = [];
+    const disconnectSpy = vi.fn();
+
+    class MockResizeObserver {
+      constructor(cb: () => void) {
+        resizeCallbacks.push(cb);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = disconnectSpy;
+    }
+    (globalThis as Record<string, unknown>).ResizeObserver = MockResizeObserver;
+
+    const buildExtendedDesktopSizeFrame = (
+      width: number,
+      height: number,
+      reason = 0,
+      statusCode = 0,
+      screenId = 7,
+    ): ArrayBuffer => {
+      // FramebufferUpdate header (4B) + rect header (12B) + numScreens(1) + pad(3) + 1 screen(16B) = 36B
+      const out = new Uint8Array(36);
+      const view = new DataView(out.buffer);
+      out[0] = 0; // FramebufferUpdate
+      view.setUint16(2, 1, false); // 1 rect
+      view.setUint16(4, reason, false); // x = reason
+      view.setUint16(6, statusCode, false); // y = statusCode
+      view.setUint16(8, width, false);
+      view.setUint16(10, height, false);
+      view.setInt32(12, RFB_ENCODING_EXTENDED_DESKTOP_SIZE, false);
+      out[16] = 1; // 1 screen
+      view.setUint32(20, screenId, false);
+      view.setUint16(24, 0, false);
+      view.setUint16(26, 0, false);
+      view.setUint16(28, width, false);
+      view.setUint16(30, height, false);
+      view.setUint32(32, 0, false);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    const requestDesktopSizeSpy = vi.spyOn(RfbClient.prototype, 'requestDesktopSize');
+
+    try {
+      // 1. Verify initialAutoResize={false} renders 固定分辨率 (aria-pressed="false")
+      const { unmount: unmountFixed } = render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-FIXED-RES"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          pixelRatio={2}
+          initialAutoResize={false}
+          isRunning={true}
+        />,
+      );
+      const fixedBtn = screen.getByTestId('vnc-auto-resize-toggle');
+      expect(fixedBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(fixedBtn.textContent).toContain('固定分辨率');
+      unmountFixed();
+
+      // 2. Default initialAutoResize=true renders 自适应 (aria-pressed="true") and syncs on connect + ResizeObserver
+      let mockStageW = 880;
+      let mockStageH = 760;
+
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-AUTORESIZE"
+          runtimeMode="local-vm"
+          screenWidth={2560}
+          screenHeight={1600}
+          pixelRatio={2}
+          isRunning={true}
+        />,
+      );
+
+      const toggleBtn = screen.getByRole('button', { name: '自适应' });
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-AUTORESIZE',
+      ) as HTMLCanvasElement;
+      const stageEl = canvas.parentElement as HTMLDivElement;
+      Object.defineProperty(stageEl, 'clientWidth', {
+        configurable: true,
+        get: () => mockStageW,
+      });
+      Object.defineProperty(stageEl, 'clientHeight', {
+        configurable: true,
+        get: () => mockStageH,
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 2560, 1600, 'Split-AutoResize');
+
+      // Server announces ExtendedDesktopSize capability (-308)
+      act(() => {
+        ws.onmessage?.({ data: buildExtendedDesktopSizeFrame(2560, 1600, 0, 0, 7) });
+      });
+
+      ws.send.mockClear();
+      requestDesktopSizeSpy.mockClear();
+
+      // Initial ~250ms sync fills 880x760 @ 2x Retina -> 1760x1520 with zero black bars!
+      act(() => {
+        vi.advanceTimersByTime(240);
+      });
+      expect(requestDesktopSizeSpy).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(1760, 1520);
+
+      const sentSetSize = ws.send.mock.calls
+        .map(([b]) => b as Uint8Array)
+        .find((f) => f[0] === RFB_CLIENT_SET_DESKTOP_SIZE);
+      expect(sentSetSize).toBeTruthy();
+      const setSizeView = new DataView(
+        sentSetSize!.buffer,
+        sentSetSize!.byteOffset,
+        sentSetSize!.byteLength,
+      );
+      expect(setSizeView.getUint16(2, false)).toBe(1760);
+      expect(setSizeView.getUint16(4, false)).toBe(1520);
+
+      // Server confirms 1760x1520 resize
+      act(() => {
+        ws.onmessage?.({ data: buildExtendedDesktopSizeFrame(1760, 1520, 1, 0, 7) });
+      });
+      expect(canvas.width).toBe(1760);
+      expect(canvas.height).toBe(1520);
+
+      // 3. Rapid ResizeObserver fires within 180ms debounce into a single requestDesktopSize call
+      requestDesktopSizeSpy.mockClear();
+      ws.send.mockClear();
+      const triggerResize = resizeCallbacks.at(-1)!;
+      expect(typeof triggerResize).toBe('function');
+
+      mockStageW = 700;
+      mockStageH = 650;
+      act(() => {
+        triggerResize();
+        vi.advanceTimersByTime(100);
+      });
+      expect(requestDesktopSizeSpy).not.toHaveBeenCalled();
+
+      mockStageW = 740;
+      mockStageH = 700;
+      act(() => {
+        triggerResize();
+        vi.advanceTimersByTime(179);
+      });
+      expect(requestDesktopSizeSpy).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(1480, 1400);
+
+      // 4. Ultra-large stage (2560x1440 @ 2x) scales proportionally into <=3840x2400 ceiling (3840x2160)
+      requestDesktopSizeSpy.mockClear();
+      mockStageW = 2560;
+      mockStageH = 1440;
+      act(() => {
+        triggerResize();
+        vi.advanceTimersByTime(180);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(3840, 2160);
+
+      // 5. Clicking 自适应 toggles to 固定分辨率 (aria-pressed="false") and suppresses ResizeObserver resizes
+      requestDesktopSizeSpy.mockClear();
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(toggleBtn.textContent).toContain('固定分辨率');
+
+      mockStageW = 620;
+      mockStageH = 580;
+      act(() => {
+        triggerResize();
+        vi.advanceTimersByTime(300);
+      });
+      expect(requestDesktopSizeSpy).not.toHaveBeenCalled();
+
+      // Re-enabling 自适应 immediately schedules a debounced sync to current stage (620x580 @ 2x -> 1240x1160)
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(toggleBtn.textContent).toContain('自适应');
+      act(() => {
+        vi.advanceTimersByTime(180);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(1240, 1160);
+    } finally {
+      requestDesktopSizeSpy.mockRestore();
+      (globalThis as Record<string, unknown>).ResizeObserver = originalResizeObserver;
+      vi.useRealTimers();
+      mockWs.restore();
+    }
+  });
+
+  it('supports GuestFileOutboxDrawer root switching, subdir navigation, pull/save-as SHA-256 confirmation, and TranslationDrawer history search & Markdown export', async () => {
+    const profileId = '44444444-4444-4444-8444-444444444444';
+    const listGuestFilesMock = vi.fn(
+      async (input: { profileId: string; root?: 'downloads' | 'workspace'; subpath?: string }) => {
+        if (input.root === 'workspace' && input.subpath === 'reports') {
+          return {
+            profileId: input.profileId,
+            root: 'workspace' as const,
+            subpath: 'reports',
+            listedAt: '2026-12-07T03:00:00.000Z',
+            entries: [
+              {
+                name: 'audit.pdf',
+                relativePath: 'reports/audit.pdf',
+                root: 'workspace' as const,
+                kind: 'file' as const,
+                sizeBytes: 204800,
+                modifiedAt: '2026-12-07T02:58:00.000Z',
+              },
+            ],
+          };
+        }
+        if (input.root === 'workspace') {
+          return {
+            profileId: input.profileId,
+            root: 'workspace' as const,
+            subpath: '',
+            listedAt: '2026-12-07T03:00:00.000Z',
+            entries: [
+              {
+                name: 'reports',
+                relativePath: 'reports',
+                root: 'workspace' as const,
+                kind: 'dir' as const,
+                sizeBytes: 0,
+                modifiedAt: '2026-12-07T02:55:00.000Z',
+              },
+            ],
+          };
+        }
+        return {
+          profileId: input.profileId,
+          root: 'downloads' as const,
+          subpath: '',
+          listedAt: '2026-12-07T03:00:00.000Z',
+          entries: [
+            {
+              name: 'artifact.zip',
+              relativePath: 'artifact.zip',
+              root: 'downloads' as const,
+              kind: 'file' as const,
+              sizeBytes: 1048576,
+              modifiedAt: '2026-12-07T02:50:00.000Z',
+            },
+          ],
+        };
+      },
+    );
+    const pullGuestFileMock = vi.fn(async (input: { relativePath: string }) => ({
+      ok: true,
+      savedFileName: input.relativePath.split('/').pop() ?? 'file',
+      bytesWritten: 204800,
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      revealedInFolder: true,
+      pulledAt: '2026-12-07T03:01:00.000Z',
+    }));
+    const exportHistoryMock = vi.fn(async () => ({
+      profileId,
+      matchedCount: 1,
+      format: 'markdown' as const,
+      content: '# History\n',
+      saved: true,
+      exportedAt: '2026-12-07T03:02:00.000Z',
+    }));
+
+    const onCloseOutbox = vi.fn();
+    const { unmount } = render(
+      <GuestFileOutboxDrawer
+        open={true}
+        profileId={profileId}
+        profileName="US-Dev"
+        api={{
+          listGuestFiles: listGuestFilesMock,
+          pullGuestFile: pullGuestFileMock,
+        }}
+        onClose={onCloseOutbox}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('artifact.zip')).toBeTruthy();
+    });
+
+    // Switch to workspace -> open subdir 'reports' -> pull file -> navigate back up
+    fireEvent.click(screen.getByTestId('guest-outbox-root-workspace'));
+    await waitFor(() => {
+      expect(screen.getByText('reports/')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('reports/'));
+    await waitFor(() => {
+      expect(screen.getByText('audit.pdf')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /取回宿主机/i }));
+    await waitFor(() => {
+      expect(pullGuestFileMock).toHaveBeenCalledWith({
+        profileId,
+        root: 'workspace',
+        relativePath: 'reports/audit.pdf',
+        revealInFolder: true,
+        askDestination: false,
+      });
+      expect(screen.getByTestId('guest-outbox-pull-toast').textContent).toContain(
+        '已保存 audit.pdf (a1b2c3d4)',
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /另存为/i }));
+    await waitFor(() => {
+      expect(pullGuestFileMock).toHaveBeenLastCalledWith({
+        profileId,
+        root: 'workspace',
+        relativePath: 'reports/audit.pdf',
+        revealInFolder: true,
+        askDestination: true,
+      });
+    });
+
+    fireEvent.click(screen.getByTestId('guest-outbox-up-btn'));
+    await waitFor(() => {
+      expect(screen.getByText('reports/')).toBeTruthy();
+    });
+    unmount();
+
+    // Test TranslationDrawer outputOnlyMode (companionMode) search & Markdown export without composer bloat
+    const mockApi = {
+      getTranslationState: vi.fn(async () => ({
+        settings: {
+          enabled: true,
+          inputEnabled: true,
+          outputEnabled: true,
+          engine: 'google',
+          autoSendAfterTranslate: false,
+          isolatedSidePanelOpen: true,
+          allowLocalOllama: true,
+          deepseekApiHost: 'https://api.deepseek.com',
+          deepseekModel: 'deepseek-chat',
+          deepseekCustomPrompt: '',
+          ollamaApiHost: 'http://127.0.0.1:11434/v1',
+          ollamaModel: 'qwen2.5:7b',
+          deeplApiHost: '',
+          azureRegion: '',
+          azureMonthlyCharLimit: 1_800_000,
+          dailyUsageEnabled: true,
+          dailyCharLimit: 200_000,
+          dailyTokenLimit: 100_000,
+          glossaryText: '',
+          customChannels: [],
+          externalCorePath: null,
+        },
+        secretPresence: {
+          hasDeepseekApiKey: false,
+          hasDeeplApiKey: false,
+          hasAzureApiKey: false,
+          hasOllamaApiKey: false,
+        },
+        coreInfo: {
+          source: 'bundled-fallback' as const,
+          displayPath: 'builtin://translation-core',
+          loadedAt: '2026-12-07T03:00:00.000Z',
+        },
+        usage: {
+          dailyAi: { date: '2026-12-07', characters: 0, tokens: 0 },
+          monthlyAzure: { month: '2026-12', characters: 0 },
+        },
+      })),
+      getProfileTranslationStream: vi.fn(async () => ({
+        profileId,
+        updatedAt: '2026-12-07T03:00:00.000Z',
+        blocks: [
+          {
+            id: 'b-1',
+            profileId,
+            surface: 'vnc' as const,
+            direction: 'output' as const,
+            originalText: 'Memory leak fixed in parser',
+            translatedText: '解析器中的内存泄漏已修复',
+            engine: 'google',
+            status: 'done' as const,
+            error: null,
+            updatedAt: '2026-12-07T02:59:00.000Z',
+          },
+          {
+            id: 'b-2',
+            profileId,
+            surface: 'vnc' as const,
+            direction: 'output' as const,
+            originalText: 'Added WebSocket reconnection logic',
+            translatedText: '已补充 WebSocket 自动重连逻辑',
+            engine: 'google',
+            status: 'done' as const,
+            error: null,
+            updatedAt: '2026-12-07T03:00:00.000Z',
+          },
+        ],
+      })),
+      exportTranslationHistory: exportHistoryMock,
+    } as unknown as ClaudeDeckBridgeApi;
+
+    render(
+      <TranslationDrawer
+        profileId={profileId}
+        profileName="US-Dev"
+        surface="vnc"
+        api={mockApi}
+        outputOnlyMode={true}
+        compact={true}
+        allowSettingsModal={false}
+      />,
+    );
+
+    // Strictly preserves companion minimalist output-only mode (no input composer!)
+    expect(screen.queryByTestId('translation-composer-input')).toBeNull();
+    await waitFor(() => {
+      expect(screen.getAllByTestId('translation-stream-card')).toHaveLength(2);
+    });
+
+    const searchInput = screen.getByTestId('translation-history-search-input');
+    fireEvent.change(searchInput, { target: { value: '内存泄漏' } });
+    expect(screen.getAllByTestId('translation-stream-card')).toHaveLength(1);
+    expect(screen.getByText(/解析器中的内存泄漏已修复/)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('translation-export-history-btn'));
+    await waitFor(() => {
+      expect(exportHistoryMock).toHaveBeenCalledWith({
+        profileId,
+        query: '内存泄漏',
+        format: 'markdown',
+        saveToDisk: true,
+      });
+    });
+  });
+
+  it('wires egressLockMode, osPersona, same-TZ standby failover (<=4), and 2-step TOFU Remote VPS SSH provisioning with immediate secret wipe in ProfileFormModal', async () => {
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    const origDialogClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = function showModalPolyfill() {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function closePolyfill() {
+      this.removeAttribute('open');
+    };
+    try {
+    const nodes: ProxyNode[] = [
+      {
+        id: 'node-us-1',
+        name: 'US-LA-Primary',
+        sourceId: 'src-1',
+        protocol: 'socks5',
+        server: '198.51.100.10',
+        port: 1080,
+        tls: false,
+        skipCertVerify: false,
+        transport: 'tcp',
+        outboundConfig: {},
+        secretRefId: null,
+        latencyMs: 42,
+        lastError: null,
+        verifiedExitIp: '198.51.100.10',
+        verifiedCountryCode: 'US',
+        verifiedTimezone: 'America/Los_Angeles',
+      },
+      {
+        id: 'node-us-2',
+        name: 'US-LA-Standby-OK',
+        sourceId: 'src-1',
+        protocol: 'socks5',
+        server: '198.51.100.11',
+        port: 1080,
+        tls: false,
+        skipCertVerify: false,
+        transport: 'tcp',
+        outboundConfig: {},
+        secretRefId: null,
+        latencyMs: 49,
+        lastError: null,
+        verifiedExitIp: '198.51.100.11',
+        verifiedCountryCode: 'US',
+        verifiedTimezone: 'America/Los_Angeles',
+      },
+      {
+        id: 'node-jp-1',
+        name: 'JP-Tokyo-Mismatch',
+        sourceId: 'src-1',
+        protocol: 'socks5',
+        server: '203.0.113.20',
+        port: 1080,
+        tls: false,
+        skipCertVerify: false,
+        transport: 'tcp',
+        outboundConfig: {},
+        secretRefId: null,
+        latencyMs: 65,
+        lastError: null,
+        verifiedExitIp: '203.0.113.20',
+        verifiedCountryCode: 'JP',
+        verifiedTimezone: 'Asia/Tokyo',
+      },
+    ];
+
+    const provisionRemoteVpsMock = vi.fn(async (input: { action: string; host: string; sshPort?: number }) => {
+      if (input.action === 'probe-host-key') {
+        return {
+          action: 'probe-host-key' as const,
+          host: input.host,
+          sshPort: input.sshPort ?? 22,
+          hostKeyType: 'ssh-ed25519',
+          hostKeySha256: 'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg',
+          endpointUrl: null,
+          pinnedCertSha256: null,
+          credentialToken: null,
+          detail: 'Host key retrieved',
+        };
+      }
+      return {
+        action: 'provision' as const,
+        host: input.host,
+        sshPort: input.sshPort ?? 22,
+        hostKeyType: 'ssh-ed25519',
+        hostKeySha256: 'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg',
+        endpointUrl: 'wss://198.51.100.88:8443',
+        pinnedCertSha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        credentialToken: 'provisioned-bearer-token-9999',
+        detail: 'Provisioned successfully',
+      };
+    });
+
+    const createProfileMock = vi.fn(async (payload) => ({
+      id: '55555555-5555-4555-8555-555555555555',
+      ...payload,
+    }));
+
+    const mockApi = {
+      previewFingerprint: vi.fn(async () => null),
+      provisionRemoteVps: provisionRemoteVpsMock,
+      createProfile: createProfileMock,
+    } as unknown as ClaudeDeckBridgeApi;
+
+    render(
+      <ProfileFormModal
+        open={true}
+        editingProfile={null}
+        proxyNodes={nodes}
+        proxyChains={[]}
+        api={mockApi}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/环境名称/i), {
+      target: { value: 'Remote-VPS-Failover-Test' },
+    });
+    fireEvent.change(screen.getByLabelText(/系统指纹画像/i), {
+      target: { value: 'macos' },
+    });
+    fireEvent.change(screen.getByLabelText(/出口漂移锁策略/i), {
+      target: { value: 'strict-ip' },
+    });
+
+    // Enable same-TZ standby failover and verify Geo/TZ badges
+    const failoverCheckbox = screen.getByLabelText(/同国家\/同时区备用节点自动容灾/i);
+    fireEvent.click(failoverCheckbox);
+    expect(screen.getByText(/✓ 同国家\/同时区 \(US · America\/Los_Angeles\)/)).toBeTruthy();
+    expect(screen.getByText(/⚠ 不一致 \(JP · Asia\/Tokyo\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText(/\[SOCKS5\] US-LA-Standby-OK/i));
+
+    // Switch to remote-vps mode and test 2-step TOFU SSH Wizard + secret wiping
+    fireEvent.change(screen.getByLabelText(/隔离运行模式/i), {
+      target: { value: 'remote-vps' },
+    });
+
+    const step2Btn = screen.getByTestId('vps-step2-provision-btn') as HTMLButtonElement;
+    expect(step2Btn.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/VPS 公网 IP \/ 域名/i), {
+      target: { value: '198.51.100.88' },
+    });
+    const sshPwInput = screen.getByLabelText(/SSH 密码/i) as HTMLInputElement;
+    fireEvent.change(sshPwInput, { target: { value: 'EphemeralRootSecret!42' } });
+    expect(sshPwInput.value).toBe('EphemeralRootSecret!42');
+
+    // Step 1: Probe host key
+    fireEvent.click(screen.getByTestId('vps-step1-probe-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('remote-vps-host-key-box').textContent).toContain(
+        'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg',
+      );
+    });
+    expect(step2Btn.disabled).toBe(false);
+
+    // Step 2: Confirm fingerprint & provision -> auto-fills WSS fields & wipes SSH password immediately!
+    fireEvent.click(step2Btn);
+    await waitFor(() => {
+      expect(provisionRemoteVpsMock).toHaveBeenLastCalledWith({
+        action: 'provision',
+        host: '198.51.100.88',
+        sshPort: 22,
+        sshUsername: 'root',
+        sshPassword: 'EphemeralRootSecret!42',
+        expectedHostKeySha256: 'SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg',
+        tunnelPort: 8443,
+      });
+      expect(sshPwInput.value).toBe('');
+      expect((screen.getByLabelText(/WSS 隧道地址/i) as HTMLInputElement).value).toBe(
+        'wss://198.51.100.88:8443',
+      );
+    });
+
+    // Save profile and verify egressLockMode, osPersona, failover, and provisioned remoteVps payload
+    fireEvent.click(screen.getByRole('button', { name: /创建隔离环境/i }));
+    await waitFor(() => {
+      expect(createProfileMock).toHaveBeenCalledTimes(1);
+    });
+    const submitted = createProfileMock.mock.calls[0]![0];
+    expect(submitted.egressLockMode).toBe('strict-ip');
+    expect(submitted.enableSameTzFailover).toBe(true);
+    expect(submitted.standbyNodeIds).toEqual(['node-us-2']);
+    expect(submitted.fingerprintOverrides.osPersona).toBe('macos');
+    expect(submitted.remoteVps).toEqual({
+      endpointUrl: 'wss://198.51.100.88:8443',
+      pinnedCertSha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      credentialToken: 'provisioned-bearer-token-9999',
+    });
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal;
+      HTMLDialogElement.prototype.close = origDialogClose;
+    }
+  });
+
+  it('keeps 1x effectiveDisplayScale stable when a 1920x1080 desktop resizes onto a >=2560px stage', () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const originalResizeObserver = (globalThis as Record<string, unknown>).ResizeObserver;
+    const resizeCallbacks: Array<() => void> = [];
+
+    class MockResizeObserver {
+      constructor(cb: () => void) {
+        resizeCallbacks.push(cb);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    (globalThis as Record<string, unknown>).ResizeObserver = MockResizeObserver;
+
+    const buildExtendedDesktopSizeFrame = (width: number, height: number, reason = 0): ArrayBuffer => {
+      const out = new Uint8Array(36);
+      const view = new DataView(out.buffer);
+      out[0] = 0;
+      view.setUint16(2, 1, false);
+      view.setUint16(4, reason, false);
+      view.setUint16(6, 0, false);
+      view.setUint16(8, width, false);
+      view.setUint16(10, height, false);
+      view.setInt32(12, RFB_ENCODING_EXTENDED_DESKTOP_SIZE, false);
+      out[16] = 1;
+      view.setUint32(20, 7, false);
+      view.setUint16(28, width, false);
+      view.setUint16(30, height, false);
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    const requestDesktopSizeSpy = vi.spyOn(RfbClient.prototype, 'requestDesktopSize');
+    try {
+      let mockStageW = 2600;
+      let mockStageH = 1200;
+
+      render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-1X-STABLE"
+          runtimeMode="local-vm"
+          screenWidth={1920}
+          screenHeight={1080}
+          isRunning={true}
+        />,
+      );
+
+      const canvas = screen.getByLabelText(
+        'Isolated desktop canvas for T14G4-1X-STABLE',
+      ) as HTMLCanvasElement;
+      const stageEl = canvas.parentElement as HTMLDivElement;
+      Object.defineProperty(stageEl, 'clientWidth', {
+        configurable: true,
+        get: () => mockStageW,
+      });
+      Object.defineProperty(stageEl, 'clientHeight', {
+        configurable: true,
+        get: () => mockStageH,
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1920, 1080, 'Desktop-1x');
+
+      act(() => {
+        ws.onmessage?.({ data: buildExtendedDesktopSizeFrame(1920, 1080, 0) });
+      });
+
+      requestDesktopSizeSpy.mockClear();
+
+      // Initial sync onto 2600x1200 stage uses 1x scale -> 2600x1200
+      act(() => {
+        vi.advanceTimersByTime(260);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(2600, 1200);
+
+      // Server confirms 2600x1200 framebuffer (activeWidth = 2600 >= 2000)
+      act(() => {
+        ws.onmessage?.({ data: buildExtendedDesktopSizeFrame(2600, 1200, 1) });
+      });
+      expect(canvas.width).toBe(2600);
+
+      // Subsequent stage resize MUST keep 1x scale (2640x1240), NOT flip to 2x!
+      requestDesktopSizeSpy.mockClear();
+      mockStageW = 2640;
+      mockStageH = 1240;
+      const triggerResize = resizeCallbacks.at(-1)!;
+      act(() => {
+        triggerResize();
+        vi.advanceTimersByTime(185);
+      });
+      expect(requestDesktopSizeSpy).toHaveBeenCalledTimes(1);
+      expect(requestDesktopSizeSpy).toHaveBeenLastCalledWith(2640, 1240);
+    } finally {
+      requestDesktopSizeSpy.mockRestore();
+      (globalThis as Record<string, unknown>).ResizeObserver = originalResizeObserver;
+      vi.useRealTimers();
+      mockWs.restore();
+    }
+  });
+
+  it('filters deleted standbyNodeIds, sends osPersona: null when reset to default on Edit, strips raw IPC error prefixes, and keeps mock-bridge state consistent', async () => {
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    const origDialogClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = function showModalPolyfill() {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function closePolyfill() {
+      this.removeAttribute('open');
+    };
+    const origWindowDeck = (window as unknown as { claudedeck?: unknown }).claudedeck;
+    delete (window as unknown as { claudedeck?: unknown }).claudedeck;
+    resetMockBridgeForTesting();
+
+    try {
+      // 1. Verify formatBridgeErrorMessage strips Electron IPC wrapper cleanly
+      expect(
+        formatBridgeErrorMessage(
+          new Error(
+            "Error invoking remote method 'claudedeck:profiles:update': Error: Proxy target missing.",
+          ),
+        ),
+      ).toBe('Proxy target missing.');
+      expect(
+        formatBridgeErrorMessage(
+          new Error("Error invoking remote method 'claudedeck:profiles:update': Error: "),
+          'Fallback message',
+        ),
+      ).toBe('Fallback message');
+
+      // 2. Verify mock-bridge osPersona null clearing, deleteProxySource standby cleanup, and handoffAccountSession session count
+      const bridge = getBridgeApi({ DEV: true, MODE: 'test' });
+      const snapA = await bridge.importProxyContent({
+        sourceName: 'Primary-Pool',
+        kind: 'uri-list',
+        contentOrUrl: 'socks5://u1:p1@us-sjc.isp.example.net:1080#Primary-US',
+      });
+      const primarySrc = snapA.sources[0]!;
+      const primaryNode = snapA.nodes[0]!;
+
+      const snapB = await bridge.importProxyContent({
+        sourceName: 'Standby-Pool',
+        kind: 'uri-list',
+        contentOrUrl: 'socks5://u2:p2@us-lax.isp.example.net:1080#Standby-US',
+      });
+      const standbySrc = snapB.sources.find((s) => s.id !== primarySrc.id)!;
+      const standbyNode = snapB.nodes.find((n) => n.sourceId === standbySrc.id)!;
+
+      const createdA = await bridge.createProfile({
+        name: 'Source-Acct',
+        group: 'Prod',
+        tags: [],
+        notes: '',
+        accentColor: '#0ea5e9',
+        runtimeMode: 'local-container',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: primaryNode.id,
+        expectedCountryCode: null,
+        enableSameTzFailover: true,
+        standbyNodeIds: [standbyNode.id],
+        fingerprintOverrides: { osPersona: 'macos' },
+        initialMounts: [],
+      });
+      expect(createdA.fingerprint.osPersona).toBe('macos');
+      expect(createdA.proxy.standbyNodeIds).toEqual([standbyNode.id]);
+
+      const createdB = await bridge.createProfile({
+        name: 'Target-Standby-Acct',
+        group: 'Prod',
+        tags: [],
+        notes: '',
+        accentColor: '#10b981',
+        runtimeMode: 'local-container',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: primaryNode.id,
+        expectedCountryCode: null,
+        initialMounts: [],
+      });
+
+      // Reset osPersona to null via updateProfile -> clears fingerprint.osPersona to undefined
+      const clearedPersona = await bridge.updateProfile({
+        id: createdA.id,
+        osPersona: null,
+      });
+      expect(clearedPersona.fingerprint.osPersona).toBeUndefined();
+
+      // Deleting Standby-Pool strips standbyNode.id from createdA.proxy.standbyNodeIds while keeping primaryNode.id
+      await bridge.deleteProxySource(standbySrc.id);
+      const afterSourceDelete = (await bridge.listProfiles()).find((p) => p.id === createdA.id)!;
+      expect(afterSourceDelete.proxy.targetId).toBe(primaryNode.id);
+      expect(afterSourceDelete.proxy.standbyNodeIds).toEqual([]);
+
+      // handoffAccountSession increments activeSessionCount once (to 1), NOT twice (to 2)
+      await bridge.handoffAccountSession!({
+        sourceProfileId: createdA.id,
+        targetProfileId: createdB.id,
+        strategy: 'balanced',
+        contextSummary: 'Verify clean session count',
+        copyAuthorizedMounts: false,
+        markSourceRateLimited: true,
+        launchTargetSurface: 'isolated-web',
+      });
+      const targetAfterHandoff = (await bridge.listProfiles()).find((p) => p.id === createdB.id)!;
+      expect(targetAfterHandoff.claudeAccount.activeSessionCount).toBe(1);
+
+      await bridge.closeIsolatedWindow!(createdB.id);
+      const targetAfterClose = (await bridge.listProfiles()).find((p) => p.id === createdB.id)!;
+      expect(targetAfterClose.claudeAccount.activeSessionCount).toBe(0);
+
+      // 3. Verify ProfileFormModal Edit mode filters deleted standbyNodeIds, sends osPersona: null, and strips IPC error prefix
+      const editTarget = {
+        ...createdA,
+        proxy: {
+          ...createdA.proxy,
+          enableSameTzFailover: true,
+          standbyNodeIds: ['deleted-node-ghost-id', primaryNode.id, standbyNode.id],
+        },
+      };
+      const updateProfileSpy = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error(
+            "Error invoking remote method 'claudedeck:profiles:update': Error: Simulated validation rejection",
+          ),
+        )
+        .mockImplementationOnce(async (input) => ({
+          ...editTarget,
+          ...input,
+          fingerprint: {
+            ...editTarget.fingerprint,
+            osPersona: input.osPersona ?? undefined,
+          },
+        }));
+
+      render(
+        <ProfileFormModal
+          open={true}
+          editingProfile={editTarget}
+          proxyNodes={[primaryNode, standbyNode]}
+          proxyChains={[]}
+          api={{ updateProfile: updateProfileSpy } as unknown as ClaudeDeckBridgeApi}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />,
+      );
+
+      // Badge must reflect only valid non-primary standbyNode.id (1 / 4), excluding deleted-node-ghost-id & primaryNode.id
+      expect(screen.getByText(/已选 1 \/ 4 个备用节点/)).toBeTruthy();
+
+      // Switch OS Persona back to default "" ("跟随宿主/默认")
+      const personaSelect = screen.getByLabelText(/系统指纹画像/i) as HTMLSelectElement;
+      expect(personaSelect.value).toBe('macos');
+      fireEvent.change(personaSelect, { target: { value: '' } });
+
+      // First save triggers simulated IPC error -> banner shows stripped message without raw IPC prefix
+      fireEvent.click(screen.getByRole('button', { name: /保存修改/i }));
+      await waitFor(() => {
+        const alertEl = screen.getByRole('alert');
+        expect(alertEl.textContent).toContain('Simulated validation rejection');
+        expect(alertEl.textContent).not.toContain('Error invoking remote method');
+      });
+
+      // Second save succeeds and sends osPersona: null + filtered standbyNodeIds: [standbyNode.id]
+      fireEvent.click(screen.getByRole('button', { name: /保存修改/i }));
+      await waitFor(() => {
+        expect(updateProfileSpy).toHaveBeenCalledTimes(2);
+      });
+      const editPayload = updateProfileSpy.mock.calls[1]![0];
+      expect(editPayload.osPersona).toBeNull();
+      expect(editPayload.standbyNodeIds).toEqual([standbyNode.id]);
+    } finally {
+      resetMockBridgeForTesting();
+      if (origWindowDeck !== undefined) {
+        (window as unknown as { claudedeck?: unknown }).claudedeck = origWindowDeck;
+      }
+      HTMLDialogElement.prototype.showModal = origShowModal;
+      HTMLDialogElement.prototype.close = origDialogClose;
+    }
+  });
+
+  it('auto-reconnects after transport ws.onerror + ws.onclose & 10s stalled RFB handshake watchdog, stops on RFB protocol errors, and routes clipboard via api prop', async () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const origDeck = (window as unknown as { claudedeck?: unknown }).claudedeck;
+    delete (window as unknown as { claudedeck?: unknown }).claudedeck;
+
+    const apiReadClip = vi.fn(async () => 'api-prop-host-clip');
+    const apiWriteClip = vi.fn(async () => undefined);
+
+    try {
+      const { unmount } = render(
+        <VncCanvasViewer
+          profileId="prof-h6-test"
+          endpoint="vnc://127.0.0.1:5901"
+          wsEndpoint="ws://127.0.0.1:59333/vnc"
+          wsToken="h6-secret-tok"
+          hostname="T14G4-H6"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          api={{
+            readClipboardText: apiReadClip,
+            writeClipboardText: apiWriteClip,
+          }}
+          isRunning={true}
+          autoConnect={true}
+        />,
+      );
+
+      // 1. Auto-connected WS #0 stalls after ws.onopen without sending ServerInit -> 10_000ms watchdog closes & schedules 600ms retry!
+      expect(mockWs.instances).toHaveLength(1);
+      const stalledWs = mockWs.instances[0]!;
+      stalledWs.readyState = 1;
+      act(() => {
+        stalledWs.onopen?.();
+      });
+      expect(screen.getByTestId('vnc-status-badge').textContent).toMatch(/Connected|已连接/);
+
+      act(() => {
+        vi.advanceTimersByTime(9999);
+      });
+      expect(stalledWs.close).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(stalledWs.close).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('vnc-status-badge').textContent).toMatch(/Disconnected|未连接/);
+      expect(screen.getByTestId('vnc-overlay-cancel-retry-btn')).toBeTruthy();
+
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(mockWs.instances).toHaveLength(2);
+      const ws2 = mockWs.instances[1]!;
+      completeRfbHandshake(ws2, 1280, 720, 'Recovered-From-Watchdog');
+
+      // Advancing well past 10s after successful handshake MUST NOT trigger watchdog!
+      act(() => {
+        vi.advanceTimersByTime(15000);
+      });
+      expect(ws2.close).not.toHaveBeenCalled();
+
+      // 2. Verify api prop fallback is used for writeHostClipboardText when window.claudedeck is absent
+      const clipText = 'guest-via-api-prop';
+      const serverCut = new Uint8Array(8 + clipText.length);
+      serverCut[0] = 3;
+      new DataView(serverCut.buffer).setUint32(4, clipText.length, false);
+      for (let i = 0; i < clipText.length; i += 1) {
+        serverCut[8 + i] = clipText.charCodeAt(i);
+      }
+      act(() => {
+        ws2.onmessage?.({ data: serverCut.buffer });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(apiWriteClip).toHaveBeenCalledWith(clipText, { profileId: 'prof-h6-test' });
+
+      // 3. Chromium transport drop fires ws.onerror() -> ws.onclose({ code: 1006 }) -> MUST still trigger auto-reconnect!
+      act(() => {
+        ws2.onerror?.();
+        ws2.onclose?.({ code: 1006 });
+      });
+      expect(screen.getByTestId('vnc-overlay-cancel-retry-btn')).toBeTruthy();
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(mockWs.instances).toHaveLength(3);
+
+      // 4. Genuine RFB protocol error (invalid version greeting) sets hadProtocolError and MUST NOT auto-reconnect!
+      const ws3 = mockWs.instances[2]!;
+      ws3.readyState = 1;
+      act(() => {
+        ws3.onopen?.();
+        const bogusGreeting = new TextEncoder().encode('HTTP/1.1 400\n');
+        ws3.onmessage?.({
+          data: bogusGreeting.buffer.slice(
+            bogusGreeting.byteOffset,
+            bogusGreeting.byteOffset + bogusGreeting.byteLength,
+          ),
+        });
+      });
+      expect(ws3.close).toHaveBeenCalledTimes(1);
+      act(() => {
+        vi.advanceTimersByTime(10000);
+      });
+      expect(mockWs.instances).toHaveLength(3);
+
+      unmount();
+    } finally {
+      if (origDeck !== undefined) {
+        (window as unknown as { claudedeck?: unknown }).claudedeck = origDeck;
+      }
+      vi.useRealTimers();
+      mockWs.restore();
     }
   });
 });

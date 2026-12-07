@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { IPC_CHANNELS, type ClaudeDeckBridgeApi } from '@claudedeck/shared';
 import {
   getBridgeApi,
   resetMockBridgeForTesting,
@@ -223,5 +224,330 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
       launcherPath: `~/Library/Application Support/Claude-VM/claude-vm-data/runtimes/${prof.id}/launch-claude-code.command`,
       commandPreview: expect.stringContaining('claude'),
     });
+  });
+
+  it('maintains 71-method lockstep with ClaudeDeckBridgeApi and stateful behavior across all Wave 2 & Claude-Cage Workbench methods', async () => {
+    resetMockBridgeForTesting();
+    const api = getBridgeApi({ DEV: false, MODE: 'test' });
+
+    const expectedMethods: ReadonlyArray<keyof ClaudeDeckBridgeApi> = [
+      'listProfiles',
+      'createProfile',
+      'updateProfile',
+      'deleteProfile',
+      'cloneProfile',
+      'resetProfileIdentity',
+      'previewFingerprint',
+      'addAuthorizedMount',
+      'removeAuthorizedMount',
+      'pickProjectDirectory',
+      'getProxiesState',
+      'importProxyContent',
+      'addManualProxy',
+      'deleteProxySource',
+      'saveProxyChain',
+      'deleteProxyChain',
+      'probeNodesLatency',
+      'verifyProfileEgress',
+      'refreshProxySource',
+      'updateProxySource',
+      'verifyAllProfilesEgress',
+      'discoverLocalProxyClients',
+      'importLocalProxyClient',
+      'getMihomoInstallInfo',
+      'installMihomoBinary',
+      'updateClaudeAccountMeta',
+      'dispatchNextClaudeAccount',
+      'handoffAccountSession',
+      'startProfileRuntime',
+      'stopProfileRuntime',
+      'openWorkbenchSurface',
+      'openVncPopoutWindow',
+      'openHostTerminal',
+      'dropFilesToVnc',
+      'listGuestFiles',
+      'pullGuestFile',
+      'getGuestPackageInfo',
+      'upgradeGuestPackages',
+      'manageProfileSnapshots',
+      'provisionRemoteVps',
+      'getRuntimeStatus',
+      'getProfileDiagnostics',
+      'getHostRuntimeCapabilities',
+      'getLimaInstallInfo',
+      'installLimaRuntime',
+      'prepareLimaBaseVm',
+      'openIsolatedWindow',
+      'closeIsolatedWindow',
+      'tileIsolatedWindows',
+      'listIsolatedWindows',
+      'listJailedMountDir',
+      'readJailedMountFile',
+      'runFleetIsolationAudit',
+      'manageEgressWatchdog',
+      'exportProfilesBackup',
+      'importProfilesBackup',
+      'readClipboardText',
+      'writeClipboardText',
+      'getStorageDiagnostics',
+      'pruneCaches',
+      'getTranslationState',
+      'updateTranslationSettings',
+      'translateText',
+      'getProfileTranslationStream',
+      'clearProfileTranslationStream',
+      'exportTranslationHistory',
+      'controlVncDesktop',
+      'checkAppUpdates',
+      'installAppUpdate',
+      'manageEmbeddedBrowser',
+      'manageGuestTerminal',
+    ];
+
+    expect(expectedMethods).toHaveLength(71);
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(71);
+    for (const methodName of expectedMethods) {
+      expect(typeof api[methodName]).toBe('function');
+    }
+
+    // 1. Subscription proxy source + updateProxySource + refreshProxySource
+    const subSnap = await api.importProxyContent({
+      sourceName: 'Primary Sub',
+      kind: 'subscription-url',
+      contentOrUrl: 'https://sub.example.com/api/v1/subscribe',
+      autoRefreshMinutes: 60,
+    });
+    const subSource = subSnap.sources[0]!;
+    expect(subSource.autoRefreshMinutes).toBe(60);
+    expect(subSource.subscriptionQuota?.totalBytes).toBeGreaterThan(0);
+
+    const updatedSubSnap = await api.updateProxySource({
+      sourceId: subSource.id,
+      autoRefreshMinutes: 360,
+    });
+    expect(updatedSubSnap.sources[0]?.autoRefreshMinutes).toBe(360);
+
+    // 2. Create two profiles & exercise handoffAccountSession
+    const pSource = await api.createProfile({
+      name: 'Source-Saturated-Acct',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#ef4444',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: subSnap.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [
+        {
+          hostPath: '/workspace-host/handoff-repo',
+          guestAlias: 'handoff-repo',
+          readOnly: false,
+        },
+      ],
+    });
+    const pStandby = await api.createProfile({
+      name: 'Standby-Clean-Acct',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: subSnap.nodes[1]!.id,
+      expectedCountryCode: 'SG',
+      initialMounts: [],
+    });
+    await api.updateClaudeAccountMeta({
+      profileId: pStandby.id,
+      desktopAuthorized: true,
+      autoDispatch: true,
+      priority: 10,
+      telemetrySource: 'web-usage-api',
+    });
+
+    const handoffRes = await api.handoffAccountSession({
+      sourceProfileId: pSource.id,
+      strategy: 'balanced',
+      contextSummary: 'Implementing clean-room handoff tests in /workspace/projects/handoff-repo',
+      copyAuthorizedMounts: true,
+      markSourceRateLimited: true,
+      launchTargetSurface: 'isolated-web',
+    });
+    expect(handoffRes.targetProfileId).toBe(pStandby.id);
+    expect(handoffRes.copiedMountCount).toBe(1);
+    expect(handoffRes.stagedPromptText).toContain('/workspace/projects/handoff-repo');
+
+    // 3. listGuestFiles + pullGuestFile
+    await api.dropFilesToVnc({
+      profileId: pSource.id,
+      dropX: 200,
+      dropY: 160,
+      files: [{ name: 'spec.pdf' }],
+    });
+    const guestFiles = await api.listGuestFiles({ profileId: pSource.id, root: 'downloads' });
+    expect(guestFiles.entries.some((e) => e.name === 'spec.pdf')).toBe(true);
+    const pulled = await api.pullGuestFile({
+      profileId: pSource.id,
+      root: 'downloads',
+      relativePath: 'spec.pdf',
+    });
+    expect(pulled.ok).toBe(true);
+    expect(pulled.savedFileName).toBe('spec.pdf');
+
+    // 4. getGuestPackageInfo + upgradeGuestPackages
+    const pkgBefore = await api.getGuestPackageInfo({
+      proxyProfileId: pSource.id,
+      checkRemoteLatest: true,
+    });
+    expect(pkgBefore.proxyRouted).toBe(true);
+    const pkgUpgraded = await api.upgradeGuestPackages({
+      proxyProfileId: pSource.id,
+      upgradeClaudeDesktop: true,
+      upgradeClaudeCode: true,
+    });
+    expect(pkgUpgraded.ok).toBe(true);
+
+    // 5. manageProfileSnapshots (create / list / restore / delete)
+    const snapCreated = await api.manageProfileSnapshots({
+      action: 'create',
+      profileId: pSource.id,
+      label: 'Before Refactor',
+    });
+    expect(snapCreated.snapshots).toHaveLength(1);
+    const snapId = snapCreated.snapshots[0]!.snapshotId;
+    const snapRestored = await api.manageProfileSnapshots({
+      action: 'restore',
+      profileId: pSource.id,
+      snapshotId: snapId,
+    });
+    expect(snapRestored.activeAction).toBe('restore');
+    const snapDeleted = await api.manageProfileSnapshots({
+      action: 'delete',
+      profileId: pSource.id,
+      snapshotId: snapId,
+    });
+    expect(snapDeleted.snapshots).toHaveLength(0);
+
+    // 6. provisionRemoteVps (probe-host-key + provision)
+    const probed = await api.provisionRemoteVps({
+      action: 'probe-host-key',
+      host: 'vps.example.net',
+      sshPort: 22,
+    });
+    expect(probed.hostKeySha256).toMatch(/^SHA256:/);
+    const provisioned = await api.provisionRemoteVps({
+      action: 'provision',
+      host: 'vps.example.net',
+      sshPort: 22,
+      sshUsername: 'root',
+      expectedHostKeySha256: probed.hostKeySha256,
+      tunnelPort: 8443,
+    });
+    expect(provisioned.endpointUrl).toBe('wss://vps.example.net:8443/claudedeck');
+
+    // 7. exportTranslationHistory
+    await api.translateText({
+      profileId: pSource.id,
+      text: '请检查 /workspace/projects/handoff-repo/README.md',
+      direction: 'input',
+      surface: 'claude-code',
+    });
+    const exportedHist = await api.exportTranslationHistory({
+      profileId: pSource.id,
+      format: 'markdown',
+    });
+    expect(exportedHist.matchedCount).toBe(1);
+    expect(exportedHist.content).toContain('/workspace/projects/handoff-repo/README.md');
+
+    // 8. checkAppUpdates + installAppUpdate
+    const updateBefore = await api.checkAppUpdates({ forceRefresh: true });
+    expect(updateBefore.updateAvailable).toBe(true);
+    const installRes = await api.installAppUpdate({
+      expectedVersion: updateBefore.latestVersion ?? undefined,
+      relaunchAfterInstall: false,
+    });
+    expect(installRes.ok).toBe(true);
+    const updateAfter = await api.checkAppUpdates();
+    expect(updateAfter.updateAvailable).toBe(false);
+
+    // 9. manageEgressWatchdog (status / probe-now / clear-alerts)
+    const wdStatus = await api.manageEgressWatchdog({ action: 'status' });
+    expect(wdStatus.running).toBe(true);
+    expect(wdStatus.monitoredProfileIds).toContain(pStandby.id);
+    const wdProbed = await api.manageEgressWatchdog({ action: 'probe-now' });
+    expect(wdProbed.totalSweeps).toBe(1);
+    const wdCleared = await api.manageEgressWatchdog({ action: 'clear-alerts' });
+    expect(wdCleared.alerts).toHaveLength(0);
+
+    // 10. manageEmbeddedBrowser + onEmbeddedBrowserState + onWorkbenchNavigate
+    const navEvents: Array<{ reason: string; targetView: string }> = [];
+    const unsubNav = api.onWorkbenchNavigate?.((ev) => {
+      navEvents.push({ reason: ev.reason, targetView: ev.targetView });
+    });
+    const guestTabSnap = await api.manageEmbeddedBrowser({
+      action: 'open-tab',
+      profileId: pSource.id,
+      url: 'https://claude.ai/oauth/authorize',
+      activate: true,
+      fromGuestRedirect: true,
+      redirectSource: 'claude-code',
+    });
+    expect(guestTabSnap.tabs).toHaveLength(1);
+    expect(guestTabSnap.unreadRedirectCount).toBe(1);
+    expect(navEvents[0]).toEqual({ reason: 'guest-open-url', targetView: 'browser' });
+
+    const oauthCallbackSnap = await api.manageEmbeddedBrowser({
+      action: 'navigate',
+      profileId: pSource.id,
+      tabId: guestTabSnap.tabs[0]!.tabId,
+      navAction: 'goto',
+      url: 'http://127.0.0.1:54545/callback?code=mock_auth_code',
+    });
+    expect(oauthCallbackSnap.lastOAuthEvent?.ok).toBe(true);
+    expect(oauthCallbackSnap.lastOAuthEvent?.targetView).toBe('claude-code');
+    expect(navEvents[1]).toEqual({
+      reason: 'oauth-callback-complete',
+      targetView: 'claude-code',
+    });
+
+    const readSnap = await api.manageEmbeddedBrowser({
+      action: 'mark-read',
+      profileId: pSource.id,
+    });
+    expect(readSnap.unreadRedirectCount).toBe(0);
+    unsubNav?.();
+
+    // 11. manageGuestTerminal + onGuestTerminalEvent
+    await api.startProfileRuntime(pSource.id);
+    const termOutputs: string[] = [];
+    const unsubTerm = api.onGuestTerminalEvent?.((ev) => {
+      if (ev.kind === 'data' && ev.data) {
+        termOutputs.push(ev.data);
+      }
+    });
+    const openedTerm = await api.manageGuestTerminal({
+      action: 'open',
+      profileId: pSource.id,
+      cols: 120,
+      rows: 32,
+    });
+    expect(openedTerm.running).toBe(true);
+    expect(openedTerm.sessionId).toMatch(/^pty_/);
+    await api.manageGuestTerminal({
+      action: 'write',
+      profileId: pSource.id,
+      sessionId: openedTerm.sessionId ?? undefined,
+      data: 'claude\r',
+    });
+    expect(termOutputs.join('')).toContain('Claude Code Clean-Room CLI');
+    const closedTerm = await api.manageGuestTerminal({
+      action: 'close',
+      profileId: pSource.id,
+    });
+    expect(closedTerm.running).toBe(false);
+    unsubTerm?.();
   });
 });

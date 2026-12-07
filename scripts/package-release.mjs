@@ -9,6 +9,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { bundleVpsServer } from './bundle-vps-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -32,16 +33,81 @@ const CACHE_ROOT_DIR = path.join(
 const CACHE_DIR = path.join(CACHE_ROOT_DIR, `v${ELECTRON_VERSION}`);
 const STRICT_SEMVER_REGEX = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
-function parseTargetsArg() {
-  const arg = process.argv.slice(2).find((item) => item.startsWith('--targets='));
-  if (!arg) {
-    return ['darwin-arm64', 'darwin-x64', 'win32-x64'];
+function parseCliOptionValue(flagName) {
+  const argv = process.argv.slice(2);
+  const prefix = `${flagName}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const item = argv[i];
+    if (item.startsWith(prefix)) {
+      return item.slice(prefix.length).trim();
+    }
+    if (item === flagName) {
+      return (argv[++i] ?? '').trim();
+    }
   }
-  return arg
-    .slice('--targets='.length)
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return null;
+}
+
+function parseTargetsArg() {
+  const explicitTargets = parseCliOptionValue('--targets');
+  if (explicitTargets) {
+    return explicitTargets
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  const platformRaw = parseCliOptionValue('--platform');
+  const archRaw = parseCliOptionValue('--arch');
+  if (platformRaw) {
+    const normalizedPlatform = platformRaw.toLowerCase();
+    const requestedArchs = archRaw
+      ? archRaw
+          .split(',')
+          .map((a) => a.trim().toLowerCase())
+          .filter(Boolean)
+      : null;
+
+    let platformTargets;
+    if (normalizedPlatform === 'linux') {
+      platformTargets = ['linux-x64', 'linux-arm64'];
+    } else if (normalizedPlatform === 'darwin' || normalizedPlatform === 'macos') {
+      platformTargets = ['darwin-arm64', 'darwin-x64'];
+    } else if (normalizedPlatform === 'win32' || normalizedPlatform === 'windows') {
+      platformTargets = ['win32-x64', 'win32-arm64'];
+    } else if (normalizedPlatform === 'all') {
+      platformTargets = [
+        'darwin-arm64',
+        'darwin-x64',
+        'win32-x64',
+        'linux-x64',
+        'linux-arm64',
+      ];
+    } else {
+      throw new Error(
+        `Unsupported --platform value "${platformRaw}" (expected linux, darwin, win32, or all).`,
+      );
+    }
+
+    if (requestedArchs && requestedArchs.length > 0 && !requestedArchs.includes('all')) {
+      const filtered = platformTargets.filter((t) =>
+        requestedArchs.some((arch) => t.endsWith(`-${arch}`)),
+      );
+      if (filtered.length === 0) {
+        throw new Error(
+          `No matching targets for --platform=${platformRaw} --arch=${archRaw}.`,
+        );
+      }
+      return filtered;
+    }
+
+    if (normalizedPlatform === 'win32' || normalizedPlatform === 'windows') {
+      return ['win32-x64'];
+    }
+    return platformTargets;
+  }
+
+  return ['darwin-arm64', 'darwin-x64', 'win32-x64'];
 }
 
 function parseRequireNsisArg() {
@@ -643,6 +709,7 @@ async function stageSelfContainedAppPayload(stageRoot) {
   const stageAppDir = path.join(stageRoot, 'app');
   const stageGuestDir = path.join(stageRoot, 'guest');
   const stageTranslatorCoreDir = path.join(stageRoot, 'translator-core');
+  const stageServerDir = path.join(stageRoot, 'server');
   const srcTranslatorCore = path.join(repoRoot, 'packages', 'proxy-core', 'translator-core');
 
   const preloadIndex = path.join(desktopDir, 'dist-electron', 'preload', 'index.cjs');
@@ -731,6 +798,35 @@ async function stageSelfContainedAppPayload(stageRoot) {
     'utf8',
   );
 
+  // Build-time zero-host-path-leak assertion across staged desktop text bundles
+  const hostHomeDir = os.homedir();
+  if (hostHomeDir && hostHomeDir !== '/' && hostHomeDir.length > 3) {
+    const homeVariants = [
+      hostHomeDir,
+      hostHomeDir.replace(/\\/g, '/'),
+      JSON.stringify(hostHomeDir).slice(1, -1),
+    ].filter(Boolean);
+    const assertNoHomeLeakInDir = (dirPath) => {
+      if (!fs.existsSync(dirPath)) return;
+      for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          assertNoHomeLeakInDir(fullPath);
+        } else if (entry.isFile() && /\.(?:cjs|mjs|js|css|html|json)$/i.test(entry.name)) {
+          const text = fs.readFileSync(fullPath, 'utf8');
+          for (const candidate of homeVariants) {
+            if (text.includes(candidate)) {
+              throw new Error(
+                `Packager self-check failed: host home directory path leaked into ${path.relative(stageAppDir, fullPath)}.`,
+              );
+            }
+          }
+        }
+      }
+    };
+    assertNoHomeLeakInDir(stageAppDir);
+  }
+
   fs.mkdirSync(stageGuestDir, { recursive: true });
   for (const scriptName of ['profile-netns-init.sh', 'install-claude-guest.sh']) {
     const srcGuest = path.join(repoRoot, 'guest', scriptName);
@@ -750,7 +846,15 @@ async function stageSelfContainedAppPayload(stageRoot) {
   }
   fs.cpSync(srcTranslatorCore, stageTranslatorCoreDir, { recursive: true });
 
-  return { stageAppDir, stageGuestDir, stageTranslatorCoreDir };
+  const vpsServerBundle = await bundleVpsServer();
+  fs.mkdirSync(stageServerDir, { recursive: true });
+  const stagedVpsBundlePath = path.join(stageServerDir, 'claude-vm-server.bundle.cjs');
+  fs.copyFileSync(vpsServerBundle.outfile, stagedVpsBundlePath);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(stagedVpsBundlePath, 0o755);
+  }
+
+  return { stageAppDir, stageGuestDir, stageTranslatorCoreDir, stageServerDir };
 }
 
 function buildMacDmg({
@@ -759,6 +863,7 @@ function buildMacDmg({
   stageAppDir,
   stageGuestDir,
   stageTranslatorCoreDir,
+  stageServerDir,
   workDir,
 }) {
   if (process.platform !== 'darwin') {
@@ -826,6 +931,11 @@ function buildMacDmg({
       recursive: true,
     });
   }
+  if (stageServerDir && fs.existsSync(stageServerDir)) {
+    fs.cpSync(stageServerDir, path.join(resourcesDir, 'server'), {
+      recursive: true,
+    });
+  }
 
   try {
     execFileSync('/usr/bin/xattr', ['-cr', appBundle], { stdio: 'ignore' });
@@ -866,6 +976,7 @@ function buildWindowsPackages({
   stageAppDir,
   stageGuestDir,
   stageTranslatorCoreDir,
+  stageServerDir,
   workDir,
   requireNsis = false,
 }) {
@@ -884,6 +995,11 @@ function buildWindowsPackages({
   fs.cpSync(stageGuestDir, path.join(resourcesDir, 'guest'), { recursive: true });
   if (stageTranslatorCoreDir && fs.existsSync(stageTranslatorCoreDir)) {
     fs.cpSync(stageTranslatorCoreDir, path.join(resourcesDir, 'translator-core'), {
+      recursive: true,
+    });
+  }
+  if (stageServerDir && fs.existsSync(stageServerDir)) {
+    fs.cpSync(stageServerDir, path.join(resourcesDir, 'server'), {
       recursive: true,
     });
   }
@@ -1048,6 +1164,321 @@ function buildWindowsPackages({
   return builtArtifacts;
 }
 
+function computeDirectorySizeBytes(dirPath) {
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      total += computeDirectorySizeBytes(fullPath);
+    } else if (entry.isFile()) {
+      total += fs.statSync(fullPath).size;
+    }
+  }
+  return total;
+}
+
+function stripUnusedElectronLocales(localesDir) {
+  if (!fs.existsSync(localesDir)) {
+    return;
+  }
+  const keepPattern = /^(?:en(?:-US|-GB)?|zh-(?:CN|TW))\.pak$/i;
+  for (const entry of fs.readdirSync(localesDir, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith('.pak') && !keepPattern.test(entry.name)) {
+      fs.rmSync(path.join(localesDir, entry.name), { force: true });
+    }
+  }
+}
+
+function applyLinuxRuntimePermissions(targetAppDir) {
+  if (process.platform === 'win32') {
+    return;
+  }
+  for (const binName of [APP_NAME, `${APP_NAME}.bin`]) {
+    const binPath = path.join(targetAppDir, binName);
+    if (fs.existsSync(binPath)) {
+      fs.chmodSync(binPath, 0o755);
+    }
+  }
+  const crashpadBin = path.join(targetAppDir, 'chrome_crashpad_handler');
+  if (fs.existsSync(crashpadBin)) {
+    fs.chmodSync(crashpadBin, 0o755);
+  }
+  const guestScriptsDir = path.join(targetAppDir, 'resources', 'guest');
+  if (fs.existsSync(guestScriptsDir)) {
+    for (const name of fs.readdirSync(guestScriptsDir)) {
+      if (name.endsWith('.sh')) {
+        fs.chmodSync(path.join(guestScriptsDir, name), 0o755);
+      }
+    }
+  }
+  const serverBundle = path.join(
+    targetAppDir,
+    'resources',
+    'server',
+    'claude-vm-server.bundle.cjs',
+  );
+  if (fs.existsSync(serverBundle)) {
+    fs.chmodSync(serverBundle, 0o755);
+  }
+  const chromeSandbox = path.join(targetAppDir, 'chrome-sandbox');
+  if (fs.existsSync(chromeSandbox)) {
+    try {
+      fs.chmodSync(chromeSandbox, 0o4755);
+    } catch {
+      fs.chmodSync(chromeSandbox, 0o755);
+    }
+  }
+}
+
+function buildLinuxPackages({
+  arch,
+  electronZipPath,
+  stageAppDir,
+  stageGuestDir,
+  stageTranslatorCoreDir,
+  stageServerDir,
+  workDir,
+  outputDir = OUTPUT_DIR,
+  hostPlatform = process.platform,
+}) {
+  const archLabel = arch === 'arm64' ? 'arm64' : 'x64';
+  const linuxRoot = path.join(workDir, `linux-${archLabel}`);
+  const appDir = path.join(linuxRoot, APP_NAME);
+  fs.mkdirSync(appDir, { recursive: true });
+
+  process.stdout.write(`[package] Staging Linux (${archLabel}) runtime directory...\n`);
+  extractZipArchive(electronZipPath, appDir);
+
+  fs.renameSync(path.join(appDir, 'electron'), path.join(appDir, `${APP_NAME}.bin`));
+  const linuxLauncherPath = path.join(appDir, APP_NAME);
+  const linuxLauncherScript = [
+    '#!/bin/sh',
+    'SELF=$(readlink -f "$0" 2>/dev/null || printf "%s" "$0")',
+    'HERE=${SELF%/*}',
+    'EXTRA_FLAGS=""',
+    'if ! unshare -Ur true >/dev/null 2>&1; then',
+    '  SANDBOX_BIN="${HERE}/chrome-sandbox"',
+    '  if [ ! -u "${SANDBOX_BIN}" ] || [ "$(stat -c "%u" "${SANDBOX_BIN}" 2>/dev/null || echo 1)" != "0" ]; then',
+    '    EXTRA_FLAGS="--no-sandbox"',
+    '  fi',
+    'fi',
+    `exec "\${HERE}/${APP_NAME}.bin" \${EXTRA_FLAGS} "$@"`,
+    '',
+  ].join('\n');
+  fs.writeFileSync(linuxLauncherPath, linuxLauncherScript, 'utf8');
+  stripUnusedElectronLocales(path.join(appDir, 'locales'));
+
+  const resourcesDir = path.join(appDir, 'resources');
+  fs.rmSync(path.join(resourcesDir, 'default_app.asar'), { recursive: true, force: true });
+  fs.cpSync(stageAppDir, path.join(resourcesDir, 'app'), { recursive: true });
+  fs.cpSync(stageGuestDir, path.join(resourcesDir, 'guest'), { recursive: true });
+  if (stageTranslatorCoreDir && fs.existsSync(stageTranslatorCoreDir)) {
+    fs.cpSync(stageTranslatorCoreDir, path.join(resourcesDir, 'translator-core'), {
+      recursive: true,
+    });
+  }
+  if (stageServerDir && fs.existsSync(stageServerDir)) {
+    fs.cpSync(stageServerDir, path.join(resourcesDir, 'server'), {
+      recursive: true,
+    });
+  }
+  applyLinuxRuntimePermissions(appDir);
+
+  const builtArtifacts = [];
+
+  // 1. Portable Linux .tar.gz archive
+  const tarBin = findExecutable(['/usr/bin/tar', '/bin/tar', 'tar']);
+  if (!tarBin) {
+    throw new Error('tar executable is required to package Linux .tar.gz archive, but was not found.');
+  }
+  const tarGzName = `${APP_NAME}-${APP_VERSION}-Linux-${archLabel}.tar.gz`;
+  const tarGzPath = path.join(outputDir, tarGzName);
+  fs.rmSync(tarGzPath, { force: true });
+  process.stdout.write(`[package] Creating ${tarGzName}...\n`);
+  const tarArgs =
+    process.platform === 'linux'
+      ? ['--owner=0', '--group=0', '-czf', tarGzPath, '-C', linuxRoot, APP_NAME]
+      : ['-czf', tarGzPath, '-C', linuxRoot, APP_NAME];
+  execFileSync(tarBin, tarArgs, {
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      COPYFILE_DISABLE: '1',
+    },
+  });
+  builtArtifacts.push(tarGzPath);
+
+  // 2. Debian/Ubuntu .deb package when dpkg-deb is available on Linux
+  const dpkgDebBin =
+    hostPlatform === 'linux'
+      ? findExecutable(['/usr/bin/dpkg-deb', '/bin/dpkg-deb', 'dpkg-deb'])
+      : null;
+  if (dpkgDebBin) {
+    const debName = `${APP_NAME}-${APP_VERSION}-Linux-${archLabel}.deb`;
+    const debOutPath = path.join(outputDir, debName);
+    fs.rmSync(debOutPath, { force: true });
+
+    const debRoot = path.join(workDir, `deb-${archLabel}`);
+    const debianMetaDir = path.join(debRoot, 'DEBIAN');
+    const optAppDir = path.join(debRoot, 'opt', APP_NAME);
+    const usrBinDir = path.join(debRoot, 'usr', 'bin');
+    const applicationsDir = path.join(debRoot, 'usr', 'share', 'applications');
+    const pixmapsDir = path.join(debRoot, 'usr', 'share', 'pixmaps');
+    const hicolorAppsDir = path.join(
+      debRoot,
+      'usr',
+      'share',
+      'icons',
+      'hicolor',
+      '512x512',
+      'apps',
+    );
+
+    for (const dir of [
+      debianMetaDir,
+      path.dirname(optAppDir),
+      usrBinDir,
+      applicationsDir,
+      pixmapsDir,
+      hicolorAppsDir,
+    ]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    }
+
+    fs.cpSync(appDir, optAppDir, { recursive: true });
+    applyLinuxRuntimePermissions(optAppDir);
+
+    fs.symlinkSync(`/opt/${APP_NAME}/${APP_NAME}`, path.join(usrBinDir, 'claude-vm-desktop'));
+
+    const iconPngSrc = path.join(stageAppDir, 'assets', 'icon.png');
+    if (fs.existsSync(iconPngSrc)) {
+      const dstPixmap = path.join(pixmapsDir, 'claude-vm.png');
+      const dstHicolor = path.join(hicolorAppsDir, 'claude-vm.png');
+      fs.copyFileSync(iconPngSrc, dstPixmap);
+      fs.copyFileSync(iconPngSrc, dstHicolor);
+      fs.chmodSync(dstPixmap, 0o644);
+      fs.chmodSync(dstHicolor, 0o644);
+    }
+
+    const desktopEntry = [
+      '[Desktop Entry]',
+      `Name=${APP_NAME}`,
+      'Comment=Anti-detect multi-profile isolation console for Claude Desktop, Claude Code, and Chromium',
+      `Exec=/opt/${APP_NAME}/${APP_NAME} %U`,
+      'Terminal=false',
+      'Type=Application',
+      'Icon=claude-vm',
+      `StartupWMClass=${APP_NAME}`,
+      'Categories=Development;Utility;Network;',
+      '',
+    ].join('\n');
+    const desktopEntryPath = path.join(applicationsDir, 'claude-vm.desktop');
+    fs.writeFileSync(desktopEntryPath, desktopEntry, 'utf8');
+    fs.chmodSync(desktopEntryPath, 0o644);
+
+    const installedSizeKiB = Math.max(1, Math.ceil(computeDirectorySizeBytes(debRoot) / 1024));
+    const debArch = arch === 'arm64' ? 'arm64' : 'amd64';
+    const controlContent = [
+      'Package: claude-vm',
+      `Version: ${APP_VERSION}`,
+      'Section: utils',
+      'Priority: optional',
+      `Architecture: ${debArch}`,
+      `Installed-Size: ${installedSizeKiB}`,
+      'Depends: libgtk-3-0 | libgtk-3-0t64, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0 | libatspi2.0-0t64, libdrm2, libgbm1, libasound2 | libasound2t64',
+      'Maintainer: Claude-VM Contributors <noreply@claudevm.local>',
+      'Homepage: https://github.com/miaoyofun/claude-vm',
+      'Description: Claude-VM anti-detect multi-profile isolation workbench',
+      ' Anti-detect multi-profile isolation console for Claude Desktop, Claude Code,',
+      ' and Chromium with fail-closed proxy enforcement and remote VPS WSS tunneling.',
+      '',
+    ].join('\n');
+    const controlPath = path.join(debianMetaDir, 'control');
+    fs.writeFileSync(controlPath, controlContent, 'utf8');
+    fs.chmodSync(debianMetaDir, 0o755);
+    fs.chmodSync(controlPath, 0o644);
+
+    process.stdout.write(`[package] Building ${debName} via dpkg-deb...\n`);
+    execFileSync(dpkgDebBin, ['--build', '--root-owner-group', debRoot, debOutPath], {
+      stdio: 'inherit',
+    });
+    builtArtifacts.push(debOutPath);
+  } else if (hostPlatform === 'linux') {
+    process.stdout.write(
+      '[package] Warning: dpkg-deb not found in PATH; skipped Linux .deb package (.tar.gz was generated).\n',
+    );
+  }
+
+  // 3. Linux .AppImage when appimagetool is available in PATH
+  const appimageToolBin =
+    hostPlatform === 'linux'
+      ? findExecutable([
+          'appimagetool',
+          'appimagetool-x86_64.AppImage',
+          'appimagetool-aarch64.AppImage',
+        ])
+      : null;
+  if (appimageToolBin) {
+    const appImageName = `${APP_NAME}-${APP_VERSION}-Linux-${archLabel}.AppImage`;
+    const appImageOutPath = path.join(outputDir, appImageName);
+    fs.rmSync(appImageOutPath, { force: true });
+
+    const appDirStage = path.join(workDir, `AppDir-${archLabel}`);
+    fs.cpSync(appDir, appDirStage, { recursive: true });
+    applyLinuxRuntimePermissions(appDirStage);
+
+    const appRunPath = path.join(appDirStage, 'AppRun');
+    const appRunScript = [
+      '#!/bin/sh',
+      'SELF=$(readlink -f "$0")',
+      'HERE=${SELF%/*}',
+      'export ELECTRON_FORCE_IS_PACKAGED=1',
+      `exec "\${HERE}/${APP_NAME}" "$@"`,
+      '',
+    ].join('\n');
+    fs.writeFileSync(appRunPath, appRunScript, 'utf8');
+    fs.chmodSync(appRunPath, 0o755);
+
+    const appImageDesktop = [
+      '[Desktop Entry]',
+      `Name=${APP_NAME}`,
+      `Exec=${APP_NAME} %U`,
+      'Terminal=false',
+      'Type=Application',
+      'Icon=claude-vm',
+      `StartupWMClass=${APP_NAME}`,
+      'Categories=Development;Utility;Network;',
+      '',
+    ].join('\n');
+    const appImageDesktopPath = path.join(appDirStage, 'claude-vm.desktop');
+    fs.writeFileSync(appImageDesktopPath, appImageDesktop, 'utf8');
+    fs.chmodSync(appImageDesktopPath, 0o644);
+
+    const iconPngSrc = path.join(stageAppDir, 'assets', 'icon.png');
+    if (fs.existsSync(iconPngSrc)) {
+      fs.copyFileSync(iconPngSrc, path.join(appDirStage, 'claude-vm.png'));
+      fs.copyFileSync(iconPngSrc, path.join(appDirStage, '.DirIcon'));
+    }
+
+    process.stdout.write(`[package] Building ${appImageName} via appimagetool...\n`);
+    execFileSync(appimageToolBin, [appDirStage, appImageOutPath], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        ARCH: arch === 'arm64' ? 'aarch64' : 'x86_64',
+        APPIMAGE_EXTRACT_AND_RUN: '1',
+      },
+    });
+    fs.chmodSync(appImageOutPath, 0o755);
+    builtArtifacts.push(appImageOutPath);
+  }
+
+  return builtArtifacts;
+}
+
 async function main() {
   const expectedVersion = parseExpectVersionArg();
   if (expectedVersion !== null && APP_VERSION !== expectedVersion) {
@@ -1061,7 +1492,7 @@ async function main() {
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-vm-pkg-'));
   try {
-    const { stageAppDir, stageGuestDir, stageTranslatorCoreDir } =
+    const { stageAppDir, stageGuestDir, stageTranslatorCoreDir, stageServerDir } =
       await stageSelfContainedAppPayload(path.join(workDir, 'payload'));
     const checksums = await fetchElectronChecksums();
     const allBuiltPaths = [];
@@ -1077,6 +1508,7 @@ async function main() {
             stageAppDir,
             stageGuestDir,
             stageTranslatorCoreDir,
+            stageServerDir,
             workDir,
           }),
         );
@@ -1089,8 +1521,22 @@ async function main() {
             stageAppDir,
             stageGuestDir,
             stageTranslatorCoreDir,
+            stageServerDir,
             workDir,
             requireNsis,
+          }),
+        );
+      } else if (target === 'linux-x64' || target === 'linux-arm64') {
+        const arch = target.endsWith('arm64') ? 'arm64' : 'x64';
+        allBuiltPaths.push(
+          ...buildLinuxPackages({
+            arch,
+            electronZipPath: zipPath,
+            stageAppDir,
+            stageGuestDir,
+            stageTranslatorCoreDir,
+            stageServerDir,
+            workDir,
           }),
         );
       } else {
@@ -1114,7 +1560,14 @@ async function main() {
   }
 }
 
-export { createZipArchiveFromDir, extractZipArchive, findExecutable };
+export {
+  buildLinuxPackages,
+  createZipArchiveFromDir,
+  extractZipArchive,
+  findExecutable,
+  parseTargetsArg,
+  stripUnusedElectronLocales,
+};
 
 const isDirectCliEntry =
   Boolean(process.argv[1]) &&

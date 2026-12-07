@@ -14,26 +14,43 @@ import {
   safeStorage,
   screen,
   session,
+  shell,
   type BaseWindow,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron';
 import {
+  CheckAppUpdatesInputSchema,
+  ExportTranslationHistoryInputSchema,
+  GetGuestPackageInfoInputSchema,
+  HandoffAccountSessionInputSchema,
   IPC_CHANNELS,
+  InstallAppUpdateInputSchema,
+  ListGuestFilesInputSchema,
+  ManageEgressWatchdogInputSchema,
+  ManageProfileSnapshotsInputSchema,
+  ProvisionRemoteVpsInputSchema,
+  PullGuestFileInputSchema,
   RefreshProxySourceInputSchema,
   TranslateTextInputSchema,
+  UpdateProxySourceInputSchema,
+  UpgradeGuestPackagesInputSchema,
   VerifyAllProfilesEgressInputSchema,
   VncTranslatorControlCommandSchema,
   type AddManualProxyInput,
   type CreateProfileInput,
   type DispatchAccountInput,
   type DropVncFilesInput,
+  type EmbeddedBrowserStateSnapshot,
   type ExportProfilesBackupInput,
+  type GuestTerminalOutputEvent,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
   type InstallLimaInput,
   type InstallMihomoInput,
   type ListJailedMountDirInput,
+  type ManageEmbeddedBrowserInput,
+  type ManageGuestTerminalInput,
   type OpenIsolatedWindowInput,
   type PrepareBaseVmInput,
   type PruneCachesInput,
@@ -45,6 +62,7 @@ import {
   type UpdateTranslationSettingsInput,
   type VncTranslatorControlCommand,
   type VncTranslatorControlResult,
+  type WorkbenchNavigationEvent,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import {
@@ -61,6 +79,7 @@ import {
   type GuestClipboardWriteRecord,
 } from './csp.js';
 import { DeckService } from './deck-service.js';
+import { EmbeddedBrowserManager } from './embedded-browser-manager.js';
 import { IsolatedWindowManager } from './isolated-window-manager.js';
 import { filterLegacySecretsEnvelopeForDarwin } from './secret-vault.js';
 import {
@@ -86,6 +105,9 @@ if (isElectronRuntime) {
   app.setName('Claude-VM');
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.claudevm.desktop');
+  }
+  if (typeof app.commandLine?.appendSwitch === 'function') {
+    app.commandLine.appendSwitch('disable-quic');
   }
 }
 const isPackagedBuild =
@@ -192,6 +214,9 @@ function migrateLegacyDesktopDataIfNeeded(targetDataDir: string): void {
 
 const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
 const VNC_CONTROL_EVENT_CHANNEL = 'claudedeck:event:vnc-control';
+const EMBEDDED_BROWSER_STATE_EVENT_CHANNEL = 'claudedeck:event:embedded-browser-state';
+const WORKBENCH_NAVIGATE_EVENT_CHANNEL = 'claudedeck:event:workbench-navigate';
+const GUEST_TERMINAL_EVENT_CHANNEL = 'claudedeck:event:guest-terminal';
 
 let mainWindow: BrowserWindow | null = null;
 let mainWindowAllowedWssOrigins = new Set<string>();
@@ -201,7 +226,30 @@ const syncingPopoutWindows = new WeakSet<BrowserWindow>();
 const pendingPopoutOpens = new Map<string, Promise<{ opened: boolean }>>();
 const cancelledPendingPopoutIds = new Set<string>();
 let deckService: DeckService | null = null;
+let activeIsolatedWindowManager: IsolatedWindowManager | null = null;
+let activeEmbeddedBrowserManager: EmbeddedBrowserManager | null = null;
 let shuttingDown = false;
+let shutdownPromise: Promise<void> | null = null;
+
+export async function awaitBoundedShutdownPromise(
+  inFlight: Promise<void>,
+  timeoutMs = 10_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      inFlight.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 export function computeVncSplitWorkspaceBounds(
   workArea: { x: number; y: number; width: number; height: number },
@@ -281,6 +329,24 @@ function broadcastStateChanged(reason: string): void {
     if (!companionWin.isDestroyed() && !companionWin.webContents.isDestroyed()) {
       companionWin.webContents.send(STATE_CHANGED_EVENT_CHANNEL, { reason });
     }
+  }
+}
+
+function broadcastEmbeddedBrowserState(snapshot: EmbeddedBrowserStateSnapshot): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(EMBEDDED_BROWSER_STATE_EVENT_CHANNEL, snapshot);
+  }
+}
+
+function broadcastWorkbenchNavigate(event: WorkbenchNavigationEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(WORKBENCH_NAVIGATE_EVENT_CHANNEL, event);
+  }
+}
+
+function broadcastGuestTerminalEvent(event: GuestTerminalOutputEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(GUEST_TERMINAL_EVENT_CHANNEL, event);
   }
 }
 
@@ -599,6 +665,10 @@ function registerIpcHandlers(
     );
     return service.refreshProxySource(parsed.sourceId);
   });
+  handleTrustedIpc(IPC_CHANNELS.PROXIES_UPDATE_SOURCE, (_e, rawInput: unknown) => {
+    const parsed = UpdateProxySourceInputSchema.parse(rawInput);
+    return service.updateProxySource(parsed);
+  });
   handleTrustedIpc(IPC_CHANNELS.PROXIES_VERIFY_ALL_EGRESS, (_e, rawInput?: unknown) => {
     const parsed = VerifyAllProfilesEgressInputSchema.parse(rawInput ?? {});
     return service.verifyAllProfilesEgress(parsed);
@@ -624,6 +694,12 @@ function registerIpcHandlers(
     IPC_CHANNELS.ACCOUNTS_DISPATCH_NEXT,
     (_e, input?: Partial<DispatchAccountInput>) => service.dispatchNextClaudeAccount(input),
   );
+  handleTrustedIpc(IPC_CHANNELS.ACCOUNTS_HANDOFF_SESSION, async (_e, rawInput: unknown) => {
+    const parsed = HandoffAccountSessionInputSchema.parse(rawInput);
+    const res = await service.handoffAccountSession(parsed);
+    broadcastStateChanged('account-session-handoff');
+    return res;
+  });
 
   handleTrustedIpc(IPC_CHANNELS.RUNTIME_START, async (_e, profileId: string) => {
     const info = await service.startProfileRuntime(profileId);
@@ -709,6 +785,68 @@ function registerIpcHandlers(
       return res;
     },
   );
+  ipcMain.handle(
+    IPC_CHANNELS.RUNTIME_LIST_GUEST_FILES,
+    async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      const parsed = ListGuestFilesInputSchema.parse(rawInput);
+      const isMainFrame = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame,
+      );
+      if (!isMainFrame) {
+        const auxProfileId = getAuxiliaryProfileIdForFrame(event.senderFrame);
+        if (!auxProfileId || auxProfileId !== parsed.profileId) {
+          throw new Error(
+            `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_LIST_GUEST_FILES}".`,
+          );
+        }
+      }
+      return service.listGuestFiles(parsed);
+    },
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.RUNTIME_PULL_GUEST_FILE,
+    async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      const parsed = PullGuestFileInputSchema.parse(rawInput);
+      const isMainFrame = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame,
+      );
+      if (!isMainFrame) {
+        const auxProfileId = getAuxiliaryProfileIdForFrame(event.senderFrame);
+        if (!auxProfileId || auxProfileId !== parsed.profileId) {
+          throw new Error(
+            `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_PULL_GUEST_FILE}".`,
+          );
+        }
+      }
+      return service.pullGuestFile(parsed);
+    },
+  );
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_GUEST_PACKAGE_INFO, (_e, rawInput?: unknown) => {
+    const parsed = GetGuestPackageInfoInputSchema.parse(rawInput ?? {});
+    return service.getGuestPackageInfo(parsed);
+  });
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_UPGRADE_GUEST_PACKAGES, async (_e, rawInput: unknown) => {
+    const parsed = UpgradeGuestPackagesInputSchema.parse(rawInput);
+    const res = await service.upgradeGuestPackages(parsed);
+    broadcastStateChanged('guest-packages-upgraded');
+    return res;
+  });
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_MANAGE_SNAPSHOTS, async (_e, rawInput: unknown) => {
+    const parsed = ManageProfileSnapshotsInputSchema.parse(rawInput);
+    const res = await service.manageProfileSnapshots(parsed);
+    if (parsed.action !== 'list') {
+      broadcastStateChanged(`profile-snapshots:${parsed.action}`);
+    }
+    return res;
+  });
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_PROVISION_REMOTE_VPS, (_e, rawInput: unknown) => {
+    const parsed = ProvisionRemoteVpsInputSchema.parse(rawInput);
+    return service.provisionRemoteVps(parsed);
+  });
 
   handleTrustedIpc(IPC_CHANNELS.WINDOW_OPEN_ISOLATED, (_e, input: OpenIsolatedWindowInput) =>
     service.openIsolatedWindow(input),
@@ -731,6 +869,10 @@ function registerIpcHandlers(
   );
 
   handleTrustedIpc(IPC_CHANNELS.AUDIT_FLEET, () => service.runFleetIsolationAudit());
+  handleTrustedIpc(IPC_CHANNELS.SECURITY_WATCHDOG_STATUS, (_e, rawInput?: unknown) => {
+    const parsed = ManageEgressWatchdogInputSchema.parse(rawInput ?? {});
+    return service.manageEgressWatchdog(parsed);
+  });
   handleTrustedIpc(IPC_CHANNELS.PROFILES_EXPORT_BACKUP, (_e, input: ExportProfilesBackupInput) =>
     service.exportProfilesBackup(input),
   );
@@ -773,6 +915,10 @@ function registerIpcHandlers(
       settings: {
         ...state.settings,
         externalCorePath: null,
+      },
+      coreInfo: {
+        ...state.coreInfo,
+        displayPath: '',
       },
     };
   });
@@ -914,6 +1060,50 @@ function registerIpcHandlers(
       };
     },
   );
+  ipcMain.handle(
+    IPC_CHANNELS.TRANSLATION_EXPORT_HISTORY,
+    async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      const parsed = ExportTranslationHistoryInputSchema.parse(rawInput);
+      const isMainFrame = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame,
+      );
+      if (!isMainFrame) {
+        const auxProfileId = getAuxiliaryProfileIdForFrame(event.senderFrame);
+        if (!auxProfileId || auxProfileId !== parsed.profileId) {
+          throw new Error(
+            `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TRANSLATION_EXPORT_HISTORY}".`,
+          );
+        }
+      }
+      return service.exportTranslationHistory(parsed);
+    },
+  );
+  handleTrustedIpc(IPC_CHANNELS.APP_CHECK_UPDATES, (_e, rawInput?: unknown) => {
+    const parsed = CheckAppUpdatesInputSchema.parse(rawInput ?? {});
+    return service.checkAppUpdates(parsed);
+  });
+  handleTrustedIpc(IPC_CHANNELS.APP_INSTALL_UPDATE, async (_e, rawInput?: unknown) => {
+    const input = InstallAppUpdateInputSchema.parse(rawInput ?? {});
+    const result = await service.installAppUpdate(input);
+    if (result.ok && input.relaunchAfterInstall) {
+      setImmediate(() => {
+        if (result.installMethod === 'windows-installer-launch') {
+          app.quit();
+        } else if (result.relaunchScheduled) {
+          shuttingDown = true;
+          shutdownPromise ??= service.shutdown().catch(() => undefined);
+          void shutdownPromise.finally(() => {
+            shutdownPromise = null;
+            app.relaunch();
+            app.exit(0);
+          });
+        }
+      });
+    }
+    return result;
+  });
 
   const MAX_HOST_CLIPBOARD_CHARS = 2 * 1024 * 1024;
   let lastGuestClipWrite: GuestClipboardWriteRecord | null = null;
@@ -988,6 +1178,37 @@ function registerIpcHandlers(
           at: Date.now(),
         };
       }
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.BROWSER_EMBEDDED_MANAGE,
+    (event: IpcMainInvokeEvent, input: ManageEmbeddedBrowserInput) => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.senderFrame !== mainWindow.webContents.mainFrame
+      ) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.BROWSER_EMBEDDED_MANAGE}".`,
+        );
+      }
+      return service.manageEmbeddedBrowser(input);
+    },
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.TERMINAL_GUEST_MANAGE,
+    (event: IpcMainInvokeEvent, input: ManageGuestTerminalInput) => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.senderFrame !== mainWindow.webContents.mainFrame
+      ) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TERMINAL_GUEST_MANAGE}".`,
+        );
+      }
+      return service.manageGuestTerminal(input);
     },
   );
 }
@@ -1432,12 +1653,31 @@ function attachSmokeTestHarness(
         typeof bridge.translateText === 'function' &&
         typeof bridge.getProfileTranslationStream === 'function' &&
         typeof bridge.clearProfileTranslationStream === 'function' &&
-        typeof bridge.controlVncDesktop === 'function';
+        typeof bridge.controlVncDesktop === 'function' &&
+        typeof bridge.updateProxySource === 'function' &&
+        typeof bridge.handoffAccountSession === 'function' &&
+        typeof bridge.listGuestFiles === 'function' &&
+        typeof bridge.pullGuestFile === 'function' &&
+        typeof bridge.getGuestPackageInfo === 'function' &&
+        typeof bridge.upgradeGuestPackages === 'function' &&
+        typeof bridge.manageProfileSnapshots === 'function' &&
+        typeof bridge.provisionRemoteVps === 'function' &&
+        typeof bridge.manageEgressWatchdog === 'function' &&
+        typeof bridge.exportTranslationHistory === 'function' &&
+        typeof bridge.checkAppUpdates === 'function' &&
+        typeof bridge.installAppUpdate === 'function' &&
+        typeof bridge.manageEmbeddedBrowser === 'function' &&
+        typeof bridge.manageGuestTerminal === 'function';
 
       const bridgeMethodCount =
         typeof bridge === 'object' && bridge !== null
           ? Object.keys(bridge).filter(
-              (k) => k !== 'onStateChanged' && k !== 'onVncControlCommand',
+              (k) =>
+                k !== 'onStateChanged' &&
+                k !== 'onVncControlCommand' &&
+                k !== 'onEmbeddedBrowserState' &&
+                k !== 'onWorkbenchNavigate' &&
+                k !== 'onGuestTerminalEvent',
             ).length
           : 0;
 
@@ -1455,8 +1695,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 57) {
-        throw new Error('Smoke assertion failed: expected 57 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 71) {
+        throw new Error('Smoke assertion failed: expected 71 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -1471,13 +1711,15 @@ function attachSmokeTestHarness(
         throw new Error('Smoke assertion failed: #root did not render "Claude-VM" within 15000ms.');
       }
 
-      const [profiles, audit, capabilities, mihomoInfo, limaInfo, emptyDispatch] = await Promise.all([
+      const [profiles, audit, capabilities, mihomoInfo, limaInfo, emptyDispatch, watchdogStatus, appUpdates] = await Promise.all([
         bridge.listProfiles(),
         bridge.runFleetIsolationAudit(),
         bridge.getHostRuntimeCapabilities(),
         bridge.getMihomoInstallInfo(),
         bridge.getLimaInstallInfo(),
         bridge.dispatchNextClaudeAccount({ strategy: 'balanced' }),
+        bridge.manageEgressWatchdog({ action: 'status' }),
+        bridge.checkAppUpdates({ forceRefresh: false }),
       ]);
 
       if (!Array.isArray(profiles)) {
@@ -1497,6 +1739,12 @@ function attachSmokeTestHarness(
       }
       if (!emptyDispatch || emptyDispatch.selectedProfileId !== null) {
         throw new Error('Smoke assertion failed: empty dispatchNextClaudeAccount() returned unexpected payload.');
+      }
+      if (typeof watchdogStatus?.running !== 'boolean' || !Array.isArray(watchdogStatus?.alerts)) {
+        throw new Error('Smoke assertion failed: manageEgressWatchdog() returned invalid payload.');
+      }
+      if (typeof appUpdates?.currentVersion !== 'string' || typeof appUpdates?.updateAvailable !== 'boolean') {
+        throw new Error('Smoke assertion failed: checkAppUpdates() returned invalid payload.');
       }
 
       return {
@@ -1532,6 +1780,15 @@ function attachSmokeTestHarness(
           managedInstallSupported: limaInfo.managedInstallSupported,
           pinnedVersion: limaInfo.pinnedVersion,
           baseVmStatus: limaInfo.baseVmStatus,
+        },
+        watchdogStatus: {
+          running: watchdogStatus.running,
+          monitoredCount: watchdogStatus.monitoredProfileIds.length,
+          totalSweeps: watchdogStatus.totalSweeps,
+        },
+        appUpdates: {
+          currentVersion: appUpdates.currentVersion,
+          updateAvailable: appUpdates.updateAvailable,
         },
       };
     })()`;
@@ -1574,6 +1831,94 @@ function attachSmokeTestHarness(
   });
 }
 
+function openOrFocusTranslationCompanionShortcut(): void {
+  const focusCompanion = (comp: BrowserWindow): void => {
+    if (comp.isDestroyed()) return;
+    if (comp.isMinimized()) {
+      comp.restore();
+    }
+    if (!isSmokeTest && !comp.isVisible()) {
+      comp.showInactive();
+    }
+    comp.focus();
+  };
+
+  const focusedWin = BrowserWindow.getFocusedWindow();
+  if (focusedWin && !focusedWin.isDestroyed()) {
+    for (const [, comp] of translatorCompanionWindows.entries()) {
+      if (comp === focusedWin && !comp.isDestroyed()) {
+        focusCompanion(comp);
+        return;
+      }
+    }
+    for (const [profileId, popoutWin] of vncPopoutWindows.entries()) {
+      if (popoutWin === focusedWin && !popoutWin.isDestroyed()) {
+        applyVncSplitAndOpenCompanion(popoutWin, profileId, false);
+        const comp = translatorCompanionWindows.get(profileId);
+        if (comp && !comp.isDestroyed()) {
+          focusCompanion(comp);
+        }
+        return;
+      }
+    }
+    if (!focusedWin.webContents.isDestroyed()) {
+      const isolatedMatch = activeIsolatedWindowManager?.resolveIsolatedSenderFrame(
+        focusedWin.webContents.mainFrame,
+      );
+      if (isolatedMatch) {
+        const comp = openOrReuseTranslatorCompanionWindow(
+          isolatedMatch.profileId,
+          focusedWin.getBounds(),
+        );
+        if (comp && !comp.isDestroyed()) {
+          focusCompanion(comp);
+        }
+        return;
+      }
+    }
+  }
+
+  for (const [, comp] of translatorCompanionWindows.entries()) {
+    if (!comp.isDestroyed()) {
+      focusCompanion(comp);
+      return;
+    }
+  }
+  for (const [profileId, popoutWin] of vncPopoutWindows.entries()) {
+    if (!popoutWin.isDestroyed()) {
+      applyVncSplitAndOpenCompanion(popoutWin, profileId, false);
+      const comp = translatorCompanionWindows.get(profileId);
+      if (comp && !comp.isDestroyed()) {
+        focusCompanion(comp);
+      }
+      return;
+    }
+  }
+  const openIsolated = activeIsolatedWindowManager?.listOpen() ?? [];
+  if (openIsolated.length > 0) {
+    const comp = openOrReuseTranslatorCompanionWindow(openIsolated[0]!.profileId);
+    if (comp && !comp.isDestroyed()) {
+      focusCompanion(comp);
+      return;
+    }
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    mainWindow.focus();
+    if (!mainWindow.webContents.isDestroyed()) {
+      void mainWindow.webContents
+        .executeJavaScript(
+          `(function(){window.dispatchEvent(new CustomEvent('claudedeck-focus-translation-drawer'));const el=document.querySelector('[data-translation-drawer-trigger="true"], [data-tab="translation"]');if(el&&typeof el.focus==='function'){el.focus();}return true;})()`,
+          true,
+        )
+        .catch(() => undefined);
+    }
+  }
+}
+
 function installApplicationMenu(): void {
   const isMac = process.platform === 'darwin';
   const dispatchEditAction = (
@@ -1582,6 +1927,12 @@ function installApplicationMenu(): void {
   ): void => {
     const bw = targetWin instanceof BrowserWindow ? targetWin : BrowserWindow.getFocusedWindow();
     if (!bw || bw.isDestroyed()) return;
+    const focusedEmbeddedWc =
+      bw === mainWindow ? activeEmbeddedBrowserManager?.getFocusedTabWebContents(bw) : null;
+    if (focusedEmbeddedWc && typeof focusedEmbeddedWc[action] === 'function') {
+      focusedEmbeddedWc[action]();
+      return;
+    }
     const wc = bw.webContents;
     // Never run executeJavaScript on untrusted isolated browser windows — only on trusted Claude-VM console/pop-out windows
     if (bw !== mainWindow && !isVncPopoutWindow(bw)) {
@@ -1662,6 +2013,12 @@ function installApplicationMenu(): void {
     {
       label: 'Window',
       submenu: [
+        {
+          label: 'Translation Companion',
+          accelerator: 'CmdOrCtrl+Shift+Y',
+          click: () => openOrFocusTranslationCompanionShortcut(),
+        },
+        { type: 'separator' },
         { role: 'minimize' },
         { role: 'zoom' },
         ...(isMac
@@ -1711,9 +2068,21 @@ function createMainWindow(options?: {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
+      devTools: !isPackagedBuild,
       spellcheck: false,
+      navigateOnDragDrop: false,
     },
   });
+
+  const lockMainWindowZoomToDip = (): void => {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) {
+      return;
+    }
+    win.webContents.setZoomFactor(1);
+    void Promise.resolve(win.webContents.setVisualZoomLevelLimits?.(1, 1)).catch(() => undefined);
+  };
+  lockMainWindowZoomToDip();
+  win.webContents.on('did-finish-load', lockMainWindowZoomToDip);
 
   const handleNativeThemeUpdated = (): void => {
     if (!win.isDestroyed()) {
@@ -1903,7 +2272,9 @@ async function openVncPopoutWindowForProfile(
         nodeIntegration: false,
         sandbox: true,
         webSecurity: true,
+        devTools: !isPackagedBuild,
         spellcheck: false,
+        navigateOnDragDrop: false,
       },
     });
 
@@ -2162,6 +2533,7 @@ function openOrReuseTranslatorCompanionWindow(
       webSecurity: true,
       devTools: false,
       spellcheck: false,
+      navigateOnDragDrop: false,
     },
   });
 
@@ -2361,6 +2733,15 @@ if (hasSingleInstanceLock) {
   void app
     .whenReady()
     .then(() => {
+      if (typeof app.configureHostResolver === 'function') {
+        app.configureHostResolver({
+          secureDnsMode: 'off',
+          enableBuiltInResolver: false,
+          enableDnsOverHttps: false,
+          enableBuiltInDnsClient: false,
+        } as Parameters<typeof app.configureHostResolver>[0]);
+      }
+
       if (process.platform === 'darwin' && app.dock) {
         if (isSmokeTest) {
           app.dock.hide();
@@ -2402,11 +2783,26 @@ if (hasSingleInstanceLock) {
           closeTranslatorCompanionWindowForProfile(closedProfileId);
           broadcastStateChanged(`isolated-window-closed:${closedProfileId}`);
         },
+        onAccountTelemetrySignal: (signal) => {
+          deckService?.ingestAccountTelemetrySignal(signal);
+        },
       });
+      activeIsolatedWindowManager = isolatedWindowManager;
       const isolatedResolver = toIsolatedTranslatorResolver(isolatedWindowManager);
       isolatedResolver.setCompanionWindowFactory?.((paramsOrId, maybeBounds) =>
         openOrReuseTranslatorCompanionWindow(paramsOrId, maybeBounds),
       );
+      const embeddedBrowserManager = new EmbeddedBrowserManager({
+        isolatedWindowManager,
+        hostWindowResolver: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+        ensureProfileEgressVerified: async (prof) =>
+          deckService!.ensureProfileReadyForEmbeddedBrowser(prof.id),
+        onStateChanged: broadcastEmbeddedBrowserState,
+        onWorkbenchNavigate: broadcastWorkbenchNavigate,
+        onLoopbackOAuthCallback: (p) => deckService!.relayLoopbackOAuthToGuest(p),
+        onClaudeProtocolCallback: (p) => deckService!.deliverClaudeProtocolToGuest(p),
+      });
+      activeEmbeddedBrowserManager = embeddedBrowserManager;
 
       const guestScriptsCandidates = [
         path.join(process.resourcesPath, 'guest'),
@@ -2425,12 +2821,57 @@ if (hasSingleInstanceLock) {
         dataDir,
         userDataDir,
         appBundlePath: resolveCurrentAppBundlePath(),
+        appVersion: app.isPackaged ? app.getVersion() : undefined,
+        downloadsDir: app.getPath('downloads'),
         // Avoid macOS Keychain prompts on ad-hoc signed distributed .dmg builds by using
         // SecretVault's local 0600 AES-256-GCM (AAD-bound v2) store on darwin; keep silent OS DPAPI on Windows.
         safeStorage: isSmokeTest || process.platform === 'darwin' ? null : safeStorage,
         isolatedWindowManager,
+        embeddedBrowserManager,
+        onEmbeddedBrowserState: broadcastEmbeddedBrowserState,
+        onWorkbenchNavigate: broadcastWorkbenchNavigate,
+        onGuestTerminalEvent: broadcastGuestTerminalEvent,
         autoExecLima: !isSmokeTest,
+        enableSubscriptionAutoRefresh: !isSmokeTest,
         guestScriptsDir,
+        revealItemInFolder: (targetPath: string) => {
+          shell.showItemInFolder(targetPath);
+        },
+        saveFilePicker: async (opts) => {
+          const result =
+            mainWindow && !mainWindow.isDestroyed()
+              ? await dialog.showSaveDialog(mainWindow, {
+                  title: opts.title,
+                  defaultPath: opts.defaultPath,
+                  ...(opts.filters ? { filters: opts.filters } : {}),
+                })
+              : await dialog.showSaveDialog({
+                  title: opts.title,
+                  defaultPath: opts.defaultPath,
+                  ...(opts.filters ? { filters: opts.filters } : {}),
+                });
+          if (result.canceled || !result.filePath) {
+            return null;
+          }
+          return result.filePath;
+        },
+        appUpdaterOptions: isSmokeTest
+          ? {
+              fetchImpl: async () =>
+                new Response(
+                  JSON.stringify({
+                    tag_name: `v${app.getVersion()}`,
+                    published_at: '2026-01-01T00:00:00.000Z',
+                    body: 'Offline smoke test release stub',
+                    assets: [],
+                  }),
+                  {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                  },
+                ),
+            }
+          : undefined,
         vncPopoutOpener: async (profileId: string) => {
           if (!deckService) {
             return { opened: false };
@@ -2463,6 +2904,7 @@ if (hasSingleInstanceLock) {
         },
       };
       deckService = new DeckService(deckServiceOptions);
+      deckService.setEmbeddedBrowserManager(embeddedBrowserManager);
       const initialSidePanelOpen =
         deckService.store.getState().translationSettings?.isolatedSidePanelOpen ?? true;
       void Promise.resolve(
@@ -2514,16 +2956,48 @@ if (isElectronRuntime) {
   app.on('before-quit', (event) => {
     closeAllVncPopoutWindows();
     closeAllTranslatorCompanionWindows();
-    if (shuttingDown || !deckService) {
+    if (!deckService) {
+      return;
+    }
+    if (shuttingDown) {
+      if (shutdownPromise) {
+        event.preventDefault();
+      }
       return;
     }
     event.preventDefault();
     shuttingDown = true;
-    void deckService
-      .shutdown()
-      .catch(() => undefined)
-      .finally(() => {
-        app.exit(0);
-      });
+    shutdownPromise = deckService.shutdown().catch(() => undefined);
+    void shutdownPromise.finally(() => {
+      shutdownPromise = null;
+      app.exit(0);
+    });
   });
+
+  const handleTerminationSignal = (): void => {
+    closeAllVncPopoutWindows();
+    closeAllTranslatorCompanionWindows();
+    if (!deckService) {
+      app.exit(0);
+      return;
+    }
+    if (shuttingDown) {
+      if (shutdownPromise) {
+        void awaitBoundedShutdownPromise(shutdownPromise, 10_000).finally(() => {
+          app.exit(0);
+        });
+      } else {
+        app.exit(0);
+      }
+      return;
+    }
+    shuttingDown = true;
+    shutdownPromise = deckService.shutdown().catch(() => undefined);
+    void shutdownPromise.finally(() => {
+      shutdownPromise = null;
+      app.exit(0);
+    });
+  };
+  process.once('SIGTERM', handleTerminationSignal);
+  process.once('SIGINT', handleTerminationSignal);
 }

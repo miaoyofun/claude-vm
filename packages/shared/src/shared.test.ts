@@ -4,39 +4,61 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AccountTelemetrySourceSchema,
+  AppUpdateStatusSchema,
   AudioDeviceIdentitySchema,
+  CheckAppUpdatesInputSchema,
   CustomTranslationChannelSchema,
   DeckStateSchema,
+  EgressLockModeSchema,
+  EgressWatchdogStateSchema,
+  EmbeddedBrowserStateSnapshotSchema,
   EnvIsolationError,
+  ExportTranslationHistoryInputSchema,
   FleetAuditReportSchema,
   GeoAlignmentError,
   GeoAlignmentStateSchema,
+  GuestPackageInfoResultSchema,
+  GuestTerminalOutputEventSchema,
+  GuestTerminalSessionSnapshotSchema,
+  HandoffAccountSessionInputSchema,
   HostnameSchema,
   IPC_CHANNELS,
+  InstallAppUpdateResultSchema,
   InstallLimaInputSchema,
   InstallMihomoInputSchema,
   LimaInstallInfoSchema,
   LimaInstallResultSchema,
+  ListGuestFilesInputSchema,
   LocallyAdministeredUnicastMacSchema,
+  ManageEgressWatchdogInputSchema,
+  ManageEmbeddedBrowserInputSchema,
+  ManageGuestTerminalInputSchema,
+  ManageProfileSnapshotsInputSchema,
   MAX_AUTO_PARSE_LINES,
   MAX_AUTO_PROXY_LINES,
   MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
   OpenHostTerminalResultSchema,
+  OsPersonaSchema,
   PrepareBaseVmInputSchema,
   PrepareBaseVmResultSchema,
   ProfileSchema,
   ProfileTranslationStreamSnapshotSchema,
+  ProvisionRemoteVpsInputSchema,
   ProxyChainSchema,
   ProxyNodeSchema,
+  ProxySourceSchema,
   PruneCachesInputSchema,
   PruneCachesResultSchema,
+  PullGuestFileInputSchema,
   SCRYPT_N_LEGACY,
   SCRYPT_N_V3,
   SmbiosIdentitySchema,
   StorageCategoryEntrySchema,
   StorageCategoryIdSchema,
   StorageDiagnosticsReportSchema,
+  SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
   TranslatedStreamBlockSchema,
@@ -46,7 +68,11 @@ import {
   TranslationSurfaceSchema,
   TranslationUsageSnapshotSchema,
   UpdateProfileInputSchema,
+  UpdateProxySourceInputSchema,
   UpdateTranslationSettingsInputSchema,
+  UpgradeGuestPackagesInputSchema,
+  WorkbenchNavigationEventSchema,
+  WorkbenchViewIdSchema,
   assertZeroHostEnvLeak,
   buildAutoProxyDedupKey,
   buildIsolatedGuestEnv,
@@ -824,6 +850,7 @@ describe('@claudedeck/shared security invariants', () => {
           'D:\\WinRoot',
           'D:\\WinRoot\\System32\\Wbem',
           'D:\\WinRoot\\System32\\WindowsPowerShell\\v1.0',
+          'D:\\WinRoot\\System32\\OpenSSH',
         ].join(';'),
         SystemRoot: 'D:\\WinRoot',
         WINDIR: 'D:\\WinRoot',
@@ -2640,11 +2667,11 @@ describe('@claudedeck/shared security invariants', () => {
   });
 
   describe('v0.1.5 Translation & Host-Terminal schemas, IPC contracts, and security hardening', () => {
-    it('exposes all 57 unique IPC_CHANNELS and validates translation, host-terminal, VNC drop, and Lima onboarding schemas', () => {
+    it('exposes all 71 unique IPC_CHANNELS and validates translation, host-terminal, VNC drop, and Lima onboarding schemas', () => {
       const channelKeys = Object.keys(IPC_CHANNELS);
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelKeys).toHaveLength(57);
-      expect(new Set(channelValues).size).toBe(57);
+      expect(channelKeys).toHaveLength(71);
+      expect(new Set(channelValues).size).toBe(71);
 
       expect(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL).toBe(
         'claudedeck:runtime:open-host-terminal',
@@ -3180,6 +3207,206 @@ describe('@claudedeck/shared security invariants', () => {
         detail: 'Debian 13 base VM ready.',
       });
       expect(vmRes.ready).toBe(true);
+    });
+
+    it('validates v0.2.0 71-channel IPC lockstep and evolution schemas across all tracks + embedded browser & guest PTY', () => {
+      const channelValues = Object.values(IPC_CHANNELS);
+      expect(channelValues).toHaveLength(71);
+      expect(new Set(channelValues).size).toBe(71);
+
+      expect(EgressLockModeSchema.parse('strict-asn-tz')).toBe('strict-asn-tz');
+      expect(OsPersonaSchema.parse('linux')).toBe('linux');
+      expect(AccountTelemetrySourceSchema.parse('cdp-headers')).toBe('cdp-headers');
+
+      const quota = SubscriptionQuotaInfoSchema.parse({
+        uploadBytes: 1024,
+        downloadBytes: 2048,
+        totalBytes: 10_000_000,
+        expireAt: '2027-01-01T00:00:00.000Z',
+      });
+      expect(quota.totalBytes).toBe(10_000_000);
+
+      const src = ProxySourceSchema.parse({
+        id: 'src-1',
+        name: 'Airport Sub',
+        kind: 'subscription-url',
+        nodeCount: 12,
+        updatedAt: new Date().toISOString(),
+      });
+      expect(src.autoRefreshMinutes).toBe(0);
+      expect(src.subscriptionQuota).toBeNull();
+
+      expect(
+        UpdateProxySourceInputSchema.parse({
+          sourceId: 'src-1',
+          autoRefreshMinutes: 360,
+        }),
+      ).toEqual({ sourceId: 'src-1', autoRefreshMinutes: 360 });
+
+      const handoff = HandoffAccountSessionInputSchema.parse({
+        sourceProfileId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(handoff.copyAuthorizedMounts).toBe(true);
+      expect(handoff.launchTargetSurface).toBe('isolated-web');
+
+      const listFiles = ListGuestFilesInputSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(listFiles.root).toBe('downloads');
+
+      const pullFile = PullGuestFileInputSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        relativePath: 'report.pdf',
+      });
+      expect(pullFile.revealInFolder).toBe(true);
+
+      const pkgInfo = GuestPackageInfoResultSchema.parse({
+        vmStatus: 'running',
+        claudeDesktopInstalledVersion: '0.9.1',
+        claudeCodeInstalledVersion: '1.0.24',
+        claudeCodeLatestVersion: '1.0.25',
+        proxyRouted: true,
+        checkedAt: new Date().toISOString(),
+      });
+      expect(pkgInfo.proxyRouted).toBe(true);
+
+      expect(
+        UpgradeGuestPackagesInputSchema.parse({
+          proxyProfileId: '11111111-1111-4111-8111-111111111111',
+        }).upgradeClaudeCode,
+      ).toBe(true);
+
+      const snapCreate = ManageProfileSnapshotsInputSchema.parse({
+        action: 'create',
+        profileId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(snapCreate.action).toBe('create');
+
+      const vpsProbe = ProvisionRemoteVpsInputSchema.parse({
+        action: 'probe-host-key',
+        host: '203.0.113.10',
+      });
+      expect(vpsProbe.sshPort).toBe(22);
+
+      const exportHist = ExportTranslationHistoryInputSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(exportHist.format).toBe('markdown');
+
+      expect(CheckAppUpdatesInputSchema.parse({}).forceRefresh).toBe(false);
+      const appStatus = AppUpdateStatusSchema.parse({
+        currentVersion: '0.1.7',
+        latestVersion: '0.2.0',
+        updateAvailable: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        assetName: 'Claude-VM-0.2.0-macOS-arm64.dmg',
+        assetDownloadUrl:
+          'https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-macOS-arm64.dmg',
+        expectedSha256: 'a'.repeat(64),
+        releaseNotes: 'v0.2.0 release',
+        releaseHtmlUrl: 'https://github.com/miaoyofun/claude-vm/releases/tag/v0.2.0',
+        canAutoInstall: true,
+        checkedAt: new Date().toISOString(),
+      });
+      expect(appStatus.updateAvailable).toBe(true);
+
+      const installUpdate = InstallAppUpdateResultSchema.parse({
+        ok: true,
+        installedVersion: '0.2.0',
+        assetName: 'Claude-VM-0.2.0-macOS-arm64.dmg',
+        sha256: 'a'.repeat(64),
+        bytesDownloaded: 100_000_000,
+        installMethod: 'macos-dmg-app-swap',
+        relaunchScheduled: false,
+        detail: 'Updated /Applications/Claude-VM.app',
+        installedAt: new Date().toISOString(),
+      });
+      expect(installUpdate.ok).toBe(true);
+
+      expect(ManageEgressWatchdogInputSchema.parse({}).action).toBe('status');
+      const wdState = EgressWatchdogStateSchema.parse({
+        running: true,
+        monitoredProfileIds: ['11111111-1111-4111-8111-111111111111'],
+        lastSweepAt: new Date().toISOString(),
+        totalSweeps: 4,
+        totalSeveredCount: 0,
+        alerts: [],
+      });
+      expect(wdState.running).toBe(true);
+
+      expect(WorkbenchViewIdSchema.parse('browser')).toBe('browser');
+      const openTab = ManageEmbeddedBrowserInputSchema.parse({
+        action: 'open-tab',
+        profileId: '11111111-1111-4111-8111-111111111111',
+        url: 'https://claude.ai/login',
+        fromGuestRedirect: true,
+        redirectSource: 'claude-desktop',
+      });
+      expect(openTab.action).toBe('open-tab');
+
+      const browserSnap = EmbeddedBrowserStateSnapshotSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        partition: 'persist:claudedeck-p-11111111-1111-4111-8111-111111111111',
+        proxyPort: 24100,
+        appliedTz: 'America/Los_Angeles',
+        appliedLocale: 'en-US',
+        cdpOverridesApplied: true,
+        activeTabId: 'tab-1',
+        unreadRedirectCount: 1,
+        viewportVisible: true,
+        tabs: [
+          {
+            tabId: 'tab-1',
+            url: 'https://claude.ai/login',
+            title: 'Sign in to Claude',
+            isLoading: false,
+            canGoBack: false,
+            canGoForward: false,
+            unreadRedirect: true,
+            redirectSource: 'claude-desktop',
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+      expect(browserSnap.unreadRedirectCount).toBe(1);
+
+      const navEv = WorkbenchNavigationEventSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        targetView: 'claude-desktop',
+        reason: 'oauth-callback-complete',
+        source: 'claude-protocol',
+        timestamp: new Date().toISOString(),
+      });
+      expect(navEv.targetView).toBe('claude-desktop');
+
+      const termOpen = ManageGuestTerminalInputSchema.parse({
+        action: 'open',
+        profileId: '11111111-1111-4111-8111-111111111111',
+      });
+      expect(termOpen.action).toBe('open');
+      if (termOpen.action === 'open') {
+        expect(termOpen.cols).toBe(100);
+        expect(termOpen.rows).toBe(28);
+      }
+
+      const termSnap = GuestTerminalSessionSnapshotSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        sessionId: 'pty-1',
+        running: true,
+        cols: 100,
+        rows: 28,
+        workspaceUser: 'dev_ws',
+      });
+      expect(termSnap.running).toBe(true);
+
+      const termOut = GuestTerminalOutputEventSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        sessionId: 'pty-1',
+        kind: 'data',
+        data: 'claude> ',
+      });
+      expect(termOut.kind).toBe('data');
     });
   });
 });

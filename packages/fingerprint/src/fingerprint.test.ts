@@ -1,3 +1,4 @@
+import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AudioDeviceIdentitySchema,
@@ -6,17 +7,23 @@ import {
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
   type FingerprintIdentity,
+  type OsPersona,
 } from '@claudedeck/shared';
 
 import * as randomMod from './random.js';
 
 import {
   AUDIO_MODELS_CATALOG,
+  COMMON_OPTIONAL_FONTS_POOL,
   DISPLAY_PRESETS,
   HARDWARE_CATALOG,
+  HARDWARE_GPU_TUPLES,
+  OS_STANDARD_FONTS_BY_PERSONA,
   RESERVED_GUEST_USERS,
   UPPER_ALPHANUM,
   buildChromiumFingerprintArgs,
+  buildDeepHardwareParityScript,
+  buildGuestChromiumMv3Bundle,
   cloneFingerprintIdentity,
   generateFingerprint,
   generateFingerprintIdentity,
@@ -26,6 +33,8 @@ import {
   randomStringFromAlphabet,
   rotateFingerprintIdentity,
   selectCoherentHardwareForExplicitHostname,
+  selectDeterministicFontAllowlist,
+  selectDeterministicHardwareGpuTuple,
 } from './index.js';
 
 describe('@claudedeck/fingerprint', () => {
@@ -661,6 +670,9 @@ describe('@claudedeck/fingerprint', () => {
       expect(firstArgs).toContain(`--force-device-scale-factor=${fp.display.pixelRatio}`);
       expect(firstArgs).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
       expect(firstArgs).toContain('--enforce-webrtc-ip-permission-check');
+      expect(firstArgs).toContain('--disable-quic');
+      expect(firstArgs.filter((a) => a === '--disable-quic')).toHaveLength(1);
+      expect(new Set(firstArgs).size).toBe(firstArgs.length);
       expect(firstArgs).not.toContain('--disable-ipv6');
       expect(firstArgs).toContain('--no-first-run');
       expect(firstArgs).toContain('--no-default-browser-check');
@@ -713,6 +725,996 @@ describe('@claudedeck/fingerprint', () => {
       expect(() =>
         buildChromiumFingerprintArgs(fp, { tz: 'America/New_York', browserLang: '' }),
       ).toThrow();
+    });
+  });
+
+  describe('osPersona lifecycle support', () => {
+    it('supports osPersona across generateFingerprintIdentity, cloneFingerprintIdentity, and rotateFingerprintIdentity', () => {
+      const defaultFp = generateFingerprintIdentity();
+      expect(defaultFp.osPersona).toBeUndefined();
+
+      for (const persona of ['macos', 'windows', 'linux'] as const) {
+        const created = generateFingerprintIdentity({ osPersona: persona });
+        expect(created.osPersona).toBe(persona);
+        expect(() => FingerprintIdentitySchema.parse(created)).not.toThrow();
+
+        const clonedSame = cloneFingerprintIdentity(created);
+        expect(clonedSame.osPersona).toBe(persona);
+
+        const quickRotated = rotateFingerprintIdentity(created, 'quick');
+        expect(quickRotated.osPersona).toBe(persona);
+
+        const fullRotated = rotateFingerprintIdentity(created, 'full');
+        expect(fullRotated.osPersona).toBe(persona);
+      }
+
+      const macFp = generateFingerprintIdentity({ osPersona: 'macos' });
+      const clonedWin = cloneFingerprintIdentity(macFp, undefined, undefined, {
+        osPersona: 'windows',
+      });
+      expect(clonedWin.osPersona).toBe('windows');
+
+      const rotatedLinux = rotateFingerprintIdentity(macFp, 'quick', undefined, undefined, {
+        osPersona: 'linux',
+      });
+      expect(rotatedLinux.osPersona).toBe('linux');
+
+      expect(() =>
+        generateFingerprintIdentity({ osPersona: 'freebsd' as unknown as OsPersona }),
+      ).toThrow();
+    });
+  });
+
+  describe('HardwareGpuTuple & OS font catalogs', () => {
+    it('covers realistic macOS, Windows, and Linux GPU capability tuples with coherent codec & texture rules', () => {
+      expect(HARDWARE_GPU_TUPLES).toHaveLength(11);
+
+      const expectedRenderersByPersona: Record<OsPersona, string[]> = {
+        macos: ['Apple M1', 'Apple M2 Pro', 'Apple M3', 'Apple M4'],
+        windows: [
+          'NVIDIA GeForce RTX 3060',
+          'NVIDIA GeForce RTX 4060',
+          'Intel(R) Iris(R) Xe Graphics',
+          'AMD Radeon RX 7600',
+        ],
+        linux: [
+          'Mesa Intel(R) UHD Graphics 770 (ADL-S GT1)',
+          'AMD Radeon RX 6600 (radeonsi, navi23, LLVM 17.0.6)',
+          'Mesa llvmpipe (LLVM 17.0.6, 256 bits)',
+        ],
+      };
+
+      const requiredParamConstants = [
+        0x8d57, 0x0d33, 0x851c, 0x84e8, 0x8a30, 0x8dfd, 0x8869, 0x8872, 0x8b4c, 0x8cdf, 0x8824,
+        0x846e, 0x846d,
+      ] as const;
+
+      for (const persona of ['macos', 'windows', 'linux'] as const) {
+        const personaTuples = HARDWARE_GPU_TUPLES.filter((t) => t.osPersona === persona);
+        expect(personaTuples).toHaveLength(expectedRenderersByPersona[persona].length);
+
+        for (const expectedSubstring of expectedRenderersByPersona[persona]) {
+          expect(personaTuples.some((t) => t.webglRenderer.includes(expectedSubstring))).toBe(true);
+        }
+      }
+
+      for (const tuple of HARDWARE_GPU_TUPLES) {
+        for (const param of requiredParamConstants) {
+          expect(tuple.webglParameters[param]).toBeDefined();
+        }
+        expect(Array.isArray(tuple.webglParameters[0x846e])).toBe(true);
+        expect(Array.isArray(tuple.webglParameters[0x846d])).toBe(true);
+        expect(tuple.webgpuSubgroupMinSize).toBeLessThanOrEqual(tuple.webgpuSubgroupMaxSize);
+        expect(tuple.webgpuLimits.maxTextureDimension2D).toBeGreaterThanOrEqual(8192);
+        expect(tuple.webgpuLimits.maxBufferSize).toBeGreaterThan(0);
+
+        if (tuple.osPersona === 'macos') {
+          expect(tuple.webglExtensions).toContain('WEBGL_compressed_texture_astc');
+          expect(tuple.webgpuFeatures).toContain('texture-compression-astc');
+        } else {
+          expect(tuple.webglExtensions).toContain('WEBGL_compressed_texture_s3tc');
+          expect(tuple.webglExtensions).not.toContain('WEBGL_compressed_texture_astc');
+          expect(tuple.webgpuFeatures).toContain('texture-compression-bc');
+          expect(tuple.webgpuFeatures).not.toContain('texture-compression-astc');
+        }
+      }
+
+      // Critical Apple Silicon & Desktop AV1 hardware decode parity invariants
+      const m1 = HARDWARE_GPU_TUPLES.find((t) => t.id === 'macos-apple-m1')!;
+      const m2Pro = HARDWARE_GPU_TUPLES.find((t) => t.id === 'macos-apple-m2-pro')!;
+      const m3 = HARDWARE_GPU_TUPLES.find((t) => t.id === 'macos-apple-m3')!;
+      const m4 = HARDWARE_GPU_TUPLES.find((t) => t.id === 'macos-apple-m4')!;
+      const rtx4060 = HARDWARE_GPU_TUPLES.find((t) => t.id === 'windows-nvidia-rtx-4060')!;
+      const rx7600 = HARDWARE_GPU_TUPLES.find((t) => t.id === 'windows-amd-rx-7600')!;
+      const llvmpipe = HARDWARE_GPU_TUPLES.find((t) => t.id === 'linux-mesa-llvmpipe')!;
+
+      expect(m1.mediaCodecs.hardwareAv1Decode).toBe(false);
+      expect(m2Pro.mediaCodecs.hardwareAv1Decode).toBe(false);
+      expect(m3.mediaCodecs.hardwareAv1Decode).toBe(true);
+      expect(m4.mediaCodecs.hardwareAv1Decode).toBe(true);
+      expect(rtx4060.mediaCodecs.hardwareAv1Decode).toBe(true);
+      expect(rx7600.mediaCodecs.hardwareAv1Decode).toBe(true);
+      expect(llvmpipe.mediaCodecs).toEqual({
+        hardwareAv1Decode: false,
+        hardwareHevcDecode: false,
+        hardwareVp9Decode: false,
+        hardwareH264Encode: false,
+      });
+    });
+
+    it('deterministically selects GPU tuples and persona font allowlists without Math.random', () => {
+      const spy = vi.spyOn(Math, 'random');
+      try {
+        const seenMacTuples = new Set<string>();
+        for (let i = 0; i < 64; i += 1) {
+          const machineId = i.toString(16).padStart(32, 'a');
+          const tupleA = selectDeterministicHardwareGpuTuple(machineId, 'macos');
+          const tupleB = selectDeterministicHardwareGpuTuple(machineId, 'macos');
+          expect(tupleA).toEqual(tupleB);
+          seenMacTuples.add(tupleA.id);
+
+          const fontsA = selectDeterministicFontAllowlist(machineId, 'macos');
+          const fontsB = selectDeterministicFontAllowlist(machineId, 'macos');
+          expect(fontsA).toEqual(fontsB);
+          expect(fontsA).toContain('SF Pro');
+          expect(fontsA).toContain('Helvetica Neue');
+          expect(fontsA).not.toContain('JetBrains Mono');
+
+          const optionalIncluded = fontsA.filter((f) => COMMON_OPTIONAL_FONTS_POOL.includes(f));
+          expect(optionalIncluded.length).toBeGreaterThanOrEqual(3);
+          expect(optionalIncluded.length).toBeLessThanOrEqual(8);
+        }
+        expect(seenMacTuples.size).toBe(4);
+        expect(OS_STANDARD_FONTS_BY_PERSONA.windows).toContain('Segoe UI');
+        expect(OS_STANDARD_FONTS_BY_PERSONA.linux).toContain('DejaVu Sans');
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe('buildDeepHardwareParityScript VM realm execution', () => {
+    function findMachineIdForTupleId(targetId: string, persona: OsPersona): string {
+      for (let i = 0; i < 512; i += 1) {
+        const candidate = `seed-${i.toString(16).padStart(8, '0')}`;
+        if (selectDeterministicHardwareGpuTuple(candidate, persona).id === targetId) {
+          return candidate;
+        }
+      }
+      throw new Error(`Unable to locate machineId for tuple ${targetId}`);
+    }
+
+    function createMockWindowRealm() {
+      const sandboxSource = `
+        globalThis.window = globalThis;
+
+        class FontFaceSet {
+          constructor(hostInstalled) {
+            this._hostInstalled = new Set(hostInstalled);
+            this._faces = new Set();
+          }
+          add(face) {
+            this._faces.add(face);
+            return this;
+          }
+          delete(face) {
+            return this._faces.delete(face);
+          }
+          clear() {
+            this._faces.clear();
+          }
+          forEach(cb, thisArg) {
+            this._faces.forEach((f) => cb.call(thisArg, f, f, this));
+          }
+          check(font) {
+            if (typeof font !== 'string' || !font.trim()) {
+              throw new SyntaxError('Invalid font syntax');
+            }
+            return true;
+          }
+        }
+
+        class CanvasRenderingContext2D {
+          constructor() {
+            this.font = '16px sans-serif';
+          }
+          measureText(text) {
+            const len = String(text).length;
+            return {
+              width: len * 8,
+              actualBoundingBoxAscent: len > 0 ? 12 : 0,
+              actualBoundingBoxDescent: len > 0 ? 3 : 0,
+            };
+          }
+        }
+
+        class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+
+        class DOMRect {
+          constructor(x = 0, y = 0, width = 0, height = 0) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+          }
+          get left() { return Math.min(this.x, this.x + this.width); }
+          get top() { return Math.min(this.y, this.y + this.height); }
+          get right() { return Math.max(this.x, this.x + this.width); }
+          get bottom() { return Math.max(this.y, this.y + this.height); }
+        }
+
+        class DOMRectList {}
+
+        class Element {
+          constructor(tagName, rect, clientRects) {
+            this.tagName = tagName;
+            this.className = 'prose-node';
+            this.childNodes = [1, 2];
+            this._rect = rect;
+            this._clientRects = clientRects || [rect];
+          }
+          getBoundingClientRect() {
+            return this._rect;
+          }
+          getClientRects() {
+            const list = Object.create(DOMRectList.prototype);
+            this._clientRects.forEach((r, idx) => { list[idx] = r; });
+            list.length = this._clientRects.length;
+            list.item = (i) => this._clientRects[i] || null;
+            return list;
+          }
+        }
+
+        class Range {
+          constructor(rect, clientRects, startOffset = 0, endOffset = 5) {
+            this._rect = rect;
+            this._clientRects = clientRects || [rect];
+            this.startOffset = startOffset;
+            this.endOffset = endOffset;
+            this.startContainer = { nodeName: '#text' };
+          }
+          getBoundingClientRect() {
+            return this._rect;
+          }
+          getClientRects() {
+            return this._clientRects;
+          }
+        }
+
+        class WebGLRenderingContext {
+          getParameter(pname) {
+            if (pname === 0x1f02) return 'WebGL 1.0';
+            return null;
+          }
+          getSupportedExtensions() {
+            return [
+              'OES_texture_float',
+              'WEBGL_compressed_texture_astc',
+              'WEBGL_compressed_texture_s3tc',
+              'WEBGL_debug_renderer_info',
+              'MOZ_FAKE_HOST_LEAK_EXT',
+            ];
+          }
+          getExtension(name) {
+            if (name === 'MOZ_FAKE_HOST_LEAK_EXT') return { leaked: true };
+            return null;
+          }
+        }
+
+        class WebGL2RenderingContext extends WebGLRenderingContext {}
+
+        class GPUSupportedFeatures {}
+        class GPUSupportedLimits {}
+        class GPUAdapterInfo {}
+
+        class GPUAdapter {
+          get features() {
+            return new Set(['depth-clip-control']);
+          }
+          get limits() {
+            return {
+              maxTextureDimension2D: 8192,
+              maxBufferSize: 268435456,
+              maxStorageBufferBindingSize: 134217728,
+              maxComputeInvocationsPerWorkgroup: 256,
+              maxComputeWorkgroupSizeX: 256,
+              maxBindGroups: 4,
+            };
+          }
+          get info() {
+            return {
+              vendor: 'host-leak-vendor',
+              architecture: 'host-leak-arch',
+              device: '',
+              description: '',
+              subgroupMinSize: 16,
+              subgroupMaxSize: 16,
+            };
+          }
+        }
+
+        class GPUDevice {
+          get features() {
+            return new Set();
+          }
+          get limits() {
+            return {
+              maxTextureDimension2D: 8192,
+              maxBufferSize: 268435456,
+              maxStorageBufferBindingSize: 134217728,
+              maxComputeInvocationsPerWorkgroup: 256,
+              maxComputeWorkgroupSizeX: 256,
+              maxBindGroups: 4,
+            };
+          }
+        }
+
+        class VideoDecoder {
+          static isConfigSupported(config) {
+            return Promise.resolve({
+              supported: true,
+              config: { ...config },
+            });
+          }
+        }
+
+        class VideoEncoder {
+          static isConfigSupported(config) {
+            return Promise.resolve({
+              supported: true,
+              config: { ...config },
+            });
+          }
+        }
+
+        class MediaCapabilities {
+          decodingInfo(configuration) {
+            return Promise.resolve({
+              supported: true,
+              smooth: true,
+              powerEfficient: true,
+              configuration,
+            });
+          }
+          encodingInfo(configuration) {
+            return Promise.resolve({
+              supported: true,
+              smooth: true,
+              powerEfficient: true,
+              configuration,
+            });
+          }
+        }
+
+        globalThis.FontFaceSet = FontFaceSet;
+        globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        globalThis.OffscreenCanvasRenderingContext2D = OffscreenCanvasRenderingContext2D;
+        globalThis.DOMRect = DOMRect;
+        globalThis.DOMRectList = DOMRectList;
+        globalThis.Element = Element;
+        globalThis.Range = Range;
+        globalThis.WebGLRenderingContext = WebGLRenderingContext;
+        globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+        globalThis.GPUSupportedFeatures = GPUSupportedFeatures;
+        globalThis.GPUSupportedLimits = GPUSupportedLimits;
+        globalThis.GPUAdapterInfo = GPUAdapterInfo;
+        globalThis.GPUAdapter = GPUAdapter;
+        globalThis.GPUDevice = GPUDevice;
+        globalThis.VideoDecoder = VideoDecoder;
+        globalThis.VideoEncoder = VideoEncoder;
+        globalThis.MediaCapabilities = MediaCapabilities;
+        globalThis.document = {
+          fonts: new FontFaceSet(['Helvetica Neue', 'JetBrains Mono', 'Adobe Clean']),
+        };
+        globalThis.navigator = {
+          mediaCapabilities: new MediaCapabilities(),
+        };
+        globalThis.queryLocalFonts = () => Promise.resolve([{ family: 'JetBrains Mono' }]);
+      `;
+
+      const ctx = vm.createContext({ DOMException });
+      vm.runInContext(sandboxSource, ctx);
+      return ctx;
+    }
+
+    it('masks Function.prototype.toString as [native code] and hides .prototype on hooked methods', () => {
+      const m1MachineId = findMachineIdForTupleId('macos-apple-m1', 'macos');
+      const script = buildDeepHardwareParityScript({
+        machineId: m1MachineId,
+        osPersona: 'macos',
+        webglPolicy: 'native',
+        canvasPolicy: 'native',
+      });
+
+      const ctx = createMockWindowRealm();
+      vm.runInContext(script, ctx);
+
+      const checks = vm.runInContext(
+        `({
+          fnToString: Function.prototype.toString.toString(),
+          checkStr: Function.prototype.toString.call(FontFaceSet.prototype.check),
+          measureStr: CanvasRenderingContext2D.prototype.measureText.toString(),
+          rectStr: Element.prototype.getBoundingClientRect.toString(),
+          glParamStr: WebGL2RenderingContext.prototype.getParameter.toString(),
+          videoDecStr: VideoDecoder.isConfigSupported.toString(),
+          mcDecodeStr: MediaCapabilities.prototype.decodingInfo.toString(),
+          gpuFeaturesGetterStr: Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'features').get.toString(),
+          gpuLimitsGetterStr: Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'limits').get.toString(),
+          queryLocalFontsStr: window.queryLocalFonts.toString(),
+          hasPrototypeOnCheck: 'prototype' in FontFaceSet.prototype.check,
+          hasPrototypeOnRect: 'prototype' in Element.prototype.getBoundingClientRect,
+          hasPrototypeOnGl: 'prototype' in WebGL2RenderingContext.prototype.getParameter,
+        })`,
+        ctx,
+      );
+
+      expect(checks.fnToString).toBe('function toString() { [native code] }');
+      expect(checks.checkStr).toBe('function check() { [native code] }');
+      expect(checks.measureStr).toBe('function measureText() { [native code] }');
+      expect(checks.rectStr).toBe('function getBoundingClientRect() { [native code] }');
+      expect(checks.glParamStr).toBe('function getParameter() { [native code] }');
+      expect(checks.videoDecStr).toBe('function isConfigSupported() { [native code] }');
+      expect(checks.mcDecodeStr).toBe('function decodingInfo() { [native code] }');
+      expect(checks.gpuFeaturesGetterStr).toBe('function get features() { [native code] }');
+      expect(checks.gpuLimitsGetterStr).toBe('function get limits() { [native code] }');
+      expect(checks.queryLocalFontsStr).toBe('function queryLocalFonts() { [native code] }');
+      expect(checks.hasPrototypeOnCheck).toBe(false);
+      expect(checks.hasPrototypeOnRect).toBe(false);
+      expect(checks.hasPrototypeOnGl).toBe(false);
+    });
+
+    it('enforces M1 AV1 hardware decode masking in WebCodecs & MediaCapabilities while preserving M3 AV1 hardware decode', async () => {
+      const m1MachineId = findMachineIdForTupleId('macos-apple-m1', 'macos');
+      const m3MachineId = findMachineIdForTupleId('macos-apple-m3', 'macos');
+
+      const m1Ctx = createMockWindowRealm();
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: m1MachineId,
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        m1Ctx,
+      );
+
+      const m1Results = await vm.runInContext(
+        `(async () => {
+          const av1Hw = await VideoDecoder.isConfigSupported({
+            codec: 'av01.0.04M.08',
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          const av1Sw = await VideoDecoder.isConfigSupported({
+            codec: 'av01.0.04M.08',
+            hardwareAcceleration: 'no-preference',
+          });
+          const hevcHw = await VideoDecoder.isConfigSupported({
+            codec: 'hvc1.1.6.L93.B0',
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          const mcAv1 = await navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: {
+              contentType: 'video/mp4; codecs="av01.0.08M.08"',
+              width: 1920,
+              height: 1080,
+              bitrate: 4000000,
+              framerate: 60,
+            },
+          });
+          const mcVp9 = await navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: {
+              contentType: 'video/webm; codecs="vp09.00.10.08"',
+              width: 1920,
+              height: 1080,
+              bitrate: 4000000,
+              framerate: 60,
+            },
+          });
+          return { av1Hw, av1Sw, hevcHw, mcAv1, mcVp9 };
+        })()`,
+        m1Ctx,
+      );
+
+      expect(m1Results.av1Hw.supported).toBe(false);
+      expect(m1Results.av1Sw.supported).toBe(true);
+      expect(m1Results.hevcHw.supported).toBe(true);
+      expect(m1Results.mcAv1.supported).toBe(true);
+      expect(m1Results.mcAv1.powerEfficient).toBe(false);
+      expect(m1Results.mcVp9.powerEfficient).toBe(true);
+
+      const m3Ctx = createMockWindowRealm();
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: m3MachineId,
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        m3Ctx,
+      );
+
+      const m3Results = await vm.runInContext(
+        `(async () => ({
+          av1Hw: await VideoDecoder.isConfigSupported({
+            codec: 'av01.0.04M.08',
+            hardwareAcceleration: 'prefer-hardware',
+          }),
+          mcAv1: await navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: {
+              contentType: 'video/mp4; codecs="av01.0.08M.08"',
+              width: 1920,
+              height: 1080,
+              bitrate: 4000000,
+              framerate: 60,
+            },
+          }),
+        }))()`,
+        m3Ctx,
+      );
+
+      expect(m3Results.av1Hw.supported).toBe(true);
+      expect(m3Results.mcAv1.powerEfficient).toBe(true);
+    });
+
+    it('perturbs non-zero TextMetrics & DOMRect within ±1e-4..±2.5e-3 px while strictly preserving zero-rects and right === x + width', () => {
+      const ctxA = createMockWindowRealm();
+      const ctxB = createMockWindowRealm();
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: '11112222333344445555666677778888',
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctxA,
+      );
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: '9999aaaabbbbccccddddeeeeffff0000',
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctxB,
+      );
+
+      const sampleExpr = `(() => {
+        const c2d = new CanvasRenderingContext2D();
+        const tm1 = c2d.measureText('Claude Pro Workspace');
+        const tm2 = c2d.measureText('Claude Pro Workspace');
+        const tmEmpty = c2d.measureText('');
+
+        const nonZeroEl = new Element('DIV', new DOMRect(12, 24, 320, 64));
+        const r1 = nonZeroEl.getBoundingClientRect();
+        const r2 = nonZeroEl.getBoundingClientRect();
+
+        // Collapsed ProseMirror caret rect (width === 0) & hidden element (height === 0)
+        const caretRange = new Range(
+          new DOMRect(44, 88, 0, 20),
+          [new DOMRect(44, 88, 0, 20), new DOMRect(44, 108, 120, 20)],
+          3,
+          3,
+        );
+        const caretRect = caretRange.getBoundingClientRect();
+        const rangeRects = Array.from(caretRange.getClientRects());
+
+        const hiddenEl = new Element('SPAN', new DOMRect(0, 0, 0, 0));
+        const hiddenRect = hiddenEl.getBoundingClientRect();
+
+        return {
+          tmWidth1: tm1.width,
+          tmWidth2: tm2.width,
+          tmAscent: tm1.actualBoundingBoxAscent,
+          tmDescent: tm1.actualBoundingBoxDescent,
+          tmEmptyWidth: tmEmpty.width,
+          r1: {
+            x: r1.x,
+            y: r1.y,
+            width: r1.width,
+            height: r1.height,
+            left: r1.left,
+            top: r1.top,
+            right: r1.right,
+            bottom: r1.bottom,
+            rightExact: r1.right === r1.x + r1.width,
+            bottomExact: r1.bottom === r1.y + r1.height,
+            leftExact: r1.left === r1.x,
+            topExact: r1.top === r1.y,
+          },
+          r2Width: r2.width,
+          caretRect: { x: caretRect.x, y: caretRect.y, width: caretRect.width, height: caretRect.height },
+          rangeFirstWidth: rangeRects[0].width,
+          rangeSecondExact: rangeRects[1].right === rangeRects[1].x + rangeRects[1].width,
+          rangeSecondDeltaW: Math.abs(rangeRects[1].width - 120),
+          hiddenRect: { width: hiddenRect.width, height: hiddenRect.height },
+        };
+      })()`;
+
+      const resA = vm.runInContext(sampleExpr, ctxA);
+      const resB = vm.runInContext(sampleExpr, ctxB);
+
+      // Deterministic within same profile, distinct across profiles
+      expect(resA.tmWidth1).toBe(resA.tmWidth2);
+      expect(resA.tmWidth1).not.toBe(resB.tmWidth1);
+      expect(resA.tmEmptyWidth).toBe(0);
+
+      const tmDelta = Math.abs(resA.tmWidth1 - 20 * 8);
+      expect(tmDelta).toBeGreaterThanOrEqual(1e-4);
+      expect(tmDelta).toBeLessThanOrEqual(2.5e-3);
+
+      // Exact layout invariants on DOMRect
+      expect(resA.r1.width).toBe(resA.r2Width);
+      expect(resA.r1.width).not.toBe(resB.r1.width);
+      expect(resA.r1.rightExact).toBe(true);
+      expect(resA.r1.bottomExact).toBe(true);
+      expect(resA.r1.leftExact).toBe(true);
+      expect(resA.r1.topExact).toBe(true);
+      expect(Math.abs(resA.r1.width - 320)).toBeGreaterThanOrEqual(1e-4);
+      expect(Math.abs(resA.r1.width - 320)).toBeLessThanOrEqual(2.5e-3);
+
+      // Strictly zero perturbation on 0-width / 0-height rects
+      expect(resA.caretRect).toEqual({ x: 44, y: 88, width: 0, height: 20 });
+      expect(resA.rangeFirstWidth).toBe(0);
+      expect(resA.rangeSecondExact).toBe(true);
+      expect(resA.rangeSecondDeltaW).toBeGreaterThanOrEqual(1e-4);
+      expect(resA.rangeSecondDeltaW).toBeLessThanOrEqual(2.5e-3);
+      expect(resA.hiddenRect).toEqual({ width: 0, height: 0 });
+    });
+
+    it('enforces WebGL2 Float32Array ranges, extension filtering, WebGPU limits/features, and FontFaceSet isolation', async () => {
+      const rtx4060Id = findMachineIdForTupleId('windows-nvidia-rtx-4060', 'windows');
+      const ctx = createMockWindowRealm();
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: rtx4060Id,
+          osPersona: 'windows',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctx,
+      );
+
+      const out = await vm.runInContext(
+        `(async () => {
+          const gl2 = new WebGL2RenderingContext();
+          const lineRange = gl2.getParameter(0x846e);
+          const pointRange = gl2.getParameter(0x846d);
+          const exts = gl2.getSupportedExtensions();
+          const leakedExt = gl2.getExtension('MOZ_FAKE_HOST_LEAK_EXT');
+          const astcExt = gl2.getExtension('WEBGL_compressed_texture_astc');
+
+          const adapter = new GPUAdapter();
+          const device = new GPUDevice();
+          const adapterFeatureList = Array.from(adapter.features);
+
+          const segoeAllowed = document.fonts.check('14px "Segoe UI"');
+          const hostFontBlocked = document.fonts.check('14px "JetBrains Mono"');
+          const adobeBlocked = document.fonts.check('italic 600 16px/1.4 "Adobe Clean", monospace');
+
+          document.fonts.add({ family: 'ClaudeDynamicSans', status: 'loaded' });
+          const dynamicAllowed = document.fonts.check('14px "ClaudeDynamicSans"');
+
+          let localFontsErrorName = '';
+          try {
+            await window.queryLocalFonts();
+          } catch (err) {
+            localFontsErrorName = err && err.name ? err.name : String(err);
+          }
+
+          return {
+            vendor: gl2.getParameter(0x9245),
+            renderer: gl2.getParameter(0x9246),
+            maxSamples: gl2.getParameter(0x8d57),
+            maxVarying: gl2.getParameter(0x8dfd),
+            isLineFloat32: lineRange instanceof Float32Array,
+            isPointFloat32: pointRange instanceof Float32Array,
+            lineRange: Array.from(lineRange),
+            pointRange: Array.from(pointRange),
+            exts,
+            leakedExt,
+            astcExt,
+            hasBcFeature: adapter.features.has('texture-compression-bc'),
+            hasAstcFeature: adapter.features.has('texture-compression-astc'),
+            featureCount: adapter.features.size,
+            adapterFeatureList,
+            deviceMaxBuffer: device.limits.maxBufferSize,
+            adapterMaxBuffer: adapter.limits.maxBufferSize,
+            preservedMaxBindGroups: adapter.limits.maxBindGroups,
+            adapterVendor: adapter.info.vendor,
+            segoeAllowed,
+            hostFontBlocked,
+            adobeBlocked,
+            dynamicAllowed,
+            localFontsErrorName,
+          };
+        })()`,
+        ctx,
+      );
+
+      expect(out.vendor).toBe('Google Inc. (NVIDIA)');
+      expect(out.renderer).toContain('NVIDIA GeForce RTX 4060');
+      expect(out.maxSamples).toBe(8);
+      expect(out.maxVarying).toBe(30);
+      expect(out.isLineFloat32).toBe(true);
+      expect(out.isPointFloat32).toBe(true);
+      expect(out.lineRange).toEqual([1, 1]);
+      expect(out.pointRange).toEqual([1, 1024]);
+      expect(out.exts).toContain('WEBGL_compressed_texture_s3tc');
+      expect(out.exts).not.toContain('WEBGL_compressed_texture_astc');
+      expect(out.exts).not.toContain('MOZ_FAKE_HOST_LEAK_EXT');
+      expect(out.leakedExt).toBeNull();
+      expect(out.astcExt).toBeNull();
+
+      expect(out.hasBcFeature).toBe(true);
+      expect(out.hasAstcFeature).toBe(false);
+      expect(out.featureCount).toBe(out.adapterFeatureList.length);
+      expect(out.adapterMaxBuffer).toBe(4294967296);
+      expect(out.deviceMaxBuffer).toBe(4294967296);
+      expect(out.preservedMaxBindGroups).toBe(4);
+      expect(out.adapterVendor).toBe('nvidia');
+
+      expect(out.segoeAllowed).toBe(true);
+      expect(out.hostFontBlocked).toBe(false);
+      expect(out.adobeBlocked).toBe(false);
+      expect(out.dynamicAllowed).toBe(true);
+      expect(out.localFontsErrorName).toBe('NotAllowedError');
+    });
+
+    it('executes cleanly inside Worker realms lacking window, document, and Element', () => {
+      const workerCtx = vm.createContext({});
+      vm.runInContext(
+        `
+        globalThis.self = globalThis;
+        class OffscreenCanvasRenderingContext2D {
+          measureText(t) { return { width: t.length * 7, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 2 }; }
+        }
+        class WebGL2RenderingContext {
+          getParameter() { return null; }
+          getSupportedExtensions() { return ['WEBGL_debug_renderer_info']; }
+          getExtension() { return null; }
+        }
+        globalThis.OffscreenCanvasRenderingContext2D = OffscreenCanvasRenderingContext2D;
+        globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+      `,
+        workerCtx,
+      );
+
+      const script = buildDeepHardwareParityScript({
+        machineId: 'abcdef0123456789abcdef0123456789',
+        osPersona: 'linux',
+        webglPolicy: 'native',
+        canvasPolicy: 'native',
+      });
+
+      expect(() => vm.runInContext(script, workerCtx)).not.toThrow();
+      const workerCheck = vm.runInContext(
+        `({
+          hasQueryLocalFonts: 'queryLocalFonts' in globalThis,
+          renderer: new WebGL2RenderingContext().getParameter(0x9246),
+          measured: new OffscreenCanvasRenderingContext2D().measureText('worker').width,
+        })`,
+        workerCtx,
+      );
+      expect(workerCheck.hasQueryLocalFonts).toBe(false);
+      expect(workerCheck.renderer).toMatch(/Mesa|AMD Radeon RX 6600/);
+      expect(workerCheck.measured).not.toBe(42);
+    });
+
+    it('skips WebGL prototype overrides when webglPolicy is disabled and masks all codecs on llvmpipe', async () => {
+      const llvmpipeId = findMachineIdForTupleId('linux-mesa-llvmpipe', 'linux');
+      const ctx = createMockWindowRealm();
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: llvmpipeId,
+          osPersona: 'linux',
+          webglPolicy: 'disabled',
+          canvasPolicy: 'block-readback',
+        }),
+        ctx,
+      );
+
+      const res = await vm.runInContext(
+        `(async () => {
+          const gl = new WebGL2RenderingContext();
+          const vp9Hw = await VideoDecoder.isConfigSupported({
+            codec: 'vp09.00.10.08',
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          const h264EncHw = await VideoEncoder.isConfigSupported({
+            codec: 'avc1.42001E',
+            hardwareAcceleration: 'prefer-hardware',
+          });
+          return {
+            unmaskedRenderer: gl.getParameter(0x9246),
+            vp9HwSupported: vp9Hw.supported,
+            h264EncHwSupported: h264EncHw.supported,
+          };
+        })()`,
+        ctx,
+      );
+
+      expect(res.unmaskedRenderer).toBeNull();
+      expect(res.vp9HwSupported).toBe(false);
+      expect(res.h264EncHwSupported).toBe(false);
+    });
+  });
+
+  describe('Guest Chromium MV3 bundle generator', () => {
+    it('builds valid MV3 manifest, Linux Chromium managed policy, and MAIN-world injection script', () => {
+      const fpA = generateFingerprintIdentity({ osPersona: 'linux' });
+      const fpB = generateFingerprintIdentity({ osPersona: 'linux' }, [fpA]);
+
+      const bundleA = buildGuestChromiumMv3Bundle({
+        identity: fpA,
+        timezone: 'Europe/Berlin',
+        locale: 'de-DE',
+        acceptLanguage: 'de-DE,de;q=0.9,en-US;q=0.8',
+        cpuCores: 8,
+        memoryGb: 16,
+      });
+      const bundleB = buildGuestChromiumMv3Bundle({
+        identity: fpB,
+        timezone: 'America/New_York',
+        locale: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+        cpuCores: 4,
+        memoryGb: 4,
+      });
+
+      expect(bundleA.extensionDirName).toBe(fpA.browserPolicy.extensionId);
+      const manifest = JSON.parse(bundleA.manifestJson) as {
+        manifest_version: number;
+        name: string;
+        content_scripts: Array<{
+          matches: string[];
+          js: string[];
+          run_at: string;
+          all_frames: boolean;
+          world: string;
+        }>;
+      };
+      expect(manifest.manifest_version).toBe(3);
+      expect(manifest.name).toBe(fpA.browserPolicy.extensionName);
+      expect(manifest.content_scripts).toHaveLength(1);
+      expect(manifest.content_scripts[0]).toMatchObject({
+        matches: ['<all_urls>'],
+        js: ['inject-main.js'],
+        run_at: 'document_start',
+        all_frames: true,
+        world: 'MAIN',
+      });
+
+      const policy = JSON.parse(bundleA.managedPolicyJson) as Record<string, unknown>;
+      expect(policy.QuicAllowed).toBe(false);
+      expect(policy.WebRtcIPHandling).toBe('disable_non_proxied_udp');
+      expect(policy.ForcedLanguages).toEqual(['de-DE', 'de', 'en-US']);
+      expect(policy.ExtensionSettings).toEqual({
+        '*': { installation_mode: 'allowed' },
+      });
+
+      function evalGuestBundle(injectMainJs: string) {
+        const guestCtx = vm.createContext({ Intl, Date });
+        vm.runInContext(
+          `
+          globalThis.window = globalThis;
+          class Navigator {}
+          globalThis.Navigator = Navigator;
+          globalThis.navigator = Object.create(Navigator.prototype);
+
+          class WebGL2RenderingContext {
+            getParameter() { return null; }
+            getSupportedExtensions() { return ['WEBGL_compressed_texture_s3tc']; }
+            getExtension() { return null; }
+          }
+          globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+
+          class CanvasRenderingContext2D {
+            constructor(pixels) {
+              this._pixels = pixels;
+            }
+            getImageData(x, y, w, h) {
+              return { width: w, height: h, data: new Uint8ClampedArray(this._pixels) };
+            }
+          }
+          globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+
+          class AudioBuffer {
+            constructor() {
+              const arr = new Float32Array(64);
+              for (let i = 0; i < arr.length; i += 1) {
+                arr[i] = i === 0 ? 0 : Math.sin(i * 0.25);
+              }
+              this._ch0 = arr;
+            }
+            getChannelData() {
+              return this._ch0;
+            }
+          }
+          globalThis.AudioBuffer = AudioBuffer;
+        `,
+          guestCtx,
+        );
+
+        vm.runInContext(injectMainJs, guestCtx);
+
+        return vm.runInContext(
+          `(() => {
+            const painted = new Uint8ClampedArray(16 * 4);
+            for (let i = 0; i < 16; i += 1) {
+              painted[i * 4] = (i * 17) % 255;
+              painted[i * 4 + 1] = (i * 31) % 255;
+              painted[i * 4 + 2] = (i * 47) % 255;
+              painted[i * 4 + 3] = 255;
+            }
+            const c2d = new CanvasRenderingContext2D(painted);
+            const img1 = Array.from(c2d.getImageData(0, 0, 4, 4).data);
+            const img2 = Array.from(c2d.getImageData(0, 0, 4, 4).data);
+
+            const blank = new Uint8ClampedArray(16 * 4);
+            const blankOut = Array.from(new CanvasRenderingContext2D(blank).getImageData(0, 0, 4, 4).data);
+
+            const ab = new AudioBuffer();
+            const chFirst = Array.from(ab.getChannelData(0));
+            const chSecond = Array.from(ab.getChannelData(0));
+
+            return {
+              cores: navigator.hardwareConcurrency,
+              mem: navigator.deviceMemory,
+              lang: navigator.language,
+              langs: Array.from(navigator.languages),
+              tz: new Intl.DateTimeFormat().resolvedOptions().timeZone,
+              explicitTz: new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).resolvedOptions().timeZone,
+              winterOffsetMin: new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
+              renderer: new WebGL2RenderingContext().getParameter(0x9246),
+              dtfNativeStr: Intl.DateTimeFormat.toString(),
+              coresGetterStr: Object.getOwnPropertyDescriptor(Navigator.prototype, 'hardwareConcurrency').get.toString(),
+              img1,
+              img2,
+              paintedOrig: Array.from(painted),
+              blankOut,
+              chFirst,
+              chSecond,
+            };
+          })()`,
+          guestCtx,
+        );
+      }
+
+      const resA = evalGuestBundle(bundleA.injectMainJs);
+      const resB = evalGuestBundle(bundleB.injectMainJs);
+
+      expect(resA.cores).toBe(8);
+      expect(resA.mem).toBe(8); // W3C Device Memory spec clamps 16 -> 8
+      expect(resA.lang).toBe('de-DE');
+      expect(resA.langs).toEqual(['de-DE', 'de', 'en-US']);
+      expect(resA.tz).toBe('Europe/Berlin');
+      expect(resA.explicitTz).toBe('UTC');
+      expect(resA.winterOffsetMin).toBe(-60);
+      expect(resA.renderer).toMatch(/Mesa|AMD Radeon RX 6600/);
+      expect(resA.dtfNativeStr).toBe('function DateTimeFormat() { [native code] }');
+      expect(resA.coresGetterStr).toBe('function get hardwareConcurrency() { [native code] }');
+
+      // Deterministic 2D Canvas noise: consistent per profile, distinct from raw, untouched when blank
+      expect(resA.img1).toEqual(resA.img2);
+      expect(resA.img1).not.toEqual(resA.paintedOrig);
+      expect(resA.blankOut.every((v: number) => v === 0)).toBe(true);
+
+      // Deterministic AudioBuffer noise: idempotent across repeated getChannelData(0) calls, silent sample[0] === 0
+      expect(resA.chFirst).toEqual(resA.chSecond);
+      expect(resA.chFirst[0]).toBe(0);
+      expect(resA.chFirst).not.toEqual(resB.chFirst);
+
+      expect(resB.cores).toBe(4);
+      expect(resB.mem).toBe(4);
+      expect(resB.tz).toBe('America/New_York');
+      expect(resB.winterOffsetMin).toBe(300);
     });
   });
 });

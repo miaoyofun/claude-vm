@@ -45,11 +45,23 @@ export {
   compileMihomoConfig,
   allocateDedicatedPorts,
   validateProxyChainCompatibility,
+  selectSafeSameTzStandbyNodes,
   type CompileMihomoParams,
   type CompileMihomoConfigParams,
   type CompileMihomoResult,
+  type CompileProfileBindingInput,
+  type ProfileProxyAssignment,
   type ProxyChainCompatibilityResult,
+  type SelectSafeSameTzStandbyNodesParams,
+  type SelectSafeSameTzStandbyNodesResult,
 } from './compiler.js';
+
+export {
+  parseSubscriptionUserinfoHeader,
+  reconcileRefreshedSourceNodes,
+  type ReconcileRefreshedSourceNodesParams,
+  type ReconcileRefreshedSourceNodesResult,
+} from './subscription-helper.js';
 
 export {
   verifyExitThroughProxy,
@@ -66,6 +78,7 @@ export {
   type MihomoSidecarOptions,
   type MihomoUnexpectedExitContext,
   type ApplyMihomoResult,
+  type CloseActiveConnectionsResult,
 } from './sidecar.js';
 
 export {
@@ -112,4 +125,5 @@ export type {
   LocalProxyClientDiscovery,
   MihomoInstallInfo,
   MihomoInstallResult,
+  SubscriptionQuotaInfo,
 } from '@claudedeck/shared';

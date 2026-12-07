@@ -6,6 +6,7 @@ import {
   GuestUsersSchema,
   HostnameSchema,
   LocallyAdministeredUnicastMacSchema,
+  OsPersonaSchema,
   ResetIdentityModeSchema,
   SmbiosIdentitySchema,
   type AudioDeviceIdentity,
@@ -15,6 +16,7 @@ import {
   type FingerprintIdentity,
   type GraphicsBackend,
   type GuestUsers,
+  type OsPersona,
   type ResetIdentityMode,
   type SmbiosIdentity,
   type WebGLPolicy,
@@ -47,6 +49,7 @@ export type FingerprintConfig = FingerprintIdentity;
 
 export interface GenerateFingerprintOptions {
   hostname?: string;
+  osPersona?: OsPersona;
   webgl?: WebGLPolicy;
   canvas?: CanvasPolicy;
   graphicsBackend?: GraphicsBackend;
@@ -559,9 +562,12 @@ export function generateFingerprint(
     graphicsBackend: options?.graphicsBackend,
     excludeExtensionIds: exclusions.extensionIdsLower,
   });
+  const resolvedOsPersona =
+    options?.osPersona !== undefined ? OsPersonaSchema.parse(options.osPersona) : undefined;
 
   return FingerprintIdentitySchema.parse({
     hostname,
+    ...(resolvedOsPersona !== undefined ? { osPersona: resolvedOsPersona } : {}),
     machineId: generateMachineId(exclusions.machineIdsLower),
     hardwareUuid: generateHardwareUuid(exclusions.hardwareUuidsLower),
     macAddress,
@@ -583,10 +589,15 @@ export function rotateFingerprintIdentity(
   mode: ResetIdentityMode,
   now?: Date,
   existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
+  overrides?: { osPersona?: OsPersona },
 ): FingerprintIdentity {
   const validatedExisting = FingerprintIdentitySchema.parse(existing);
   const validatedMode = ResetIdentityModeSchema.parse(mode);
   const rotatedAt = (now ?? new Date()).toISOString();
+  const resolvedOsPersona =
+    overrides?.osPersona !== undefined
+      ? OsPersonaSchema.parse(overrides.osPersona)
+      : validatedExisting.osPersona;
 
   const exclusions = buildExclusionSets([validatedExisting, ...(existingFingerprints ?? [])]);
 
@@ -620,6 +631,7 @@ export function rotateFingerprintIdentity(
   if (validatedMode === 'quick') {
     return FingerprintIdentitySchema.parse({
       hostname,
+      ...(resolvedOsPersona !== undefined ? { osPersona: resolvedOsPersona } : {}),
       machineId,
       hardwareUuid,
       macAddress,
@@ -638,6 +650,7 @@ export function rotateFingerprintIdentity(
 
   return FingerprintIdentitySchema.parse({
     hostname,
+    ...(resolvedOsPersona !== undefined ? { osPersona: resolvedOsPersona } : {}),
     machineId,
     hardwareUuid,
     macAddress,
@@ -656,10 +669,14 @@ export function cloneFingerprintIdentity(
   source: FingerprintIdentity,
   now?: Date,
   existingFingerprints?: ReadonlyArray<FingerprintIdentity>,
-  overrides?: { customDisplay?: boolean },
+  overrides?: { customDisplay?: boolean; osPersona?: OsPersona },
 ): FingerprintIdentity {
   const validatedSource = FingerprintIdentitySchema.parse(source);
   const timestamp = (now ?? new Date()).toISOString();
+  const resolvedOsPersona =
+    overrides?.osPersona !== undefined
+      ? OsPersonaSchema.parse(overrides.osPersona)
+      : validatedSource.osPersona;
 
   const exclusions = buildExclusionSets([validatedSource, ...(existingFingerprints ?? [])]);
 
@@ -693,6 +710,7 @@ export function cloneFingerprintIdentity(
 
   return FingerprintIdentitySchema.parse({
     hostname,
+    ...(resolvedOsPersona !== undefined ? { osPersona: resolvedOsPersona } : {}),
     machineId,
     hardwareUuid,
     macAddress,
@@ -729,6 +747,7 @@ export function buildChromiumFingerprintArgs(
     `--force-device-scale-factor=${validatedFp.display.pixelRatio}`,
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--enforce-webrtc-ip-permission-check',
+    '--disable-quic',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
@@ -757,5 +776,5 @@ export function buildChromiumFingerprintArgs(
       break;
   }
 
-  return args;
+  return Array.from(new Set(args));
 }

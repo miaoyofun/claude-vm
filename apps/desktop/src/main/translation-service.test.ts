@@ -9,6 +9,8 @@ import { TRANSLATOR_PROXY_NOT_READY_MESSAGE } from '@claudedeck/proxy-core';
 import { SecretVault } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
 import {
+  MAX_PERSISTED_BLOCKS_PER_PROFILE,
+  MAX_STREAM_BLOCKS_PER_PROFILE,
   PersistentTranslationUsageStore,
   TRANSLATION_SECRET_IDS,
   TranslationService,
@@ -183,7 +185,7 @@ describe('TranslationService & Isolated Translator IPC', () => {
     }
   });
 
-  it('fails closed when profile proxy is not ready, routes cloud AI via dedicated proxy port, supports local loopback Ollama, persists 0o600 usage counters, and caps stream buffer at 80 blocks', async () => {
+  it('fails closed when profile proxy is not ready, routes cloud AI via dedicated proxy port, supports local loopback Ollama, persists 0o600 usage counters, and caps live stream buffer and 300-block persisted history', async () => {
     const dataDir = makeTempDir();
     const store = new DeckStateStore({ dataDir });
     const vault = new SecretVault({ dataDir, safeStorage: null });
@@ -420,8 +422,8 @@ describe('TranslationService & Isolated Translator IPC', () => {
       expect(proxyHits - hitsBeforeFinal).toBe(1);
       expect(proxyHits).toBeGreaterThan(proxyHitsBeforeStream);
 
-      // Cap stream buffer at 80 blocks
-      for (let i = 0; i < 90; i += 1) {
+      // Cap in-memory stream buffer at MAX_STREAM_BLOCKS_PER_PROFILE and persisted disk history at MAX_PERSISTED_BLOCKS_PER_PROFILE (300)
+      for (let i = 0; i < MAX_STREAM_BLOCKS_PER_PROFILE + 15; i += 1) {
         await service.translateText({
           profileId: profileA,
           text: '12345', // pure digits skipped locally, zero network calls, recorded in stream buffer
@@ -429,10 +431,19 @@ describe('TranslationService & Isolated Translator IPC', () => {
           surface: 'manual',
         });
       }
-      expect(service.getProfileStream(profileA).blocks).toHaveLength(80);
+      expect(service.getProfileStream(profileA).blocks).toHaveLength(MAX_STREAM_BLOCKS_PER_PROFILE);
+      service.flushPersistedStreamsSync();
+      const persistedPathA = path.join(dataDir, 'translations', `${profileA}.json`);
+      expect(fs.existsSync(persistedPathA)).toBe(true);
+      const persistedEnvelopeA = JSON.parse(fs.readFileSync(persistedPathA, 'utf8')) as {
+        blocks: unknown[];
+      };
+      expect(persistedEnvelopeA.blocks).toHaveLength(MAX_PERSISTED_BLOCKS_PER_PROFILE);
+      expect(MAX_PERSISTED_BLOCKS_PER_PROFILE).toBe(300);
 
       service.clearProfileStream(profileA, true);
       expect(service.getProfileStream(profileA).blocks).toEqual([]);
+      expect(fs.existsSync(persistedPathA)).toBe(false);
     } finally {
       service.dispose();
     }
@@ -727,6 +738,421 @@ describe('TranslationService & Isolated Translator IPC', () => {
       });
       expect(explicitTrueRes.text).toBe('Committed sent text');
       expect(service.getProfileStream(profileId).blocks).toHaveLength(2);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it('persists 0o600 per-profile history across restarts, debounces writes, rejects UUID path traversal & symlinks, and deletes files on clearProfileStream / deleteProfileHistory', async () => {
+    const dataDir = makeTempDir();
+    const store = new DeckStateStore({ dataDir });
+    const vault = new SecretVault({ dataDir, safeStorage: null });
+    const profileA = crypto.randomUUID();
+    const profileB = crypto.randomUUID();
+
+    const proxyServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk: Buffer) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as { messages?: Array<{ content?: string }> };
+        const userMsg = parsed.messages?.[parsed.messages.length - 1]?.content ?? '';
+        const itemsMatch = /\[\s*\{[\s\S]*\}\s*\]/.exec(userMsg);
+        const items = itemsMatch
+          ? (JSON.parse(itemsMatch[0]) as Array<{ id: number; text: string }>)
+          : [{ id: 0, text: '' }];
+        const translations = items.map((item) => ({
+          id: item.id,
+          translation: `TX(${item.text})`,
+        }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(translations) } }],
+          }),
+        );
+      });
+    });
+    const mixedPort = await listenEphemeral(proxyServer);
+
+    const service1 = new TranslationService({
+      dataDir,
+      store,
+      vault,
+      resolveProfileMixedPort: () => mixedPort,
+      allowHostAutoDiscovery: false,
+      allowPrivateTestUpstream: true,
+      historyPersistDebounceMs: 60,
+    });
+
+    const translationsDir = path.join(dataDir, 'translations');
+    const fileA = path.join(translationsDir, `${profileA}.json`);
+    const fileB = path.join(translationsDir, `${profileB}.json`);
+
+    try {
+      await service1.updateSettings({
+        engine: 'deepseek',
+        deepseekApiHost: 'http://cloud-ai.example.test/v1',
+        deepseekApiKey: 'sk-persist-test-key',
+      });
+
+      // Strict UUID validation rejects path traversal and malformed IDs across every profile method
+      const traversalPayloads = [
+        '../outside',
+        '../../etc/passwd',
+        `${profileA}/../escape`,
+        `${profileA}\n`,
+        'not-a-valid-uuid',
+        '',
+      ];
+      for (const badId of traversalPayloads) {
+        expect(() => service1.getProfileStream(badId)).toThrow(/Invalid profileId/i);
+        expect(() => service1.clearProfileStream(badId)).toThrow(/Invalid profileId/i);
+        expect(() => service1.deleteProfileHistory(badId)).toThrow(/Invalid profileId/i);
+        expect(() => service1.exportProfileHistory({ profileId: badId })).toThrow(
+          /Invalid profileId/i,
+        );
+        await expect(
+          service1.translateText({
+            profileId: badId,
+            text: 'hello',
+            direction: 'input',
+            surface: 'manual',
+          }),
+        ).rejects.toThrow(/Invalid profileId/i);
+        await expect(
+          service1.pushIncrementalStream({
+            profileId: badId,
+            surface: 'isolated-web',
+            streamKey: 'k1',
+            fullText: 'hello',
+            isStreaming: false,
+          }),
+        ).rejects.toThrow(/Invalid profileId/i);
+        await expect(
+          service1.ingestGuestDesktopStreamEvent({
+            profileId: badId,
+            turnId: 't1',
+            text: 'hello',
+            isFinal: true,
+          }),
+        ).rejects.toThrow(/Invalid profileId/i);
+      }
+
+      // Translate settled blocks for profileA and profileB
+      await service1.translateText({
+        profileId: profileA,
+        text: '持久化测试第一条',
+        direction: 'input',
+        surface: 'vnc',
+      });
+      await service1.translateText({
+        profileId: profileB,
+        text: '配置B历史记录',
+        direction: 'input',
+        surface: 'claude-code',
+      });
+
+      // Also start an unfinalized mid-stream block on profileA (status === 'translating')
+      await service1.pushIncrementalStream({
+        profileId: profileA,
+        surface: 'isolated-web',
+        streamKey: 'inflight-turn',
+        fullText: 'Completed intro.\n\nUnfinished streaming tail',
+        isStreaming: true,
+      });
+
+      // Wait for debounced disk write (60ms configured)
+      await new Promise((r) => setTimeout(r, 110));
+      expect(fs.existsSync(fileA)).toBe(true);
+      expect(fs.existsSync(fileB)).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(translationsDir).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(fileA).mode & 0o777).toBe(0o600);
+        expect(fs.statSync(fileB).mode & 0o777).toBe(0o600);
+      }
+
+      // Only settled blocks (not mid-stream 'translating') are persisted to disk
+      const diskJsonA1 = JSON.parse(fs.readFileSync(fileA, 'utf8')) as {
+        blocks: Array<{ status: string; originalText: string }>;
+      };
+      expect(diskJsonA1.blocks).toHaveLength(1);
+      expect(diskJsonA1.blocks[0]?.originalText).toBe('持久化测试第一条');
+
+      // Finalize the streaming block and dispose service1 (triggers flushPersistedStreamsSync immediately!)
+      await service1.pushIncrementalStream({
+        profileId: profileA,
+        surface: 'isolated-web',
+        streamKey: 'inflight-turn',
+        fullText: 'Completed intro.\n\nFinished paragraph.',
+        isStreaming: false,
+      });
+    } finally {
+      service1.dispose();
+    }
+
+    // Restart with a fresh TranslationService instance and verify lazy loading
+    const service2 = new TranslationService({
+      dataDir,
+      store,
+      vault,
+      resolveProfileMixedPort: () => mixedPort,
+      allowHostAutoDiscovery: false,
+      allowPrivateTestUpstream: true,
+      historyPersistDebounceMs: 80,
+    });
+
+    try {
+      // 1. Lazy load via getProfileStream(profileA)
+      const reloadedA = service2.getProfileStream(profileA);
+      expect(reloadedA.blocks).toHaveLength(2);
+      expect(reloadedA.blocks[0]?.originalText).toBe('持久化测试第一条');
+      expect(reloadedA.blocks[0]?.translatedText).toBe('TX(持久化测试第一条)');
+      expect(reloadedA.blocks[1]?.status).toBe('done');
+      expect(reloadedA.blocks[1]?.originalText).toBe('Completed intro.\n\nFinished paragraph.');
+
+      // 2. Lazy load via translateText(profileB) BEFORE getProfileStream(profileB) preserves existing history!
+      await service2.translateText({
+        profileId: profileB,
+        text: '重启后新增记录',
+        direction: 'input',
+        surface: 'manual',
+      });
+      const reloadedB = service2.getProfileStream(profileB);
+      expect(reloadedB.blocks).toHaveLength(2);
+      expect(reloadedB.blocks[0]?.originalText).toBe('配置B历史记录');
+      expect(reloadedB.blocks[1]?.originalText).toBe('重启后新增记录');
+
+      // 3. clearProfileStream deletes <dataDir>/translations/<profileA>.json and cancels pending debounce timers
+      service2.clearProfileStream(profileA);
+      expect(fs.existsSync(fileA)).toBe(false);
+      expect(service2.getProfileStream(profileA).blocks).toEqual([]);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(fs.existsSync(fileA)).toBe(false);
+
+      // 4. deleteProfileHistory purges <dataDir>/translations/<profileB>.json and cancels pending debounce timers
+      service2.deleteProfileHistory(profileB);
+      expect(fs.existsSync(fileB)).toBe(false);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(fs.existsSync(fileB)).toBe(false);
+      expect(service2.getProfileStream(profileB).blocks).toEqual([]);
+
+      // 5. Symlink at <dataDir>/translations/<profileId>.json MUST be rejected fail-closed
+      if (process.platform !== 'win32') {
+        const profileSymlink = crypto.randomUUID();
+        const outsideFile = path.join(makeTempDir(), 'outside-history.json');
+        fs.writeFileSync(outsideFile, '{"version":1,"blocks":[]}', { mode: 0o600 });
+        fs.symlinkSync(outsideFile, path.join(translationsDir, `${profileSymlink}.json`));
+        expect(() => service2.getProfileStream(profileSymlink)).toThrow(
+          /Refusing symbolic link for profile translation history/i,
+        );
+      }
+    } finally {
+      service2.dispose();
+    }
+  });
+
+  it('ingests Guest Claude Desktop zero-copy stream incrementally, deduplicates subsequent VNC clipboard copies, and exports filtered Markdown & JSON history', async () => {
+    const dataDir = makeTempDir();
+    const store = new DeckStateStore({ dataDir });
+    const vault = new SecretVault({ dataDir, safeStorage: null });
+    const profileId = crypto.randomUUID();
+
+    let proxyHits = 0;
+    const proxyServer = http.createServer((req, res) => {
+      proxyHits += 1;
+      let body = '';
+      req.on('data', (chunk: Buffer) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as { messages?: Array<{ content?: string }> };
+        const userMsg = parsed.messages?.[parsed.messages.length - 1]?.content ?? '';
+        const itemsMatch = /\[\s*\{[\s\S]*\}\s*\]/.exec(userMsg);
+        const items = itemsMatch
+          ? (JSON.parse(itemsMatch[0]) as Array<{ id: number; text: string }>)
+          : [{ id: 0, text: '' }];
+        const translations = items.map((item) => ({
+          id: item.id,
+          translation: item.text
+            .replace('Guest paragraph one.', '客户机第一段。')
+            .replace('Guest paragraph two with Kubernetes.', '包含 Kubernetes 的客户机第二段。')
+            .replace('Unstreamed VNC terminal log', '未流式传输的 VNC 终端日志')
+            .replace('部署集群指令', 'Deploy cluster command'),
+        }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(translations) } }],
+          }),
+        );
+      });
+    });
+    const mixedPort = await listenEphemeral(proxyServer);
+
+    const service = new TranslationService({
+      dataDir,
+      store,
+      vault,
+      resolveProfileMixedPort: () => mixedPort,
+      allowHostAutoDiscovery: false,
+      allowPrivateTestUpstream: true,
+      streamDebounceMs: 25,
+    });
+
+    try {
+      await service.updateSettings({
+        enabled: true,
+        outputEnabled: false,
+        engine: 'deepseek',
+        deepseekApiHost: 'http://cloud-ai.example.test/v1',
+        deepseekApiKey: 'sk-guest-stream-key',
+      });
+
+      // Returns null when outputEnabled === false
+      const disabledRes = await service.ingestGuestDesktopStreamEvent({
+        profileId,
+        turnId: 'turn-disabled',
+        text: 'Guest paragraph one.',
+        isFinal: true,
+      });
+      expect(disabledRes).toBeNull();
+      expect(proxyHits).toBe(0);
+
+      await service.updateSettings({ enabled: false, outputEnabled: true });
+      expect(
+        await service.ingestGuestDesktopStreamEvent({
+          profileId,
+          turnId: 'turn-disabled-2',
+          text: 'Guest paragraph one.',
+          isFinal: true,
+        }),
+      ).toBeNull();
+
+      await service.updateSettings({ enabled: true, outputEnabled: true });
+
+      // Incremental guest stream chunk 1
+      const snap1 = await service.ingestGuestDesktopStreamEvent({
+        profileId,
+        turnId: 'guest-turn-101',
+        text: 'Guest paragraph one.\n\nGuest paragraph two',
+        isFinal: false,
+      });
+      expect(snap1).not.toBeNull();
+      const partialBlock = snap1!.blocks.find((b) => b.id === 'stream:vnc:guest-turn-101');
+      expect(partialBlock?.surface).toBe('vnc');
+      expect(partialBlock?.direction).toBe('output');
+      expect(partialBlock?.status).toBe('translating');
+      expect(partialBlock?.translatedText).toContain('客户机第一段。');
+
+      // Finalize guest stream turn (paragraph 1 reuses cache; fenced code preserved)
+      const fullGuestReply =
+        'Guest paragraph one.\n\nGuest paragraph two with Kubernetes.\n\n```ts\nconst replicas = 3;\n```';
+      const hitsBeforeFinal = proxyHits;
+      const snapFinal = await service.ingestGuestDesktopStreamEvent({
+        profileId,
+        turnId: 'guest-turn-101',
+        text: fullGuestReply,
+        isFinal: true,
+      });
+      const finalBlock = snapFinal!.blocks.find((b) => b.id === 'stream:vnc:guest-turn-101');
+      expect(finalBlock?.status).toBe('done');
+      expect(finalBlock?.translatedText).toContain('客户机第一段。');
+      expect(finalBlock?.translatedText).toContain('包含 Kubernetes 的客户机第二段。');
+      expect(finalBlock?.translatedText).toContain('const replicas = 3;');
+      expect(proxyHits - hitsBeforeFinal).toBe(1);
+
+      // User clicks Copy in VNC (onServerCutText) on full reply, single paragraph, or code block -> DEDUPED!
+      const hitsBeforeCopy = proxyHits;
+      const copyFullRes = await service.translateText({
+        profileId,
+        text: fullGuestReply.replace(/\n/g, '\r\n'),
+        direction: 'output',
+        surface: 'vnc',
+      });
+      expect(copyFullRes.skipped).toBe(true);
+
+      const copyParaRes = await service.translateText({
+        profileId,
+        text: '  Guest paragraph two with Kubernetes.  ',
+        direction: 'output',
+        surface: 'vnc',
+      });
+      expect(copyParaRes.skipped).toBe(true);
+
+      const copyCodeRes = await service.translateText({
+        profileId,
+        text: 'const replicas = 3;',
+        direction: 'output',
+        surface: 'vnc',
+      });
+      expect(copyCodeRes.skipped).toBe(true);
+
+      // Zero extra proxy calls and zero duplicate blocks!
+      expect(proxyHits).toBe(hitsBeforeCopy);
+      expect(service.getProfileStream(profileId).blocks).toHaveLength(1);
+
+      // Non-streamed VNC clipboard text & Claude Code input text still record normally
+      await service.translateText({
+        profileId,
+        text: 'Unstreamed VNC terminal log',
+        direction: 'output',
+        surface: 'vnc',
+      });
+      await service.translateText({
+        profileId,
+        text: '部署集群指令',
+        direction: 'input',
+        surface: 'claude-code',
+      });
+      expect(service.getProfileStream(profileId).blocks).toHaveLength(3);
+
+      // Markdown export (all blocks + query filtering)
+      const mdAll = service.exportProfileHistory({ profileId });
+      expect(mdAll.format).toBe('markdown');
+      expect(mdAll.matchedCount).toBe(3);
+      expect(mdAll.content).toContain('# Claude-VM 双语翻译记录');
+      expect(mdAll.content).toContain('客户机第一段。');
+      expect(mdAll.content).toContain('Deploy cluster command');
+      // Nested ```ts code block uses >= 4 backticks outer fence so Markdown remains well-formed
+      expect(mdAll.content).toContain('````text');
+
+      // Case-insensitive query matching originalText, translatedText, and surface
+      const mdByKeyword = service.exportProfileHistory({
+        profileId,
+        query: '  kubernetes  ',
+        format: 'markdown',
+      });
+      expect(mdByKeyword.matchedCount).toBe(1);
+      expect(mdByKeyword.content).toContain('包含 Kubernetes 的客户机第二段。');
+
+      const jsonBySurface = service.exportProfileHistory({
+        profileId,
+        query: 'CLAUDE-CODE',
+        format: 'json',
+      });
+      expect(jsonBySurface.format).toBe('json');
+      expect(jsonBySurface.matchedCount).toBe(1);
+      const parsedExport = JSON.parse(jsonBySurface.content) as {
+        profileId: string;
+        query: string;
+        matchedCount: number;
+        blocks: Array<{ surface: string; translatedText: string }>;
+      };
+      expect(parsedExport.profileId).toBe(profileId);
+      expect(parsedExport.query).toBe('CLAUDE-CODE');
+      expect(parsedExport.matchedCount).toBe(1);
+      expect(parsedExport.blocks[0]?.surface).toBe('claude-code');
+      expect(parsedExport.blocks[0]?.translatedText).toBe('Deploy cluster command');
+
+      const emptyExport = service.exportProfileHistory({
+        profileId,
+        query: 'nonexistent-search-term-xyz',
+        format: 'markdown',
+      });
+      expect(emptyExport.matchedCount).toBe(0);
+      expect(emptyExport.content).toContain('No matching bilingual translation records found');
     } finally {
       service.dispose();
     }

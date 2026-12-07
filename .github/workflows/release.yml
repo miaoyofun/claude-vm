@@ -12,12 +12,21 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release-macos-and-windows:
+  package-macos:
     runs-on: macos-latest
     steps:
+      - name: Validate release tag format
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "${RAW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${RAW_TAG}" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -32,14 +41,6 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - name: Install NSIS (makensis) for Windows Setup .exe
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: |
-          brew install makensis
-          makensis -VERSION
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -52,33 +53,218 @@ jobs:
           pnpm test
           pnpm run smoke
 
-      - name: Package macOS (.dmg) & Windows (.exe + Portable .zip)
+      - name: Package macOS (.dmg)
         env:
           INPUT_TAG: ${{ inputs.tag }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           RAW_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
           EXPECTED_VERSION="${RAW_TAG#v}"
-          node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64,win32-x64 --require-nsis --expect-version="${EXPECTED_VERSION}"
+          node ./scripts/package-release.mjs --targets=darwin-arm64,darwin-x64 --expect-version="${EXPECTED_VERSION}"
 
-      - name: Verify Release Artifacts & Checksums
+      - name: Verify macOS Release Artifacts
         run: |
           cd release-artifacts
           ls -lh
           test -n "$(ls -1 *-macOS-arm64.dmg)"
           test -n "$(ls -1 *-macOS-x64.dmg)"
+          shasum -a 256 -c SHA256SUMS.txt
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            release-artifacts/*.dmg
+
+  package-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Validate release tag format
+        shell: bash
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "${RAW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${RAW_TAG}" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Ensure NSIS (makensis) for Windows Setup .exe
+        shell: bash
+        run: |
+          if [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+            echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+            "/c/Program Files (x86)/NSIS/makensis.exe" -VERSION
+          elif command -v makensis >/dev/null 2>&1; then
+            makensis -VERSION
+          else
+            choco install nsis -y
+            "/c/Program Files (x86)/NSIS/makensis.exe" -VERSION
+            echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck, lint & test
+        shell: bash
+        run: |
+          pnpm run build
+          pnpm run typecheck
+          pnpm run lint
+          pnpm exec vitest run packages/fingerprint packages/fingerprint/src/fingerprint.test.ts packages/runtime-driver/src/lima-installer.test.ts packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/mihomo-installer.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts packages/proxy-core/src/wave1b-failover-doh-subscription.test.ts
+          pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/renderer/rfb/rfb-client.test.ts src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts src/main/egress-watchdog.test.ts src/main/app-updater.test.ts src/main/embedded-browser-manager.test.ts src/main/translation-service.test.ts src/main/vps-provisioner.test.ts
+
+      - name: Package Windows (.exe + Portable .zip)
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          EXPECTED_VERSION="${RAW_TAG#v}"
+          node ./scripts/package-release.mjs --targets=win32-x64 --require-nsis --expect-version="${EXPECTED_VERSION}"
+
+      - name: Verify Windows Release Artifacts
+        shell: bash
+        run: |
+          cd release-artifacts
+          ls -lh
           test -n "$(ls -1 *-Windows-x64-Setup.exe)"
           test -n "$(ls -1 *-Windows-x64-Portable.zip)"
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          if-no-files-found: error
+          path: |
+            release-artifacts/*.exe
+            release-artifacts/*.zip
+
+  package-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag format
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "${RAW_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${RAW_TAG}" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, typecheck, lint & test
+        run: |
+          bash -n guest/*.sh
+          pnpm run build
+          pnpm run typecheck
+          pnpm run lint
+          pnpm test
+
+      - name: Package Linux (.deb + .tar.gz)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW_TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          EXPECTED_VERSION="${RAW_TAG#v}"
+          node ./scripts/package-release.mjs --platform=linux --arch=x64 --expect-version="${EXPECTED_VERSION}"
+
+      - name: Verify Linux Release Artifacts
+        run: |
+          cd release-artifacts
+          ls -lh
+          test -n "$(ls -1 *-Linux-x64.deb)"
+          test -n "$(ls -1 *-Linux-x64.tar.gz)"
+          dpkg-deb --info *-Linux-x64.deb
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          if-no-files-found: error
+          path: |
+            release-artifacts/*.deb
+            release-artifacts/*.tar.gz
+
+  publish-release:
+    needs:
+      - package-macos
+      - package-windows-x64
+      - package-linux-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Merge unified SHA256SUMS.txt & verify all platform artifacts
+        run: |
+          cd release-artifacts
+          rm -f SHA256SUMS.txt
+          ls -lh
+          test -n "$(ls -1 *-macOS-arm64.dmg)"
+          test -n "$(ls -1 *-macOS-x64.dmg)"
+          test -n "$(ls -1 *-Windows-x64-Setup.exe)"
+          test -n "$(ls -1 *-Windows-x64-Portable.zip)"
+          test -n "$(ls -1 *-Linux-x64.deb)"
+          test -n "$(ls -1 *-Linux-x64.tar.gz)"
+          LC_ALL=C sha256sum -- * | sort -k2 > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
           shasum -a 256 -c SHA256SUMS.txt
 
       - name: Upload Release Artifacts
         uses: softprops/action-gh-release@v3
         with:
+          name: Claude-VM ${{ inputs.tag || github.ref_name }}
           tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release-artifacts/*.dmg
             release-artifacts/*.exe
             release-artifacts/*.zip
+            release-artifacts/*.deb
+            release-artifacts/*.tar.gz
             release-artifacts/SHA256SUMS.txt
-

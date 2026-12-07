@@ -3,18 +3,32 @@ import {
   IPC_CHANNELS,
   type AccountDispatchDecision,
   type AddManualProxyInput,
+  type AppUpdateStatus,
+  type CheckAppUpdatesInput,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type DispatchAccountInput,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
+  type EgressWatchdogState,
+  type EmbeddedBrowserStateSnapshot,
   type ExportProfilesBackupInput,
+  type ExportTranslationHistoryInput,
+  type ExportTranslationHistoryResult,
   type FingerprintIdentity,
   type FleetAuditReport,
+  type GetGuestPackageInfoInput,
+  type GuestPackageInfoResult,
+  type GuestTerminalOutputEvent,
+  type GuestTerminalSessionSnapshot,
+  type HandoffAccountSessionInput,
+  type HandoffAccountSessionResult,
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallAppUpdateInput,
+  type InstallAppUpdateResult,
   type InstallLimaInput,
   type InstallMihomoInput,
   type IsolatedWindowInfo,
@@ -22,8 +36,15 @@ import {
   type JailedMountFilePreview,
   type LimaInstallInfo,
   type LimaInstallResult,
+  type ListGuestFilesInput,
+  type ListGuestFilesResult,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
+  type ManageEgressWatchdogInput,
+  type ManageEmbeddedBrowserInput,
+  type ManageGuestTerminalInput,
+  type ManageProfileSnapshotsInput,
+  type ManageProfileSnapshotsResult,
   type MihomoInstallInfo,
   type MihomoInstallResult,
   type OpenHostTerminalResult,
@@ -33,9 +54,13 @@ import {
   type Profile,
   type ProfileDiagnosticsReport,
   type ProfileTranslationStreamSnapshot,
+  type ProvisionRemoteVpsInput,
+  type ProvisionRemoteVpsResult,
   type ProxiesStateSnapshot,
   type PruneCachesInput,
   type PruneCachesResult,
+  type PullGuestFileInput,
+  type PullGuestFileResult,
   type ReadJailedMountFileInput,
   type RefreshProxySourceResult,
   type ResetIdentityMode,
@@ -47,20 +72,30 @@ import {
   type TranslationStateSnapshot,
   type UpdateClaudeAccountMetaInput,
   type UpdateProfileInput,
+  type UpdateProxySourceInput,
   type UpdateTranslationSettingsInput,
+  type UpgradeGuestPackagesInput,
+  type UpgradeGuestPackagesResult,
   type VerifyAllProfilesEgressInput,
   type VerifyAllProfilesEgressResult,
   type VncTranslatorControlCommand,
   type VncTranslatorControlResult,
+  type WorkbenchNavigationEvent,
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 
 const STATE_CHANGED_EVENT_CHANNEL = 'claudedeck:event:state-changed';
 const VNC_CONTROL_EVENT_CHANNEL = 'claudedeck:event:vnc-control';
+const EMBEDDED_BROWSER_STATE_EVENT_CHANNEL = 'claudedeck:event:embedded-browser-state';
+const WORKBENCH_NAVIGATE_EVENT_CHANNEL = 'claudedeck:event:workbench-navigate';
+const GUEST_TERMINAL_EVENT_CHANNEL = 'claudedeck:event:guest-terminal';
 
 type PreloadClaudeDeckBridgeApi = ClaudeDeckBridgeApi & {
   onStateChanged: (listener: () => void) => () => void;
   onVncControlCommand: (listener: (command: VncTranslatorControlCommand) => void) => () => void;
+  onEmbeddedBrowserState: (listener: (state: EmbeddedBrowserStateSnapshot) => void) => () => void;
+  onWorkbenchNavigate: (listener: (event: WorkbenchNavigationEvent) => void) => () => void;
+  onGuestTerminalEvent: (listener: (event: GuestTerminalOutputEvent) => void) => () => void;
 };
 
 const bridgeApi: PreloadClaudeDeckBridgeApi = {
@@ -125,6 +160,9 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   refreshProxySource(sourceId: string): Promise<RefreshProxySourceResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_REFRESH_SOURCE, { sourceId });
   },
+  updateProxySource(input: UpdateProxySourceInput): Promise<ProxiesStateSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.PROXIES_UPDATE_SOURCE, input);
+  },
   verifyAllProfilesEgress(
     input?: VerifyAllProfilesEgressInput,
   ): Promise<VerifyAllProfilesEgressResult> {
@@ -151,6 +189,11 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   ): Promise<AccountDispatchDecision> {
     return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_DISPATCH_NEXT, input);
   },
+  handoffAccountSession(
+    input: HandoffAccountSessionInput,
+  ): Promise<HandoffAccountSessionResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_HANDOFF_SESSION, input);
+  },
 
   startProfileRuntime(profileId: string): Promise<RuntimeInstanceInfo> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_START, profileId);
@@ -176,21 +219,22 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   ): Promise<DropVncFilesResult> {
     const enrichedFiles = Array.isArray(input.files)
       ? input.files.map((item, idx) => {
-          if (item.hostPath && item.hostPath.trim().length > 0) {
-            return item;
-          }
+          // Security (MEDIUM-3): Never trust raw string hostPath from renderer IPC;
+          // derive hostPath exclusively from genuine DOM File handles via webUtils.getPathForFile.
+          const { hostPath: _ignoredRendererPath, ...safeItem } = item;
+          void _ignoredRendererPath;
           const rawFile = rawDomFiles?.[idx];
           if (rawFile && typeof webUtils?.getPathForFile === 'function') {
             try {
               const resolvedPath = webUtils.getPathForFile(rawFile as File);
               if (typeof resolvedPath === 'string' && resolvedPath.trim().length > 0) {
-                return { ...item, hostPath: resolvedPath };
+                return { ...safeItem, hostPath: resolvedPath };
               }
             } catch {
               // Fall back to base64Data if provided
             }
           }
-          return item;
+          return safeItem;
         })
       : [];
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_DROP_VNC_FILES, {
@@ -216,6 +260,30 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   prepareLimaBaseVm(input?: Partial<PrepareBaseVmInput>): Promise<PrepareBaseVmResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_PREPARE_BASE_VM, input);
   },
+  listGuestFiles(
+    input: Partial<ListGuestFilesInput> & { profileId: string },
+  ): Promise<ListGuestFilesResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_LIST_GUEST_FILES, input);
+  },
+  pullGuestFile(
+    input: Partial<PullGuestFileInput> & { profileId: string; relativePath: string },
+  ): Promise<PullGuestFileResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_PULL_GUEST_FILE, input);
+  },
+  getGuestPackageInfo(input?: Partial<GetGuestPackageInfoInput>): Promise<GuestPackageInfoResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_GUEST_PACKAGE_INFO, input);
+  },
+  upgradeGuestPackages(input: UpgradeGuestPackagesInput): Promise<UpgradeGuestPackagesResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_UPGRADE_GUEST_PACKAGES, input);
+  },
+  manageProfileSnapshots(
+    input: ManageProfileSnapshotsInput,
+  ): Promise<ManageProfileSnapshotsResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_MANAGE_SNAPSHOTS, input);
+  },
+  provisionRemoteVps(input: ProvisionRemoteVpsInput): Promise<ProvisionRemoteVpsResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_PROVISION_REMOTE_VPS, input);
+  },
 
   openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo> {
     return ipcRenderer.invoke(IPC_CHANNELS.WINDOW_OPEN_ISOLATED, input);
@@ -239,6 +307,11 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
 
   runFleetIsolationAudit(): Promise<FleetAuditReport> {
     return ipcRenderer.invoke(IPC_CHANNELS.AUDIT_FLEET);
+  },
+  manageEgressWatchdog(
+    input?: Partial<ManageEgressWatchdogInput>,
+  ): Promise<EgressWatchdogState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.SECURITY_WATCHDOG_STATUS, input);
   },
   exportProfilesBackup(
     input: ExportProfilesBackupInput,
@@ -276,6 +349,24 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   controlVncDesktop(input: VncTranslatorControlCommand): Promise<VncTranslatorControlResult> {
     return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_CONTROL_VNC, input);
   },
+  exportTranslationHistory(
+    input: Partial<ExportTranslationHistoryInput> & { profileId: string },
+  ): Promise<ExportTranslationHistoryResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TRANSLATION_EXPORT_HISTORY, input);
+  },
+  checkAppUpdates(input?: Partial<CheckAppUpdatesInput>): Promise<AppUpdateStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.APP_CHECK_UPDATES, input);
+  },
+  installAppUpdate(input?: Partial<InstallAppUpdateInput>): Promise<InstallAppUpdateResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.APP_INSTALL_UPDATE, input);
+  },
+
+  manageEmbeddedBrowser(input: ManageEmbeddedBrowserInput): Promise<EmbeddedBrowserStateSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.BROWSER_EMBEDDED_MANAGE, input);
+  },
+  manageGuestTerminal(input: ManageGuestTerminalInput): Promise<GuestTerminalSessionSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.TERMINAL_GUEST_MANAGE, input);
+  },
 
   readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string> {
     return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_TEXT, options);
@@ -312,6 +403,69 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
     ipcRenderer.on(VNC_CONTROL_EVENT_CHANNEL, wrapped);
     return () => {
       ipcRenderer.removeListener(VNC_CONTROL_EVENT_CHANNEL, wrapped);
+    };
+  },
+  onEmbeddedBrowserState(listener: (state: EmbeddedBrowserStateSnapshot) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => undefined;
+    }
+    const wrapped = (_event: IpcRendererEvent, payload: unknown): void => {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as Record<string, unknown>).profileId === 'string' &&
+        typeof (payload as Record<string, unknown>).partition === 'string' &&
+        typeof (payload as Record<string, unknown>).viewportVisible === 'boolean' &&
+        typeof (payload as Record<string, unknown>).unreadRedirectCount === 'number' &&
+        Array.isArray((payload as Record<string, unknown>).tabs)
+      ) {
+        listener(payload as EmbeddedBrowserStateSnapshot);
+      }
+    };
+    ipcRenderer.on(EMBEDDED_BROWSER_STATE_EVENT_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(EMBEDDED_BROWSER_STATE_EVENT_CHANNEL, wrapped);
+    };
+  },
+  onWorkbenchNavigate(listener: (event: WorkbenchNavigationEvent) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => undefined;
+    }
+    const wrapped = (_event: IpcRendererEvent, payload: unknown): void => {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as Record<string, unknown>).profileId === 'string' &&
+        typeof (payload as Record<string, unknown>).targetView === 'string' &&
+        typeof (payload as Record<string, unknown>).reason === 'string'
+      ) {
+        listener(payload as WorkbenchNavigationEvent);
+      }
+    };
+    ipcRenderer.on(WORKBENCH_NAVIGATE_EVENT_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(WORKBENCH_NAVIGATE_EVENT_CHANNEL, wrapped);
+    };
+  },
+  onGuestTerminalEvent(listener: (event: GuestTerminalOutputEvent) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => undefined;
+    }
+    const wrapped = (_event: IpcRendererEvent, payload: unknown): void => {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        typeof (payload as Record<string, unknown>).profileId === 'string' &&
+        typeof (payload as Record<string, unknown>).sessionId === 'string' &&
+        ((payload as Record<string, unknown>).kind === 'data' ||
+          (payload as Record<string, unknown>).kind === 'exit')
+      ) {
+        listener(payload as GuestTerminalOutputEvent);
+      }
+    };
+    ipcRenderer.on(GUEST_TERMINAL_EVENT_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(GUEST_TERMINAL_EVENT_CHANNEL, wrapped);
     };
   },
 };

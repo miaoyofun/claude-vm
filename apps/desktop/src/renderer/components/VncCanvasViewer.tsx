@@ -13,6 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactNode,
 } from 'react';
 import {
   Check,
@@ -45,9 +46,12 @@ import {
 } from '@claudedeck/shared';
 import { getBridgeApi } from '../bridge/mock-bridge.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
-import { TranslationDrawer } from './TranslationDrawer.js';
+import { TranslationDrawer, formatBridgeErrorMessage } from './TranslationDrawer.js';
 import {
+  MAX_SET_DESKTOP_HEIGHT,
+  MAX_SET_DESKTOP_WIDTH,
   RfbClient,
+  clampDesktopSize,
   encodeKeyEvent,
   encodePointerEvent,
   fillOpaqueRgbaAlpha,
@@ -83,6 +87,14 @@ export interface VncCanvasViewerProps {
   popoutMode?: boolean;
   /** Hides raw WebSocket/token/password inputs behind a toggle when auto-wired by Workbench. */
   compactManagedControls?: boolean;
+  /** Full-bleed minimalist Workbench mode with single-row toolbar and collapsed <details> advanced settings. */
+  streamlinedWorkbenchMode?: boolean;
+  /** Optional callback to launch the profile runtime directly from the standby overlay. */
+  onLaunchRuntime?: () => void;
+  /** Dynamically adapts guest Xvnc desktop resolution to fill the viewport stage (default true). */
+  initialAutoResize?: boolean;
+  /** Optional extra action buttons rendered inside the VNC toolbar (e.g. Guest File Outbox). */
+  extraToolbarActions?: ReactNode;
   /** Opens a dedicated large native Electron window for this profile's VNC desktop. */
   onOpenPopout?: () => void | Promise<void>;
 }
@@ -223,9 +235,12 @@ const CLIPBOARD_RESTORE_DELAY_MS = 160;
 const TRANSIENT_IME_ECHO_TTL_MS = 2500;
 const TRANSIENT_IME_MAX_ENTRIES = 32;
 const AUTO_RECONNECT_DELAYS_MS = [600, 1200, 2500, 5000] as const;
+const RFB_HANDSHAKE_TIMEOUT_MS = 10_000;
 const MAX_CLIPBOARD_PREVIEW_CHARS = 240;
 const MAX_CLIPBOARD_TITLE_CHARS = 512;
 const WHEEL_PIXEL_STEP = 24;
+const VNC_AUTO_RESIZE_DEBOUNCE_MS = 180;
+const VNC_INITIAL_RESIZE_SYNC_DELAY_MS = 250;
 const IME_SUBMIT_RACE_GUARD_MS = 40;
 const MAX_TRANSLATE_TEXT_CHARS = 64 * 1024;
 const CJK_INPUT_REGEX = /[\u3400-\u9fff]/;
@@ -330,17 +345,26 @@ const MAC_CMD_TO_CTRL_KEYS = new Set([
   ']',
 ]);
 
-async function readHostClipboardText(options?: {
-  userInitiated?: boolean;
-  profileId?: string;
-}): Promise<string | null> {
-  if (typeof window !== 'undefined' && typeof window.claudedeck?.readClipboardText === 'function') {
+async function readHostClipboardText(
+  options?: {
+    userInitiated?: boolean;
+    profileId?: string;
+  },
+  bridgeApi?: Partial<ClaudeDeckBridgeApi> | null,
+): Promise<string | null> {
+  const readFn =
+    typeof bridgeApi?.readClipboardText === 'function'
+      ? bridgeApi.readClipboardText.bind(bridgeApi)
+      : typeof window !== 'undefined' && typeof window.claudedeck?.readClipboardText === 'function'
+        ? window.claudedeck.readClipboardText.bind(window.claudedeck)
+        : null;
+  if (readFn) {
     try {
       const payload = {
         userInitiated: Boolean(options?.userInitiated),
         ...(options?.profileId ? { profileId: options.profileId } : {}),
       };
-      return await window.claudedeck.readClipboardText(payload);
+      return await readFn(payload);
     } catch {
       // Fall through to Web Clipboard API
     }
@@ -358,13 +382,20 @@ async function readHostClipboardText(options?: {
 async function writeHostClipboardText(
   text: string,
   options?: { profileId?: string },
+  bridgeApi?: Partial<ClaudeDeckBridgeApi> | null,
 ): Promise<boolean> {
-  if (typeof window !== 'undefined' && typeof window.claudedeck?.writeClipboardText === 'function') {
+  const writeFn =
+    typeof bridgeApi?.writeClipboardText === 'function'
+      ? bridgeApi.writeClipboardText.bind(bridgeApi)
+      : typeof window !== 'undefined' && typeof window.claudedeck?.writeClipboardText === 'function'
+        ? window.claudedeck.writeClipboardText.bind(window.claudedeck)
+        : null;
+  if (writeFn) {
     try {
       if (options?.profileId) {
-        await window.claudedeck.writeClipboardText(text, { profileId: options.profileId });
+        await writeFn(text, { profileId: options.profileId });
       } else {
-        await window.claudedeck.writeClipboardText(text);
+        await writeFn(text);
       }
       return true;
     } catch {
@@ -382,7 +413,10 @@ async function writeHostClipboardText(
   return false;
 }
 
-function hasHostClipboardReadSupport(): boolean {
+function hasHostClipboardReadSupport(bridgeApi?: Partial<ClaudeDeckBridgeApi> | null): boolean {
+  if (typeof bridgeApi?.readClipboardText === 'function') {
+    return true;
+  }
   if (typeof window !== 'undefined' && typeof window.claudedeck?.readClipboardText === 'function') {
     return true;
   }
@@ -441,6 +475,10 @@ export function VncCanvasViewer({
   reconnectSignal,
   popoutMode = false,
   compactManagedControls = false,
+  streamlinedWorkbenchMode = false,
+  onLaunchRuntime,
+  initialAutoResize = true,
+  extraToolbarActions,
   onOpenPopout,
 }: VncCanvasViewerProps) {
   const { isEn, t } = useUiLanguage();
@@ -453,6 +491,7 @@ export function VncCanvasViewer({
   // Optional RFC 6143 SecurityType 2 (VncAuth) password stays strictly in ephemeral React memory
   const [vncPassword, setVncPassword] = useState('');
   const [scaleMode, setScaleMode] = useState<VncScaleMode>('fit');
+  const [autoResizeEnabled, setAutoResizeEnabled] = useState<boolean>(initialAutoResize);
   const [status, setStatus] = useState<VncConnectionStatus>(() =>
     isRunning && hasRuntimeEndpoint ? 'Preview Ready' : 'Disconnected',
   );
@@ -495,6 +534,7 @@ export function VncCanvasViewer({
     text: string;
   } | null>(null);
   const [showPopoutTools, setShowPopoutTools] = useState(false);
+  const [showStreamlinedTools, setShowStreamlinedTools] = useState(false);
   const [showManualConnectionControls, setShowManualConnectionControls] = useState(false);
   const [cursorStyle, setCursorStyle] = useState<VncCursorStyle>('dot');
   const [vncInputTranslateEnabled, setVncInputTranslateEnabled] = useState(true);
@@ -541,6 +581,8 @@ export function VncCanvasViewer({
   const lastTranslatedGuestCutAtRef = useRef(0);
   const dragDepthRef = useRef(0);
   const fileDropNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+  const handshakeWatchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const autoConnectTriggeredRef = useRef<string | null>(null);
   const popoutOpeningRef = useRef(false);
@@ -594,6 +636,14 @@ export function VncCanvasViewer({
   const lastRectFlushRef = useRef(0);
   const rectFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clipboardFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoResizeDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initialAutoResizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoResizeEnabledRef = useRef(autoResizeEnabled);
+  autoResizeEnabledRef.current = autoResizeEnabled;
+  const scaleModeRef = useRef<VncScaleMode>(scaleMode);
+  scaleModeRef.current = scaleMode;
+  const statusRef = useRef<VncConnectionStatus>(status);
+  statusRef.current = status;
   const lastClipboardAnnounceRef = useRef('');
   const endpointInputId = useId();
   const tokenInputId = useId();
@@ -840,6 +890,13 @@ export function VncCanvasViewer({
     savedBeforeImeClipboardRef.current = null;
   }, []);
 
+  const clearHandshakeWatchdogTimer = useCallback(() => {
+    if (handshakeWatchdogTimerRef.current !== null) {
+      globalThis.clearTimeout(handshakeWatchdogTimerRef.current);
+      handshakeWatchdogTimerRef.current = null;
+    }
+  }, []);
+
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
       globalThis.clearTimeout(reconnectTimerRef.current);
@@ -863,7 +920,20 @@ export function VncCanvasViewer({
     });
   }, []);
 
+  const clearAutoResizeTimers = useCallback(() => {
+    if (autoResizeDebounceTimerRef.current !== null) {
+      globalThis.clearTimeout(autoResizeDebounceTimerRef.current);
+      autoResizeDebounceTimerRef.current = null;
+    }
+    if (initialAutoResizeTimerRef.current !== null) {
+      globalThis.clearTimeout(initialAutoResizeTimerRef.current);
+      initialAutoResizeTimerRef.current = null;
+    }
+  }, []);
+
   const closeActiveSocket = useCallback(() => {
+    clearHandshakeWatchdogTimer();
+    clearAutoResizeTimers();
     clearReconnectTimer();
     releaseAllHeldKeys(true);
     clearTelemetryTimers();
@@ -915,8 +985,10 @@ export function VncCanvasViewer({
       }
     }
   }, [
+    clearAutoResizeTimers,
     clearClipboardFeedbackTimer,
     clearClipboardTimers,
+    clearHandshakeWatchdogTimer,
     clearReconnectTimer,
     clearTelemetryTimers,
     releaseAllHeldKeys,
@@ -977,7 +1049,13 @@ export function VncCanvasViewer({
 
   // Guaranteed WebSocket + RFB + timer cleanup on unmount
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      if (fileDropNoticeTimerRef.current !== null) {
+        globalThis.clearTimeout(fileDropNoticeTimerRef.current);
+        fileDropNoticeTimerRef.current = null;
+      }
       closeActiveSocket();
     };
   }, [closeActiveSocket]);
@@ -1008,12 +1086,105 @@ export function VncCanvasViewer({
   const effectiveDisplayScale = useMemo(
     () =>
       resolveEffectiveDisplayScale({
-        screenWidth: activeWidth,
+        screenWidth,
         pixelRatio: pixelRatio ?? 1,
         customConfigured: pixelRatio !== undefined,
       }),
-    [activeWidth, pixelRatio],
+    [pixelRatio, screenWidth],
   );
+  const effectiveDisplayScaleRef = useRef(effectiveDisplayScale);
+  effectiveDisplayScaleRef.current = effectiveDisplayScale;
+
+  const syncStageDesktopSizeNow = useCallback((): boolean => {
+    if (
+      statusRef.current !== 'Connected' ||
+      !rfbReadyRef.current ||
+      scaleModeRef.current !== 'fit' ||
+      !autoResizeEnabledRef.current
+    ) {
+      return false;
+    }
+    const stageEl = stageRef.current;
+    const client = rfbRef.current;
+    if (!stageEl || !client || !client.supportsExtendedDesktopSize) {
+      return false;
+    }
+    const cssWidth = stageEl.clientWidth;
+    const cssHeight = stageEl.clientHeight;
+    if (cssWidth <= 0 || cssHeight <= 0) {
+      return false;
+    }
+    const desiredScale = effectiveDisplayScaleRef.current;
+    const boundedScale = Math.min(
+      desiredScale,
+      MAX_SET_DESKTOP_WIDTH / cssWidth,
+      MAX_SET_DESKTOP_HEIGHT / cssHeight,
+    );
+    const appliedScale = boundedScale > 0 ? boundedScale : 1;
+    const clamped = clampDesktopSize(
+      Math.round(cssWidth * appliedScale),
+      Math.round(cssHeight * appliedScale),
+    );
+    return client.requestDesktopSize(clamped.width, clamped.height);
+  }, []);
+
+  const scheduleInitialStageDesktopSizeSync = useCallback(() => {
+    if (initialAutoResizeTimerRef.current !== null) {
+      globalThis.clearTimeout(initialAutoResizeTimerRef.current);
+    }
+    initialAutoResizeTimerRef.current = globalThis.setTimeout(() => {
+      initialAutoResizeTimerRef.current = null;
+      syncStageDesktopSizeNow();
+    }, VNC_INITIAL_RESIZE_SYNC_DELAY_MS);
+  }, [syncStageDesktopSizeNow]);
+
+  const scheduleDebouncedStageDesktopSizeSync = useCallback(() => {
+    if (
+      statusRef.current !== 'Connected' ||
+      !rfbReadyRef.current ||
+      scaleModeRef.current !== 'fit' ||
+      !autoResizeEnabledRef.current
+    ) {
+      return;
+    }
+    if (autoResizeDebounceTimerRef.current !== null) {
+      globalThis.clearTimeout(autoResizeDebounceTimerRef.current);
+    }
+    autoResizeDebounceTimerRef.current = globalThis.setTimeout(() => {
+      autoResizeDebounceTimerRef.current = null;
+      syncStageDesktopSizeNow();
+    }, VNC_AUTO_RESIZE_DEBOUNCE_MS);
+  }, [syncStageDesktopSizeNow]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const stageEl = stageRef.current;
+    if (!stageEl) {
+      return;
+    }
+    if (status !== 'Connected' || !rfbReady || scaleMode !== 'fit' || !autoResizeEnabled) {
+      if (autoResizeDebounceTimerRef.current !== null) {
+        globalThis.clearTimeout(autoResizeDebounceTimerRef.current);
+        autoResizeDebounceTimerRef.current = null;
+      }
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      scheduleDebouncedStageDesktopSizeSync();
+    });
+    observer.observe(stageEl);
+
+    return () => {
+      observer.disconnect();
+      if (autoResizeDebounceTimerRef.current !== null) {
+        globalThis.clearTimeout(autoResizeDebounceTimerRef.current);
+        autoResizeDebounceTimerRef.current = null;
+      }
+    };
+  }, [autoResizeEnabled, rfbReady, scaleMode, scheduleDebouncedStageDesktopSizeSync, status]);
   const nativeCanvasStyle = useMemo(() => {
     if (scaleMode !== '1:1') {
       return undefined;
@@ -1266,7 +1437,38 @@ export function VncCanvasViewer({
       const ws = new WebSocket(connectUrl.toString(), ['binary']);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
-      let hadError = false;
+      let hadProtocolError = false;
+      let hadTransportError = false;
+      let hadHandshakeTimeout = false;
+      let initialExtDesktopSizeSynced = false;
+
+      const armHandshakeWatchdog = () => {
+        clearHandshakeWatchdogTimer();
+        handshakeWatchdogTimerRef.current = globalThis.setTimeout(() => {
+          handshakeWatchdogTimerRef.current = null;
+          if (wsRef.current !== ws || rfbReadyRef.current) {
+            return;
+          }
+          hadHandshakeTimeout = true;
+          const closeHandler = ws.onclose;
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            ws.close();
+          } catch {
+            // Ignore close error on stalled transport
+          }
+          if (typeof closeHandler === 'function') {
+            closeHandler.call(
+              ws,
+              { code: 4008, reason: 'RFB handshake timeout', wasClean: false } as CloseEvent,
+            );
+          }
+        }, RFB_HANDSHAKE_TIMEOUT_MS);
+      };
+      armHandshakeWatchdog();
 
       const trimmedAutoVncPassword = (autoVncPasswordRef.current ?? '').trim();
       const effectiveVncPassword =
@@ -1290,6 +1492,7 @@ export function VncCanvasViewer({
         },
         onFramebufferInit: ({ width, height, desktopName: name }) => {
           if (wsRef.current !== ws) return;
+          clearHandshakeWatchdogTimer();
           const canvas = canvasRef.current;
           if (canvas) {
             if (canvas.width !== width) {
@@ -1307,11 +1510,18 @@ export function VncCanvasViewer({
           setFbSize({ width, height });
           setDesktopName(name || null);
           setRfbReady(true);
+          statusRef.current = 'Connected';
           setStatus('Connected');
           setStatusDetail({
             zh: `RFB 3.8 握手完成 (${width}x${height}${name ? ` · ${name}` : ''})，鼠标与键盘实时交互已激活。`,
             en: `RFB 3.8 handshake complete (${width}x${height}${name ? ` · ${name}` : ''}). Interactive pointer & keyboard forwarding active.`,
           });
+          scheduleInitialStageDesktopSizeSync();
+        },
+        onExtendedDesktopSize: () => {
+          if (wsRef.current !== ws || initialExtDesktopSizeSynced) return;
+          initialExtDesktopSizeSynced = true;
+          scheduleInitialStageDesktopSizeSync();
         },
         onDesktopResize: (width, height) => {
           if (wsRef.current !== ws) return;
@@ -1353,6 +1563,7 @@ export function VncCanvasViewer({
               void writeHostClipboardText(
                 text,
                 profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
+                resolveLiveApi(),
               );
             }
           }
@@ -1401,6 +1612,7 @@ export function VncCanvasViewer({
               profileIdRef.current
                 ? { userInitiated: false, profileId: profileIdRef.current }
                 : { userInitiated: false },
+              resolveLiveApi(),
             ).then((hostText) => {
               if (
                 wsRef.current !== ws ||
@@ -1514,7 +1726,7 @@ export function VncCanvasViewer({
         },
         onError: (err) => {
           if (wsRef.current !== ws) return;
-          hadError = true;
+          hadProtocolError = true;
           rfbReadyRef.current = false;
           setRfbReady(false);
           setStatus('Disconnected');
@@ -1529,6 +1741,9 @@ export function VncCanvasViewer({
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        if (!rfbReadyRef.current) {
+          armHandshakeWatchdog();
+        }
         setStatus('Connected');
         setStatusDetail(
           remoteOverrideIgnored
@@ -1585,7 +1800,7 @@ export function VncCanvasViewer({
             })
             .catch((err) => {
               if (wsRef.current !== ws || rfbRef.current !== rfb) return;
-              hadError = true;
+              hadProtocolError = true;
               rfbReadyRef.current = false;
               setRfbReady(false);
               setStatus('Disconnected');
@@ -1608,7 +1823,7 @@ export function VncCanvasViewer({
 
       ws.onerror = () => {
         if (wsRef.current !== ws) return;
-        hadError = true;
+        hadTransportError = true;
         rfbReadyRef.current = false;
         setRfbReady(false);
         setStatus('Disconnected');
@@ -1620,6 +1835,7 @@ export function VncCanvasViewer({
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        clearHandshakeWatchdogTimer();
         releaseAllHeldKeys(true);
         clearTelemetryTimers();
         clearClipboardTimers();
@@ -1650,7 +1866,7 @@ export function VncCanvasViewer({
           isRunningRef.current &&
           hasRuntimeEndpointRef.current &&
           !manualDisconnectRef.current &&
-          !hadError &&
+          !hadProtocolError &&
           (everCompletedHandshakeRef.current || autoConnectRef.current);
 
         if (shouldAutoReconnect && reconnectAttemptRef.current < AUTO_RECONNECT_DELAYS_MS.length) {
@@ -1676,7 +1892,29 @@ export function VncCanvasViewer({
             }
             handleConnectRef.current(retryUrl, { isAutoRetry: true });
           }, delayMs);
-        } else if (!hadError) {
+        } else if (hadHandshakeTimeout) {
+          const exhaustedSuffixZh =
+            shouldAutoReconnect && reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
+              ? `（已达自动重连上限 ${AUTO_RECONNECT_DELAYS_MS.length} 次）`
+              : '';
+          const exhaustedSuffixEn =
+            shouldAutoReconnect && reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
+              ? ` (auto-reconnect limit of ${AUTO_RECONNECT_DELAYS_MS.length} attempts reached)`
+              : '';
+          setStatusDetail({
+            zh: `RFB 3.8 握手超时，连接已关闭${exhaustedSuffixZh}。`,
+            en: `RFB 3.8 handshake timed out; connection closed${exhaustedSuffixEn}.`,
+          });
+        } else if (
+          hadTransportError &&
+          shouldAutoReconnect &&
+          reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
+        ) {
+          setStatusDetail({
+            zh: `RFB WebSocket 连接失败或被目标端点拒绝（已达自动重连上限 ${AUTO_RECONNECT_DELAYS_MS.length} 次）。`,
+            en: `RFB WebSocket connection failed or was refused by target endpoint (auto-reconnect limit of ${AUTO_RECONNECT_DELAYS_MS.length} attempts reached).`,
+          });
+        } else if (!hadProtocolError && !hadTransportError) {
           const exhaustedSuffixZh =
             shouldAutoReconnect && reconnectAttemptRef.current >= AUTO_RECONNECT_DELAYS_MS.length
               ? `（已达自动重连上限 ${AUTO_RECONNECT_DELAYS_MS.length} 次）`
@@ -1757,7 +1995,7 @@ export function VncCanvasViewer({
       }
     };
     const reportPopoutError = (err: unknown) => {
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = formatBridgeErrorMessage(err);
       if (rfbReadyRef.current) {
         announceClipboardFeedback(
           t(`打开独立窗口失败：${reason}`, `Failed to open pop-out window: ${reason}`),
@@ -1807,6 +2045,7 @@ export function VncCanvasViewer({
     const ok = await writeHostClipboardText(
       fullGuestText,
       profileIdRef.current ? { profileId: profileIdRef.current } : undefined,
+      resolveLiveApi(),
     );
     if (ok) {
       lastHostClipboardRef.current = normalizeClipboardLineEndings(fullGuestText);
@@ -1892,7 +2131,7 @@ export function VncCanvasViewer({
           );
           return;
         } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
+          const reason = formatBridgeErrorMessage(err);
           announceClipboardFeedback(
             t(`翻译失败：${reason}`, `Translation failed: ${reason}`),
             false,
@@ -2107,6 +2346,7 @@ export function VncCanvasViewer({
         profileIdRef.current
           ? { userInitiated: true, profileId: profileIdRef.current }
           : { userInitiated: true },
+        resolveLiveApi(),
       ).then((hostText) => {
         if (!rfbReadyRef.current || rfbRef.current !== rfb) {
           pasteDrainingRef.current = false;
@@ -2127,7 +2367,12 @@ export function VncCanvasViewer({
     }
 
     runPastePayload(nextItem.text, Boolean(nextItem.restorePrevious));
-  }, [getRestorableClipboardSnapshot, recordTransientImeText, sendCtrlComboImmediate]);
+  }, [
+    getRestorableClipboardSnapshot,
+    recordTransientImeText,
+    resolveLiveApi,
+    sendCtrlComboImmediate,
+  ]);
 
   const sendOrEnqueueKeyEvent = useCallback(
     (down: boolean, keysym: number) => {
@@ -2277,6 +2522,7 @@ export function VncCanvasViewer({
   };
 
   const syncHostClipboardIfChanged = useCallback(() => {
+    const liveApi = resolveLiveApi();
     if (
       !rfbReadyRef.current ||
       !rfbRef.current ||
@@ -2284,7 +2530,7 @@ export function VncCanvasViewer({
       pasteDrainingRef.current ||
       inputQueueRef.current.length > 0 ||
       restoreClipboardTimerRef.current !== null ||
-      !hasHostClipboardReadSupport()
+      !hasHostClipboardReadSupport(liveApi)
     ) {
       return;
     }
@@ -2293,6 +2539,7 @@ export function VncCanvasViewer({
       profileIdRef.current
         ? { userInitiated: false, profileId: profileIdRef.current }
         : { userInitiated: false },
+      liveApi,
     ).then((hostText) => {
       if (
         !rfbReadyRef.current ||
@@ -2316,7 +2563,7 @@ export function VncCanvasViewer({
         activeRfb.sendCutText(normalized);
       }
     });
-  }, []);
+  }, [resolveLiveApi]);
 
   // Sync macOS host clipboard into VM whenever the VNC window regains focus
   useEffect(() => {
@@ -2524,6 +2771,9 @@ export function VncCanvasViewer({
   }, [getCanvasCoords, releaseAllHeldKeys]);
 
   const showTransientDropNotice = (tone: 'busy' | 'ok' | 'err', text: string, ttlMs = 3400) => {
+    if (unmountedRef.current) {
+      return;
+    }
     if (fileDropNoticeTimerRef.current !== null) {
       globalThis.clearTimeout(fileDropNoticeTimerRef.current);
       fileDropNoticeTimerRef.current = null;
@@ -2532,7 +2782,9 @@ export function VncCanvasViewer({
     if (tone !== 'busy') {
       fileDropNoticeTimerRef.current = globalThis.setTimeout(() => {
         fileDropNoticeTimerRef.current = null;
-        setFileDropNotice(null);
+        if (!unmountedRef.current) {
+          setFileDropNotice(null);
+        }
       }, ttlMs);
     }
   };
@@ -2703,8 +2955,10 @@ export function VncCanvasViewer({
           );
         }
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        const cleanMsg = rawMsg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '');
+        const cleanMsg = formatBridgeErrorMessage(
+          err,
+          t('文件拖入失败', 'Failed to drop files into VM'),
+        );
         showTransientDropNotice('err', cleanMsg, 5000);
       }
     })();
@@ -3005,7 +3259,7 @@ export function VncCanvasViewer({
       !e.shiftKey &&
       e.key.toLowerCase() === 'v' &&
       autoClipboardSyncRef.current &&
-      hasHostClipboardReadSupport()
+      hasHostClipboardReadSupport(resolveLiveApi())
     ) {
       e.preventDefault();
       releaseHeldKeysOrdered();
@@ -3256,18 +3510,35 @@ export function VncCanvasViewer({
 
   const localizedStatus = getLocalizedStatusLabel(status);
 
+  const rootViewerClass = popoutMode
+    ? 'vnc-viewer vnc-viewer--popout'
+    : streamlinedWorkbenchMode
+      ? 'vnc-viewer vnc-viewer--streamlined'
+      : 'vnc-viewer';
+
+  const toolbarClass = popoutMode
+    ? 'vnc-viewer__toolbar vnc-viewer__toolbar--popout'
+    : streamlinedWorkbenchMode
+      ? 'vnc-viewer__toolbar vnc-viewer__toolbar--streamlined'
+      : 'vnc-viewer__toolbar';
+
   return (
     <div
       ref={viewerRootRef}
-      className={popoutMode ? 'vnc-viewer vnc-viewer--popout' : 'vnc-viewer'}
+      className={rootViewerClass}
       aria-label={t('RFB VNC 远程桌面视口 (RFB VNC Remote Desktop Viewport)', 'RFB VNC Remote Desktop Viewport')}
     >
-      <div className={popoutMode ? 'vnc-viewer__toolbar vnc-viewer__toolbar--popout' : 'vnc-viewer__toolbar'}>
+      <div className={toolbarClass}>
         <div className="badge-row">
           <Monitor size={14} aria-hidden="true" />
           <strong className="vnc-viewer__heading">
             {popoutMode && profileName ? (
               `${profileName} · Claude Desktop`
+            ) : streamlinedWorkbenchMode ? (
+              <>
+                {profileName ? `${profileName} · Claude Desktop` : 'Claude Desktop'}
+                <span className="sr-only"> Linux Guest RFB / VNC Viewport</span>
+              </>
             ) : isEn ? (
               'Linux Guest RFB / VNC Viewport'
             ) : (
@@ -3291,8 +3562,10 @@ export function VncCanvasViewer({
           <span className="badge mono">
             {activeWidth}×{activeHeight}
           </span>
-          {!popoutMode ? <span className="badge">{runtimeMode}</span> : null}
-          {rfbReady ? (
+          {!popoutMode && !streamlinedWorkbenchMode ? (
+            <span className="badge">{runtimeMode}</span>
+          ) : null}
+          {!streamlinedWorkbenchMode && rfbReady ? (
             <span
               className="badge badge--ok mono"
               data-testid="vnc-rfb-telemetry"
@@ -3300,12 +3573,14 @@ export function VncCanvasViewer({
             >
               RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
             </span>
-          ) : status === 'Connected' ? (
+          ) : !streamlinedWorkbenchMode && status === 'Connected' ? (
             <span className="badge badge--ok mono">
               {t(`帧数: ${frameCount}`, `Frames: ${frameCount}`)}
             </span>
           ) : null}
-          {popoutMode && !showPopoutTools && clipboardFeedback ? (
+          {((popoutMode && !showPopoutTools) ||
+            (streamlinedWorkbenchMode && !showStreamlinedTools)) &&
+          clipboardFeedback ? (
             <span
               className="badge badge--cyan"
               role="status"
@@ -3327,14 +3602,22 @@ export function VncCanvasViewer({
               type="button"
               className="pill-btn"
               aria-pressed={scaleMode === 'fit'}
-              onClick={() => setScaleMode('fit')}
+              onClick={() => {
+                scaleModeRef.current = 'fit';
+                setScaleMode('fit');
+                scheduleDebouncedStageDesktopSizeSync();
+              }}
             >
               <Minimize2 size={11} aria-hidden="true" />{' '}
               {isEn ? (
                 'Fit'
+              ) : streamlinedWorkbenchMode ? (
+                <>
+                  适配<span className="sr-only"> 缩放适配 (Fit)</span>
+                </>
               ) : (
                 <>
-                  自适应<span className="sr-only"> (Fit)</span>
+                  缩放适配<span className="sr-only"> (Fit)</span>
                 </>
               )}
             </button>
@@ -3342,21 +3625,101 @@ export function VncCanvasViewer({
               type="button"
               className="pill-btn"
               aria-pressed={scaleMode === '1:1'}
-              onClick={() => setScaleMode('1:1')}
+              onClick={() => {
+                scaleModeRef.current = '1:1';
+                setScaleMode('1:1');
+              }}
             >
               <Maximize2 size={11} aria-hidden="true" /> 1:1
             </button>
-          </div>
-
-          {!popoutMode && onOpenPopout && isRunning && Boolean(wsEndpoint) ? (
             <button
               type="button"
-              className="btn btn--sm btn--primary"
+              className="pill-btn"
+              data-testid="vnc-auto-resize-toggle"
+              aria-pressed={autoResizeEnabled}
+              onClick={() => {
+                const next = !autoResizeEnabled;
+                autoResizeEnabledRef.current = next;
+                setAutoResizeEnabled(next);
+                if (next) {
+                  scheduleDebouncedStageDesktopSizeSync();
+                } else if (autoResizeDebounceTimerRef.current !== null) {
+                  globalThis.clearTimeout(autoResizeDebounceTimerRef.current);
+                  autoResizeDebounceTimerRef.current = null;
+                }
+              }}
+              title={t(
+                '动态调整虚拟机 Xvnc 分辨率以 100% 适配当前窗口/分屏视口（消除黑边）；点击可锁定固定分辨率',
+                'Dynamically adapt guest Xvnc resolution to fill viewport with zero letterbox bars, or lock fixed resolution',
+              )}
+            >
+              {autoResizeEnabled
+                ? t('自适应', 'Auto-Resize')
+                : t('固定分辨率', 'Fixed Res')}
+            </button>
+          </div>
+
+          {streamlinedWorkbenchMode ? (
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="vnc-clipboard-ime-toggle"
+              aria-pressed={showStreamlinedTools}
+              onClick={() => setShowStreamlinedTools((prev) => !prev)}
+              title={t(
+                '展开/收起剪贴板同步与中文输入法辅助面板（默认 ⌘C/⌘V 与 macOS 输入法已自动直通）',
+                'Toggle clipboard sync & Chinese IME helper panel (Cmd+C/V & macOS IME work automatically)',
+              )}
+            >
+              <Clipboard size={11} aria-hidden="true" />{' '}
+              {isEn ? (
+                'Clipboard'
+              ) : (
+                <>
+                  剪贴板<span className="sr-only">与中文输入 (Clipboard &amp; IME)</span>
+                </>
+              )}
+            </button>
+          ) : null}
+
+          {canUseTranslation ? (
+            <button
+              type="button"
+              className="pill-btn"
+              aria-pressed={showTranslationDrawer}
+              data-testid="vnc-translation-drawer-toggle"
+              onClick={() => setShowTranslationDrawer((prev) => !prev)}
+              title={t('展开/收起双向翻译抽屉', 'Toggle bidirectional translation drawer')}
+            >
+              <Languages size={11} aria-hidden="true" />{' '}
+              {streamlinedWorkbenchMode ? (
+                isEn ? (
+                  'Translate'
+                ) : (
+                  <>
+                    翻译<span className="sr-only"> (双向翻译 · Translator)</span>
+                  </>
+                )
+              ) : (
+                t('译文抽屉', 'Translator')
+              )}
+            </button>
+          ) : null}
+
+          {extraToolbarActions}
+
+          {!popoutMode && onOpenPopout && isRunning && (Boolean(wsEndpoint) || streamlinedWorkbenchMode) ? (
+            <button
+              type="button"
+              className={streamlinedWorkbenchMode ? 'btn btn--sm' : 'btn btn--sm btn--primary'}
+              data-testid="vnc-open-popout-btn"
               onClick={handleOpenPopout}
               title={t('打开独立大窗口并自动连接 Claude Desktop', 'Open dedicated large window and auto-connect Claude Desktop')}
             >
               <ExternalLink size={12} aria-hidden="true" />
-              {isEn ? (
+              {streamlinedWorkbenchMode ? (
+                t('独立大窗', 'Pop-out')
+              ) : isEn ? (
                 'Pop-out Window'
               ) : (
                 <>
@@ -3404,21 +3767,7 @@ export function VncCanvasViewer({
             </button>
           ) : null}
 
-          {canUseTranslation ? (
-            <button
-              type="button"
-              className="pill-btn"
-              aria-pressed={showTranslationDrawer}
-              data-testid="vnc-translation-drawer-toggle"
-              onClick={() => setShowTranslationDrawer((prev) => !prev)}
-              title={t('展开/收起双向翻译抽屉', 'Toggle bidirectional translation drawer')}
-            >
-              <Languages size={11} aria-hidden="true" />{' '}
-              {t('译文抽屉', 'Translator')}
-            </button>
-          ) : null}
-
-          {!popoutMode && compactManagedControls ? (
+          {!popoutMode && !streamlinedWorkbenchMode && compactManagedControls ? (
             <button
               type="button"
               className="pill-btn"
@@ -3445,7 +3794,172 @@ export function VncCanvasViewer({
             {isFullscreen ? t('退出全屏', 'Exit Fullscreen') : t('全屏', 'Fullscreen')}
           </button>
 
-          {isActiveSocket ? (
+          {streamlinedWorkbenchMode ? (
+            <details
+              className="vnc-advanced-details"
+              data-testid="vnc-advanced-settings-details"
+            >
+              <summary className="pill-btn vnc-advanced-details__summary">
+                <SlidersHorizontal size={11} aria-hidden="true" />{' '}
+                {isEn ? (
+                  <>
+                    Advanced<span className="sr-only"> Connection Settings</span>
+                  </>
+                ) : (
+                  <>
+                    高级设置<span className="sr-only"> (高级连接设置 · Advanced Connection Settings)</span>
+                  </>
+                )}
+              </summary>
+              <div className="vnc-advanced-details__panel">
+                {rfbReady ? (
+                  <div className="badge-row">
+                    <span
+                      className="badge badge--ok mono"
+                      data-testid="vnc-rfb-telemetry"
+                      title={desktopName ?? undefined}
+                    >
+                      RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
+                    </span>
+                  </div>
+                ) : null}
+                <div className="field">
+                  <label htmlFor={endpointInputId} className="field__label">
+                    {t('RFB / WebSocket 端点', 'RFB / WebSocket Endpoint')}
+                  </label>
+                  <input
+                    id={endpointInputId}
+                    className="input input--mono"
+                    placeholder="ws://127.0.0.1:6080/websockify or vnc://127.0.0.1:5900"
+                    value={targetUrl}
+                    onChange={(e) => setTargetUrl(e.target.value)}
+                    disabled={isActiveSocket}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor={tokenInputId} className="field__label">
+                    <Lock size={11} aria-hidden="true" />{' '}
+                    {t(
+                      'Bearer Token（可选覆盖 · 仅存内存）',
+                      'Bearer Token (Optional Override · In-Memory Only)',
+                    )}
+                  </label>
+                  <input
+                    id={tokenInputId}
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="input input--mono"
+                    placeholder={
+                      wsToken
+                        ? t('已自动挂载桥接令牌', 'Auto-wired bridge token')
+                        : t('可选 RFB 网关令牌', 'Optional RFB gateway token')
+                    }
+                    value={overrideToken}
+                    onChange={(e) => setOverrideToken(e.target.value)}
+                    disabled={isActiveSocket}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor={vncPasswordInputId} className="field__label">
+                    <KeyRound size={11} aria-hidden="true" />{' '}
+                    {isEn ? (
+                      'VNC Password (VncAuth · Optional)'
+                    ) : (
+                      <>
+                        VNC 密码<span className="sr-only"> (VncAuth · Optional)</span>
+                      </>
+                    )}
+                  </label>
+                  <input
+                    id={vncPasswordInputId}
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="input input--mono"
+                    placeholder={
+                      autoVncPassword
+                        ? t('已自动挂载 VncAuth 密钥', 'Auto-wired VncAuth password')
+                        : t('可选 SecurityType 2 密码', 'Optional SecurityType 2 password')
+                    }
+                    value={vncPassword}
+                    onChange={(e) => setVncPassword(e.target.value)}
+                    disabled={isActiveSocket}
+                  />
+                </div>
+
+                <div className="vnc-advanced-details__footer">
+                  <div
+                    className="segmented-control"
+                    role="group"
+                    aria-label={t('光标样式 (Cursor style)', 'Cursor style')}
+                  >
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="vnc-cursor-dot"
+                      aria-pressed={cursorStyle === 'dot'}
+                      onClick={() => setCursorStyle('dot')}
+                    >
+                      {t('圆点', 'Dot')}
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="vnc-cursor-pointer"
+                      aria-pressed={cursorStyle === 'pointer'}
+                      onClick={() => setCursorStyle('pointer')}
+                    >
+                      {t('箭头', 'Pointer')}
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="vnc-cursor-crosshair"
+                      aria-pressed={cursorStyle === 'crosshair'}
+                      onClick={() => setCursorStyle('crosshair')}
+                    >
+                      {t('十字', 'Crosshair')}
+                    </button>
+                  </div>
+
+                  {isActiveSocket ? (
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--danger"
+                      onClick={handleDisconnect}
+                    >
+                      <Unplug size={12} aria-hidden="true" />
+                      {isEn ? (
+                        'Disconnect'
+                      ) : (
+                        <>
+                          断开<span className="sr-only"> (Disconnect)</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--primary"
+                      onClick={() => handleConnect()}
+                    >
+                      <Plug size={12} aria-hidden="true" />
+                      {isEn ? (
+                        'Connect VNC'
+                      ) : (
+                        <>
+                          连接 VNC<span className="sr-only"> (Connect)</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </details>
+          ) : isActiveSocket ? (
             <button
               type="button"
               className="btn btn--sm btn--danger"
@@ -3479,7 +3993,7 @@ export function VncCanvasViewer({
         </div>
       </div>
 
-      {!popoutMode && (!compactManagedControls || showManualConnectionControls) ? (
+      {!popoutMode && !streamlinedWorkbenchMode && (!compactManagedControls || showManualConnectionControls) ? (
         <div className="vnc-viewer__controls">
         <div className="field" style={{ flex: 2, minInlineSize: '220px' }}>
           <label htmlFor={endpointInputId} className="field__label">
@@ -3556,7 +4070,9 @@ export function VncCanvasViewer({
         </div>
       ) : null}
 
-      {rfbReady && (!popoutMode || showPopoutTools) ? (
+      {(streamlinedWorkbenchMode
+        ? showStreamlinedTools
+        : rfbReady && (!popoutMode || showPopoutTools)) ? (
         <div
           className="vnc-clipboard"
           role="region"
@@ -3739,39 +4255,41 @@ export function VncCanvasViewer({
                 <Keyboard size={12} aria-hidden="true" />
                 {t('发送 Ctrl+Alt+Del', 'Send Ctrl+Alt+Del')}
               </button>
-              <div
-                className="segmented-control"
-                role="group"
-                aria-label={t('光标样式 (Cursor style)', 'Cursor style')}
-              >
-                <button
-                  type="button"
-                  className="pill-btn"
-                  data-testid="vnc-cursor-dot"
-                  aria-pressed={cursorStyle === 'dot'}
-                  onClick={() => setCursorStyle('dot')}
+              {!streamlinedWorkbenchMode ? (
+                <div
+                  className="segmented-control"
+                  role="group"
+                  aria-label={t('光标样式 (Cursor style)', 'Cursor style')}
                 >
-                  {t('圆点', 'Dot')}
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  data-testid="vnc-cursor-pointer"
-                  aria-pressed={cursorStyle === 'pointer'}
-                  onClick={() => setCursorStyle('pointer')}
-                >
-                  {t('箭头', 'Pointer')}
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  data-testid="vnc-cursor-crosshair"
-                  aria-pressed={cursorStyle === 'crosshair'}
-                  onClick={() => setCursorStyle('crosshair')}
-                >
-                  {t('十字', 'Crosshair')}
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="vnc-cursor-dot"
+                    aria-pressed={cursorStyle === 'dot'}
+                    onClick={() => setCursorStyle('dot')}
+                  >
+                    {t('圆点', 'Dot')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="vnc-cursor-pointer"
+                    aria-pressed={cursorStyle === 'pointer'}
+                    onClick={() => setCursorStyle('pointer')}
+                  >
+                    {t('箭头', 'Pointer')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="vnc-cursor-crosshair"
+                    aria-pressed={cursorStyle === 'crosshair'}
+                    onClick={() => setCursorStyle('crosshair')}
+                  >
+                    {t('十字', 'Crosshair')}
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -3907,17 +4425,38 @@ export function VncCanvasViewer({
                 </>
               )}
             </span>
-            <p className="vnc-viewer__overlay-title mono">
-              {hostname} · {displayTargetUrl}
-            </p>
-            <p className="vnc-viewer__overlay-desc">
-              {isEn ? statusDetail.en : statusDetail.zh}
-            </p>
+            {!streamlinedWorkbenchMode || isRunning ? (
+              <p className="vnc-viewer__overlay-title mono">
+                {hostname} · {displayTargetUrl}
+              </p>
+            ) : null}
+            {!streamlinedWorkbenchMode || isRunning ? (
+              <p className="vnc-viewer__overlay-desc">
+                {isEn ? statusDetail.en : statusDetail.zh}
+              </p>
+            ) : (
+              <p className="vnc-viewer__overlay-title">
+                {t('实例未运行', 'Instance Stopped')}
+              </p>
+            )}
             {status === 'Disconnected' || reconnectingState !== null ? (
               <div className="toolbar-group" style={{ justifyContent: 'center' }}>
+                {!isRunning && onLaunchRuntime ? (
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--success"
+                    data-testid="vnc-overlay-launch-runtime-btn"
+                    onClick={onLaunchRuntime}
+                  >
+                    {t('启动实例', 'Start Instance')}
+                  </button>
+                ) : null}
+                {(!streamlinedWorkbenchMode || isRunning) ? (
                 <button
                   type="button"
-                  className="btn btn--sm btn--primary"
+                  className={
+                    !isRunning && onLaunchRuntime ? 'btn btn--sm' : 'btn btn--sm btn--primary'
+                  }
                   data-testid="vnc-overlay-reconnect-btn"
                   onClick={handleReconnectNow}
                 >
@@ -3930,6 +4469,7 @@ export function VncCanvasViewer({
                     </>
                   )}
                 </button>
+                ) : null}
                 {reconnectingState !== null ? (
                   <button
                     type="button"
@@ -3948,24 +4488,30 @@ export function VncCanvasViewer({
                 ) : null}
               </div>
             ) : null}
-            <div className="badge-row" style={{ justifyContent: 'center' }}>
-              <span className="badge">
-                {t(
-                  `缩放：${scaleMode === 'fit' ? '自适应视口' : '1:1 原始像素'}`,
-                  `Scale: ${scaleMode === 'fit' ? 'Fit Viewport' : '1:1 Pixel'}`,
-                )}
-              </span>
-              <span className="badge">{t('密钥零回显保护', 'Zero Secret Echo')}</span>
-            </div>
+            {!streamlinedWorkbenchMode ? (
+              <div className="badge-row" style={{ justifyContent: 'center' }}>
+                <span className="badge">
+                  {t(
+                    `缩放：${scaleMode === 'fit' ? '自适应视口' : '1:1 原始像素'}`,
+                    `Scale: ${scaleMode === 'fit' ? 'Fit Viewport' : '1:1 Pixel'}`,
+                  )}
+                </span>
+                <span className="badge">{t('密钥零回显保护', 'Zero Secret Echo')}</span>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>
 
       {canUseTranslation && showTranslationDrawer && profileId && liveApiForRender ? (
         <div
-          className="vnc-viewer__translation-drawer"
+          className={
+            streamlinedWorkbenchMode
+              ? 'vnc-viewer__translation-drawer vnc-viewer__translation-drawer--floating'
+              : 'vnc-viewer__translation-drawer'
+          }
           data-testid="vnc-translation-drawer-panel"
-          style={{ marginTop: '0.5rem' }}
+          style={streamlinedWorkbenchMode ? undefined : { marginTop: '0.5rem' }}
         >
           <TranslationDrawer
             profileId={profileId}

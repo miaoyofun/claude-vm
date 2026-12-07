@@ -38,6 +38,12 @@ export const GraphicsBackendSchema = z.enum([
 ]);
 export type GraphicsBackend = z.infer<typeof GraphicsBackendSchema>;
 
+export const OsPersonaSchema = z.enum(['macos', 'windows', 'linux']);
+export type OsPersona = z.infer<typeof OsPersonaSchema>;
+
+export const EgressLockModeSchema = z.enum(['strict-ip', 'strict-asn-tz', 'country-tz']);
+export type EgressLockMode = z.infer<typeof EgressLockModeSchema>;
+
 const FORBIDDEN_HOSTNAME_PREFIXES = [
   'claude',
   'cage',
@@ -180,6 +186,7 @@ export const FingerprintIdentitySchema = z
     hardwareUuid: z.string().uuid(),
     macAddress: LocallyAdministeredUnicastMacSchema,
     gatewayMacAddress: LocallyAdministeredUnicastMacSchema,
+    osPersona: OsPersonaSchema.optional(),
     smbios: SmbiosIdentitySchema,
     guestUsers: GuestUsersSchema,
     audioDevice: AudioDeviceIdentitySchema,
@@ -287,6 +294,9 @@ export const ProxyNodeSchema = z.object({
   secretRefId: z.string().nullable().default(null),
   latencyMs: z.number().nullable().default(null),
   lastError: z.string().nullable().default(null),
+  verifiedExitIp: z.string().nullable().default(null),
+  verifiedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+  verifiedTimezone: z.string().nullable().default(null),
 });
 export type ProxyNode = z.infer<typeof ProxyNodeSchema>;
 
@@ -307,12 +317,23 @@ export const ProxySourceKindSchema = z.enum([
 ]);
 export type ProxySourceKind = z.infer<typeof ProxySourceKindSchema>;
 
+export const SubscriptionQuotaInfoSchema = z.object({
+  uploadBytes: z.number().int().nonnegative().nullable().default(null),
+  downloadBytes: z.number().int().nonnegative().nullable().default(null),
+  totalBytes: z.number().int().nonnegative().nullable().default(null),
+  expireAt: z.string().datetime().nullable().default(null),
+});
+export type SubscriptionQuotaInfo = z.infer<typeof SubscriptionQuotaInfoSchema>;
+
 export const ProxySourceSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   kind: ProxySourceKindSchema,
   nodeCount: z.number().int().nonnegative(),
   secretRefId: z.string().nullable().default(null),
+  autoRefreshMinutes: z.number().int().min(0).max(10080).default(0),
+  lastRefreshError: z.string().nullable().default(null),
+  subscriptionQuota: SubscriptionQuotaInfoSchema.nullable().default(null),
   updatedAt: z.string().datetime(),
 });
 export type ProxySource = z.infer<typeof ProxySourceSchema>;
@@ -321,6 +342,9 @@ export const ProxyBindingSchema = z.object({
   mode: z.enum(['node', 'chain']).default('node'),
   targetId: z.string().nullable().default(null),
   expectedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
+  egressLockMode: EgressLockModeSchema.default('strict-asn-tz'),
+  enableSameTzFailover: z.boolean().default(false),
+  standbyNodeIds: z.array(z.string().min(1)).max(8).default([]),
   dedicatedMixedPort: z.number().int().min(1024).max(65535),
   dedicatedDnsPort: z.number().int().min(1024).max(65535),
 });
@@ -337,6 +361,14 @@ export const RemoteVpsConfigSchema = z.object({
 });
 export type RemoteVpsConfig = z.infer<typeof RemoteVpsConfigSchema>;
 
+export const AccountTelemetrySourceSchema = z.enum([
+  'manual',
+  'cdp-headers',
+  'web-usage-api',
+  'guest-credentials',
+]);
+export type AccountTelemetrySource = z.infer<typeof AccountTelemetrySourceSchema>;
+
 export const ClaudeAccountMetaSchema = z.object({
   email: z.string().email().nullable().default(null),
   plan: z.string().nullable().default(null),
@@ -347,6 +379,9 @@ export const ClaudeAccountMetaSchema = z.object({
   fiveHourUsagePercent: z.number().min(0).max(100).default(0),
   sevenDayUsagePercent: z.number().min(0).max(100).default(0),
   quotaResetAt: z.string().datetime().nullable().default(null),
+  rateLimitedUntil: z.string().datetime().nullable().default(null),
+  lastTelemetryAt: z.string().datetime().nullable().default(null),
+  telemetrySource: AccountTelemetrySourceSchema.default('manual'),
   activeSessionCount: z.number().int().nonnegative().default(0),
 });
 export type ClaudeAccountMeta = z.infer<typeof ClaudeAccountMetaSchema>;
