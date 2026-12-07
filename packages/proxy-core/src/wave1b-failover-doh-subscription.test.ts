@@ -4,7 +4,11 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import YAML from 'yaml';
-import { ProxyNodeSchema, type ProxyNode } from '@claudedeck/shared';
+import {
+  ProxyNodeSchema,
+  isSelfReferentialProxyLoopback,
+  type ProxyNode,
+} from '@claudedeck/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MihomoSidecarManager,
@@ -16,16 +20,23 @@ import {
   selectSafeSameTzStandbyNodes,
 } from './index.js';
 
-function getFreeLocalPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
+async function getFreeLocalPort(): Promise<number> {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const candidateHint = attempt === 0 ? 0 : 40000 + Math.floor(Math.random() * 20000);
+    const port = await new Promise<number>((resolve) => {
+      const srv = net.createServer();
+      srv.once('error', () => resolve(0));
+      srv.listen(candidateHint, '127.0.0.1', () => {
+        const addr = srv.address();
+        const bound = typeof addr === 'object' && addr !== null ? addr.port : 0;
+        srv.close(() => resolve(bound));
+      });
     });
-  });
+    if (port > 0 && !isSelfReferentialProxyLoopback('127.0.0.1', port)) {
+      return port;
+    }
+  }
+  throw new Error('Failed to allocate non-reserved loopback port for test');
 }
 
 function makeVerifiedNode(
@@ -598,8 +609,10 @@ setInterval(() => {}, 10000);
         clientSock.on('error', () => upstream.destroy());
       });
       servers.push(upstreamProxy);
-      const upstreamPort = await new Promise<number>((resolve) => {
-        upstreamProxy.listen(0, '127.0.0.1', () => {
+      const freeUpstreamPort = await getFreeLocalPort();
+      const upstreamPort = await new Promise<number>((resolve, reject) => {
+        upstreamProxy.once('error', reject);
+        upstreamProxy.listen(freeUpstreamPort, '127.0.0.1', () => {
           resolve((upstreamProxy.address() as net.AddressInfo).port);
         });
       });
