@@ -15,16 +15,21 @@ import {
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallLimaInput,
   type InstallMihomoInput,
   type IsolatedWindowInfo,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
+  type LimaInstallInfo,
+  type LimaInstallResult,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PrepareBaseVmInput,
+  type PrepareBaseVmResult,
   type Profile,
   type ProfileDiagnosticsReport,
   type ProfileTranslationStreamSnapshot,
@@ -201,6 +206,15 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   },
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_HOST_CAPABILITIES);
+  },
+  getLimaInstallInfo(): Promise<LimaInstallInfo> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_LIMA_INSTALL_INFO);
+  },
+  installLimaRuntime(input?: InstallLimaInput): Promise<LimaInstallResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_INSTALL_LIMA, input);
+  },
+  prepareLimaBaseVm(input?: Partial<PrepareBaseVmInput>): Promise<PrepareBaseVmResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_PREPARE_BASE_VM, input);
   },
 
   openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo> {

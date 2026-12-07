@@ -13,12 +13,18 @@ import {
   GeoAlignmentStateSchema,
   HostnameSchema,
   IPC_CHANNELS,
+  InstallLimaInputSchema,
+  InstallMihomoInputSchema,
+  LimaInstallInfoSchema,
+  LimaInstallResultSchema,
   LocallyAdministeredUnicastMacSchema,
   MAX_AUTO_PARSE_LINES,
   MAX_AUTO_PROXY_LINES,
   MAX_BACKUP_PAYLOAD_BYTES,
   MountSecurityError,
   OpenHostTerminalResultSchema,
+  PrepareBaseVmInputSchema,
+  PrepareBaseVmResultSchema,
   ProfileSchema,
   ProfileTranslationStreamSnapshotSchema,
   ProxyChainSchema,
@@ -2634,16 +2640,19 @@ describe('@claudedeck/shared security invariants', () => {
   });
 
   describe('v0.1.5 Translation & Host-Terminal schemas, IPC contracts, and security hardening', () => {
-    it('exposes all 54 unique IPC_CHANNELS and validates v0.1.5 translation + host-terminal + VNC control/drop schemas', () => {
+    it('exposes all 57 unique IPC_CHANNELS and validates translation, host-terminal, VNC drop, and Lima onboarding schemas', () => {
       const channelKeys = Object.keys(IPC_CHANNELS);
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelKeys).toHaveLength(54);
-      expect(new Set(channelValues).size).toBe(54);
+      expect(channelKeys).toHaveLength(57);
+      expect(new Set(channelValues).size).toBe(57);
 
       expect(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL).toBe(
         'claudedeck:runtime:open-host-terminal',
       );
       expect(IPC_CHANNELS.RUNTIME_DROP_VNC_FILES).toBe('claudedeck:runtime:drop-vnc-files');
+      expect(IPC_CHANNELS.RUNTIME_LIMA_INSTALL_INFO).toBe('claudedeck:runtime:lima-install-info');
+      expect(IPC_CHANNELS.RUNTIME_INSTALL_LIMA).toBe('claudedeck:runtime:install-lima');
+      expect(IPC_CHANNELS.RUNTIME_PREPARE_BASE_VM).toBe('claudedeck:runtime:prepare-base-vm');
       expect(IPC_CHANNELS.TRANSLATION_GET_STATE).toBe('claudedeck:translation:get-state');
       expect(IPC_CHANNELS.TRANSLATION_UPDATE_SETTINGS).toBe(
         'claudedeck:translation:update-settings',
@@ -3121,6 +3130,56 @@ describe('@claudedeck/shared security invariants', () => {
       expect(boundaryDetail).toContain('/workspace/projects/al-proj');
       expect(boundaryDetail).toContain('C:\\Users\\Alice\\other');
       expect(boundaryDetail).not.toContain('al-projice');
+    });
+
+    it('validates Lima onboarding schemas and usePinnedOfficialRelease option', () => {
+      expect(
+        InstallMihomoInputSchema.parse({ usePinnedOfficialRelease: true }),
+      ).toEqual({ usePinnedOfficialRelease: true });
+
+      const limaInfo = LimaInstallInfoSchema.parse({
+        installed: false,
+        binaryPath: null,
+        managedInstallSupported: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        pinnedVersion: 'v2.3.0',
+        recommendedAssetName: 'lima-2.3.0-Darwin-arm64.tar.gz',
+        recommendedReleaseUrl:
+          'https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz',
+        targetInstallDir: '/tmp/claude-vm/lima',
+        brewCommand: 'brew install lima',
+        baseVmName: 'claudedeck-base',
+        baseVmStatus: 'not-created',
+      });
+      expect(limaInfo.baseVmStatus).toBe('not-created');
+
+      expect(InstallLimaInputSchema.parse({ usePinnedOfficialRelease: true })).toEqual({
+        usePinnedOfficialRelease: true,
+      });
+      expect(InstallLimaInputSchema.safeParse({ expectedSha256: 'bad' }).success).toBe(false);
+
+      const limaRes = LimaInstallResultSchema.parse({
+        installed: true,
+        binaryPath: '/tmp/claude-vm/lima/bin/limactl',
+        installRootDir: '/tmp/claude-vm/lima',
+        version: 'v2.3.0',
+        sha256: 'b'.repeat(64),
+        bytesWritten: 34_628_480,
+        installedAt: new Date().toISOString(),
+      });
+      expect(limaRes.installed).toBe(true);
+
+      expect(PrepareBaseVmInputSchema.parse({})).toEqual({ installGuestPackages: true });
+      const vmRes = PrepareBaseVmResultSchema.parse({
+        ready: true,
+        vmName: 'claudedeck-base',
+        vmStatus: 'running',
+        guestPackagesReady: true,
+        preparedAt: new Date().toISOString(),
+        detail: 'Debian 13 base VM ready.',
+      });
+      expect(vmRes.ready).toBe(true);
     });
   });
 });

@@ -415,15 +415,15 @@ describe('@claudedeck/cli', () => {
       const verRes = await runCliCommand(['--version']);
       expect(verRes.exitCode).toBe(0);
       expect(verRes.stdout).toBe(`claude-vm v${CLI_VERSION}\n`);
-      expect(CLI_VERSION).toBe('0.1.6');
+      expect(CLI_VERSION).toBe('0.1.7');
 
       const badRes = await runCliCommand(['nonexistent-cmd']);
       expect(badRes.exitCode).toBe(2);
       expect(badRes.stderr).toContain('Unknown command');
     });
 
-    it('keeps CLI_VERSION === 0.1.6 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
-      expect(CLI_VERSION).toBe('0.1.6');
+    it('keeps CLI_VERSION === 0.1.7 in lockstep across root, apps/*, and all packages/* package.json files', async () => {
+      expect(CLI_VERSION).toBe('0.1.7');
 
       const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
       const relativePackageJsonPaths = [
@@ -456,7 +456,7 @@ describe('@claudedeck/cli', () => {
           name?: string;
           version?: string;
         };
-        expect(parsed.version, `${relPath} version`).toBe('0.1.6');
+        expect(parsed.version, `${relPath} version`).toBe('0.1.7');
         expect(parsed.version, `${relPath} matches CLI_VERSION`).toBe(CLI_VERSION);
       }
     });
@@ -1950,6 +1950,91 @@ describe('@claudedeck/cli', () => {
       expect(insecureToolsCheck?.detail).not.toContain('<redacted-home>/claudedeck-data/bin/mihomo');
       expect(insecureToolsCheck?.detail).not.toContain('INSECURE_MIHOMO_EXECUTED');
       expect(insecureToolsCheck?.detail).not.toContain('INSECURE_LEGACY_EXECUTED');
+    });
+
+    it('discovers managed <dataDir>/lima/bin/limactl with safe 0700/0755 permissions and ignores world/group-writable 0777 <dataDir>/lima/bin on POSIX', async () => {
+      const fakeHome = await makeTempDir('claudedeck-doctor-managed-lima-home-');
+      const realFakeHome = await fsp.realpath(fakeHome);
+      const dataDir = path.join(fakeHome, 'claudedeck-data');
+      const limaDir = path.join(dataDir, 'lima');
+      const limaBinDir = path.join(limaDir, 'bin');
+      const isolatedStdBinDir = path.join(fakeHome, 'empty-std-bin');
+
+      await fsp.mkdir(limaBinDir, { recursive: true, mode: 0o755 });
+      await fsp.mkdir(isolatedStdBinDir, { recursive: true, mode: 0o700 });
+      await fsp.chmod(dataDir, 0o700);
+      await fsp.chmod(limaDir, 0o700);
+      await fsp.chmod(limaBinDir, 0o755);
+
+      await writeStateFixture(dataDir, { profiles: [] });
+      await fsp.chmod(path.join(dataDir, 'state.json'), 0o600);
+
+      const isWin = process.platform === 'win32';
+      const managedLimactlPath = path.join(limaBinDir, isWin ? 'limactl.exe' : 'limactl');
+      await fsp.writeFile(
+        managedLimactlPath,
+        '#!/bin/sh\necho "limactl version 2.1.1-onboarding-wizard"\n',
+        { mode: 0o755 },
+      );
+
+      // 1. Safe permissions (<dataDir>/lima 0700, <dataDir>/lima/bin 0755) -> discovers managed limactl
+      const safeRes = await runCliCommand(['doctor', '--json'], {
+        dataDir,
+        homeDir: fakeHome,
+        doctorBinDirs: [isolatedStdBinDir],
+        ...(isWin
+          ? {
+              execFileImpl: async (bin, args) => {
+                if (bin === managedLimactlPath && args[0] === '--version') {
+                  return {
+                    stdout: 'limactl version 2.1.1-onboarding-wizard\n',
+                    stderr: '',
+                    exitCode: 0,
+                  };
+                }
+                return { stdout: '', stderr: '', exitCode: 0 };
+              },
+            }
+          : {}),
+      });
+      expect(safeRes.exitCode).toBe(0);
+      expect(safeRes.stdout).not.toContain(fakeHome);
+      expect(safeRes.stdout).not.toContain(realFakeHome);
+
+      const safeReport = JSON.parse(safeRes.stdout) as DoctorReport;
+      expect(safeReport.ok).toBe(true);
+      const safeToolsCheck = safeReport.checks.find((c) => c.id === 'host-tools');
+      expect(safeToolsCheck?.detail).toContain(
+        `limactl=<redacted-home>/claudedeck-data/lima/bin/${isWin ? 'limactl.exe' : 'limactl'}`,
+      );
+      expect(safeToolsCheck?.detail).toContain('limactl version 2.1.1-onboarding-wizard');
+
+      // 2. World/group-writable <dataDir>/lima/bin (0777) on POSIX -> ignored and never executed
+      if (!isWin) {
+        const canaryFile = path.join(fakeHome, 'insecure-limactl-ran.canary');
+        await fsp.writeFile(
+          managedLimactlPath,
+          `#!/bin/sh\ntouch "${canaryFile}"\necho "INSECURE_LIMACTL_EXECUTED"\n`,
+          { mode: 0o755 },
+        );
+        await fsp.chmod(limaBinDir, 0o777);
+
+        const insecureRes = await runCliCommand(['doctor', '--json'], {
+          dataDir,
+          homeDir: fakeHome,
+          doctorBinDirs: [isolatedStdBinDir],
+        });
+        expect(insecureRes.exitCode).toBe(0);
+        expect(fs.existsSync(canaryFile)).toBe(false);
+
+        const insecureReport = JSON.parse(insecureRes.stdout) as DoctorReport;
+        const insecureToolsCheck = insecureReport.checks.find((c) => c.id === 'host-tools');
+        expect(insecureToolsCheck?.detail).toContain('limactl=missing (optional)');
+        expect(insecureToolsCheck?.detail).not.toContain(
+          '<redacted-home>/claudedeck-data/lima/bin/limactl',
+        );
+        expect(insecureToolsCheck?.detail).not.toContain('INSECURE_LIMACTL_EXECUTED');
+      }
     });
   });
 

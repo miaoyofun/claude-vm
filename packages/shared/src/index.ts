@@ -43,11 +43,23 @@ export * from './network-guard.js';
 export { computeProfileSubnetSlot } from './network-guard.js';
 export * from './ipc.js';
 export {
+  BaseVmStatusSchema,
+  InstallLimaInputSchema,
+  LimaInstallInfoSchema,
+  LimaInstallResultSchema,
+  PrepareBaseVmInputSchema,
+  PrepareBaseVmResultSchema,
   PruneCachesInputSchema,
   PruneCachesResultSchema,
   StorageCategoryEntrySchema,
   StorageCategoryIdSchema,
   StorageDiagnosticsReportSchema,
+  type BaseVmStatus,
+  type InstallLimaInput,
+  type LimaInstallInfo,
+  type LimaInstallResult,
+  type PrepareBaseVmInput,
+  type PrepareBaseVmResult,
   type PruneCachesInput,
   type PruneCachesResult,
   type StorageCategoryEntry,

@@ -31,9 +31,11 @@ import {
   type ExportProfilesBackupInput,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallLimaInput,
   type InstallMihomoInput,
   type ListJailedMountDirInput,
   type OpenIsolatedWindowInput,
+  type PrepareBaseVmInput,
   type PruneCachesInput,
   type ReadJailedMountFileInput,
   type ResetIdentityMode,
@@ -687,6 +689,25 @@ function registerIpcHandlers(
   );
   handleTrustedIpc(IPC_CHANNELS.RUNTIME_HOST_CAPABILITIES, () =>
     service.getHostRuntimeCapabilities(),
+  );
+  handleTrustedIpc(IPC_CHANNELS.RUNTIME_LIMA_INSTALL_INFO, () =>
+    service.getLimaInstallInfo(),
+  );
+  handleTrustedIpc(
+    IPC_CHANNELS.RUNTIME_INSTALL_LIMA,
+    async (_e, input?: InstallLimaInput) => {
+      const res = await service.installLimaRuntime(input);
+      broadcastStateChanged('lima-installed');
+      return res;
+    },
+  );
+  handleTrustedIpc(
+    IPC_CHANNELS.RUNTIME_PREPARE_BASE_VM,
+    async (_e, input?: Partial<PrepareBaseVmInput>) => {
+      const res = await service.prepareLimaBaseVm(input);
+      broadcastStateChanged('base-vm-prepared');
+      return res;
+    },
   );
 
   handleTrustedIpc(IPC_CHANNELS.WINDOW_OPEN_ISOLATED, (_e, input: OpenIsolatedWindowInput) =>
@@ -1389,6 +1410,9 @@ function attachSmokeTestHarness(
         typeof bridge.updateClaudeAccountMeta === 'function' &&
         typeof bridge.dispatchNextClaudeAccount === 'function' &&
         typeof bridge.getHostRuntimeCapabilities === 'function' &&
+        typeof bridge.getLimaInstallInfo === 'function' &&
+        typeof bridge.installLimaRuntime === 'function' &&
+        typeof bridge.prepareLimaBaseVm === 'function' &&
         typeof bridge.openVncPopoutWindow === 'function' &&
         typeof bridge.openHostTerminal === 'function' &&
         typeof bridge.dropFilesToVnc === 'function' &&
@@ -1431,8 +1455,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 54) {
-        throw new Error('Smoke assertion failed: expected 54 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 57) {
+        throw new Error('Smoke assertion failed: expected 57 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -1447,11 +1471,12 @@ function attachSmokeTestHarness(
         throw new Error('Smoke assertion failed: #root did not render "Claude-VM" within 15000ms.');
       }
 
-      const [profiles, audit, capabilities, mihomoInfo, emptyDispatch] = await Promise.all([
+      const [profiles, audit, capabilities, mihomoInfo, limaInfo, emptyDispatch] = await Promise.all([
         bridge.listProfiles(),
         bridge.runFleetIsolationAudit(),
         bridge.getHostRuntimeCapabilities(),
         bridge.getMihomoInstallInfo(),
+        bridge.getLimaInstallInfo(),
         bridge.dispatchNextClaudeAccount({ strategy: 'balanced' }),
       ]);
 
@@ -1466,6 +1491,9 @@ function attachSmokeTestHarness(
       }
       if (typeof mihomoInfo?.recommendedAssetName !== 'string' || typeof mihomoInfo?.installed !== 'boolean') {
         throw new Error('Smoke assertion failed: getMihomoInstallInfo() returned invalid payload.');
+      }
+      if (typeof limaInfo?.installed !== 'boolean') {
+        throw new Error('Smoke assertion failed: getLimaInstallInfo() returned invalid payload.');
       }
       if (!emptyDispatch || emptyDispatch.selectedProfileId !== null) {
         throw new Error('Smoke assertion failed: empty dispatchNextClaudeAccount() returned unexpected payload.');
@@ -1498,6 +1526,12 @@ function attachSmokeTestHarness(
           platform: mihomoInfo.platform,
           arch: mihomoInfo.arch,
           recommendedAssetName: mihomoInfo.recommendedAssetName,
+        },
+        limaInstall: {
+          installed: limaInfo.installed,
+          managedInstallSupported: limaInfo.managedInstallSupported,
+          pinnedVersion: limaInfo.pinnedVersion,
+          baseVmStatus: limaInfo.baseVmStatus,
         },
       };
     })()`;

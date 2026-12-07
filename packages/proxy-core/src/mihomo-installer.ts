@@ -16,7 +16,93 @@ const gunzipAsync = promisify(zlib.gunzip);
 
 export const MIHOMO_RELEASES_URL = 'https://github.com/MetaCubeX/mihomo/releases/latest';
 export const FALLBACK_MIHOMO_VERSION = 'v1.19.10';
+export const PINNED_MIHOMO_VERSION = 'v1.19.10';
 export const MAX_MIHOMO_ZIP_ENTRIES = 4;
+
+export interface PinnedMihomoReleaseSpec {
+  version: string;
+  platform: string;
+  arch: string;
+  assetName: string;
+  downloadUrl: string;
+  sha256: string;
+}
+
+interface PinnedReleaseTargetEntry {
+  assetName: string;
+  downloadUrl: string;
+  sha256: string;
+}
+
+const PINNED_MIHOMO_RELEASE_TARGETS: Record<string, PinnedReleaseTargetEntry> = {
+  'darwin:arm64': {
+    assetName: 'mihomo-darwin-arm64-v1.19.10.gz',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-arm64-v1.19.10.gz',
+    sha256: '3d4533130f2357f49cdb01e1b49f392cda2e2fe2e50b60bc72471e0ecf442259',
+  },
+  'darwin:x64': {
+    assetName: 'mihomo-darwin-amd64-compatible-v1.19.10.gz',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-amd64-compatible-v1.19.10.gz',
+    sha256: '8821b830a0ff533b170d7fff53df642f30844c60fba29bbbf695c85b0db3d271',
+  },
+  'linux:arm64': {
+    assetName: 'mihomo-linux-arm64-v1.19.10.gz',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-arm64-v1.19.10.gz',
+    sha256: 'e6b0c36d1cef82eb75f7d4434c44383d8772814c06f4b786e84a02fa6cd2c40e',
+  },
+  'linux:x64': {
+    assetName: 'mihomo-linux-amd64-compatible-v1.19.10.gz',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-amd64-compatible-v1.19.10.gz',
+    sha256: '5f974a790a40b64684a1e71a3a354aed2552a4c3f7fa32f9c9ee9d35e9f6afa3',
+  },
+  'win32:x64': {
+    assetName: 'mihomo-windows-amd64-compatible-v1.19.10.zip',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-amd64-compatible-v1.19.10.zip',
+    sha256: '6ae922b2ced2b5845098eac03877804e8d2a65f24fa77331af5cc54de85d97d6',
+  },
+  'win32:arm64': {
+    assetName: 'mihomo-windows-arm64-v1.19.10.zip',
+    downloadUrl:
+      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-arm64-v1.19.10.zip',
+    sha256: 'd58e9edcab3d7e066f76a991ce524a778d0f4ebfbd48c66ed2c09031c8af36ed',
+  },
+};
+
+export function resolvePinnedMihomoReleaseSpec(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): PinnedMihomoReleaseSpec | null {
+  const normalizedArch = arch.trim().toLowerCase();
+  const canonicalArch =
+    normalizedArch === 'x64' || normalizedArch === 'amd64'
+      ? 'x64'
+      : normalizedArch === 'arm64'
+        ? 'arm64'
+        : null;
+
+  if (!canonicalArch) {
+    return null;
+  }
+
+  const entry = PINNED_MIHOMO_RELEASE_TARGETS[`${platform}:${canonicalArch}`];
+  if (!entry) {
+    return null;
+  }
+
+  return {
+    version: PINNED_MIHOMO_VERSION,
+    platform,
+    arch: normalizedArch,
+    assetName: entry.assetName,
+    downloadUrl: entry.downloadUrl,
+    sha256: entry.sha256,
+  };
+}
 
 export const ALLOWED_MIHOMO_DOWNLOAD_HOSTS: readonly string[] = [
   'github.com',
@@ -66,11 +152,16 @@ export interface InstallMihomoBinaryOptions {
   /** Optional override for the GitHub latest-release redirect endpoint when downloadUrl is omitted. */
   releasesLatestUrl?: string;
   expectedSha256?: string; // 64-hex SHA-256 of the downloaded archive or binary
+  usePinnedOfficialRelease?: boolean;
   platform?: NodeJS.Platform;
   arch?: string;
   timeoutMs?: number;
   /** Test-only override allowing local 127.0.0.1 HTTP fixture URL in unit tests; MUST default to false! */
   allowInsecureTestUrl?: boolean;
+  /** Test-only override for the pinned official release download URL; honored ONLY when allowInsecureTestUrl === true. */
+  pinnedDownloadUrlOverride?: string;
+  /** Test-only override for the pinned official release SHA-256; honored ONLY when allowInsecureTestUrl === true. */
+  pinnedSha256Override?: string;
 }
 
 function isExecutableBinarySync(candidatePath: string, platform: NodeJS.Platform): boolean {
@@ -988,10 +1079,36 @@ export async function installMihomoBinary(
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const allowInsecureTestUrl = options.allowInsecureTestUrl === true;
+  const usePinnedOfficialRelease = options.usePinnedOfficialRelease === true;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
 
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`Invalid timeoutMs "${String(timeoutMs)}"; must be a positive number.`);
+  }
+
+  if (!allowInsecureTestUrl) {
+    if (options.pinnedDownloadUrlOverride !== undefined) {
+      throw new Error(
+        'pinnedDownloadUrlOverride is only permitted when allowInsecureTestUrl is true.',
+      );
+    }
+    if (options.pinnedSha256Override !== undefined) {
+      throw new Error(
+        'pinnedSha256Override is only permitted when allowInsecureTestUrl is true.',
+      );
+    }
+  }
+
+  const hasCustomDownloadUrl = options.downloadUrl !== undefined;
+  if (
+    usePinnedOfficialRelease &&
+    hasCustomDownloadUrl &&
+    options.downloadUrl!.trim().length > 0 &&
+    (options.expectedSha256 === undefined || options.expectedSha256.trim().length === 0)
+  ) {
+    throw new Error(
+      'Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256.',
+    );
   }
 
   let expectedDigestBuf: Buffer | null = null;
@@ -1008,12 +1125,42 @@ export async function installMihomoBinary(
   }
 
   const overallDeadlineMs = Date.now() + timeoutMs;
-  const hasCustomDownloadUrl = options.downloadUrl !== undefined;
   let rawUrl: string;
   if (hasCustomDownloadUrl) {
     rawUrl = options.downloadUrl!.trim();
     if (!rawUrl) {
       throw new Error('downloadUrl cannot be empty.');
+    }
+  } else if (usePinnedOfficialRelease) {
+    const pinned = resolvePinnedMihomoReleaseSpec(platform, arch);
+    if (pinned === null) {
+      throw new Error(
+        `No pinned official Mihomo release is configured for platform "${platform}" and arch "${arch}".`,
+      );
+    }
+    if (allowInsecureTestUrl && options.pinnedDownloadUrlOverride !== undefined) {
+      const trimmedOverride = options.pinnedDownloadUrlOverride.trim();
+      if (!trimmedOverride) {
+        throw new Error('pinnedDownloadUrlOverride cannot be empty.');
+      }
+      rawUrl = trimmedOverride;
+    } else {
+      rawUrl = pinned.downloadUrl;
+    }
+
+    if (expectedDigestBuf === null) {
+      let pinnedShaHex = pinned.sha256;
+      if (allowInsecureTestUrl && options.pinnedSha256Override !== undefined) {
+        const trimmedShaOverride = options.pinnedSha256Override.trim();
+        if (!SHA256_HEX_REGEX.test(trimmedShaOverride)) {
+          throw new Error(
+            'Invalid pinnedSha256Override: must be a 64-character hexadecimal SHA-256 digest.',
+          );
+        }
+        pinnedShaHex = trimmedShaOverride;
+      }
+      expectedSha256Lower = pinnedShaHex.toLowerCase();
+      expectedDigestBuf = Buffer.from(expectedSha256Lower, 'hex');
     }
   } else {
     if (!allowInsecureTestUrl && expectedDigestBuf === null) {

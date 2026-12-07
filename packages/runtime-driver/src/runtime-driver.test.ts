@@ -29,6 +29,7 @@ import {
   PreflightGateError,
   ProfileRuntimeManager,
   deriveProfileNetworkAllocation,
+  detectHostRuntimeCapabilities,
   detectLimactlBinary,
   materializeProfileBundle,
   renderFailClosedNftables,
@@ -3607,5 +3608,472 @@ describe('@claudedeck/runtime-driver', () => {
     expect(fs.readFileSync(path.join(outsideSecretDir, 'do-not-delete.txt'), 'utf8')).toBe(
       'PROTECTED_OUTSIDE_DATA\n',
     );
+  });
+
+  it('discovers managed limactl via extraBinDirs (including under hostHomeDir) across inspectBaseVmStatus, inspectStorageFootprint, and buildCleanLimaEnv without tripping assertZeroHostEnvLeak', async () => {
+    const managedLimaBinDir = path.join(
+      fakeHomeDir,
+      'Library',
+      'Application Support',
+      'Claude-VM',
+      'lima',
+      'bin',
+    );
+    await fs.promises.mkdir(managedLimaBinDir, { recursive: true });
+    const managedLimactlPath = path.join(
+      managedLimaBinDir,
+      process.platform === 'win32' ? 'limactl.exe' : 'limactl',
+    );
+    await fs.promises.writeFile(managedLimactlPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // Also verify detectLimactlBinary supports extraBinDirs directly
+    expect(
+      detectLimactlBinary({
+        extraBinDirs: [managedLimaBinDir],
+        searchPaths: [],
+      }),
+    ).toBe(managedLimactlPath);
+
+    // Verify POSIX 0o022 group/world-writable extraBinDirs guard skips 0o777 / 0o775 directories!
+    if (process.platform !== 'win32') {
+      const worldWritableBinDir = path.join(tempRoot, 'insecure-world-writable-bin');
+      await fs.promises.mkdir(worldWritableBinDir, { recursive: true });
+      const insecureLimactl = path.join(worldWritableBinDir, 'limactl');
+      await fs.promises.writeFile(insecureLimactl, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await fs.promises.chmod(worldWritableBinDir, 0o777);
+
+      expect(
+        detectLimactlBinary({
+          extraBinDirs: [worldWritableBinDir],
+          searchPaths: [],
+        }),
+      ).toBeNull();
+      expect(
+        detectHostRuntimeCapabilities({
+          extraBinDirs: [worldWritableBinDir],
+          standardBinDirs: [],
+        }).limactlPath,
+      ).toBeNull();
+
+      await fs.promises.chmod(worldWritableBinDir, 0o775);
+      expect(
+        detectHostRuntimeCapabilities({
+          extraBinDirs: [worldWritableBinDir],
+          standardBinDirs: [],
+        }).limactlPath,
+      ).toBeNull();
+
+      // Tightening to 0o755 restores discovery immediately
+      await fs.promises.chmod(worldWritableBinDir, 0o755);
+      expect(
+        detectHostRuntimeCapabilities({
+          extraBinDirs: [worldWritableBinDir],
+          standardBinDirs: [],
+        }).limactlPath,
+      ).toBe(insecureLimactl);
+    }
+
+    // 1. Missing limactl -> 'unavailable'
+    const missingMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: true,
+      limactlBinaryOverride: null,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(missingMgr);
+    expect(await missingMgr.inspectBaseVmStatus()).toEqual({
+      vmName: 'claudedeck-base',
+      vmStatus: 'unavailable',
+      limactlPath: null,
+    });
+
+    // 2. autoExecLima: false -> 'unavailable' while reporting discovered managed limactlPath
+    const previewMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: false,
+      extraBinDirs: [managedLimaBinDir],
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(previewMgr);
+    expect(await previewMgr.inspectBaseVmStatus()).toEqual({
+      vmName: 'claudedeck-base',
+      vmStatus: 'unavailable',
+      limactlPath: managedLimactlPath,
+    });
+
+    // 3. No limaHome on disk yet (without limaCommandRunner) -> 'not-created' without creating directories
+    const uncreatedLimaRoot = path.join(tempRoot, 'uncreated-lima-root');
+    const uncreatedMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: uncreatedLimaRoot,
+      autoExecLima: true,
+      extraBinDirs: [managedLimaBinDir],
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(uncreatedMgr);
+    expect(await uncreatedMgr.inspectBaseVmStatus()).toEqual({
+      vmName: 'claudedeck-base',
+      vmStatus: 'not-created',
+      limactlPath: managedLimactlPath,
+    });
+    expect(fs.existsSync(uncreatedLimaRoot)).toBe(false);
+
+    // 4. Live status mapping ('Running' -> 'running', 'Stopped' -> 'stopped', missing -> 'not-created') & clean env check
+    let reportedStatus: string | null = 'Running';
+    let capturedBin = '';
+    let capturedEnv: Record<string, string> = {};
+    const liveLimaRoot = path.join(tempRoot, 'live-lima-status-root');
+
+    const liveMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      hostUsername: 'simulated_host_user',
+      limaHomeDir: liveLimaRoot,
+      autoExecLima: true,
+      extraBinDirs: [managedLimaBinDir],
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (bin, args, opts) => {
+        capturedBin = bin;
+        capturedEnv = opts.env;
+        if (args[0] === 'list' && args[1] === '--json') {
+          if (reportedStatus === null) {
+            return { stdout: '', stderr: '' };
+          }
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: reportedStatus })}\n`,
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(liveMgr);
+
+    expect(await liveMgr.inspectBaseVmStatus()).toEqual({
+      vmName: 'claudedeck-base',
+      vmStatus: 'running',
+      limactlPath: managedLimactlPath,
+    });
+    expect(capturedBin).toBe(managedLimactlPath);
+    expect(capturedEnv.PATH).toContain(managedLimaBinDir);
+    expect(capturedEnv.HOME).toBe(liveLimaRoot);
+    expect(capturedEnv.USER).toBe('claudedeck');
+
+    reportedStatus = 'Stopped';
+    expect((await liveMgr.inspectBaseVmStatus()).vmStatus).toBe('stopped');
+    expect((await liveMgr.inspectStorageFootprint()).vmStatus).toBe('stopped');
+
+    reportedStatus = null;
+    expect((await liveMgr.inspectBaseVmStatus()).vmStatus).toBe('not-created');
+  });
+
+  it('prepares Debian 13 base VM via prepareBaseVm (fail-closed without Lima, preview mode, fresh warmup + guest package install, idempotent re-run, and preserving existing mounts without restarting running VM)', async () => {
+    // 1. Fails closed when limactl is missing
+    const noLimaMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: true,
+      limactlBinaryOverride: null,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(noLimaMgr);
+    await expect(noLimaMgr.prepareBaseVm()).rejects.toThrow(
+      /Cannot prepare Debian 13 base VM because Lima \(limactl\) is not installed/i,
+    );
+
+    // 2. Preview mode (autoExecLima: false) when limactl IS available
+    const previewMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      autoExecLima: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(previewMgr);
+    const previewRes = await previewMgr.prepareBaseVm();
+    expect(previewRes).toMatchObject({
+      ready: true,
+      vmName: 'claudedeck-base',
+      vmStatus: 'running',
+      guestPackagesReady: true,
+      detail: 'Preview mode (autoExecLima disabled): base VM warmup simulated.',
+    });
+
+    // 3. Full warmup lifecycle: creates VM -> syncs /opt/claudedeck/guest/* -> comprehensive readiness probe -> runs install-claude-guest.sh -> prunes host Lima download cache
+    const warmupLimaRoot = path.join(tempRoot, 'warmup-lima-root');
+    const warmupDlCacheDir = path.join(warmupLimaRoot, 'Library', 'Caches', 'lima', 'download');
+    await fs.promises.mkdir(warmupDlCacheDir, { recursive: true });
+    const cachedImageBlob = path.join(warmupDlCacheDir, 'debian-13-warmup-cached.qcow2');
+    await fs.promises.writeFile(cachedImageBlob, Buffer.alloc(4096, 0xab));
+
+    const executedCommands: string[][] = [];
+    let vmState: 'missing' | 'Stopped' | 'Running' = 'missing';
+    let guestInstalled = false;
+
+    const warmupMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: warmupLimaRoot,
+      autoExecLima: true,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        executedCommands.push(argv);
+
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          if (vmState === 'missing') {
+            return { stdout: '', stderr: '' };
+          }
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmState })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv[0] === 'start') {
+          vmState = 'Running';
+          return { stdout: 'started\n', stderr: '' };
+        }
+        if (
+          argv[0] === 'shell' &&
+          argv.some(
+            (a) =>
+              a.includes('command -v Xvnc') &&
+              a.includes('command -v nft') &&
+              a.includes('/etc/claude-vm/guest-provisioned'),
+          )
+        ) {
+          return { stdout: guestInstalled ? 'READY\n' : 'MISSING\n', stderr: '' };
+        }
+        if (
+          argv[0] === 'shell' &&
+          argv.includes('sudo') &&
+          argv.includes('/opt/claudedeck/guest/install-claude-guest.sh') &&
+          !argv.includes('--compact-caches') &&
+          !argv.includes('--ensure-claude-desktop')
+        ) {
+          guestInstalled = true;
+          return { stdout: 'provisioned\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(warmupMgr);
+
+    const firstPrep = await warmupMgr.prepareBaseVm({ installGuestPackages: true });
+    expect(firstPrep.ready).toBe(true);
+    expect(firstPrep.vmStatus).toBe('running');
+    expect(firstPrep.guestPackagesReady).toBe(true);
+
+    // Confirm VM start, guest script sync to /opt/claudedeck/guest (0755 root:root), comprehensive probe, installer run, and host download prune occurred
+    expect(
+      executedCommands.some((cmd) => cmd[0] === 'start' && cmd.includes('--name=claudedeck-base')),
+    ).toBe(true);
+    expect(
+      executedCommands.some(
+        (cmd) =>
+          cmd[0] === 'copy' &&
+          cmd[2] === 'claudedeck-base:/tmp/claudedeck-profile-netns-init.sh' &&
+          fs.existsSync(cmd[1]!),
+      ),
+    ).toBe(true);
+    expect(
+      executedCommands.some(
+        (cmd) =>
+          cmd[0] === 'copy' &&
+          cmd[2] === 'claudedeck-base:/tmp/claudedeck-install-claude-guest.sh' &&
+          fs.existsSync(cmd[1]!),
+      ),
+    ).toBe(true);
+    expect(
+      executedCommands.some(
+        (cmd) =>
+          cmd[0] === 'shell' &&
+          cmd.some((a) =>
+            a.includes(
+              'install -m 0755 -o root -g root /tmp/claudedeck-install-claude-guest.sh /opt/claudedeck/guest/install-claude-guest.sh',
+            ),
+          ),
+      ),
+    ).toBe(true);
+    expect(
+      executedCommands.some(
+        (cmd) =>
+          cmd[0] === 'shell' &&
+          cmd.includes('sudo') &&
+          cmd.includes('/opt/claudedeck/guest/install-claude-guest.sh'),
+      ),
+    ).toBe(true);
+    expect(executedCommands.some((cmd) => cmd[0] === 'prune')).toBe(true);
+    expect(fs.existsSync(cachedImageBlob)).toBe(false);
+
+    // Seed an existing mount in lima.yaml while VM is Running and re-run prepareBaseVm:
+    // MUST NOT stop/restart the running VM, MUST preserve lima.yaml mounts, and MUST skip re-running installer!
+    const instanceDir = path.join(warmupLimaRoot, 'lima', 'claudedeck-base');
+    await fs.promises.mkdir(instanceDir, { recursive: true });
+    const instanceYamlPath = path.join(instanceDir, 'lima.yaml');
+    const preservedYaml = [
+      'vmType: vz',
+      'mounts:',
+      `  - location: ${projectDir}`,
+      '    mountPoint: /var/lib/claudedeck/mounts/existing/proj',
+      '    writable: true',
+      '',
+    ].join('\n');
+    await fs.promises.writeFile(instanceYamlPath, preservedYaml, 'utf8');
+
+    executedCommands.length = 0;
+    const secondPrep = await warmupMgr.prepareBaseVm();
+    expect(secondPrep.ready).toBe(true);
+    expect(secondPrep.guestPackagesReady).toBe(true);
+    expect(executedCommands.some((cmd) => cmd[0] === 'stop')).toBe(false);
+    expect(executedCommands.some((cmd) => cmd[0] === 'start')).toBe(false);
+    expect(
+      executedCommands.some(
+        (cmd) =>
+          cmd[0] === 'shell' &&
+          cmd.includes('sudo') &&
+          cmd.includes('/opt/claudedeck/guest/install-claude-guest.sh'),
+      ),
+    ).toBe(false);
+    expect(await fs.promises.readFile(instanceYamlPath, 'utf8')).toBe(preservedYaml);
+
+    // Verify installGuestPackages: false boots a Stopped VM and syncs /opt/claudedeck/guest/* without running guest package probes/installs
+    vmState = 'Stopped';
+    executedCommands.length = 0;
+    const noPkgPrep = await warmupMgr.prepareBaseVm({ installGuestPackages: false });
+    expect(noPkgPrep.ready).toBe(true);
+    expect(noPkgPrep.vmStatus).toBe('running');
+    expect(noPkgPrep.guestPackagesReady).toBe(false);
+    expect(executedCommands.some((cmd) => cmd[0] === 'start')).toBe(true);
+    expect(
+      executedCommands.some((cmd) => cmd.some((a) => a.includes('command -v Xvnc'))),
+    ).toBe(false);
+    expect(
+      executedCommands.some((cmd) =>
+        cmd.includes('/opt/claudedeck/guest/install-claude-guest.sh'),
+      ),
+    ).toBe(false);
+  });
+
+  it('resolves .asar-safe guestScriptsDir (preferring explicit non-asar -> process.resourcesPath/guest -> repo fallback) and stops idle base VM via stopBaseVmIfIdle', async () => {
+    const customResourcesDir = path.join(tempRoot, 'packaged-resources');
+    const customResourcesGuestDir = path.join(customResourcesDir, 'guest');
+    await fs.promises.mkdir(customResourcesGuestDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(customResourcesGuestDir, 'profile-netns-init.sh'),
+      '#!/bin/bash\n',
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(customResourcesGuestDir, 'install-claude-guest.sh'),
+      '#!/bin/bash\n',
+      { mode: 0o755 },
+    );
+
+    const explicitGuestDir = path.join(tempRoot, 'explicit-guest');
+    await fs.promises.mkdir(explicitGuestDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(explicitGuestDir, 'profile-netns-init.sh'),
+      '#!/bin/bash\n',
+      { mode: 0o755 },
+    );
+    await fs.promises.writeFile(
+      path.join(explicitGuestDir, 'install-claude-guest.sh'),
+      '#!/bin/bash\n',
+      { mode: 0o755 },
+    );
+
+    const procWithRes = process as NodeJS.Process & { resourcesPath?: string };
+    const hadResourcesPath = Object.prototype.hasOwnProperty.call(procWithRes, 'resourcesPath');
+    const prevResourcesPath = procWithRes.resourcesPath;
+
+    try {
+      procWithRes.resourcesPath = customResourcesDir;
+
+      // 1. Explicit non-.asar guestScriptsDir wins over process.resourcesPath/guest
+      const explicitMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        guestScriptsDir: explicitGuestDir,
+        verifyEgress: async () => createVerifiedEgress(),
+      });
+      expect(explicitMgr.resolveHostGuestScriptsDir()).toBe(path.resolve(explicitGuestDir));
+
+      // 2. .asar path in guestScriptsDir is rejected -> falls back to process.resourcesPath/guest BEFORE import.meta.url!
+      const asarMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        guestScriptsDir: path.join(customResourcesDir, 'app.asar', 'guest'),
+        verifyEgress: async () => createVerifiedEgress(),
+      });
+      expect(asarMgr.resolveHostGuestScriptsDir()).toBe(path.resolve(customResourcesGuestDir));
+
+      // 3. Without guestScriptsDir or process.resourcesPath, falls back to repo guest/ via import.meta.url
+      delete procWithRes.resourcesPath;
+      const repoFallbackMgr = new ProfileRuntimeManager({
+        workRootDir,
+        hostHomeDir: fakeHomeDir,
+        verifyEgress: async () => createVerifiedEgress(),
+      });
+      expect(repoFallbackMgr.resolveHostGuestScriptsDir()).toBe(
+        path.resolve(__dirname, '../../../guest'),
+      );
+    } finally {
+      if (hadResourcesPath) {
+        procWithRes.resourcesPath = prevResourcesPath;
+      } else {
+        delete procWithRes.resourcesPath;
+      }
+    }
+
+    // 4. Verify stopBaseVmIfIdle stops Running claudedeck-base ONLY when zero profile runtimes are active
+    let vmState: 'Running' | 'Stopped' = 'Running';
+    const stopCalls: string[][] = [];
+    const idleLimaRoot = path.join(tempRoot, 'idle-stop-lima-root');
+    const idleMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: idleLimaRoot,
+      autoExecLima: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmState })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv[0] === 'stop') {
+          stopCalls.push(argv);
+          vmState = 'Stopped';
+          return { stdout: 'stopped\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(idleMgr);
+
+    // While a profile runtime is running -> stopBaseVmIfIdle returns false without stopping claudedeck-base!
+    const activeProfile = createValidTestProfile({ runtimeMode: 'preview-sandbox' });
+    await idleMgr.start(activeProfile);
+    expect(await idleMgr.stopBaseVmIfIdle()).toBe(false);
+    expect(stopCalls).toHaveLength(0);
+    expect(vmState).toBe('Running');
+
+    // Once profile runtime is stopped -> stopBaseVmIfIdle stops claudedeck-base and returns true!
+    await idleMgr.stop(activeProfile.id);
+    expect(await idleMgr.stopBaseVmIfIdle()).toBe(true);
+    expect(stopCalls).toEqual([['stop', 'claudedeck-base']]);
+    expect(vmState).toBe('Stopped');
+
+    // Subsequent call when already Stopped returns false without invoking stop again
+    expect(await idleMgr.stopBaseVmIfIdle()).toBe(false);
+    expect(stopCalls).toHaveLength(1);
   });
 });

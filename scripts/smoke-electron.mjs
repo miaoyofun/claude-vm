@@ -381,7 +381,8 @@ async function main() {
       renderedCsp.length === 0 ||
       /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
-      parsed.bridgeMethodCount !== 54 ||
+      parsed.bridgeMethodCount !== 57 ||
+      typeof parsed.limaInstall?.installed !== 'boolean' ||
       !proof ||
       proof.egress?.ok !== true ||
       proof.egress?.exitIp !== '198.51.100.77' ||

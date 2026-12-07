@@ -1,7 +1,11 @@
 import {
   DropVncFilesInputSchema,
   DropVncFilesResultSchema,
+  LimaInstallInfoSchema,
+  LimaInstallResultSchema,
   OpenHostTerminalResultSchema,
+  PrepareBaseVmInputSchema,
+  PrepareBaseVmResultSchema,
   ProfileTranslationStreamSnapshotSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
@@ -20,6 +24,7 @@ import {
   type AccountDispatchDecision,
   type AddManualProxyInput,
   type AuthorizedMount,
+  type BaseVmStatus,
   type BatchProfileEgressEntry,
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
@@ -35,16 +40,21 @@ import {
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallLimaInput,
   type InstallMihomoInput,
   type IsolatedWindowInfo,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
+  type LimaInstallInfo,
+  type LimaInstallResult,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PrepareBaseVmInput,
+  type PrepareBaseVmResult,
   type Profile,
   type ProfileDiagnosticsReport,
   type ProfileTranslationStreamSnapshot,
@@ -539,6 +549,10 @@ function computeMockBalancedLoadScore(profile: Profile, nowMs: number = Date.now
 
 const MAX_MOCK_STREAM_BLOCKS_PER_PROFILE = 80;
 const MOCK_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MOCK_PINNED_MIHOMO_SHA256 =
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const MOCK_PINNED_LIMA_SHA256 =
+  '8f4d9c7e2b1a6f3058d2e1c4a9b7f6e50123456789abcdef0123456789abcdef';
 
 function getMockLocalDateKey(now = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -830,6 +844,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   const ephemeralSyncedNodeIds = new Map<string, string>();
   let nextWindowId = 1001;
   let mockMihomoBinaryPath: string | null = null;
+  let mockLimaInstalled = false;
+  let mockLimactlPath: string | null = null;
+  let mockBaseVmStatus: BaseVmStatus = 'unavailable';
   let mockElectronCacheBytes = 134_217_728; // 128 MiB
   let mockMihomoScratchBytes = 44_040_192; // 42 MiB
   let mockLimaDownloadCacheBytes = 641_728_512; // 612 MiB
@@ -1113,7 +1130,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         input.proxyTargetId !== undefined ? input.proxyTargetId : existing.proxy.targetId;
       const nextExpectedCountryCode =
         input.expectedCountryCode !== undefined
-          ? input.expectedCountryCode
+          ? input.expectedCountryCode?.trim().toUpperCase() || null
           : existing.proxy.expectedCountryCode;
       const nextLocaleMode = input.localeMode ?? existing.geo.localeMode;
       const nextRuntimeMode = input.runtimeMode ?? existing.runtimeMode;
@@ -2461,8 +2478,14 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     },
 
     async installMihomoBinary(input?: InstallMihomoInput): Promise<MihomoInstallResult> {
+      const usePinned = input?.usePinnedOfficialRelease === true;
       const trimmedSha = input?.expectedSha256?.trim() ?? '';
-      if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+      if (!usePinned && !/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        throw new Error(
+          'Invalid expectedSha256: a 64-character hexadecimal SHA-256 digest is strictly required.',
+        );
+      }
+      if (trimmedSha.length > 0 && !/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
         throw new Error(
           'Invalid expectedSha256: a 64-character hexadecimal SHA-256 digest is strictly required.',
         );
@@ -2479,11 +2502,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         }
       }
 
+      const resolvedSha = trimmedSha ? trimmedSha.toLowerCase() : MOCK_PINNED_MIHOMO_SHA256;
       mockMihomoBinaryPath = '/usr/local/bin/mihomo';
+      notifyMockStateChanged();
       return {
         installed: true,
         binaryPath: mockMihomoBinaryPath,
-        sha256: trimmedSha.toLowerCase(),
+        sha256: resolvedSha,
         bytesWritten: 28_450_816,
         installedAt: new Date().toISOString(),
       };
@@ -2547,8 +2572,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       return {
         platform: 'darwin',
         arch: 'arm64',
-        hasLimactl: true,
-        limactlPath: '/opt/homebrew/bin/limactl',
+        hasLimactl: mockLimaInstalled,
+        limactlPath: mockLimactlPath,
         hasDocker: true,
         dockerPath: '/usr/local/bin/docker',
         hasMihomo: mockMihomoBinaryPath !== null,
@@ -2556,8 +2581,93 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         hasNativeNetns: false,
         hasWsl: false,
         supportsNativeIsolatedWindow: true,
-        recommendedMode: 'local-vm',
+        recommendedMode: mockLimaInstalled ? 'local-vm' : 'local-container',
       };
+    },
+
+    async getLimaInstallInfo(): Promise<LimaInstallInfo> {
+      return LimaInstallInfoSchema.parse({
+        installed: mockLimaInstalled,
+        binaryPath: mockLimactlPath,
+        managedInstallSupported: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        pinnedVersion: 'v2.3.0',
+        recommendedAssetName: 'lima-2.3.0-Darwin-arm64.tar.gz',
+        recommendedReleaseUrl:
+          'https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz',
+        targetInstallDir: '~/Library/Application Support/Claude-VM/claude-vm-data/lima',
+        brewCommand: 'brew install lima',
+        baseVmName: 'claudedeck-base',
+        baseVmStatus: mockBaseVmStatus,
+      });
+    },
+
+    async installLimaRuntime(input?: InstallLimaInput): Promise<LimaInstallResult> {
+      const usePinned = input?.usePinnedOfficialRelease === true;
+      const trimmedSha = input?.expectedSha256?.trim() ?? '';
+      if (!usePinned && !/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        throw new Error(
+          'Invalid expectedSha256: pass usePinnedOfficialRelease: true or a 64-character hexadecimal SHA-256 digest.',
+        );
+      }
+      if (trimmedSha.length > 0 && !/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        throw new Error(
+          'Invalid expectedSha256: a 64-character hexadecimal SHA-256 digest is strictly required.',
+        );
+      }
+      if (input?.downloadUrl !== undefined) {
+        let parsed: URL;
+        try {
+          parsed = new URL(input.downloadUrl);
+        } catch {
+          throw new Error(`Invalid Lima download URL: "${input.downloadUrl}"`);
+        }
+        if (parsed.protocol !== 'https:') {
+          throw new Error('Blocked insecure Lima download protocol. Only HTTPS URLs are allowed.');
+        }
+      }
+
+      const resolvedSha = trimmedSha ? trimmedSha.toLowerCase() : MOCK_PINNED_LIMA_SHA256;
+      const installRootDir = '~/Library/Application Support/Claude-VM/claude-vm-data/lima';
+      mockLimaInstalled = true;
+      mockLimactlPath = `${installRootDir}/bin/limactl`;
+      mockBaseVmStatus = 'not-created';
+      notifyMockStateChanged();
+
+      return LimaInstallResultSchema.parse({
+        installed: true,
+        binaryPath: mockLimactlPath,
+        installRootDir,
+        version: 'v2.3.0',
+        sha256: resolvedSha,
+        bytesWritten: 46_821_376,
+        installedAt: new Date().toISOString(),
+      });
+    },
+
+    async prepareLimaBaseVm(
+      rawInput?: Partial<PrepareBaseVmInput>,
+    ): Promise<PrepareBaseVmResult> {
+      const parsed = PrepareBaseVmInputSchema.parse(rawInput ?? {});
+      if (!mockLimaInstalled) {
+        throw new Error(
+          'Lima runtime is not installed. Install Lima first before preparing the Debian 13 base VM.',
+        );
+      }
+      mockBaseVmStatus = 'running';
+      notifyMockStateChanged();
+
+      return PrepareBaseVmResultSchema.parse({
+        ready: true,
+        vmName: 'claudedeck-base',
+        vmStatus: mockBaseVmStatus,
+        guestPackagesReady: parsed.installGuestPackages,
+        preparedAt: new Date().toISOString(),
+        detail: parsed.installGuestPackages
+          ? 'Debian 13 base VM running with Openbox, TigerVNC, Chromium, and Claude CLI ready.'
+          : 'Debian 13 base VM running.',
+      });
     },
 
     async openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo> {
@@ -3734,7 +3844,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         if (
           effectiveEngine === 'deepseek' ||
           effectiveEngine === 'ollama' ||
-          effectiveEngine.startsWith('custom:')
+          effectiveEngine.startsWith('custom:') ||
+          effectiveEngine.startsWith('channel:')
         ) {
           mockDailyAiChars += input.text.length;
           mockDailyAiTokens += Math.max(1, Math.ceil(input.text.length / 4));

@@ -24,13 +24,19 @@ import {
   probeNodeTcpLatency,
   readDiscoveredProxyClientContent,
   redactHomeDirForDisplay,
+  resolvePinnedMihomoReleaseSpec,
   validateProxyChainCompatibility,
   verifyExitThroughProxy,
 } from '@claudedeck/proxy-core';
 import {
   ProfileRuntimeManager,
+  assertAllowedLimaDownloadUrl,
   detectHostRuntimeCapabilities,
+  getLimaInstallInfo as getLimaInstallInfoCore,
+  installLimaBinary as installLimaBinaryCore,
+  resolvePinnedLimaReleaseSpec,
   selectNextClaudeAccount,
+  type BaseVmInspectionResult,
   type RemoteTunnelResilienceOptions,
   type StartRuntimeOptions,
 } from '@claudedeck/runtime-driver';
@@ -43,12 +49,14 @@ import {
   ExportProfilesBackupInputSchema,
   ImportProfilesBackupInputSchema,
   ImportProxyContentInputSchema,
+  InstallLimaInputSchema,
   InstallMihomoInputSchema,
   JailedMountDirEntrySchema,
   JailedMountFilePreviewSchema,
   ListJailedMountDirInputSchema,
   OpenHostTerminalResultSchema,
   OpenIsolatedWindowInputSchema,
+  PrepareBaseVmInputSchema,
   ProfileSchema,
   ProxyChainSchema,
   ProxyNodeSchema,
@@ -93,16 +101,21 @@ import {
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
+  type InstallLimaInput,
   type InstallMihomoInput,
   type IsolatedWindowInfo,
   type JailedMountDirEntry,
   type JailedMountFilePreview,
+  type LimaInstallInfo,
+  type LimaInstallResult,
   type ListJailedMountDirInput,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PrepareBaseVmInput,
+  type PrepareBaseVmResult,
   type Profile,
   type ProfileDiagnosticsReport,
   type ProfileTranslationStreamSnapshot,
@@ -317,6 +330,9 @@ export interface RuntimeDriverLike {
     profile: Profile,
     input: DropVncFilesInput,
   ): Promise<DropVncFilesResult>;
+  inspectBaseVmStatus?(): Promise<BaseVmInspectionResult>;
+  prepareBaseVm?(input?: Partial<PrepareBaseVmInput>): Promise<PrepareBaseVmResult>;
+  stopBaseVmIfIdle?(): Promise<boolean>;
   removeProfileArtifacts?(profileId: string): Promise<void> | void;
   setOnReconnectExhausted?(handler: (profileId: string, err: Error) => void): void;
   setOnRuntimeUnexpectedExit?(
@@ -412,6 +428,7 @@ export interface DeckServiceOptions {
   verifyExitFn?: typeof verifyExitThroughProxy;
   probeLatencyFn?: typeof probeNodeTcpLatency;
   installMihomoFn?: typeof installMihomoBinaryCore;
+  installLimaFn?: typeof installLimaBinaryCore;
   /** Enable live Lima Debian 13 hypervisor execution on macOS when `limactl` is installed. */
   autoExecLima?: boolean;
   /** Optional host path containing `profile-netns-init.sh` and `install-claude-guest.sh`. */
@@ -460,6 +477,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly verifyExitFn: typeof verifyExitThroughProxy;
   private readonly probeLatencyFn: typeof probeNodeTcpLatency;
   private readonly installMihomoFn: typeof installMihomoBinaryCore;
+  private readonly installLimaFn: typeof installLimaBinaryCore;
   private readonly egressEndpointUrls?: readonly string[];
   private readonly lastEgressByProfile = new Map<string, EgressCheckResult>();
   private readonly discoveredLocalClients = new Map<string, LocalProxyClientDiscovery>();
@@ -485,6 +503,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private coldStartOrphanSweepTriggered = false;
   private coldStartOrphanSweepPromise: Promise<void> | null = null;
   private installingMihomo = false;
+  private installingLima = false;
+  private preparingLimaBaseVm = false;
   private isShuttingDown = false;
 
   constructor(options: DeckServiceOptions) {
@@ -519,6 +539,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     this.verifyExitFn = options.verifyExitFn ?? verifyExitThroughProxy;
     this.probeLatencyFn = options.probeLatencyFn ?? probeNodeTcpLatency;
     this.installMihomoFn = options.installMihomoFn ?? installMihomoBinaryCore;
+    this.installLimaFn = options.installLimaFn ?? installLimaBinaryCore;
     this.egressEndpointUrls = options.egressEndpointUrls;
 
     const onMihomoUnexpectedExit = (
@@ -552,6 +573,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
       void this.handleRuntimeUnexpectedExit(profileId, reason);
     };
 
+    const managedLimaBinDir = path.join(this.dataDir, 'lima', 'bin');
+
     this.runtimeManager =
       options.runtimeManager ??
       new ProfileRuntimeManager({
@@ -561,6 +584,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           buildChromiumFingerprintArgs(fp, geo),
         resolveSecret: (secretId: string) => this.vault.getSecret(secretId),
         autoExecLima: options.autoExecLima ?? false,
+        extraBinDirs: [managedLimaBinDir],
         guestScriptsDir: options.guestScriptsDir,
         onRuntimeUnexpectedExit,
         tunnelResilience: {
@@ -1968,6 +1992,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
   public async installMihomoBinary(
     rawInput?: InstallMihomoInput,
   ): Promise<MihomoInstallResult> {
+    if (this.isShuttingDown) {
+      throw new Error('Cannot install Mihomo binary while DeckService is shutting down.');
+    }
     if (this.installingMihomo) {
       throw new Error(
         'A Mihomo binary installation is already in progress. Wait for the current installation to complete.',
@@ -1988,7 +2015,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       );
     }
 
-    // Validate downloadUrl and mandatory expectedSha256 BEFORE stopping the live sidecar.
+    // Validate downloadUrl and mandatory expectedSha256 (or pinned release spec) BEFORE stopping the live sidecar.
     if (input.downloadUrl !== undefined) {
       const rawUrl = input.downloadUrl.trim();
       let parsedUrl: URL;
@@ -2004,11 +2031,44 @@ export class DeckService implements ClaudeDeckBridgeApi {
         );
       }
     }
+
     const trimmedSha = input.expectedSha256?.trim() ?? '';
-    if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
-      throw new Error(
-        'Mihomo binary installation requires a valid 64-character hexadecimal expectedSha256 digest (fail-closed).',
-      );
+    let installOptions: Parameters<typeof installMihomoBinaryCore>[0];
+    if (input.usePinnedOfficialRelease === true) {
+      if (input.downloadUrl !== undefined && !trimmedSha) {
+        throw new Error(
+          'Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256.',
+        );
+      }
+      let effectiveDownloadUrl = input.downloadUrl;
+      let effectiveSha256 = trimmedSha;
+      if (!effectiveDownloadUrl || !effectiveSha256) {
+        const pinned = resolvePinnedMihomoReleaseSpec(process.platform, process.arch);
+        if (!pinned) {
+          throw new Error(
+            `No pinned official Mihomo release is configured for platform "${process.platform}" and arch "${process.arch}".`,
+          );
+        }
+        effectiveDownloadUrl = effectiveDownloadUrl ?? pinned.downloadUrl;
+        effectiveSha256 = effectiveSha256 || pinned.sha256;
+      }
+      installOptions = {
+        workDir: path.join(this.dataDir, 'mihomo'),
+        usePinnedOfficialRelease: true,
+        downloadUrl: effectiveDownloadUrl,
+        expectedSha256: effectiveSha256,
+      };
+    } else {
+      if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+        throw new Error(
+          'Mihomo binary installation requires a valid 64-character hexadecimal expectedSha256 digest (fail-closed).',
+        );
+      }
+      installOptions = {
+        workDir: path.join(this.dataDir, 'mihomo'),
+        downloadUrl: input.downloadUrl,
+        expectedSha256: trimmedSha,
+      };
     }
 
     this.installingMihomo = true;
@@ -2017,18 +2077,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
       if (wasRunning) {
         await this.mihomo.stop();
       }
+      if (this.isShuttingDown) {
+        throw new Error('Cannot install Mihomo binary while DeckService is shutting down.');
+      }
       try {
-        const result = await this.installMihomoFn({
-          workDir: path.join(this.dataDir, 'mihomo'),
-          downloadUrl: input.downloadUrl,
-          expectedSha256: trimmedSha,
-        });
-        if (result.installed) {
+        const result = await this.installMihomoFn(installOptions);
+        if (result.installed && !this.isShuttingDown) {
           await this.syncMihomoSidecarSafe();
         }
         return result;
       } catch (err) {
-        if (wasRunning) {
+        if (wasRunning && !this.isShuttingDown) {
           await this.syncMihomoSidecarSafe();
         }
         throw err;
@@ -2836,6 +2895,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
         'Cannot start profile runtime while Mihomo binary installation is in progress. Wait for installation to finish.',
       );
     }
+    if (this.installingLima) {
+      throw new Error('Cannot start profile runtime while Lima installation is in progress.');
+    }
 
     const existingStart = this.inFlightRuntimeStarts.get(profileId);
     if (existingStart) {
@@ -3381,9 +3443,139 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   public async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
+    const managedLimaBinDir = path.join(this.dataDir, 'lima', 'bin');
     return detectHostRuntimeCapabilities({
-      extraBinDirs: [path.join(this.dataDir, 'mihomo', 'bin')],
+      extraBinDirs: [path.join(this.dataDir, 'mihomo', 'bin'), managedLimaBinDir],
     });
+  }
+
+  public async getLimaInstallInfo(): Promise<LimaInstallInfo> {
+    const fallbackVmInfo: BaseVmInspectionResult = {
+      vmName: 'claudedeck-base',
+      vmStatus: 'unavailable',
+      limactlPath: null,
+    };
+    const [caps, vmInfo] = await Promise.all([
+      this.getHostRuntimeCapabilities(),
+      typeof this.runtimeManager.inspectBaseVmStatus === 'function'
+        ? this.runtimeManager.inspectBaseVmStatus().catch(() => fallbackVmInfo)
+        : Promise.resolve(fallbackVmInfo),
+    ]);
+    return getLimaInstallInfoCore({
+      workDir: path.join(this.dataDir, 'lima'),
+      binaryPath: caps.limactlPath,
+      baseVmName: vmInfo.vmName,
+      baseVmStatus: vmInfo.vmStatus,
+    });
+  }
+
+  public async installLimaRuntime(rawInput?: InstallLimaInput): Promise<LimaInstallResult> {
+    if (this.isShuttingDown) {
+      throw new Error('Cannot install Lima runtime while DeckService is shutting down.');
+    }
+    if (this.installingLima) {
+      throw new Error(
+        'A Lima runtime installation is already in progress. Wait for the current installation to complete.',
+      );
+    }
+    if (this.preparingLimaBaseVm) {
+      throw new Error(
+        'Cannot install or replace the Lima runtime while Debian 13 base VM preparation is in progress. Wait for base VM preparation to finish.',
+      );
+    }
+
+    const currentState = this.store.getState();
+    const hasBusyRuntime = currentState.profiles.some((p) => this.isProfileRuntimeBusy(p.id));
+    if (hasBusyRuntime) {
+      throw new Error(
+        'Cannot install or replace the Lima runtime while a profile runtime is running or provisioning. Stop all running profiles first.',
+      );
+    }
+
+    const input = InstallLimaInputSchema.parse(rawInput ?? {});
+    if (input.downloadUrl !== undefined) {
+      const rawUrl = input.downloadUrl.trim();
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        throw new Error(`Invalid Lima download URL "${rawUrl}".`);
+      }
+      assertAllowedLimaDownloadUrl(parsedUrl, false, false, rawUrl);
+    }
+
+    const trimmedSha = input.expectedSha256?.trim() ?? '';
+    if (input.usePinnedOfficialRelease === true) {
+      if (input.downloadUrl !== undefined && !trimmedSha) {
+        throw new Error(
+          'Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256.',
+        );
+      }
+      if (!input.downloadUrl) {
+        const pinned = resolvePinnedLimaReleaseSpec(process.platform, process.arch);
+        if (!pinned) {
+          throw new Error(
+            `No pinned official Lima release is configured for platform "${process.platform}" and arch "${process.arch}".`,
+          );
+        }
+      }
+    } else if (!/^[0-9a-fA-F]{64}$/.test(trimmedSha)) {
+      throw new Error(
+        'Lima runtime installation requires a valid 64-character hexadecimal expectedSha256 digest (fail-closed).',
+      );
+    }
+
+    this.installingLima = true;
+    try {
+      if (typeof this.runtimeManager.stopBaseVmIfIdle === 'function') {
+        await this.runtimeManager.stopBaseVmIfIdle().catch(() => false);
+      }
+      if (this.isShuttingDown) {
+        throw new Error('Cannot install Lima runtime while DeckService is shutting down.');
+      }
+      const result = await this.installLimaFn({
+        workDir: path.join(this.dataDir, 'lima'),
+        downloadUrl: input.downloadUrl,
+        expectedSha256: trimmedSha || undefined,
+        usePinnedOfficialRelease: input.usePinnedOfficialRelease,
+      });
+      if (result.installed && !this.isShuttingDown) {
+        this.safeBroadcastState('lima-installed');
+      }
+      return result;
+    } finally {
+      this.installingLima = false;
+    }
+  }
+
+  public async prepareLimaBaseVm(
+    rawInput?: Partial<PrepareBaseVmInput>,
+  ): Promise<PrepareBaseVmResult> {
+    if (this.isShuttingDown) {
+      throw new Error('Cannot prepare Lima base VM while DeckService is shutting down.');
+    }
+    if (this.installingLima) {
+      throw new Error('Cannot prepare Lima base VM while Lima installation is in progress.');
+    }
+    if (this.preparingLimaBaseVm) {
+      throw new Error(
+        'Lima base VM preparation is already in progress. Wait for the current preparation to complete.',
+      );
+    }
+    const input = PrepareBaseVmInputSchema.parse(rawInput ?? {});
+    if (typeof this.runtimeManager.prepareBaseVm !== 'function') {
+      throw new Error('Base VM preparation is not supported by the active runtime driver.');
+    }
+    this.preparingLimaBaseVm = true;
+    try {
+      const res = await this.runtimeManager.prepareBaseVm(input);
+      if (!this.isShuttingDown) {
+        this.safeBroadcastState('base-vm-prepared');
+      }
+      return res;
+    } finally {
+      this.preparingLimaBaseVm = false;
+    }
   }
 
   public async openIsolatedWindow(
@@ -4252,6 +4444,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   private safeBroadcastState(reason: string): void {
+    if (this.isShuttingDown) {
+      return;
+    }
     try {
       this.onStateBroadcast?.(reason);
     } catch {
@@ -5376,25 +5571,33 @@ export class DeckService implements ClaudeDeckBridgeApi {
       resolvedDataDir,
       userDataSeen,
       (absPath) => {
+        const resolvedChild = path.resolve(absPath);
         if (
           resolvedUserData &&
-          (absPath === resolvedUserData || absPath.startsWith(`${resolvedUserData}${path.sep}`))
+          resolvedUserData !== resolvedDataDir &&
+          resolvedChild === resolvedUserData
         ) {
           return true;
         }
-        return isInsideTargetSet(absPath, mihomoCacheTargetSet);
+        return (
+          isInsideTargetSet(resolvedChild, mihomoCacheTargetSet) ||
+          isInsideTargetSet(resolvedChild, electronCacheTargetSet)
+        );
       },
     );
     const userDataExtraFootprint =
-      resolvedUserData && fs.existsSync(resolvedUserData)
+      resolvedUserData &&
+      resolvedUserData !== resolvedDataDir &&
+      fs.existsSync(resolvedUserData)
         ? await this.measurePathFootprint(resolvedUserData, userDataSeen, (absPath) => {
-            if (
-              absPath === resolvedDataDir ||
-              absPath.startsWith(`${resolvedDataDir}${path.sep}`)
-            ) {
+            const resolvedChild = path.resolve(absPath);
+            if (resolvedChild === resolvedDataDir) {
               return true;
             }
-            return isInsideTargetSet(absPath, electronCacheTargetSet);
+            return (
+              isInsideTargetSet(resolvedChild, electronCacheTargetSet) ||
+              isInsideTargetSet(resolvedChild, mihomoCacheTargetSet)
+            );
           })
         : { exists: false, allocatedBytes: 0, logicalBytes: 0 };
     const userDataEntry: StorageCategoryEntry = {

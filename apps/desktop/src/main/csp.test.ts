@@ -189,8 +189,8 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 54 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(54);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 57 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(57);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
@@ -222,6 +222,19 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('STORAGE_PRUNE_CACHES');
     expect(indexSource).toContain('RUNTIME_OPEN_HOST_TERMINAL');
     expect(indexSource).toContain('RUNTIME_DROP_VNC_FILES');
+    expect(indexSource).toContain('RUNTIME_LIMA_INSTALL_INFO');
+    expect(indexSource).toContain('RUNTIME_INSTALL_LIMA');
+    expect(indexSource).toContain('RUNTIME_PREPARE_BASE_VM');
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_LIMA_INSTALL_INFO\b/,
+    );
+    expect(indexSource).toMatch(/\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_INSTALL_LIMA\b/);
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.RUNTIME_PREPARE_BASE_VM\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bhandleTrustedIpc\s*\(\s*IPC_CHANNELS\.PROXIES_INSTALL_MIHOMO\b/,
+    );
     expect(indexSource).toContain('TRANSLATION_GET_STATE');
     expect(indexSource).toContain('TRANSLATION_UPDATE_SETTINGS');
     expect(indexSource).toContain('TRANSLATION_TRANSLATE_TEXT');
@@ -232,11 +245,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('fullscreenable: false');
     expect(indexSource).not.toContain('clipboard-sanitized-write');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 54)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 57)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(54);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(57);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
@@ -248,6 +261,9 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('pruneCaches');
     expect(preloadSource).toContain('openHostTerminal');
     expect(preloadSource).toContain('dropFilesToVnc');
+    expect(preloadSource).toContain('getLimaInstallInfo');
+    expect(preloadSource).toContain('installLimaRuntime');
+    expect(preloadSource).toContain('prepareLimaBaseVm');
     expect(preloadSource).toContain('getTranslationState');
     expect(preloadSource).toContain('updateTranslationSettings');
     expect(preloadSource).toContain('translateText');

@@ -68,7 +68,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const FALLBACK_CLI_VERSION = '0.1.6';
+const FALLBACK_CLI_VERSION = '0.1.7';
 
 function resolveCliPackageVersion(): string {
   try {
@@ -1099,12 +1099,46 @@ interface HostToolProbeResult {
 }
 
 function isPosixGroupOrWorldWritable(dirPath: string): boolean {
+  if (process.platform === 'win32') {
+    return false;
+  }
   try {
     const stat = fs.statSync(dirPath);
     return ((stat.mode & 0o777) & 0o022) !== 0;
   } catch {
     return false;
   }
+}
+
+function resolveSafeManagedLimaBinDirs(
+  dataDir: string | undefined,
+  platform: NodeJS.Platform,
+): string[] {
+  if (!dataDir || dataDir.trim().length === 0) {
+    return [];
+  }
+  const isWin = platform === 'win32';
+  const resolvedDataDir = path.resolve(dataDir);
+  if (!isWin && isPosixGroupOrWorldWritable(resolvedDataDir)) {
+    return [];
+  }
+  const limaRootDir = path.join(resolvedDataDir, 'lima');
+  const limaBinDir = path.join(limaRootDir, 'bin');
+  try {
+    const binStat = fs.statSync(limaBinDir);
+    if (!binStat.isDirectory()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+  if (
+    !isWin &&
+    (isPosixGroupOrWorldWritable(limaRootDir) || isPosixGroupOrWorldWritable(limaBinDir))
+  ) {
+    return [];
+  }
+  return [limaBinDir];
 }
 
 interface WslStatusProbeResult {
@@ -1255,6 +1289,7 @@ async function probeOptionalHostTools(params: {
       dataDirMihomoDirs.push(legacyBinDir);
     }
   }
+  const dataDirLimaDirs = resolveSafeManagedLimaBinDirs(params.dataDir, params.platform);
 
   const toolSpecs: ReadonlyArray<{
     name: string;
@@ -1269,7 +1304,7 @@ async function probeOptionalHostTools(params: {
     {
       name: 'limactl',
       versionArgs: ['--version'],
-      searchDirs: standardDirs,
+      searchDirs: Array.from(new Set([...dataDirLimaDirs, ...standardDirs])),
     },
     {
       name: 'docker',
@@ -3250,9 +3285,10 @@ async function handleInspectCommand(
   if (profile.runtimeMode === 'local-vm' || profile.runtimeMode === 'local-container') {
     try {
       const limaDirs = resolveCliLimaDirectories(options, platform);
+      const managedLimaBinDirs = resolveSafeManagedLimaBinDirs(state.dataDir, platform);
       const limactlBin =
         options.limactlPath ??
-        detectLimactlBinary({ platform }) ??
+        detectLimactlBinary({ platform, extraBinDirs: managedLimaBinDirs }) ??
         (platform === 'win32' ? 'limactl.exe' : 'limactl');
       const vmName = options.limaVmName ?? DEFAULT_CLI_LIMA_VM_NAME;
       const rawLaunchCmd = buildClaudeCodeLaunchCommand({
@@ -4812,6 +4848,7 @@ function buildCleanLimaHostEnv(params: {
   platform: NodeJS.Platform;
   effectiveHomeDir: string;
   profile: Profile;
+  dataDir?: string;
 }): { limaEnv: Record<string, string>; limaHome: string } {
   const { rootDir, limaHome } = resolveCliLimaDirectories(params.options, params.platform);
   const candidateTz =
@@ -4822,11 +4859,22 @@ function buildCleanLimaHostEnv(params: {
     ? params.profile.geo.resolvedLocale
     : 'en_US.UTF-8';
 
+  const effectiveDataDir =
+    params.dataDir ??
+    resolveDataDir({
+      dataDir: params.options.dataDir,
+      env: params.options.env,
+      platform: params.platform,
+      homeDir: params.effectiveHomeDir,
+    });
+  const managedLimaBinDirs = resolveSafeManagedLimaBinDirs(effectiveDataDir, params.platform);
+
   const baseEnv = buildIsolatedHostToolEnv({
     scratchHomeDir: rootDir,
     tz: candidateTz,
     posixLocale: candidateLocale,
     platform: params.platform,
+    ...(managedLimaBinDirs.length > 0 ? { extraPathDirs: managedLimaBinDirs } : {}),
   });
   const limaEnv: Record<string, string> = {
     ...baseEnv,
@@ -4836,7 +4884,7 @@ function buildCleanLimaHostEnv(params: {
   assertZeroHostEnvLeak(limaEnv, {
     hostHomeDir: params.effectiveHomeDir,
     hostUsername,
-    allowedScratchDirs: [rootDir, limaHome],
+    allowedScratchDirs: [rootDir, limaHome, ...managedLimaBinDirs],
   });
   return { limaEnv, limaHome };
 }
@@ -4860,6 +4908,7 @@ function resolveLimactlBinaryOrFail(
   options: CliRunOptions,
   platform: NodeJS.Platform,
   hasInjectedRunner: boolean,
+  dataDir?: string,
 ): string {
   if (options.limactlPath && options.limactlPath.trim().length > 0) {
     const trimmed = options.limactlPath.trim();
@@ -4868,7 +4917,16 @@ function resolveLimactlBinaryOrFail(
     }
     return trimmed;
   }
-  const detected = detectLimactlBinary({ platform });
+  const effectiveDataDir =
+    dataDir ??
+    resolveDataDir({
+      dataDir: options.dataDir,
+      env: options.env,
+      platform,
+      homeDir: options.homeDir,
+    });
+  const managedLimaBinDirs = resolveSafeManagedLimaBinDirs(effectiveDataDir, platform);
+  const detected = detectLimactlBinary({ platform, extraBinDirs: managedLimaBinDirs });
   if (detected) {
     return detected;
   }
@@ -4876,7 +4934,7 @@ function resolveLimactlBinaryOrFail(
     return platform === 'win32' ? 'limactl.exe' : 'limactl';
   }
   throw new Error(
-    'limactl binary not found in standard safe paths (/opt/homebrew/bin, /usr/local/bin, /usr/bin). Install Lima before running guest shell/exec/ask commands.',
+    'limactl binary not found in managed <dataDir>/lima/bin or standard safe paths (/opt/homebrew/bin, /usr/local/bin, /usr/bin). Install Lima before running guest shell/exec/ask commands.',
   );
 }
 
@@ -5456,12 +5514,18 @@ async function handleAskCommand(
     const { safeProfileId, safeVmName } = assertSafeCliGuestTargets(profile, vmName);
     const hasInjectedGuestRunner =
       options.execGuestClaudeImpl !== undefined || options.execFileImpl !== undefined;
-    const limactlBin = resolveLimactlBinaryOrFail(options, platform, hasInjectedGuestRunner);
+    const limactlBin = resolveLimactlBinaryOrFail(
+      options,
+      platform,
+      hasInjectedGuestRunner,
+      state.dataDir,
+    );
     const { limaEnv } = buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
       profile,
+      dataDir: state.dataDir,
     });
     const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;
     const guestArgs: readonly string[] = [
@@ -5649,12 +5713,14 @@ async function handleShellCommand(
       options,
       platform,
       options.spawnImpl !== undefined,
+      state.dataDir,
     );
     const { limaEnv } = buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
       profile,
+      dataDir: state.dataDir,
     });
     const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;
     const spawnArgs: readonly string[] = [
@@ -5792,12 +5858,18 @@ async function handleExecCommand(
     const { safeProfileId, safeVmName } = assertSafeCliGuestTargets(profile, vmName);
     const hasInjectedRunner =
       options.execFileImpl !== undefined || options.spawnImpl !== undefined;
-    const limactlBin = resolveLimactlBinaryOrFail(options, platform, hasInjectedRunner);
+    const limactlBin = resolveLimactlBinaryOrFail(
+      options,
+      platform,
+      hasInjectedRunner,
+      state.dataDir,
+    );
     const { limaEnv } = buildCleanLimaHostEnv({
       options,
       platform,
       effectiveHomeDir,
       profile,
+      dataDir: state.dataDir,
     });
 
     const wrapperPath = `/var/lib/claudedeck/${safeProfileId}/bin/claudedeck-code-shell`;

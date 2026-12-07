@@ -10,6 +10,7 @@ import {
   FALLBACK_MIHOMO_VERSION,
   MAX_MIHOMO_DECOMPRESSED_BYTES,
   MAX_MIHOMO_DOWNLOAD_BYTES,
+  PINNED_MIHOMO_VERSION,
   assertAllowedMihomoDownloadUrl,
   buildVersionedMihomoAssetName,
   extractExecutableFromZipBuffer,
@@ -17,6 +18,8 @@ import {
   installMihomoBinary,
   isValidNativeExecutableMagic,
   resolveLatestMihomoReleaseTag,
+  resolvePinnedMihomoReleaseSpec,
+  type PinnedMihomoReleaseSpec,
 } from './index.js';
 
 function listenOnRandomLocalPort(server: http.Server): Promise<number> {
@@ -913,6 +916,336 @@ describe('@claudedeck/proxy-core — installMihomoBinary', () => {
       expect(() => extractExecutableFromZipBuffer(spoofedBombZip)).toThrow(
         /Failed to decompress Mihomo \.zip|exceeds/i,
       );
+    });
+  });
+
+  describe('pinned official Mihomo release resolution & installation', () => {
+    it('resolves exact v1.19.10 pinned release specs for all 6 supported (platform, arch) targets and returns null for unsupported targets', () => {
+      expect(PINNED_MIHOMO_VERSION).toBe('v1.19.10');
+
+      const expectedCases: Array<{
+        platform: NodeJS.Platform;
+        arch: string;
+        expected: PinnedMihomoReleaseSpec;
+      }> = [
+        {
+          platform: 'darwin',
+          arch: 'arm64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'darwin',
+            arch: 'arm64',
+            assetName: 'mihomo-darwin-arm64-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-arm64-v1.19.10.gz',
+            sha256: '3d4533130f2357f49cdb01e1b49f392cda2e2fe2e50b60bc72471e0ecf442259',
+          },
+        },
+        {
+          platform: 'darwin',
+          arch: 'x64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'darwin',
+            arch: 'x64',
+            assetName: 'mihomo-darwin-amd64-compatible-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-amd64-compatible-v1.19.10.gz',
+            sha256: '8821b830a0ff533b170d7fff53df642f30844c60fba29bbbf695c85b0db3d271',
+          },
+        },
+        {
+          platform: 'darwin',
+          arch: 'amd64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'darwin',
+            arch: 'amd64',
+            assetName: 'mihomo-darwin-amd64-compatible-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-amd64-compatible-v1.19.10.gz',
+            sha256: '8821b830a0ff533b170d7fff53df642f30844c60fba29bbbf695c85b0db3d271',
+          },
+        },
+        {
+          platform: 'linux',
+          arch: 'arm64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'linux',
+            arch: 'arm64',
+            assetName: 'mihomo-linux-arm64-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-arm64-v1.19.10.gz',
+            sha256: 'e6b0c36d1cef82eb75f7d4434c44383d8772814c06f4b786e84a02fa6cd2c40e',
+          },
+        },
+        {
+          platform: 'linux',
+          arch: 'x64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'linux',
+            arch: 'x64',
+            assetName: 'mihomo-linux-amd64-compatible-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-amd64-compatible-v1.19.10.gz',
+            sha256: '5f974a790a40b64684a1e71a3a354aed2552a4c3f7fa32f9c9ee9d35e9f6afa3',
+          },
+        },
+        {
+          platform: 'linux',
+          arch: 'amd64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'linux',
+            arch: 'amd64',
+            assetName: 'mihomo-linux-amd64-compatible-v1.19.10.gz',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-amd64-compatible-v1.19.10.gz',
+            sha256: '5f974a790a40b64684a1e71a3a354aed2552a4c3f7fa32f9c9ee9d35e9f6afa3',
+          },
+        },
+        {
+          platform: 'win32',
+          arch: 'x64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'win32',
+            arch: 'x64',
+            assetName: 'mihomo-windows-amd64-compatible-v1.19.10.zip',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-amd64-compatible-v1.19.10.zip',
+            sha256: '6ae922b2ced2b5845098eac03877804e8d2a65f24fa77331af5cc54de85d97d6',
+          },
+        },
+        {
+          platform: 'win32',
+          arch: 'amd64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'win32',
+            arch: 'amd64',
+            assetName: 'mihomo-windows-amd64-compatible-v1.19.10.zip',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-amd64-compatible-v1.19.10.zip',
+            sha256: '6ae922b2ced2b5845098eac03877804e8d2a65f24fa77331af5cc54de85d97d6',
+          },
+        },
+        {
+          platform: 'win32',
+          arch: 'arm64',
+          expected: {
+            version: 'v1.19.10',
+            platform: 'win32',
+            arch: 'arm64',
+            assetName: 'mihomo-windows-arm64-v1.19.10.zip',
+            downloadUrl:
+              'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-windows-arm64-v1.19.10.zip',
+            sha256: 'd58e9edcab3d7e066f76a991ce524a778d0f4ebfbd48c66ed2c09031c8af36ed',
+          },
+        },
+      ];
+
+      for (const tc of expectedCases) {
+        const spec = resolvePinnedMihomoReleaseSpec(tc.platform, tc.arch);
+        expect(spec).toEqual(tc.expected);
+        expect(() =>
+          assertAllowedMihomoDownloadUrl(
+            new URL(spec!.downloadUrl),
+            false,
+            false,
+            spec!.downloadUrl,
+          ),
+        ).not.toThrow();
+      }
+
+      // Case-insensitive / trimmed arch handling
+      expect(resolvePinnedMihomoReleaseSpec('darwin', ' ARM64 ')?.assetName).toBe(
+        'mihomo-darwin-arm64-v1.19.10.gz',
+      );
+
+      // Unsupported platform/arch combinations return null
+      expect(resolvePinnedMihomoReleaseSpec('freebsd', 'x64')).toBeNull();
+      expect(resolvePinnedMihomoReleaseSpec('darwin', 'ia32')).toBeNull();
+      expect(resolvePinnedMihomoReleaseSpec('linux', 'riscv64')).toBeNull();
+      expect(resolvePinnedMihomoReleaseSpec('win32', 'ia32')).toBeNull();
+      expect(resolvePinnedMihomoReleaseSpec('aix', 'ppc64')).toBeNull();
+    });
+
+    it('rejects custom downloadUrl without expectedSha256, unsupported platform/arch, and insecure override misuse when usePinnedOfficialRelease is true', async () => {
+      const workDir = await makeTempDir('claudedeck-mihomo-pinned-guard-');
+
+      // Custom downloadUrl + usePinnedOfficialRelease without expectedSha256 must fail closed
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          downloadUrl:
+            'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-arm64-v1.19.10.gz',
+          platform: 'darwin',
+          arch: 'arm64',
+        }),
+      ).rejects.toThrow(
+        'Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256.',
+      );
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          downloadUrl: 'http://127.0.0.1:18080/mihomo-darwin-arm64-v1.19.10.gz',
+          platform: 'darwin',
+          arch: 'arm64',
+          allowInsecureTestUrl: true,
+        }),
+      ).rejects.toThrow(
+        'Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256.',
+      );
+
+      // Unsupported platform or arch fails closed with clear message before any network I/O
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'freebsd',
+          arch: 'x64',
+        }),
+      ).rejects.toThrow(
+        'No pinned official Mihomo release is configured for platform "freebsd" and arch "x64".',
+      );
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'darwin',
+          arch: 'ia32',
+        }),
+      ).rejects.toThrow(
+        'No pinned official Mihomo release is configured for platform "darwin" and arch "ia32".',
+      );
+
+      // Test-only overrides are strictly forbidden unless allowInsecureTestUrl === true
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'darwin',
+          arch: 'arm64',
+          pinnedDownloadUrlOverride: 'http://127.0.0.1:18080/mihomo.gz',
+        }),
+      ).rejects.toThrow(/only permitted when allowInsecureTestUrl is true/i);
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'darwin',
+          arch: 'arm64',
+          pinnedSha256Override: 'a'.repeat(64),
+        }),
+      ).rejects.toThrow(/only permitted when allowInsecureTestUrl is true/i);
+
+      expect(fs.existsSync(path.join(workDir, 'bin'))).toBe(false);
+    });
+
+    it('enforces pinned SHA-256 verification and installs pinned archives via local fixture server without hitting GitHub', async () => {
+      const workDir = await makeTempDir('claudedeck-mihomo-pinned-e2e-');
+      const machOBinary = Buffer.concat([
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]),
+        Buffer.from('mihomo-pinned-v1.19.10-darwin-arm64', 'utf8'),
+      ]);
+      const darwinGzPayload = zlib.gzipSync(machOBinary);
+
+      const peExePayload = Buffer.concat([
+        Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+        Buffer.from('mihomo-pinned-v1.19.10-windows-amd64', 'utf8'),
+      ]);
+      const winZipPayload = buildSyntheticZip([
+        { name: 'mihomo-windows-amd64-compatible.exe', data: peExePayload, method: 8 },
+      ]);
+
+      const requestedPaths: string[] = [];
+      const server = http.createServer((req, res) => {
+        requestedPaths.push(`${req.method}:${req.url}`);
+        if (req.url === '/pinned/mihomo-darwin-arm64-v1.19.10.gz') {
+          res.writeHead(200, { 'Content-Type': 'application/gzip' });
+          res.end(darwinGzPayload);
+          return;
+        }
+        if (req.url === '/pinned/mihomo-windows-amd64-compatible-v1.19.10.zip') {
+          res.writeHead(200, { 'Content-Type': 'application/zip' });
+          res.end(winZipPayload);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      serversToClose.push(server);
+      const port = await listenOnRandomLocalPort(server);
+
+      const darwinPinned = resolvePinnedMihomoReleaseSpec('darwin', 'arm64')!;
+      const winPinned = resolvePinnedMihomoReleaseSpec('win32', 'x64')!;
+
+      // 1. Without expectedSha256, usePinnedOfficialRelease automatically enforces the exact pinned SHA-256
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'darwin',
+          arch: 'arm64',
+          allowInsecureTestUrl: true,
+          pinnedDownloadUrlOverride: `http://127.0.0.1:${port}/pinned/mihomo-darwin-arm64-v1.19.10.gz`,
+        }),
+      ).rejects.toThrow(
+        new RegExp(`SHA-256 verification failed: expected ${darwinPinned.sha256}`, 'i'),
+      );
+      expect(requestedPaths).toEqual(['GET:/pinned/mihomo-darwin-arm64-v1.19.10.gz']);
+      expect(fs.existsSync(path.join(workDir, 'bin'))).toBe(false);
+
+      await expect(
+        installMihomoBinary({
+          workDir,
+          usePinnedOfficialRelease: true,
+          platform: 'win32',
+          arch: 'x64',
+          allowInsecureTestUrl: true,
+          pinnedDownloadUrlOverride: `http://127.0.0.1:${port}/pinned/mihomo-windows-amd64-compatible-v1.19.10.zip`,
+        }),
+      ).rejects.toThrow(
+        new RegExp(`SHA-256 verification failed: expected ${winPinned.sha256}`, 'i'),
+      );
+      expect(fs.existsSync(path.join(workDir, 'bin'))).toBe(false);
+
+      // 2. Full end-to-end atomic install when SHA-256 matches (both POSIX .gz and Windows .zip)
+      const darwinRes = await installMihomoBinary({
+        workDir,
+        usePinnedOfficialRelease: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        allowInsecureTestUrl: true,
+        pinnedDownloadUrlOverride: `http://127.0.0.1:${port}/pinned/mihomo-darwin-arm64-v1.19.10.gz`,
+        pinnedSha256Override: sha256Hex(darwinGzPayload),
+      });
+      expect(darwinRes.installed).toBe(true);
+      expect(darwinRes.binaryPath).toBe(path.join(workDir, 'bin', 'mihomo'));
+      expect(darwinRes.sha256).toBe(sha256Hex(darwinGzPayload));
+      expect((await fsp.readFile(darwinRes.binaryPath)).equals(machOBinary)).toBe(true);
+
+      const workDirWin = await makeTempDir('claudedeck-mihomo-pinned-win-');
+      const winRes = await installMihomoBinary({
+        workDir: workDirWin,
+        usePinnedOfficialRelease: true,
+        platform: 'win32',
+        arch: 'x64',
+        allowInsecureTestUrl: true,
+        pinnedDownloadUrlOverride: `http://127.0.0.1:${port}/pinned/mihomo-windows-amd64-compatible-v1.19.10.zip`,
+        expectedSha256: sha256Hex(winZipPayload),
+      });
+      expect(winRes.installed).toBe(true);
+      expect(winRes.binaryPath).toBe(path.join(workDirWin, 'bin', 'mihomo.exe'));
+      expect((await fsp.readFile(winRes.binaryPath)).equals(peExePayload)).toBe(true);
     });
   });
 });

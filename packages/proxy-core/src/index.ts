@@ -27,7 +27,9 @@ export {
   installMihomoBinary,
   isValidNativeExecutableMagic,
   resolveLatestMihomoReleaseTag,
+  resolvePinnedMihomoReleaseSpec,
   FALLBACK_MIHOMO_VERSION,
+  PINNED_MIHOMO_VERSION,
   MIHOMO_RELEASES_URL,
   ALLOWED_MIHOMO_DOWNLOAD_HOSTS,
   MAX_MIHOMO_DOWNLOAD_BYTES,
@@ -36,6 +38,7 @@ export {
   MAX_MIHOMO_ZIP_ENTRIES,
   type GetMihomoInstallInfoOptions,
   type InstallMihomoBinaryOptions,
+  type PinnedMihomoReleaseSpec,
 } from './mihomo-installer.js';
 
 export {

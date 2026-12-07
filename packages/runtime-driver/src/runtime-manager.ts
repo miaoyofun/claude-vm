@@ -4,10 +4,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
   DropVncFilesInputSchema,
+  PrepareBaseVmInputSchema,
+  PrepareBaseVmResultSchema,
   WorkbenchSurfaceSchema,
   assertZeroHostEnvLeak,
   buildIsolatedHostToolEnv,
@@ -15,9 +18,12 @@ import {
   isValidIanaTimezone,
   validateAuthorizedMount,
   type AuthorizedMount,
+  type BaseVmStatus,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
+  type PrepareBaseVmInput,
+  type PrepareBaseVmResult,
   type Profile,
   type ProfileDiagnosticsReport,
   type RuntimeInstanceInfo,
@@ -42,6 +48,7 @@ import {
   buildStageBundleToLimaCommand,
   buildStartProfileNamespaceCommand,
   buildStopProfileNamespaceCommand,
+  detectHostRuntimeCapabilities,
   launchHostTerminalForProfile,
   type HostCommandSpec,
   type HostTerminalExecFileFn,
@@ -207,6 +214,12 @@ export interface VmStoragePruneSummary {
   guestDetail: string;
 }
 
+export interface BaseVmInspectionResult {
+  vmName: string;
+  vmStatus: BaseVmStatus;
+  limactlPath: string | null;
+}
+
 export interface ProfileRuntimeManagerOptions {
   workRootDir: string;
   verifyEgress: (profile: Profile) => Promise<EgressCheckResult>;
@@ -214,6 +227,8 @@ export interface ProfileRuntimeManagerOptions {
   secretLookup?: SecretLookupFn;
   resolveSecret?: SecretLookupFn;
   autoExecLima?: boolean;
+  /** Additional managed binary directories (e.g. `<dataDir>/lima/bin`) probed before standard system paths. */
+  extraBinDirs?: readonly string[];
   /** Persistent root directory for isolated Lima state (MUST stay outside host `$HOME`). */
   limaHomeDir?: string;
   /** Shared Lima Debian 13 base VM instance name (defaults to `claudedeck-base`). */
@@ -268,12 +283,39 @@ interface LimaMountSpec {
 }
 
 const DEFAULT_LIMA_VM_NAME = 'claudedeck-base';
+const WARMUP_BASE_VM_SENTINEL_ID = '00000000-0000-4000-8000-000000000000';
 const LIMA_HOST_PROXY_UPSTREAM = '192.168.5.2';
 const DEFAULT_MAX_HOT_STAGE_MOUNT_BYTES = 500 * 1024 * 1024;
 const DEFAULT_HEALTH_MONITOR_INTERVAL_MS = 5_000;
 const SAFE_UUID_LIKE_PROFILE_ID_REGEX = /^[0-9a-fA-F-]{8,64}$/;
 const SAFE_PURGE_PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_GUEST_ACCOUNT_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
+const GUEST_PROVISION_READINESS_PROBE_SCRIPT =
+  'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude >/dev/null 2>&1 || [[ -x /usr/local/bin/claude ]] || [[ -f /etc/claude-vm/guest-provisioned ]]) && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; elif [[ -f /etc/claude-vm/guest-provisioned && ! -f /run/claudedeck/.claude-desktop-ensured ]] && (! command -v claude-desktop >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1); then echo READY_NEEDS_DESKTOP; else echo READY; fi; else echo MISSING; fi';
+
+function isAsarSegmentPath(candidatePath: string): boolean {
+  const normalized = candidatePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    normalized.includes('.asar/') ||
+    normalized.endsWith('.asar') ||
+    normalized.split('/').some((seg) => seg.endsWith('.asar'))
+  );
+}
+
+function isSafePosixExtraBinDir(dirPath: string, targetPlatform: NodeJS.Platform): boolean {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return false;
+  if (targetPlatform === 'win32' || process.platform === 'win32') {
+    return true;
+  }
+  try {
+    const stat = fs.statSync(trimmed);
+    if (!stat.isDirectory()) return false;
+    return (stat.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
 
 function computeStatAllocatedBytes(st: fs.Stats): number {
   if (process.platform === 'win32') {
@@ -671,13 +713,20 @@ const WINDOWS_LIMACTL_SEARCH_PATHS: readonly string[] = [
 export interface DetectLimactlBinaryOptions {
   platform?: NodeJS.Platform;
   searchPaths?: readonly string[];
+  extraBinDirs?: readonly string[];
 }
 
 export function detectLimactlBinary(options: DetectLimactlBinaryOptions = {}): string | null {
   const targetPlatform = options.platform ?? process.platform;
-  const searchPaths =
+  const exeName = targetPlatform === 'win32' ? 'limactl.exe' : 'limactl';
+  const extraCandidates = (options.extraBinDirs ?? [])
+    .map((dir) => dir.trim())
+    .filter((dir) => isSafePosixExtraBinDir(dir, targetPlatform))
+    .map((dir) => path.join(dir, exeName));
+  const defaultPaths =
     options.searchPaths ??
     (targetPlatform === 'win32' ? WINDOWS_LIMACTL_SEARCH_PATHS : UNIX_LIMACTL_SEARCH_PATHS);
+  const searchPaths = [...extraCandidates, ...defaultPaths];
   for (const candidate of searchPaths) {
     try {
       const stat = fs.statSync(candidate);
@@ -724,6 +773,7 @@ export class ProfileRuntimeManager {
   private readonly buildChromiumArgs?: BuildChromiumArgsFn;
   private readonly secretLookup?: SecretLookupFn;
   private readonly autoExecLima: boolean;
+  private readonly extraBinDirs?: readonly string[];
   private readonly limaHomeDirOverride?: string;
   private readonly limaVmName: string;
   private readonly guestScriptsDir?: string;
@@ -764,6 +814,13 @@ export class ProfileRuntimeManager {
     this.buildChromiumArgs = options.buildChromiumArgs;
     this.secretLookup = options.secretLookup ?? options.resolveSecret;
     this.autoExecLima = options.autoExecLima ?? false;
+    if (options.extraBinDirs) {
+      const cleanedDirs = options.extraBinDirs
+        .map((dir) => dir.trim())
+        .filter((dir) => dir.length > 0)
+        .map((dir) => path.resolve(dir));
+      this.extraBinDirs = cleanedDirs.length > 0 ? cleanedDirs : undefined;
+    }
     this.limaHomeDirOverride = options.limaHomeDir;
     this.limaVmName = options.limaVmName?.trim() || DEFAULT_LIMA_VM_NAME;
     this.guestScriptsDir = options.guestScriptsDir;
@@ -795,7 +852,294 @@ export class ProfileRuntimeManager {
     if (this.limactlBinaryOverride !== undefined) {
       return this.limactlBinaryOverride;
     }
-    return detectLimactlBinary();
+    return detectHostRuntimeCapabilities({ extraBinDirs: this.extraBinDirs }).limactlPath;
+  }
+
+  public resolveHostGuestScriptsDir(): string | null {
+    const candidates: string[] = [];
+
+    if (this.guestScriptsDir && this.guestScriptsDir.trim().length > 0) {
+      const trimmed = this.guestScriptsDir.trim();
+      if (!isAsarSegmentPath(trimmed)) {
+        candidates.push(path.resolve(trimmed));
+      }
+    }
+
+    const resourcesPath = (process as NodeJS.Process & { resourcesPath?: unknown }).resourcesPath;
+    if (typeof resourcesPath === 'string' && resourcesPath.trim().length > 0) {
+      const resGuestDir = path.join(resourcesPath.trim(), 'guest');
+      if (!isAsarSegmentPath(resGuestDir)) {
+        candidates.push(path.resolve(resGuestDir));
+      }
+    }
+
+    try {
+      const modulePath = fileURLToPath(import.meta.url);
+      if (!isAsarSegmentPath(modulePath)) {
+        const repoGuestDir = path.resolve(path.dirname(modulePath), '../../../guest');
+        if (!isAsarSegmentPath(repoGuestDir)) {
+          candidates.push(repoGuestDir);
+        }
+      }
+    } catch {
+      // ignore URL resolution errors in non-file environments
+    }
+
+    for (const candidate of candidates) {
+      if (
+        !candidate ||
+        candidate.includes('\0') ||
+        candidate.includes('\r') ||
+        candidate.includes('\n') ||
+        isAsarSegmentPath(candidate)
+      ) {
+        continue;
+      }
+      try {
+        const st = fs.statSync(candidate);
+        if (
+          st.isDirectory() &&
+          (fs.existsSync(path.join(candidate, 'profile-netns-init.sh')) ||
+            fs.existsSync(path.join(candidate, 'install-claude-guest.sh')))
+        ) {
+          return candidate;
+        }
+      } catch {
+        // continue scanning candidates
+      }
+    }
+
+    return null;
+  }
+
+  private resolveHostInstallClaudeGuestScript(): string {
+    const resolvedDir = this.resolveHostGuestScriptsDir();
+    if (resolvedDir) {
+      const resolvedInstallScript = path.join(resolvedDir, 'install-claude-guest.sh');
+      if (fs.existsSync(resolvedInstallScript)) {
+        return resolvedInstallScript;
+      }
+    }
+
+    const fallbackDirs = [
+      path.resolve(this.workRootDir, 'guest'),
+      path.resolve(this.workRootDir, '..', 'guest'),
+      path.resolve(this.workRootDir, '..', '..', 'guest'),
+    ];
+    for (const dir of fallbackDirs) {
+      if (isAsarSegmentPath(dir)) {
+        continue;
+      }
+      const candidate = path.join(dir, 'install-claude-guest.sh');
+      if (
+        !candidate.includes('\0') &&
+        !candidate.includes('\r') &&
+        !candidate.includes('\n') &&
+        fs.existsSync(candidate)
+      ) {
+        return candidate;
+      }
+    }
+
+    throw new Error(
+      'Cannot locate host guest provisioning script "guest/install-claude-guest.sh".',
+    );
+  }
+
+  private async syncGuestScriptsIntoLimaVmLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    vmName: string,
+  ): Promise<boolean> {
+    const resolvedGuestDir = this.resolveHostGuestScriptsDir();
+    if (!resolvedGuestDir) {
+      return false;
+    }
+    const netnsScriptHost = path.join(resolvedGuestDir, 'profile-netns-init.sh');
+    const installScriptHost = path.join(resolvedGuestDir, 'install-claude-guest.sh');
+    if (!fs.existsSync(netnsScriptHost) || !fs.existsSync(installScriptHost)) {
+      return false;
+    }
+
+    await this.execLimaRaw(
+      limactlBin,
+      ['copy', netnsScriptHost, `${vmName}:/tmp/claudedeck-profile-netns-init.sh`],
+      limaEnv,
+      30_000,
+    );
+    await this.execLimaRaw(
+      limactlBin,
+      ['copy', installScriptHost, `${vmName}:/tmp/claudedeck-install-claude-guest.sh`],
+      limaEnv,
+      30_000,
+    );
+    await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        vmName,
+        '--',
+        'sudo',
+        '-n',
+        '/bin/bash',
+        '-c',
+        [
+          'set -euo pipefail',
+          'install -d -m 0755 -o root -g root /opt/claudedeck/guest',
+          'install -d -m 0711 -o root -g root /var/lib/claudedeck',
+          'install -d -m 0700 -o root -g root /var/lib/claudedeck/mounts /var/lib/claudedeck/host-mounts',
+          'install -m 0755 -o root -g root /tmp/claudedeck-profile-netns-init.sh /opt/claudedeck/guest/profile-netns-init.sh',
+          'install -m 0755 -o root -g root /tmp/claudedeck-install-claude-guest.sh /opt/claudedeck/guest/install-claude-guest.sh',
+          'rm -f /tmp/claudedeck-profile-netns-init.sh /tmp/claudedeck-install-claude-guest.sh',
+        ].join('\n'),
+      ],
+      limaEnv,
+      30_000,
+    );
+    return true;
+  }
+
+  private async ensureGuestPackagesProvisionedLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    rootDir: string,
+    vmName: string,
+    syncedGuestScripts: boolean,
+  ): Promise<'already-ready' | 'compacted' | 'ensured-desktop' | 'provisioned'> {
+    const probeRes = await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        vmName,
+        '--',
+        'bash',
+        '-c',
+        GUEST_PROVISION_READINESS_PROBE_SCRIPT,
+      ],
+      limaEnv,
+      20_000,
+    );
+
+    const probeState = String(probeRes.stdout).trim();
+    if (probeState === 'READY_NEEDS_COMPACT') {
+      await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          '--compact-caches',
+        ],
+        limaEnv,
+        120_000,
+      ).catch(() => undefined);
+      await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          '--ensure-claude-desktop',
+        ],
+        limaEnv,
+        300_000,
+      ).catch(() => undefined);
+      await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
+      return 'compacted';
+    }
+
+    if (probeState === 'READY_NEEDS_DESKTOP') {
+      await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+          '--ensure-claude-desktop',
+        ],
+        limaEnv,
+        300_000,
+      ).catch(() => undefined);
+      await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
+      return 'ensured-desktop';
+    }
+
+    if (probeState === 'READY') {
+      return 'already-ready';
+    }
+
+    if (syncedGuestScripts) {
+      await this.execLimaRaw(
+        limactlBin,
+        [
+          'shell',
+          '--workdir',
+          '/',
+          vmName,
+          '--',
+          'sudo',
+          '-n',
+          '/opt/claudedeck/guest/install-claude-guest.sh',
+        ],
+        limaEnv,
+        600_000,
+      );
+    } else {
+      const installScriptPath = this.resolveHostInstallClaudeGuestScript();
+      await this.execLimaRaw(
+        limactlBin,
+        ['copy', installScriptPath, `${vmName}:/tmp/claudedeck-warmup-install.sh`],
+        limaEnv,
+        30_000,
+      );
+      try {
+        await this.execLimaRaw(
+          limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            vmName,
+            '--',
+            'sudo',
+            '-n',
+            'bash',
+            '/tmp/claudedeck-warmup-install.sh',
+          ],
+          limaEnv,
+          600_000,
+        );
+      } finally {
+        await this.execLimaRaw(
+          limactlBin,
+          ['shell', '--workdir', '/', vmName, '--', 'rm', '-f', '/tmp/claudedeck-warmup-install.sh'],
+          limaEnv,
+          15_000,
+        ).catch(() => undefined);
+      }
+    }
+
+    await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
+    return 'provisioned';
   }
 
   private peekLimaDirectories(): {
@@ -859,10 +1203,24 @@ export class ProfileRuntimeManager {
     const safeLocale = isAllowedPosixLocaleForMode(posixLocale, 'en_US')
       ? posixLocale
       : 'en_US.UTF-8';
+    const safeExtraDirs =
+      this.extraBinDirs && this.extraBinDirs.length > 0
+        ? this.extraBinDirs.filter((dir) => {
+            if (process.platform === 'win32') return true;
+            try {
+              const st = fs.statSync(dir);
+              return st.isDirectory() && (st.mode & 0o022) === 0;
+            } catch (err) {
+              return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+            }
+          })
+        : [];
+    const extraPathDirs = safeExtraDirs.length > 0 ? safeExtraDirs : undefined;
     const baseEnv = buildIsolatedHostToolEnv({
       scratchHomeDir: rootDir,
       tz,
       posixLocale: safeLocale,
+      ...(extraPathDirs ? { extraPathDirs } : {}),
     });
     const limaEnv: Record<string, string> = {
       ...baseEnv,
@@ -871,6 +1229,7 @@ export class ProfileRuntimeManager {
     assertZeroHostEnvLeak(limaEnv, {
       hostHomeDir: this.hostHomeDir,
       hostUsername: this.hostUsername,
+      allowedScratchDirs: extraPathDirs,
     });
     return limaEnv;
   }
@@ -1042,355 +1401,457 @@ export class ProfileRuntimeManager {
     profileValidatedMounts: readonly AuthorizedMount[],
     allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[],
     profileGuestUsers: readonly string[] = [],
+    options?: { warmupOnly?: boolean },
   ): Promise<{
     mountsToHotStage: AuthorizedMount[];
     sharedBindSources: Map<string, string>;
+    syncedGuestScripts: boolean;
   }> {
-    const mountsToHotStage: AuthorizedMount[] = [];
-    const sharedBindSources = new Map<string, string>();
-
-    await this.runExclusiveLimaLifecycle(async () => {
-      const desiredMounts = this.collectActiveLimaMounts(
+    return await this.runExclusiveLimaLifecycle(() =>
+      this.ensureLimaBaseVmReadyLocked(
+        limactlBin,
+        limaEnv,
+        rootDir,
+        limaHome,
+        vmName,
         profileId,
         profileValidatedMounts,
         allConfiguredMounts,
-      );
-      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 20_000);
-      const statuses = parseLimaListStatuses(String(listRes.stdout));
-      const existingStatus = statuses.get(vmName);
-
-      if (!existingStatus) {
-        const useVz = process.platform === 'darwin' && process.arch === 'arm64';
-        const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-        const primaryImage =
-          arch === 'aarch64' ? DEBIAN_13_PINNED_ARM64_IMAGE : DEBIAN_13_PINNED_AMD64_IMAGE;
-        const fallbackImageLocation =
-          arch === 'aarch64'
-            ? 'https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-arm64.qcow2'
-            : 'https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2';
-
-        const baseYaml = stringifyYaml({
-          minimumLimaVersion: '2.0.0',
-          vmType: useVz ? 'vz' : 'qemu',
-          os: 'Linux',
-          arch,
-          images: [
-            primaryImage,
-            {
-              location: fallbackImageLocation,
-              arch,
-              variant: 'genericcloud',
-            },
-          ],
-          cpus: 4,
-          memory: '6GiB',
-          disk: '32GiB',
-          mountType: useVz ? 'virtiofs' : '9p',
-          mounts: [...desiredMounts],
-          ssh: {
-            loadDotSSHPubKeys: false,
-            forwardAgent: false,
-          },
-          containerd: {
-            system: false,
-            user: false,
-          },
-          hostResolver: {
-            enabled: true,
-          },
-          env: {},
-          provision: [
-            {
-              mode: 'system',
-              script: [
-                '#!/bin/bash',
-                'set -euo pipefail',
-                'if command -v systemctl >/dev/null 2>&1 && command -v resolvectl >/dev/null 2>&1; then',
-                '  mkdir -p /etc/systemd/resolved.conf.d',
-                '  printf "[Resolve]\\nLLMNR=no\\n" > /etc/systemd/resolved.conf.d/10-lima-disable-llmnr.conf',
-                '  systemctl daemon-reload',
-                '  systemctl restart systemd-resolved.service || true',
-                'fi',
-              ].join('\n'),
-            },
-          ],
-        });
-        const templatePath = path.join(rootDir, 'base-template.yaml');
-        await fs.promises.writeFile(templatePath, baseYaml, { mode: 0o600 });
-        await fs.promises.chmod(templatePath, 0o600);
-
-        await this.execLimaRaw(
-          limactlBin,
-          ['start', '--tty=false', `--name=${vmName}`, templatePath],
-          limaEnv,
-          600_000,
-        );
-      } else {
-        const instanceYamlPath = path.join(limaHome, vmName, 'lima.yaml');
-        let mountsChanged = false;
-        let currentMounts: LimaMountSpec[] = [];
-
-        if (fs.existsSync(instanceYamlPath)) {
-          const rawYaml = await fs.promises.readFile(instanceYamlPath, 'utf8');
-          const parsed = (parseYaml(rawYaml) ?? {}) as Record<string, unknown>;
-          const currentMountsRaw = Array.isArray(parsed.mounts) ? parsed.mounts : [];
-          currentMounts = currentMountsRaw
-            .filter(
-              (item): item is Record<string, unknown> =>
-                typeof item === 'object' && item !== null && !Array.isArray(item),
-            )
-            .filter(
-              (item) =>
-                typeof item.location === 'string' && typeof item.mountPoint === 'string',
-            )
-            .map((item) => ({
-              location: String(item.location),
-              mountPoint: String(item.mountPoint),
-              writable: Boolean(item.writable),
-            }));
-
-          const siblingRunning =
-            existingStatus === 'Running' &&
-            this.hasRunningSiblingLimaProfile(profileId, vmName);
-
-          if (normalizeLimaMountsKey(currentMounts) !== normalizeLimaMountsKey(desiredMounts)) {
-            if (siblingRunning) {
-              // NEVER stop a running Lima VM while sibling local-vm / local-container profiles are active!
-              for (const m of profileValidatedMounts) {
-                const resolvedHostPath = path.resolve(m.hostPath);
-                const directMountPoint = `/var/lib/claudedeck/mounts/${profileId}/${m.guestAlias}`;
-                const directMatch = currentMounts.find(
-                  (c) =>
-                    c.mountPoint === directMountPoint &&
-                    path.resolve(c.location) === resolvedHostPath &&
-                    (m.readOnly ? true : c.writable),
-                );
-                if (directMatch) {
-                  continue;
-                }
-                const sharedMatch = currentMounts.find(
-                  (c) =>
-                    path.resolve(c.location) === resolvedHostPath &&
-                    (m.readOnly ? true : c.writable),
-                );
-                if (sharedMatch) {
-                  sharedBindSources.set(m.guestAlias, sharedMatch.mountPoint);
-                  continue;
-                }
-                // Brand-new host mount not yet attached in VirtioFS while sibling VM is running:
-                // verify <= maxHotStageMountBytes (500 MB) and stage via `limactl copy -r` instead of killing sibling VM!
-                try {
-                  await computeDirectoryBytesWithCeiling(
-                    resolvedHostPath,
-                    this.maxHotStageMountBytes,
-                    !m.readOnly,
-                  );
-                } catch (sizeOrPermErr) {
-                  const detail =
-                    sizeOrPermErr instanceof Error ? sizeOrPermErr.message : String(sizeOrPermErr);
-                  throw new Error(
-                    `Cannot hot-attach new host mount "${m.guestAlias}" while another local VM profile is running (${detail}) Stop the running VM profile once to attach the new VirtioFS mount.`,
-                  );
-                }
-                mountsToHotStage.push(m);
-              }
-            } else {
-              parsed.mounts = [...desiredMounts];
-              const updatedYaml = stringifyYaml(parsed);
-              const tmpYamlPath = `${instanceYamlPath}.${process.pid}.tmp`;
-              await fs.promises.writeFile(tmpYamlPath, updatedYaml, { mode: 0o600 });
-              await fs.promises.chmod(tmpYamlPath, 0o600);
-              await fs.promises.rename(tmpYamlPath, instanceYamlPath);
-              mountsChanged = true;
-            }
-          }
-        } else if (
-          existingStatus === 'Running' &&
-          this.hasRunningSiblingLimaProfile(profileId, vmName) &&
-          profileValidatedMounts.length > 0
-        ) {
-          for (const m of profileValidatedMounts) {
-            const resolvedHostPath = path.resolve(m.hostPath);
-            try {
-              await computeDirectoryBytesWithCeiling(
-                resolvedHostPath,
-                this.maxHotStageMountBytes,
-                !m.readOnly,
-              );
-            } catch (sizeOrPermErr) {
-              const detail =
-                sizeOrPermErr instanceof Error ? sizeOrPermErr.message : String(sizeOrPermErr);
-              throw new Error(
-                `Cannot hot-attach new host mount "${m.guestAlias}" while another local VM profile is running (${detail}) Stop the running VM profile once to attach the new VirtioFS mount.`,
-              );
-            }
-            mountsToHotStage.push(m);
-          }
-        }
-
-        if (mountsChanged && existingStatus === 'Running') {
-          await this.execLimaRaw(limactlBin, ['stop', vmName], limaEnv, 90_000);
-        }
-
-        if (mountsChanged || existingStatus !== 'Running') {
-          await this.execLimaRaw(limactlBin, ['start', '--tty=false', vmName], limaEnv, 240_000);
-        }
-      }
-
-      // Sync latest host guest scripts into /opt/claudedeck/guest inside the Lima VM
-      if (this.guestScriptsDir) {
-        const netnsScriptHost = path.join(this.guestScriptsDir, 'profile-netns-init.sh');
-        const installScriptHost = path.join(this.guestScriptsDir, 'install-claude-guest.sh');
-        if (fs.existsSync(netnsScriptHost) && fs.existsSync(installScriptHost)) {
-          await this.execLimaRaw(
-            limactlBin,
-            ['copy', netnsScriptHost, `${vmName}:/tmp/claudedeck-profile-netns-init.sh`],
-            limaEnv,
-            30_000,
-          );
-          await this.execLimaRaw(
-            limactlBin,
-            ['copy', installScriptHost, `${vmName}:/tmp/claudedeck-install-claude-guest.sh`],
-            limaEnv,
-            30_000,
-          );
-          await this.execLimaRaw(
-            limactlBin,
-            [
-              'shell',
-              '--workdir',
-              '/',
-              vmName,
-              '--',
-              'sudo',
-              '-n',
-              '/bin/bash',
-              '-c',
-              [
-                'set -euo pipefail',
-                'install -d -m 0755 -o root -g root /opt/claudedeck/guest',
-                'install -d -m 0711 -o root -g root /var/lib/claudedeck',
-                'install -d -m 0700 -o root -g root /var/lib/claudedeck/mounts /var/lib/claudedeck/host-mounts',
-                'install -m 0755 -o root -g root /tmp/claudedeck-profile-netns-init.sh /opt/claudedeck/guest/profile-netns-init.sh',
-                'install -m 0755 -o root -g root /tmp/claudedeck-install-claude-guest.sh /opt/claudedeck/guest/install-claude-guest.sh',
-                'rm -f /tmp/claudedeck-profile-netns-init.sh /tmp/claudedeck-install-claude-guest.sh',
-              ].join('\n'),
-            ],
-            limaEnv,
-            30_000,
-          );
-        }
-      }
-
-      // Verify guest runtime binaries are provisioned; auto-provision once if missing,
-      // re-verify claude-desktop/procps/libglib2.0-bin once per VM boot if transient APT failed earlier,
-      // and auto-remediate ~2.05 GB v0.1.2 guest cache bloat when /etc/claude-vm/guest-cache-compacted is absent.
-      const probeRes = await this.execLimaRaw(
-        limactlBin,
-        [
-          'shell',
-          '--workdir',
-          '/',
-          vmName,
-          '--',
-          'bash',
-          '-c',
-          'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; elif [[ -f /etc/claude-vm/guest-provisioned && ! -f /run/claudedeck/.claude-desktop-ensured ]] && (! command -v claude-desktop >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1); then echo READY_NEEDS_DESKTOP; else echo READY; fi; else echo MISSING; fi',
-        ],
-        limaEnv,
-        20_000,
-      );
-
-      const probeState = String(probeRes.stdout).trim();
-      if (probeState === 'READY_NEEDS_COMPACT') {
-        await this.execLimaRaw(
-          limactlBin,
-          [
-            'shell',
-            '--workdir',
-            '/',
-            vmName,
-            '--',
-            'sudo',
-            '-n',
-            '/opt/claudedeck/guest/install-claude-guest.sh',
-            '--compact-caches',
-          ],
-          limaEnv,
-          120_000,
-        ).catch(() => undefined);
-        await this.execLimaRaw(
-          limactlBin,
-          [
-            'shell',
-            '--workdir',
-            '/',
-            vmName,
-            '--',
-            'sudo',
-            '-n',
-            '/opt/claudedeck/guest/install-claude-guest.sh',
-            '--ensure-claude-desktop',
-          ],
-          limaEnv,
-          300_000,
-        ).catch(() => undefined);
-        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
-      } else if (probeState === 'READY_NEEDS_DESKTOP') {
-        await this.execLimaRaw(
-          limactlBin,
-          [
-            'shell',
-            '--workdir',
-            '/',
-            vmName,
-            '--',
-            'sudo',
-            '-n',
-            '/opt/claudedeck/guest/install-claude-guest.sh',
-            '--ensure-claude-desktop',
-          ],
-          limaEnv,
-          300_000,
-        ).catch(() => undefined);
-        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
-      } else if (probeState !== 'READY') {
-        await this.execLimaRaw(
-          limactlBin,
-          [
-            'shell',
-            '--workdir',
-            '/',
-            vmName,
-            '--',
-            'sudo',
-            '-n',
-            '/opt/claudedeck/guest/install-claude-guest.sh',
-          ],
-          limaEnv,
-          600_000,
-        );
-        await this.pruneHostLimaDownloadsBestEffort(limactlBin, limaEnv, rootDir);
-      }
-
-      // If this profile was previously queued for deferred guest purge, clear it before staging
-      await this.loadPendingPurgesFromDisk();
-      if (this.pendingPurgeProfileIds.delete(profileId)) {
-        await this.persistPendingPurgesToDisk();
-      }
-      await this.flushPendingGuestPurgesAndUsersLocked(
-        limactlBin,
-        limaEnv,
         profileGuestUsers,
-      );
+        options,
+      ),
+    );
+  }
 
-      this.inFlightLimaStarts.set(profileId, {
-        vmName,
-        mounts: profileValidatedMounts,
+  private async ensureLimaBaseVmReadyLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    rootDir: string,
+    limaHome: string,
+    vmName: string,
+    profileId: string,
+    profileValidatedMounts: readonly AuthorizedMount[],
+    allConfiguredMounts?: readonly (AuthorizedMount & { profileId?: string })[],
+    profileGuestUsers: readonly string[] = [],
+    options?: { warmupOnly?: boolean },
+  ): Promise<{
+    mountsToHotStage: AuthorizedMount[];
+    sharedBindSources: Map<string, string>;
+    syncedGuestScripts: boolean;
+  }> {
+    const warmupOnly = options?.warmupOnly === true;
+    const mountsToHotStage: AuthorizedMount[] = [];
+    const sharedBindSources = new Map<string, string>();
+
+    const desiredMounts = this.collectActiveLimaMounts(
+      profileId,
+      profileValidatedMounts,
+      allConfiguredMounts,
+    );
+    const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 20_000);
+    const statuses = parseLimaListStatuses(String(listRes.stdout));
+    const existingStatus = statuses.get(vmName);
+
+    if (!existingStatus) {
+      const useVz = process.platform === 'darwin' && process.arch === 'arm64';
+      const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+      const primaryImage =
+        arch === 'aarch64' ? DEBIAN_13_PINNED_ARM64_IMAGE : DEBIAN_13_PINNED_AMD64_IMAGE;
+      const fallbackImageLocation =
+        arch === 'aarch64'
+          ? 'https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-arm64.qcow2'
+          : 'https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2';
+
+      const baseYaml = stringifyYaml({
+        minimumLimaVersion: '2.0.0',
+        vmType: useVz ? 'vz' : 'qemu',
+        os: 'Linux',
+        arch,
+        images: [
+          primaryImage,
+          {
+            location: fallbackImageLocation,
+            arch,
+            variant: 'genericcloud',
+          },
+        ],
+        cpus: 4,
+        memory: '6GiB',
+        disk: '32GiB',
+        mountType: useVz ? 'virtiofs' : '9p',
+        mounts: [...desiredMounts],
+        ssh: {
+          loadDotSSHPubKeys: false,
+          forwardAgent: false,
+        },
+        containerd: {
+          system: false,
+          user: false,
+        },
+        hostResolver: {
+          enabled: true,
+        },
+        env: {},
+        provision: [
+          {
+            mode: 'system',
+            script: [
+              '#!/bin/bash',
+              'set -euo pipefail',
+              'if command -v systemctl >/dev/null 2>&1 && command -v resolvectl >/dev/null 2>&1; then',
+              '  mkdir -p /etc/systemd/resolved.conf.d',
+              '  printf "[Resolve]\\nLLMNR=no\\n" > /etc/systemd/resolved.conf.d/10-lima-disable-llmnr.conf',
+              '  systemctl daemon-reload',
+              '  systemctl restart systemd-resolved.service || true',
+              'fi',
+            ].join('\n'),
+          },
+        ],
       });
+      const templatePath = path.join(rootDir, 'base-template.yaml');
+      await fs.promises.writeFile(templatePath, baseYaml, { mode: 0o600 });
+      await fs.promises.chmod(templatePath, 0o600);
+
+      await this.execLimaRaw(
+        limactlBin,
+        ['start', '--tty=false', `--name=${vmName}`, templatePath],
+        limaEnv,
+        600_000,
+      );
+    } else {
+      const instanceYamlPath = path.join(limaHome, vmName, 'lima.yaml');
+      let mountsChanged = false;
+      let currentMounts: LimaMountSpec[] = [];
+
+      if (!warmupOnly && fs.existsSync(instanceYamlPath)) {
+        const rawYaml = await fs.promises.readFile(instanceYamlPath, 'utf8');
+        const parsed = (parseYaml(rawYaml) ?? {}) as Record<string, unknown>;
+        const currentMountsRaw = Array.isArray(parsed.mounts) ? parsed.mounts : [];
+        currentMounts = currentMountsRaw
+          .filter(
+            (item): item is Record<string, unknown> =>
+              typeof item === 'object' && item !== null && !Array.isArray(item),
+          )
+          .filter(
+            (item) =>
+              typeof item.location === 'string' && typeof item.mountPoint === 'string',
+          )
+          .map((item) => ({
+            location: String(item.location),
+            mountPoint: String(item.mountPoint),
+            writable: Boolean(item.writable),
+          }));
+
+        const siblingRunning =
+          existingStatus === 'Running' &&
+          this.hasRunningSiblingLimaProfile(profileId, vmName);
+
+        if (normalizeLimaMountsKey(currentMounts) !== normalizeLimaMountsKey(desiredMounts)) {
+          if (siblingRunning) {
+            // NEVER stop a running Lima VM while sibling local-vm / local-container profiles are active!
+            for (const m of profileValidatedMounts) {
+              const resolvedHostPath = path.resolve(m.hostPath);
+              const directMountPoint = `/var/lib/claudedeck/mounts/${profileId}/${m.guestAlias}`;
+              const directMatch = currentMounts.find(
+                (c) =>
+                  c.mountPoint === directMountPoint &&
+                  path.resolve(c.location) === resolvedHostPath &&
+                  (m.readOnly ? true : c.writable),
+              );
+              if (directMatch) {
+                continue;
+              }
+              const sharedMatch = currentMounts.find(
+                (c) =>
+                  path.resolve(c.location) === resolvedHostPath &&
+                  (m.readOnly ? true : c.writable),
+              );
+              if (sharedMatch) {
+                sharedBindSources.set(m.guestAlias, sharedMatch.mountPoint);
+                continue;
+              }
+              // Brand-new host mount not yet attached in VirtioFS while sibling VM is running:
+              // verify <= maxHotStageMountBytes (500 MB) and stage via `limactl copy -r` instead of killing sibling VM!
+              try {
+                await computeDirectoryBytesWithCeiling(
+                  resolvedHostPath,
+                  this.maxHotStageMountBytes,
+                  !m.readOnly,
+                );
+              } catch (sizeOrPermErr) {
+                const detail =
+                  sizeOrPermErr instanceof Error ? sizeOrPermErr.message : String(sizeOrPermErr);
+                throw new Error(
+                  `Cannot hot-attach new host mount "${m.guestAlias}" while another local VM profile is running (${detail}) Stop the running VM profile once to attach the new VirtioFS mount.`,
+                );
+              }
+              mountsToHotStage.push(m);
+            }
+          } else {
+            parsed.mounts = [...desiredMounts];
+            const updatedYaml = stringifyYaml(parsed);
+            const tmpYamlPath = `${instanceYamlPath}.${process.pid}.tmp`;
+            await fs.promises.writeFile(tmpYamlPath, updatedYaml, { mode: 0o600 });
+            await fs.promises.chmod(tmpYamlPath, 0o600);
+            await fs.promises.rename(tmpYamlPath, instanceYamlPath);
+            mountsChanged = true;
+          }
+        }
+      } else if (
+        !warmupOnly &&
+        existingStatus === 'Running' &&
+        this.hasRunningSiblingLimaProfile(profileId, vmName) &&
+        profileValidatedMounts.length > 0
+      ) {
+        for (const m of profileValidatedMounts) {
+          const resolvedHostPath = path.resolve(m.hostPath);
+          try {
+            await computeDirectoryBytesWithCeiling(
+              resolvedHostPath,
+              this.maxHotStageMountBytes,
+              !m.readOnly,
+            );
+          } catch (sizeOrPermErr) {
+            const detail =
+              sizeOrPermErr instanceof Error ? sizeOrPermErr.message : String(sizeOrPermErr);
+            throw new Error(
+              `Cannot hot-attach new host mount "${m.guestAlias}" while another local VM profile is running (${detail}) Stop the running VM profile once to attach the new VirtioFS mount.`,
+            );
+          }
+          mountsToHotStage.push(m);
+        }
+      }
+
+      if (mountsChanged && existingStatus === 'Running') {
+        await this.execLimaRaw(limactlBin, ['stop', vmName], limaEnv, 90_000);
+      }
+
+      if (mountsChanged || existingStatus !== 'Running') {
+        await this.execLimaRaw(limactlBin, ['start', '--tty=false', vmName], limaEnv, 240_000);
+      }
+    }
+
+    // Sync latest host guest scripts into /opt/claudedeck/guest inside the Lima VM
+    const syncedGuestScripts = await this.syncGuestScriptsIntoLimaVmLocked(
+      limactlBin,
+      limaEnv,
+      vmName,
+    );
+
+    if (warmupOnly) {
+      return { mountsToHotStage, sharedBindSources, syncedGuestScripts };
+    }
+
+    // Verify guest runtime binaries are provisioned; auto-provision once if missing,
+    // re-verify claude-desktop/procps/libglib2.0-bin once per VM boot if transient APT failed earlier,
+    // and auto-remediate ~2.05 GB v0.1.2 guest cache bloat when /etc/claude-vm/guest-cache-compacted is absent.
+    await this.ensureGuestPackagesProvisionedLocked(
+      limactlBin,
+      limaEnv,
+      rootDir,
+      vmName,
+      syncedGuestScripts,
+    );
+
+    // If this profile was previously queued for deferred guest purge, clear it before staging
+    await this.loadPendingPurgesFromDisk();
+    if (this.pendingPurgeProfileIds.delete(profileId)) {
+      await this.persistPendingPurgesToDisk();
+    }
+    await this.flushPendingGuestPurgesAndUsersLocked(
+      limactlBin,
+      limaEnv,
+      profileGuestUsers,
+    );
+
+    this.inFlightLimaStarts.set(profileId, {
+      vmName,
+      mounts: profileValidatedMounts,
     });
 
-    return { mountsToHotStage, sharedBindSources };
+    return { mountsToHotStage, sharedBindSources, syncedGuestScripts };
+  }
+
+  public async inspectBaseVmStatus(): Promise<BaseVmInspectionResult> {
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin || !this.autoExecLima) {
+      return {
+        vmName: this.limaVmName,
+        vmStatus: 'unavailable',
+        limactlPath: limactlBin,
+      };
+    }
+
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    if (!fs.existsSync(limaHome) && !this.limaCommandRunner) {
+      return {
+        vmName: this.limaVmName,
+        vmStatus: 'not-created',
+        limactlPath: limactlBin,
+      };
+    }
+
+    try {
+      if (!this.limaCommandRunner) {
+        await this.resolveLimaDirectories();
+      }
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      const rawStatus = statuses.get(this.limaVmName);
+      if (!rawStatus) {
+        return {
+          vmName: this.limaVmName,
+          vmStatus: 'not-created',
+          limactlPath: limactlBin,
+        };
+      }
+      const vmStatus: BaseVmStatus =
+        rawStatus.trim().toLowerCase() === 'running' ? 'running' : 'stopped';
+      return {
+        vmName: this.limaVmName,
+        vmStatus,
+        limactlPath: limactlBin,
+      };
+    } catch {
+      return {
+        vmName: this.limaVmName,
+        vmStatus: 'unavailable',
+        limactlPath: limactlBin,
+      };
+    }
+  }
+
+  public async prepareBaseVm(
+    rawInput?: Partial<PrepareBaseVmInput>,
+  ): Promise<PrepareBaseVmResult> {
+    const input = PrepareBaseVmInputSchema.parse(rawInput ?? {});
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      throw new Error(
+        'Cannot prepare Debian 13 base VM because Lima (limactl) is not installed.',
+      );
+    }
+
+    if (!this.autoExecLima) {
+      return PrepareBaseVmResultSchema.parse({
+        ready: true,
+        vmName: this.limaVmName,
+        vmStatus: 'running',
+        guestPackagesReady: true,
+        preparedAt: new Date().toISOString(),
+        detail: 'Preview mode (autoExecLima disabled): base VM warmup simulated.',
+      });
+    }
+
+    const { rootDir, limaHome } = await this.resolveLimaDirectories();
+    const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+
+    return await this.runExclusiveLimaLifecycle(async () => {
+      try {
+        const warmupState = await this.ensureLimaBaseVmReadyLocked(
+          limactlBin,
+          limaEnv,
+          rootDir,
+          limaHome,
+          this.limaVmName,
+          WARMUP_BASE_VM_SENTINEL_ID,
+          [],
+          undefined,
+          [],
+          { warmupOnly: true },
+        );
+
+        let guestPackagesReady = false;
+        let detail = 'Debian 13 base VM is running (guest package installation skipped).';
+
+        if (input.installGuestPackages) {
+          const provisionOutcome = await this.ensureGuestPackagesProvisionedLocked(
+            limactlBin,
+            limaEnv,
+            rootDir,
+            this.limaVmName,
+            warmupState.syncedGuestScripts,
+          );
+          guestPackagesReady = true;
+          detail =
+            provisionOutcome === 'already-ready'
+              ? 'Debian 13 base VM is running and guest packages are already installed.'
+              : provisionOutcome === 'compacted'
+                ? 'Debian 13 base VM is running and guest caches were compacted.'
+                : provisionOutcome === 'ensured-desktop'
+                  ? 'Debian 13 base VM is running and guest packages are verified.'
+                  : 'Debian 13 base VM started and guest packages provisioned.';
+        }
+
+        return PrepareBaseVmResultSchema.parse({
+          ready: true,
+          vmName: this.limaVmName,
+          vmStatus: 'running',
+          guestPackagesReady,
+          preparedAt: new Date().toISOString(),
+          detail,
+        });
+      } finally {
+        this.inFlightLimaStarts.delete(WARMUP_BASE_VM_SENTINEL_ID);
+      }
+    });
+  }
+
+  private hasActiveProfileRuntimes(): boolean {
+    if (this.inFlightLimaStarts.size > 0) {
+      return true;
+    }
+    for (const active of this.runtimes.values()) {
+      if (
+        active.info.status === 'running' ||
+        active.info.status === 'provisioning' ||
+        active.info.status === 'verifying_egress' ||
+        active.limaVmName !== null
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Stops the shared `claudedeck-base` Lima VM (`limactl stop claudedeck-base`) under
+   * `runExclusiveLimaLifecycle` strictly when zero profile runtimes are active and the base VM
+   * is currently `'Running'` (so `DeckService.installLimaRuntime()` can cleanly stop an idle
+   * `limactl hostagent` daemon before replacing `<dataDir>/lima`).
+   */
+  public async stopBaseVmIfIdle(): Promise<boolean> {
+    if (this.hasActiveProfileRuntimes()) {
+      return false;
+    }
+    if (!this.autoExecLima && !this.limaCommandRunner) {
+      return false;
+    }
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return false;
+    }
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    const vmInstanceDir = path.join(limaHome, this.limaVmName);
+    if (!fs.existsSync(vmInstanceDir) && !this.limaCommandRunner) {
+      return false;
+    }
+
+    return await this.runExclusiveLimaLifecycle(async () => {
+      if (this.hasActiveProfileRuntimes()) {
+        return false;
+      }
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      const currentStatus = statuses.get(this.limaVmName);
+      if (currentStatus && currentStatus.trim().toLowerCase() === 'running') {
+        await this.execLimaRaw(limactlBin, ['stop', this.limaVmName], limaEnv, 60_000);
+        return true;
+      }
+      return false;
+    });
   }
 
   private async syncProfileMountsInLima(

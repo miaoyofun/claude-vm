@@ -1,7 +1,16 @@
 export * from './preflight.js';
 export * from './bundle-generator.js';
+export * from './lima-installer.js';
+export type {
+  ExtractLimaTarGzOptions,
+  ExtractLimaTarGzResult,
+  GetLimaInstallInfoOptions,
+  InstallLimaBinaryOptions,
+  PinnedLimaReleaseSpec,
+} from './lima-installer.js';
 export * from './runtime-manager.js';
 export type {
+  BaseVmInspectionResult,
   StopAllRuntimeOptions,
   VmStorageFootprint,
   VmStoragePruneOptions,

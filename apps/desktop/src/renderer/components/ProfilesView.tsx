@@ -16,6 +16,7 @@ import {
   Network,
   Play,
   Plus,
+  Rocket,
   RotateCcw,
   Shield,
   ShieldCheck,
@@ -71,6 +72,7 @@ export interface ProfilesViewProps {
   onTileTwoProfiles: (profileIds: [string, string]) => void;
   onOpenIsolatedWindow: (profileId: string, target: IsolatedWindowTarget) => void;
   onProfilesImported: (imported: Profile[]) => void;
+  onOpenOnboardingWizard?: () => void;
 }
 
 const RUNTIME_LABELS_ZH: Readonly<Record<RuntimeMode, string>> = {
@@ -157,6 +159,7 @@ export function ProfilesView({
   onTileTwoProfiles,
   onOpenIsolatedWindow,
   onProfilesImported,
+  onOpenOnboardingWizard,
 }: ProfilesViewProps) {
   const { isEn, t } = useUiLanguage();
   const [searchQuery, setSearchQuery] = useState('');
@@ -1282,6 +1285,17 @@ export function ProfilesView({
                 </>
               )}
             </button>
+            {onOpenOnboardingWizard ? (
+              <button
+                type="button"
+                data-testid="empty-open-onboarding-btn"
+                className="btn"
+                onClick={onOpenOnboardingWizard}
+              >
+                <Rocket size={14} aria-hidden="true" />
+                {t('运行环境配置向导', 'Environment Setup Guide')}
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn"

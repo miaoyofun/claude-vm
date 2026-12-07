@@ -122,6 +122,25 @@ function stripControlChars(value: string): string {
   return out;
 }
 
+function formatBridgeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const stripped = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .trim();
+  const normalized = stripped || raw.trim() || 'Unknown error';
+  return normalized.length > 360 ? `${normalized.slice(0, 357)}...` : normalized;
+}
+
+function redactDisplayHomePath(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(/^\/Users\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/i, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/i, '~');
+}
+
 function sanitizeImportFileName(
   rawName: string,
   fallbackStem: string,
@@ -208,6 +227,7 @@ export function ProxyPoolView({
   const [mihomoDownloadUrl, setMihomoDownloadUrl] = useState('');
   const [mihomoExpectedSha256, setMihomoExpectedSha256] = useState('');
   const [installingMihomo, setInstallingMihomo] = useState(false);
+  const [installingOfficialMihomo, setInstallingOfficialMihomo] = useState(false);
   const [mihomoInstallError, setMihomoInstallError] = useState<string | null>(null);
 
   // Local Proxy Client Discovery state
@@ -392,7 +412,7 @@ export function ProxyPoolView({
     } catch (err) {
       setQuickFileError(
         err instanceof Error
-          ? err.message
+          ? formatBridgeErrorMessage(err)
           : t('读取文件失败，请重试。', 'Failed to read file; please try again.'),
       );
     }
@@ -483,7 +503,7 @@ export function ProxyPoolView({
         );
       }
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       quickImportingRef.current = false;
       setQuickImporting(false);
@@ -506,10 +526,11 @@ export function ProxyPoolView({
         );
         return;
       }
+      const cleanErr = formatBridgeErrorMessage(err);
       setViewError(
         t(
-          `复制安装命令到剪贴板失败 (Clipboard copy failed: ${err instanceof Error ? err.message : String(err)})`,
-          `Clipboard copy failed: ${err instanceof Error ? err.message : String(err)}`,
+          `复制安装命令到剪贴板失败 (Clipboard copy failed: ${cleanErr})`,
+          `Clipboard copy failed: ${cleanErr}`,
         ),
       );
     }
@@ -575,18 +596,59 @@ export function ProxyPoolView({
       onProxiesUpdated(nextProxies);
       setMihomoDownloadUrl('');
       setMihomoExpectedSha256('');
+      const redactedBinaryPath = redactDisplayHomePath(result.binaryPath);
       setViewInfoTone('ok');
       setViewInfo(
         t(
-          `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${result.binaryPath} (${result.sha256.slice(0, 12)}…)。`,
-          `Mihomo core verified via SHA-256 and installed to ${result.binaryPath} (${result.sha256.slice(0, 12)}…).`,
+          `Mihomo 核心已通过 SHA-256 校验并安全安装至 ${redactedBinaryPath} (${result.sha256.slice(0, 12)}…)。`,
+          `Mihomo core verified via SHA-256 and installed to ${redactedBinaryPath} (${result.sha256.slice(0, 12)}…).`,
         ),
       );
     } catch (err) {
-      setMihomoInstallError(err instanceof Error ? err.message : String(err));
+      setMihomoInstallError(formatBridgeErrorMessage(err));
     } finally {
       installingMihomoRef.current = false;
       setInstallingMihomo(false);
+    }
+  };
+
+  const handleOneClickInstallMihomo = async () => {
+    if (installingMihomoRef.current) return;
+    if (typeof api.installMihomoBinary !== 'function') {
+      setMihomoInstallError('Current bridge does not expose installMihomoBinary.');
+      return;
+    }
+
+    installingMihomoRef.current = true;
+    setInstallingOfficialMihomo(true);
+    setMihomoInstallError(null);
+    setViewError(null);
+    setViewInfo(null);
+    try {
+      const result = await api.installMihomoBinary({ usePinnedOfficialRelease: true });
+      if (api.getMihomoInstallInfo) {
+        const refreshedInfo = await api.getMihomoInstallInfo();
+        setMihomoInfo(refreshedInfo);
+      } else {
+        setMihomoInfo((prev) =>
+          prev ? { ...prev, installed: result.installed, binaryPath: result.binaryPath } : prev,
+        );
+      }
+      const nextProxies = await api.getProxiesState();
+      onProxiesUpdated(nextProxies);
+      const redactedBinaryPath = redactDisplayHomePath(result.binaryPath);
+      setViewInfoTone('ok');
+      setViewInfo(
+        t(
+          `官方 Mihomo 核心已通过内置 SHA-256 校验并安全安装至 ${redactedBinaryPath} (${result.sha256.slice(0, 12)}…)。`,
+          `Official Mihomo core verified via pinned SHA-256 and installed to ${redactedBinaryPath} (${result.sha256.slice(0, 12)}…).`,
+        ),
+      );
+    } catch (err) {
+      setMihomoInstallError(formatBridgeErrorMessage(err));
+    } finally {
+      installingMihomoRef.current = false;
+      setInstallingOfficialMihomo(false);
     }
   };
 
@@ -605,7 +667,7 @@ export function ProxyPoolView({
       setDiscoveredClients(results);
       setHasScannedLocal(true);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       scanningLocalRef.current = false;
       setScanningLocal(false);
@@ -633,7 +695,7 @@ export function ProxyPoolView({
         ),
       );
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       importingClientIdsRef.current.delete(client.id);
       setImportingClientId((prev) => (prev === client.id ? null : prev));
@@ -649,7 +711,7 @@ export function ProxyPoolView({
       const next = await api.probeNodesLatency();
       onProxiesUpdated(next);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       probingRef.current = false;
       setProbing(false);
@@ -665,7 +727,7 @@ export function ProxyPoolView({
       const next = await api.probeNodesLatency(targetNodeIds);
       onProxiesUpdated(next);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       probingRef.current = false;
       setProbing(false);
@@ -697,7 +759,7 @@ export function ProxyPoolView({
       setImportModalError(null);
       setContentOrUrl('');
     } catch (err) {
-      setImportModalError(err instanceof Error ? err.message : String(err));
+      setImportModalError(formatBridgeErrorMessage(err));
     } finally {
       importingRef.current = false;
       setImporting(false);
@@ -772,7 +834,7 @@ export function ProxyPoolView({
       onProxiesUpdated(next);
       closeAndResetManualModal();
     } catch (err) {
-      setManualModalError(err instanceof Error ? err.message : String(err));
+      setManualModalError(formatBridgeErrorMessage(err));
     } finally {
       savingManualRef.current = false;
       setSavingManual(false);
@@ -835,7 +897,7 @@ export function ProxyPoolView({
       setChainName('');
       setHopIds(['', '']);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       savingChainRef.current = false;
       setSavingChain(false);
@@ -851,7 +913,7 @@ export function ProxyPoolView({
       const next = await api.deleteProxyChain(chainId);
       onProxiesUpdated(next);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       deletingChainIdsRef.current.delete(chainId);
       setDeletingChainIds((prev) => {
@@ -873,7 +935,7 @@ export function ProxyPoolView({
       const next = await api.deleteProxySource(sourceId);
       onProxiesUpdated(next);
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       deletingSourceIdsRef.current.delete(sourceId);
       setDeletingSourceIds((prev) => {
@@ -914,7 +976,7 @@ export function ProxyPoolView({
         ),
       );
     } catch (err) {
-      setViewError(err instanceof Error ? err.message : String(err));
+      setViewError(formatBridgeErrorMessage(err));
     } finally {
       refreshingSourceIdRef.current = null;
       setRefreshingSourceId(null);
@@ -2204,7 +2266,7 @@ export function ProxyPoolView({
                             </span>
                           ) : null}
                         </div>
-                        <span className="field__hint mono">{client.configPath}</span>
+                        <span className="field__hint mono">{redactDisplayHomePath(client.configPath)}</span>
                         {client.reason ? (
                           <span className="field__hint">{client.reason}</span>
                         ) : null}
@@ -2315,11 +2377,50 @@ export function ProxyPoolView({
           </summary>
 
           <div className="deck-disclosure__body">
+            {mihomoInstallError ? (
+              <div role="alert" className="alert alert--error">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{mihomoInstallError}</span>
+              </div>
+            ) : null}
+
+            {typeof api.installMihomoBinary === 'function' ? (
+              <div className="toolbar-group">
+                <button
+                  type="button"
+                  data-testid="one-click-install-mihomo-btn"
+                  className={
+                    mihomoInfo?.installed || proxiesState.mihomoBinaryPath
+                      ? 'btn btn--sm'
+                      : 'btn btn--sm btn--primary'
+                  }
+                  disabled={installingMihomo || installingOfficialMihomo}
+                  onClick={() => void handleOneClickInstallMihomo()}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  {installingOfficialMihomo
+                    ? t(
+                        '正在安装官方 Mihomo (v1.19.10)...',
+                        'Installing Official Mihomo (v1.19.10)...',
+                      )
+                    : mihomoInfo?.installed || proxiesState.mihomoBinaryPath
+                      ? t(
+                          '一键重装/更新官方 Mihomo (v1.19.10)',
+                          'Reinstall Official Mihomo (v1.19.10)',
+                        )
+                      : t(
+                          '一键自动安装 Mihomo 内核 (v1.19.10 · 免填校验码)',
+                          '1-Click Install Mihomo Core (v1.19.10)',
+                        )}
+                </button>
+              </div>
+            ) : null}
+
             {mihomoInfo ? (
               mihomoInfo.installed && mihomoInfo.binaryPath ? (
                 <div className="badge-row">
                   <span className="field__hint">{t('内核路径:', 'Binary Path:')}</span>
-                  <code className="badge badge--ok mono">{mihomoInfo.binaryPath}</code>
+                  <code className="badge badge--ok mono">{redactDisplayHomePath(mihomoInfo.binaryPath)}</code>
                 </div>
               ) : (
                 <div className="cell-stack" style={{ gap: '0.5rem' }}>
@@ -2364,7 +2465,7 @@ export function ProxyPoolView({
                     <span className="field__hint">{t('推荐安装包:', 'Release Asset:')}</span>
                     <code className="badge mono">{mihomoInfo.recommendedAssetName}</code>
                     <span className="field__hint">{t('目标安装路径:', 'Target Path:')}</span>
-                    <code className="badge mono">{mihomoInfo.targetInstallPath}</code>
+                    <code className="badge mono">{redactDisplayHomePath(mihomoInfo.targetInstallPath)}</code>
                   </div>
                   {mihomoInfo.recommendedReleaseUrl ? (
                     <div className="badge-row">
@@ -2384,12 +2485,6 @@ export function ProxyPoolView({
                       style={{ gap: '0.5rem', marginBlockStart: '0.25rem' }}
                       aria-label="SHA-256 Verified Mihomo Installer"
                     >
-                      {mihomoInstallError ? (
-                        <div role="alert" className="alert alert--error">
-                          <AlertTriangle size={14} aria-hidden="true" />
-                          <span>{mihomoInstallError}</span>
-                        </div>
-                      ) : null}
                       <div className="grid-2">
                         <div className="field">
                           <label htmlFor={mihomoShaInputId} className="field__label">
@@ -2407,7 +2502,7 @@ export function ProxyPoolView({
                               setMihomoExpectedSha256(e.target.value);
                               if (mihomoInstallError) setMihomoInstallError(null);
                             }}
-                            disabled={installingMihomo}
+                            disabled={installingMihomo || installingOfficialMihomo}
                             maxLength={64}
                             spellCheck={false}
                           />
@@ -2435,13 +2530,13 @@ export function ProxyPoolView({
                                 setMihomoDownloadUrl(e.target.value);
                                 if (mihomoInstallError) setMihomoInstallError(null);
                               }}
-                              disabled={installingMihomo}
+                              disabled={installingMihomo || installingOfficialMihomo}
                               spellCheck={false}
                             />
                             <button
                               type="button"
                               className="btn btn--sm btn--primary"
-                              disabled={installingMihomo}
+                              disabled={installingMihomo || installingOfficialMihomo}
                               onClick={() => void handleInstallMihomo()}
                             >
                               <Download size={12} aria-hidden="true" />

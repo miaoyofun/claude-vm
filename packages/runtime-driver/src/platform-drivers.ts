@@ -729,6 +729,21 @@ export async function launchHostTerminalForProfile(
   };
 }
 
+function isSafeExtraBinDirSync(dirPath: string, targetPlatform: NodeJS.Platform): boolean {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return false;
+  if (targetPlatform === 'win32' || process.platform === 'win32') {
+    return true;
+  }
+  try {
+    const stat = fs.statSync(trimmed);
+    if (!stat.isDirectory()) return false;
+    return (stat.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Probes host runtime capabilities strictly via fixed safe filesystem paths (zero shell invocation,
  * never reading untrusted `process.env.PATH`).
@@ -743,7 +758,10 @@ export function detectHostRuntimeCapabilities(
 
   const defaultStandardDirs = isWindows ? WINDOWS_STANDARD_BIN_DIRS : UNIX_STANDARD_BIN_DIRS;
   const standardDirs = options.standardBinDirs ?? defaultStandardDirs;
-  const searchDirs = Array.from(new Set([...(options.extraBinDirs ?? []), ...standardDirs]));
+  const safeExtraDirs = (options.extraBinDirs ?? [])
+    .map((dir) => dir.trim())
+    .filter((dir) => isSafeExtraBinDirSync(dir, platform));
+  const searchDirs = Array.from(new Set([...safeExtraDirs, ...standardDirs]));
 
   const limactlPath = findBinaryInDirs(`limactl${exeSuffix}`, searchDirs, platform);
   const dockerPath = findBinaryInDirs(`docker${exeSuffix}`, searchDirs, platform);
@@ -761,7 +779,7 @@ export function detectHostRuntimeCapabilities(
   if (isWindows) {
     const wslSearchDirs = Array.from(
       new Set([
-        ...(options.extraBinDirs ?? []),
+        ...safeExtraDirs,
         options.windowsSystem32Dir ?? DEFAULT_WINDOWS_SYSTEM32_DIR,
       ]),
     );

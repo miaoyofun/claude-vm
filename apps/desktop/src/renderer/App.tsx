@@ -5,6 +5,7 @@ import {
   Layers,
   MonitorPlay,
   Network,
+  Rocket,
   ShieldCheck,
   Users,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import type {
 } from '@claudedeck/shared';
 import { getBridgeApi, isMockBridgeActive } from './bridge/mock-bridge.js';
 import { BrandLogo } from './components/BrandLogo.js';
+import { OnboardingWizardModal } from './components/OnboardingWizardModal.js';
 import { ProfileFormModal } from './components/ProfileFormModal.js';
 import { ProfilesView } from './components/ProfilesView.js';
 import { LocaleProvider, useUiLanguage } from './i18n/LocaleContext.js';
@@ -49,6 +51,29 @@ type ConsoleSection = 'profiles' | 'accounts' | 'proxies' | 'workbenches' | 'gua
 export type ColorSchemePreference = 'light' | 'system' | 'dark';
 
 const COLOR_SCHEME_STORAGE_KEY = 'claudedeck:color-scheme';
+const ONBOARDING_DISMISSED_STORAGE_KEY = 'claudedeck:onboarding-dismissed-v1';
+
+function readOnboardingDismissed(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return false;
+    }
+    return window.localStorage.getItem(ONBOARDING_DISMISSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeOnboardingDismissed(): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return;
+    }
+    window.localStorage.setItem(ONBOARDING_DISMISSED_STORAGE_KEY, '1');
+  } catch {
+    // Restricted storage environment: dismiss in-memory for current session
+  }
+}
 
 function parseStoredColorScheme(raw: string | null): ColorSchemePreference {
   if (raw === 'light' || raw === 'dark') {
@@ -105,7 +130,7 @@ export function formatBridgeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const stripped = raw
     .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
+    .replace(/^(?:Error:\s*)+/i, '')
     .replace(/\s*\r?\n\s*/g, ' ')
     .trim();
   const normalized = stripped || raw.trim() || 'Unknown error';
@@ -183,6 +208,7 @@ function AppContent() {
   );
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
   const [selectedWorkbenchProfileId, setSelectedWorkbenchProfileId] = useState<string | null>(null);
   const [notice, setNotice] = useState<BannerNotice | null>(null);
@@ -193,6 +219,7 @@ function AppContent() {
   );
 
   const reloadReqSeqRef = useRef(0);
+  const hasCheckedInitialOnboardingRef = useRef(false);
   const seedingRef = useRef(false);
   const batchVerifyingRef = useRef(false);
   const inFlightProfileIdsRef = useRef<Set<string>>(new Set());
@@ -232,6 +259,11 @@ function AppContent() {
     };
   }, []);
 
+  const handleCloseOnboarding = useCallback(() => {
+    writeOnboardingDismissed();
+    setOnboardingOpen(false);
+  }, []);
+
   const loadInitialState = useCallback(async () => {
     const reqId = ++reloadReqSeqRef.current;
     try {
@@ -240,13 +272,25 @@ function AppContent() {
         api.getProxiesState(),
       ]);
       if (reqId !== reloadReqSeqRef.current) return;
-      setProfiles(Array.isArray(loadedProfiles) ? [...loadedProfiles] : loadedProfiles);
+      const nextProfiles = Array.isArray(loadedProfiles) ? [...loadedProfiles] : loadedProfiles;
+      setProfiles(nextProfiles);
       setProxiesState(loadedProxies);
+      if (!hasCheckedInitialOnboardingRef.current) {
+        hasCheckedInitialOnboardingRef.current = true;
+        if (
+          Array.isArray(nextProfiles) &&
+          nextProfiles.length === 0 &&
+          !readOnboardingDismissed() &&
+          typeof api.getLimaInstallInfo === 'function'
+        ) {
+          setOnboardingOpen(true);
+        }
+      }
     } catch (err) {
       if (reqId !== reloadReqSeqRef.current) return;
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     }
   }, [api]);
@@ -486,7 +530,7 @@ function AppContent() {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       releaseProfileOp(profileId);
@@ -531,7 +575,7 @@ function AppContent() {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       releaseProfileOp(profileId);
@@ -554,7 +598,7 @@ function AppContent() {
       await reloadAll();
       setNotice({
         tone: 'error',
-        message: err instanceof Error ? err.message : String(err),
+        message: formatBridgeErrorMessage(err),
       });
     } finally {
       releaseProfileOp(profileId);
@@ -988,6 +1032,36 @@ function AppContent() {
               </span>
             </button>
           </nav>
+
+          <div className="sidebar-onboarding-slot">
+            <button
+              type="button"
+              data-testid="sidebar-open-onboarding-btn"
+              className="nav-btn sidebar-onboarding-btn"
+              title={
+                profiles.length > 0 && proxiesState.nodes.length > 0
+                  ? t('运行环境与代理池已就绪', 'Runtime & proxy pool ready')
+                  : t('打开零命令行环境配置向导', 'Open zero-CLI environment setup guide')
+              }
+              onClick={() => setOnboardingOpen(true)}
+            >
+              <span className="nav-btn__left">
+                <Rocket size={15} aria-hidden="true" />
+                <span className="nav-btn__labels">
+                  <span className="nav-btn__zh">{t('环境配置向导', 'Setup Guide')}</span>
+                </span>
+              </span>
+              {profiles.length > 0 && proxiesState.nodes.length > 0 ? (
+                <CheckCircle2
+                  size={14}
+                  className="sidebar-onboarding-btn__icon-ok"
+                  aria-hidden="true"
+                />
+              ) : (
+                <span className="status-dot status-dot--warn" aria-hidden="true" />
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="rail-footer" aria-label="Security Engine Telemetry">
@@ -1144,6 +1218,7 @@ function AppContent() {
             onTileTwoProfiles={(pair) => void handleTileTwoProfiles(pair)}
             onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
             onProfilesImported={(imported) => void handleProfilesImported(imported)}
+            onOpenOnboardingWizard={() => setOnboardingOpen(true)}
           />
         ) : null}
 
@@ -1230,6 +1305,32 @@ function AppContent() {
           void reloadAll();
         }}
       />
+
+      {onboardingOpen ? (
+        <OnboardingWizardModal
+          open={onboardingOpen}
+          api={api}
+          profiles={profiles}
+          proxiesState={proxiesState}
+          onClose={handleCloseOnboarding}
+          onDismissForLater={handleCloseOnboarding}
+          onProxiesUpdated={(next) => {
+            setProxiesState(next);
+            void reloadAll();
+          }}
+          onProfileCreated={(created) => {
+            setProfiles((prev) => {
+              const exists = prev.some((p) => p.id === created.id);
+              return exists
+                ? prev.map((p) => (p.id === created.id ? created : p))
+                : [...prev, created];
+            });
+          }}
+          onRefreshState={reloadAll}
+          onLaunchProfile={(id) => void handleLaunchProfile(id)}
+          onOpenIsolatedWindow={(id, target) => void handleOpenIsolatedWindow(id, target)}
+        />
+      ) : null}
     </div>
   );
 }

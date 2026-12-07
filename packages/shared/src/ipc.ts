@@ -99,6 +99,9 @@ export const IPC_CHANNELS = {
   RUNTIME_STATUS: 'claudedeck:runtime:status',
   RUNTIME_DIAGNOSTICS: 'claudedeck:runtime:diagnostics',
   RUNTIME_HOST_CAPABILITIES: 'claudedeck:runtime:host-capabilities',
+  RUNTIME_LIMA_INSTALL_INFO: 'claudedeck:runtime:lima-install-info',
+  RUNTIME_INSTALL_LIMA: 'claudedeck:runtime:install-lima',
+  RUNTIME_PREPARE_BASE_VM: 'claudedeck:runtime:prepare-base-vm',
 
   WINDOW_OPEN_ISOLATED: 'claudedeck:window:open-isolated',
   WINDOW_CLOSE_ISOLATED: 'claudedeck:window:close-isolated',
@@ -432,6 +435,7 @@ export type AccountDispatchDecision = z.infer<typeof AccountDispatchDecisionSche
 export const InstallMihomoInputSchema = z.object({
   downloadUrl: z.string().url().optional(),
   expectedSha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  usePinnedOfficialRelease: z.boolean().optional(),
 });
 export type InstallMihomoInput = z.infer<typeof InstallMihomoInputSchema>;
 
@@ -443,6 +447,63 @@ export const MihomoInstallResultSchema = z.object({
   installedAt: z.string().datetime(),
 });
 export type MihomoInstallResult = z.infer<typeof MihomoInstallResultSchema>;
+
+export const BaseVmStatusSchema = z.enum([
+  'running',
+  'stopped',
+  'not-created',
+  'unavailable',
+]);
+export type BaseVmStatus = z.infer<typeof BaseVmStatusSchema>;
+
+export const LimaInstallInfoSchema = z.object({
+  installed: z.boolean(),
+  binaryPath: z.string().nullable(),
+  managedInstallSupported: z.boolean(),
+  platform: z.string(),
+  arch: z.string(),
+  pinnedVersion: z.string(),
+  recommendedAssetName: z.string(),
+  recommendedReleaseUrl: z.string().url(),
+  targetInstallDir: z.string(),
+  brewCommand: z.string().nullable(),
+  baseVmName: z.string(),
+  baseVmStatus: BaseVmStatusSchema,
+});
+export type LimaInstallInfo = z.infer<typeof LimaInstallInfoSchema>;
+
+export const InstallLimaInputSchema = z.object({
+  downloadUrl: z.string().url().optional(),
+  expectedSha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  usePinnedOfficialRelease: z.boolean().optional(),
+});
+export type InstallLimaInput = z.infer<typeof InstallLimaInputSchema>;
+
+export const LimaInstallResultSchema = z.object({
+  installed: z.boolean(),
+  binaryPath: z.string(),
+  installRootDir: z.string(),
+  version: z.string(),
+  sha256: z.string(),
+  bytesWritten: z.number().int().nonnegative(),
+  installedAt: z.string().datetime(),
+});
+export type LimaInstallResult = z.infer<typeof LimaInstallResultSchema>;
+
+export const PrepareBaseVmInputSchema = z.object({
+  installGuestPackages: z.boolean().default(true),
+});
+export type PrepareBaseVmInput = z.infer<typeof PrepareBaseVmInputSchema>;
+
+export const PrepareBaseVmResultSchema = z.object({
+  ready: z.boolean(),
+  vmName: z.string(),
+  vmStatus: BaseVmStatusSchema,
+  guestPackagesReady: z.boolean(),
+  preparedAt: z.string().datetime(),
+  detail: z.string(),
+});
+export type PrepareBaseVmResult = z.infer<typeof PrepareBaseVmResultSchema>;
 
 export const StorageCategoryIdSchema = z.enum([
   'app-bundle',
@@ -610,6 +671,9 @@ export interface ClaudeDeckBridgeApi {
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null>;
   getProfileDiagnostics(profileId: string): Promise<ProfileDiagnosticsReport>;
   getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities>;
+  getLimaInstallInfo(): Promise<LimaInstallInfo>;
+  installLimaRuntime(input?: InstallLimaInput): Promise<LimaInstallResult>;
+  prepareLimaBaseVm(input?: Partial<PrepareBaseVmInput>): Promise<PrepareBaseVmResult>;
 
   openIsolatedWindow(input: OpenIsolatedWindowInput): Promise<IsolatedWindowInfo>;
   closeIsolatedWindow(profileId: string): Promise<void>;

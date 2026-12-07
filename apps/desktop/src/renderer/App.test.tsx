@@ -77,6 +77,7 @@ beforeEach(() => {
   try {
     window.localStorage.removeItem('claudedeck:color-scheme');
     window.localStorage.removeItem('claudedeck:ui-lang');
+    window.localStorage.setItem('claudedeck:onboarding-dismissed-v1', '1');
   } catch {
     // ignore
   }
@@ -98,6 +99,7 @@ afterEach(() => {
   try {
     window.localStorage.removeItem('claudedeck:color-scheme');
     window.localStorage.removeItem('claudedeck:ui-lang');
+    window.localStorage.removeItem('claudedeck:onboarding-dismissed-v1');
   } catch {
     // ignore
   }
@@ -5538,5 +5540,119 @@ describe('Claude-VM Desktop Console UI', () => {
       'Acct-Heavy-Load',
       'Acct-Light-Load',
     ]);
+  });
+
+  it('auto-opens OnboardingWizardModal on clean first launch with empty profiles, persists dismissal via Configure Later, and renders empty-open-onboarding-btn', async () => {
+    window.localStorage.removeItem('claudedeck:onboarding-dismissed-v1');
+    expect(window.localStorage.getItem('claudedeck:onboarding-dismissed-v1')).toBeNull();
+
+    const { unmount } = render(<App />);
+
+    // Auto-opens OnboardingWizardModal on first launch when profiles is empty & localStorage is clean
+    const wizardDialog = await screen.findByRole('dialog', {
+      name: /运行环境配置向导/i,
+    });
+    expect(wizardDialog).toBeTruthy();
+
+    // Dismiss via "稍后自行配置" (Configure Later) -> persists 'claudedeck:onboarding-dismissed-v1' = '1'
+    fireEvent.click(within(wizardDialog).getByRole('button', { name: /稍后自行配置/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    expect(window.localStorage.getItem('claudedeck:onboarding-dismissed-v1')).toBe('1');
+
+    // Empty state exposes empty-open-onboarding-btn
+    const emptyGuideBtn = screen.getByTestId('empty-open-onboarding-btn');
+    expect(emptyGuideBtn.textContent).toContain('运行环境配置向导');
+
+    // Re-mounting App with empty profiles does NOT nag again once dismissed, while empty-open-onboarding-btn still opens wizard on demand
+    unmount();
+    render(<App />);
+    const emptyGuideBtnAfterRemount = await screen.findByTestId('empty-open-onboarding-btn');
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    fireEvent.click(emptyGuideBtnAfterRemount);
+    const manualDialog = await screen.findByRole('dialog', { name: /运行环境配置向导/i });
+    expect(manualDialog).toBeTruthy();
+  });
+
+  it('opens OnboardingWizardModal anytime via sidebar-open-onboarding-btn even when profiles already exist', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const imported = await baseApi.importProxyContent({
+      sourceName: 'Sidebar Guide Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Guide-Node',
+    });
+    await baseApi.createProfile({
+      name: 'Existing-Ready-Profile',
+      group: 'Production',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: imported.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    window.claudedeck = baseApi;
+
+    render(<App />);
+
+    await screen.findByText('Existing-Ready-Profile');
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const sidebarBtn = screen.getByTestId('sidebar-open-onboarding-btn');
+    expect(sidebarBtn.textContent).toContain('环境配置向导');
+    expect(sidebarBtn.querySelector('.sidebar-onboarding-btn__icon-ok')).toBeTruthy();
+
+    fireEvent.click(sidebarBtn);
+
+    const wizardDialog = await screen.findByRole('dialog', { name: /运行环境配置向导/i });
+    expect(wizardDialog).toBeTruthy();
+
+    fireEvent.click(within(wizardDialog).getByRole('button', { name: /Close modal/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+  });
+
+  it('installs official Mihomo core in 1 click via one-click-install-mihomo-btn in ProxyPoolView without manual SHA-256 entry', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const installSpy = vi.spyOn(baseApi, 'installMihomoBinary');
+    const onUpdatedSpy = vi.fn();
+    const emptyProxies: ProxiesStateSnapshot = {
+      sources: [],
+      nodes: [],
+      chains: [],
+      mihomoRunning: false,
+      mihomoBinaryPath: null,
+    };
+
+    render(
+      <LocaleProvider>
+        <ProxyPoolView
+          proxiesState={emptyProxies}
+          api={baseApi}
+          onProxiesUpdated={onUpdatedSpy}
+        />
+      </LocaleProvider>,
+    );
+
+    const oneClickBtn = await screen.findByTestId('one-click-install-mihomo-btn');
+    expect(oneClickBtn.textContent).toContain('一键自动安装 Mihomo 内核 (v1.19.10 · 免填校验码)');
+
+    fireEvent.click(oneClickBtn);
+
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledTimes(1);
+      expect(installSpy).toHaveBeenCalledWith({ usePinnedOfficialRelease: true });
+      expect(onUpdatedSpy).toHaveBeenCalled();
+      expect(screen.getByTestId('proxy-pool-status').textContent).toContain('Mihomo');
+      expect(screen.getByTestId('one-click-install-mihomo-btn').textContent).toContain(
+        '一键重装/更新官方 Mihomo (v1.19.10)',
+      );
+    });
   });
 });

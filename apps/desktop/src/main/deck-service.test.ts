@@ -10,11 +10,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
+import { resolvePinnedMihomoReleaseSpec } from '@claudedeck/proxy-core';
+import { PINNED_LIMA_VERSION, resolvePinnedLimaReleaseSpec } from '@claudedeck/runtime-driver';
 import {
+  LimaInstallInfoSchema,
+  LimaInstallResultSchema,
+  PrepareBaseVmResultSchema,
   PruneCachesResultSchema,
   StorageDiagnosticsReportSchema,
   buildAutoProxyDedupKey,
   computeProfileSubnetSlot,
+  type PrepareBaseVmInput,
   type Profile,
   type ProxyNode,
   type RuntimeInstanceInfo,
@@ -7521,6 +7527,521 @@ describe('DeckStateStore & DeckService', () => {
       expect((await service.getProfileTranslationStream(unbound.id)).blocks).toEqual([]);
     } finally {
       await service.shutdown();
+    }
+  });
+
+  it('supports installMihomoBinary({ usePinnedOfficialRelease: true }) while preserving fail-closed expectedSha256 and custom downloadUrl guards', async () => {
+    const dataDir = makeWorkspaceTemp('svc-pinned-mihomo-');
+    let mihomoRunning = true;
+    let mihomoStopCalls = 0;
+    let mihomoApplyCalls = 0;
+    const installCalls: Array<Record<string, unknown>> = [];
+
+    const spyMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => mihomoRunning,
+      async applyConfig() {
+        mihomoApplyCalls += 1;
+        mihomoRunning = true;
+        return {
+          running: true,
+          binaryPath: path.join(dataDir, 'mihomo', 'bin', 'mihomo'),
+          configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        mihomoStopCalls += 1;
+        mihomoRunning = false;
+      },
+    };
+
+    const service = new DeckService({
+      dataDir,
+      mihomoManager: spyMihomo,
+      installMihomoFn: async (opts) => {
+        installCalls.push({ ...opts });
+        return {
+          installed: true,
+          binaryPath: path.join(
+            opts.workDir,
+            'bin',
+            process.platform === 'win32' ? 'mihomo.exe' : 'mihomo',
+          ),
+          sha256: opts.expectedSha256 ?? '0'.repeat(64),
+          bytesWritten: 2048,
+          installedAt: new Date().toISOString(),
+        };
+      },
+    });
+
+    try {
+      // 1. Empty {} without usePinnedOfficialRelease MUST still fail closed BEFORE stopping live sidecar
+      await expect(service.installMihomoBinary({})).rejects.toThrow(/expectedSha256/i);
+      expect(mihomoStopCalls).toBe(0);
+      expect(installCalls).toHaveLength(0);
+
+      // 2. Custom downloadUrl combined with usePinnedOfficialRelease without expectedSha256 MUST fail closed BEFORE stopping sidecar
+      await expect(
+        service.installMihomoBinary({
+          downloadUrl:
+            'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-darwin-arm64-v1.19.10.gz',
+          usePinnedOfficialRelease: true,
+        }),
+      ).rejects.toThrow(
+        /Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256/i,
+      );
+      expect(mihomoStopCalls).toBe(0);
+      expect(installCalls).toHaveLength(0);
+
+      // 3. Pinned official release resolves pinned URL & SHA-256 and installs cleanly
+      const pinned = resolvePinnedMihomoReleaseSpec(process.platform, process.arch);
+      expect(pinned).not.toBeNull();
+
+      const res = await service.installMihomoBinary({ usePinnedOfficialRelease: true });
+      expect(res.installed).toBe(true);
+      expect(res.sha256).toBe(pinned!.sha256);
+      expect(mihomoStopCalls).toBe(1);
+      expect(mihomoApplyCalls).toBe(1);
+      expect(installCalls).toEqual([
+        {
+          workDir: path.join(dataDir, 'mihomo'),
+          usePinnedOfficialRelease: true,
+          downloadUrl: pinned!.downloadUrl,
+          expectedSha256: pinned!.sha256,
+        },
+      ]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('orchestrates getLimaInstallInfo, installLimaRuntime, prepareLimaBaseVm, managed limactl discovery, and protected Lima storage accounting', async () => {
+    const fakeHome = makeWorkspaceTemp('svc-lima-lifecycle-');
+    const userDataDir = path.join(fakeHome, 'AppSupport', 'Claude-VM');
+    const dataDir = path.join(userDataDir, 'claude-vm-data');
+    const managedLimactlPath = path.join(
+      dataDir,
+      'lima',
+      'bin',
+      process.platform === 'win32' ? 'limactl.exe' : 'limactl',
+    );
+    const managedGuestAgentPath = path.join(
+      dataDir,
+      'lima',
+      'share',
+      'lima',
+      'lima-guestagent.Linux-aarch64.gz',
+    );
+
+    const broadcastedReasons: string[] = [];
+    const limaInstallCalls: Array<Record<string, unknown>> = [];
+    let holdInstallGate = false;
+    let notifyInstallEntered: (() => void) | null = null;
+    let releaseInstallGate: (() => void) | null = null;
+
+    const service = new DeckService({
+      dataDir,
+      userDataDir,
+      homeDir: fakeHome,
+      autoExecLima: false,
+      mihomoManager: createStubMihomo(),
+      onStateBroadcast: (reason) => broadcastedReasons.push(reason),
+      verifyExitFn: async () => ({
+        ok: true,
+        exitIp: '198.51.100.88',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'San Jose',
+        asn: 'AS15169',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 14,
+        checkedAt: new Date().toISOString(),
+        error: null,
+      }),
+      installLimaFn: async (opts) => {
+        limaInstallCalls.push({ ...opts });
+        if (holdInstallGate) {
+          notifyInstallEntered?.();
+          await new Promise<void>((resolve) => {
+            releaseInstallGate = resolve;
+          });
+        }
+        fs.mkdirSync(path.dirname(managedLimactlPath), { recursive: true });
+        fs.writeFileSync(managedLimactlPath, Buffer.alloc(4096, 0x7f), { mode: 0o755 });
+        if (process.platform !== 'win32') {
+          fs.chmodSync(managedLimactlPath, 0o755);
+        }
+        fs.mkdirSync(path.dirname(managedGuestAgentPath), { recursive: true });
+        fs.writeFileSync(managedGuestAgentPath, Buffer.alloc(8192, 0x1f), { mode: 0o644 });
+        return {
+          installed: true,
+          binaryPath: managedLimactlPath,
+          installRootDir: path.resolve(opts.workDir),
+          version: PINNED_LIMA_VERSION,
+          sha256: opts.expectedSha256 ?? 'b'.repeat(64),
+          bytesWritten: 12288,
+          installedAt: new Date().toISOString(),
+        };
+      },
+    });
+
+    try {
+      // 1. Fail-closed validation checks on installLimaRuntime
+      await expect(service.installLimaRuntime({})).rejects.toThrow(/expectedSha256/i);
+      await expect(
+        service.installLimaRuntime({
+          downloadUrl:
+            'https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz',
+          usePinnedOfficialRelease: true,
+        }),
+      ).rejects.toThrow(
+        /Cannot combine custom downloadUrl with usePinnedOfficialRelease without an explicit expectedSha256/i,
+      );
+      await expect(
+        service.installLimaRuntime({
+          downloadUrl: 'https://evil.example.net/lima.tar.gz',
+          expectedSha256: 'a'.repeat(64),
+        }),
+      ).rejects.toThrow(/Blocked Lima download host/i);
+      expect(limaInstallCalls).toHaveLength(0);
+
+      // 2. Active-runtime guard blocks replacing Lima while any profile runtime is busy
+      const proxies = await service.addManualProxy({
+        name: 'Lima-Guard-Proxy',
+        protocol: 'http',
+        server: '127.0.0.1',
+        port: 18080,
+        tls: false,
+      });
+      const profile = await service.createProfile({
+        name: 'Lima-Guard-Profile',
+        group: 'Lima',
+        tags: [],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'preview-sandbox',
+        localeMode: 'en_US',
+        proxyMode: 'node',
+        proxyTargetId: proxies.nodes[0]!.id,
+        expectedCountryCode: 'US',
+        initialMounts: [],
+      });
+
+      await service.startProfileRuntime(profile.id);
+      await expect(
+        service.installLimaRuntime({ usePinnedOfficialRelease: true }),
+      ).rejects.toThrow(/while a profile runtime is running/i);
+      await service.stopProfileRuntime(profile.id);
+
+      // 3. Concurrency guards: block concurrent installLimaRuntime, startProfileRuntime, and prepareLimaBaseVm (including win32 CI via explicit downloadUrl + expectedSha256)
+      const pinnedLima = resolvePinnedLimaReleaseSpec(process.platform, process.arch);
+      const explicitCrossPlatformUrl =
+        'https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Linux-x86_64.tar.gz';
+      const explicitCrossPlatformSha =
+        'cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9';
+      if (!pinnedLima) {
+        await expect(
+          service.installLimaRuntime({ usePinnedOfficialRelease: true }),
+        ).rejects.toThrow(/No pinned official Lima release/i);
+      }
+      const effectiveInstallInput = pinnedLima
+        ? { usePinnedOfficialRelease: true }
+        : {
+            downloadUrl: explicitCrossPlatformUrl,
+            expectedSha256: explicitCrossPlatformSha,
+          };
+
+      holdInstallGate = true;
+      const installEntered = new Promise<void>((resolve) => {
+        notifyInstallEntered = resolve;
+      });
+      const inFlightInstall = service.installLimaRuntime(effectiveInstallInput);
+      await installEntered;
+
+      await expect(service.installLimaRuntime(effectiveInstallInput)).rejects.toThrow(
+        /already in progress/i,
+      );
+      await expect(service.startProfileRuntime(profile.id)).rejects.toThrow(
+        /Cannot start profile runtime while Lima installation is in progress/i,
+      );
+      await expect(service.prepareLimaBaseVm()).rejects.toThrow(
+        /while Lima installation is in progress/i,
+      );
+
+      holdInstallGate = false;
+      releaseInstallGate?.();
+      const installRes = await inFlightInstall;
+      expect(() => LimaInstallResultSchema.parse(installRes)).not.toThrow();
+      expect(installRes.installed).toBe(true);
+      expect(installRes.binaryPath).toBe(managedLimactlPath);
+      expect(broadcastedReasons).toContain('lima-installed');
+      expect(limaInstallCalls).toEqual([
+        {
+          workDir: path.join(dataDir, 'lima'),
+          downloadUrl: pinnedLima ? undefined : explicitCrossPlatformUrl,
+          expectedSha256: pinnedLima ? undefined : explicitCrossPlatformSha,
+          usePinnedOfficialRelease: pinnedLima ? true : false,
+        },
+      ]);
+
+      // 4. Managed <dataDir>/lima/bin/limactl reflected in getHostRuntimeCapabilities(), getLimaInstallInfo(), and prepareLimaBaseVm()
+      const caps = await service.getHostRuntimeCapabilities();
+      expect(caps.hasLimactl).toBe(true);
+      expect(caps.limactlPath).toBe(managedLimactlPath);
+
+      const limaInfo = await service.getLimaInstallInfo();
+      expect(() => LimaInstallInfoSchema.parse(limaInfo)).not.toThrow();
+      expect(limaInfo.installed).toBe(true);
+      expect(limaInfo.binaryPath).toBe(managedLimactlPath);
+      expect(limaInfo.pinnedVersion).toBe(PINNED_LIMA_VERSION);
+      expect(limaInfo.baseVmName).toBe('claudedeck-base');
+
+      const prepRes = await service.prepareLimaBaseVm({ installGuestPackages: true });
+      expect(() => PrepareBaseVmResultSchema.parse(prepRes)).not.toThrow();
+      expect(prepRes.ready).toBe(true);
+      expect(prepRes.vmName).toBe('claudedeck-base');
+      expect(broadcastedReasons).toContain('base-vm-prepared');
+
+      // 5. Verify <dataDir>/lima/bin and <dataDir>/lima/share are accounted under 'user-data' and NEVER deleted by pruneCaches()
+      const diagBefore = await service.getStorageDiagnostics();
+      const userDataCat = diagBefore.categories.find((c) => c.id === 'user-data')!;
+      expect(userDataCat.prunable).toBe(false);
+      expect(userDataCat.logicalBytes).toBeGreaterThanOrEqual(4096 + 8192);
+
+      await service.pruneCaches();
+      expect(fs.existsSync(managedLimactlPath)).toBe(true);
+      expect(fs.existsSync(managedGuestAgentPath)).toBe(true);
+    } finally {
+      await service.shutdown();
+    }
+
+    // 6. Verify getLimaInstallInfo catches inspectBaseVmStatus errors, preparingLimaBaseVm concurrency guard, stopBaseVmIfIdle before installLimaRuntime, and isShuttingDown guards
+    const faultDataDir = makeWorkspaceTemp('svc-lima-fault-');
+    let capturedPrepareInput: Partial<PrepareBaseVmInput> | undefined;
+    let holdPrepareGate = false;
+    let notifyPrepareEntered: (() => void) | null = null;
+    let releasePrepareGate: (() => void) | null = null;
+    let stopIdleShouldRejectOnce = false;
+    const daemonCallOrder: string[] = [];
+    const faultBroadcasts: string[] = [];
+    let faultMihomoRunning = true;
+    let faultMihomoApplyCalls = 0;
+    let holdMihomoInstallGate = false;
+    let notifyMihomoInstallEntered: (() => void) | null = null;
+    let releaseMihomoInstallGate: (() => void) | null = null;
+
+    const faultMihomo: MihomoManagerLike = {
+      findBinaryPath: () => '/usr/local/bin/mihomo-stub',
+      isRunning: () => faultMihomoRunning,
+      async applyConfig() {
+        faultMihomoApplyCalls += 1;
+        faultMihomoRunning = true;
+        return {
+          running: true,
+          binaryPath: '/usr/local/bin/mihomo-stub',
+          configPath: '/tmp/mihomo.yaml',
+          fallbackBridgePorts: [],
+        };
+      },
+      async stop() {
+        faultMihomoRunning = false;
+      },
+    };
+
+    const faultRuntime: RuntimeDriverLike = {
+      async start() {
+        throw new Error('not used');
+      },
+      async stop(id) {
+        return {
+          profileId: id,
+          status: 'stopped',
+          runtimeMode: 'local-vm',
+          activeSurfaces: [],
+          vncEndpoint: null,
+          vncWsEndpoint: null,
+          vncWsToken: null,
+          codeSessionId: null,
+          tunnelConnected: false,
+          appliedEnv: {},
+          mountedPaths: [],
+          bundleDir: null,
+          startedAt: null,
+        };
+      },
+      async openSurface() {
+        throw new Error('not used');
+      },
+      getStatus() {
+        return null;
+      },
+      async inspectBaseVmStatus() {
+        throw new Error('Simulated limactl list failure');
+      },
+      async stopBaseVmIfIdle() {
+        daemonCallOrder.push('stopBaseVmIfIdle');
+        if (stopIdleShouldRejectOnce) {
+          stopIdleShouldRejectOnce = false;
+          throw new Error('Simulated hostagent stop error');
+        }
+        return true;
+      },
+      async prepareBaseVm(input) {
+        capturedPrepareInput = input;
+        if (holdPrepareGate) {
+          notifyPrepareEntered?.();
+          await new Promise<void>((resolve) => {
+            releasePrepareGate = resolve;
+          });
+        }
+        return {
+          ready: true,
+          vmName: 'claudedeck-base',
+          vmStatus: 'running',
+          guestPackagesReady: Boolean(input?.installGuestPackages),
+          preparedAt: new Date().toISOString(),
+          detail: 'Prepared via custom driver',
+        };
+      },
+    };
+
+    const explicitUrl =
+      'https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Linux-x86_64.tar.gz';
+    const explicitSha =
+      'cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9';
+
+    const faultService = new DeckService({
+      dataDir: faultDataDir,
+      mihomoManager: faultMihomo,
+      runtimeManager: faultRuntime,
+      onStateBroadcast: (reason) => faultBroadcasts.push(reason),
+      installMihomoFn: async (opts) => {
+        if (holdMihomoInstallGate) {
+          notifyMihomoInstallEntered?.();
+          await new Promise<void>((resolve) => {
+            releaseMihomoInstallGate = resolve;
+          });
+        }
+        return {
+          installed: true,
+          binaryPath: path.join(opts.workDir, 'bin', 'mihomo'),
+          sha256: opts.expectedSha256 ?? 'a'.repeat(64),
+          bytesWritten: 1024,
+          installedAt: new Date().toISOString(),
+        };
+      },
+      installLimaFn: async (opts) => {
+        daemonCallOrder.push('installLimaFn');
+        return {
+          installed: true,
+          binaryPath: path.join(opts.workDir, 'bin', 'limactl'),
+          installRootDir: path.resolve(opts.workDir),
+          version: PINNED_LIMA_VERSION,
+          sha256: opts.expectedSha256 ?? explicitSha,
+          bytesWritten: 2048,
+          installedAt: new Date().toISOString(),
+        };
+      },
+    });
+    try {
+      const fallbackInfo = await faultService.getLimaInstallInfo();
+      expect(fallbackInfo.baseVmName).toBe('claudedeck-base');
+      expect(fallbackInfo.baseVmStatus).toBe('unavailable');
+
+      // 6a. preparingLimaBaseVm concurrency guard: blocks duplicate prepareLimaBaseVm AND concurrent installLimaRuntime
+      holdPrepareGate = true;
+      const prepareEntered = new Promise<void>((resolve) => {
+        notifyPrepareEntered = resolve;
+      });
+      const inFlightPrep = faultService.prepareLimaBaseVm();
+      await prepareEntered;
+
+      await expect(faultService.prepareLimaBaseVm()).rejects.toThrow(/already in progress/i);
+      await expect(
+        faultService.installLimaRuntime({
+          downloadUrl: explicitUrl,
+          expectedSha256: explicitSha,
+        }),
+      ).rejects.toThrow(/while Debian 13 base VM preparation is in progress/i);
+
+      holdPrepareGate = false;
+      releasePrepareGate?.();
+      const delegatedPrep = await inFlightPrep;
+      expect(capturedPrepareInput).toEqual({ installGuestPackages: true });
+      expect(delegatedPrep.ready).toBe(true);
+      expect(delegatedPrep.guestPackagesReady).toBe(true);
+      expect(faultBroadcasts).toContain('base-vm-prepared');
+
+      // 6b. stopBaseVmIfIdle runs BEFORE installLimaFn (and handles errors cleanly)
+      daemonCallOrder.length = 0;
+      await faultService.installLimaRuntime({
+        downloadUrl: explicitUrl,
+        expectedSha256: explicitSha,
+      });
+      expect(daemonCallOrder).toEqual(['stopBaseVmIfIdle', 'installLimaFn']);
+
+      daemonCallOrder.length = 0;
+      stopIdleShouldRejectOnce = true;
+      await faultService.installLimaRuntime({
+        downloadUrl: explicitUrl,
+        expectedSha256: explicitSha,
+      });
+      expect(daemonCallOrder).toEqual(['stopBaseVmIfIdle', 'installLimaFn']);
+
+      // 6c. Mid-flight shutdown suppresses post-await sidecar restart & state broadcasts, and blocks subsequent calls
+      faultBroadcasts.length = 0;
+      faultMihomoRunning = true;
+      faultMihomoApplyCalls = 0;
+      holdMihomoInstallGate = true;
+      holdPrepareGate = true;
+
+      const mihomoInstallEntered = new Promise<void>((resolve) => {
+        notifyMihomoInstallEntered = resolve;
+      });
+      const shutdownPrepEntered = new Promise<void>((resolve) => {
+        notifyPrepareEntered = resolve;
+      });
+
+      const inFlightMihomo = faultService.installMihomoBinary({
+        downloadUrl:
+          'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-amd64-v1.19.10.gz',
+        expectedSha256: 'c'.repeat(64),
+      });
+      const inFlightShutdownPrep = faultService.prepareLimaBaseVm();
+      await Promise.all([mihomoInstallEntered, shutdownPrepEntered]);
+
+      await faultService.shutdown();
+
+      holdMihomoInstallGate = false;
+      holdPrepareGate = false;
+      releaseMihomoInstallGate?.();
+      releasePrepareGate?.();
+      await Promise.all([inFlightMihomo, inFlightShutdownPrep]);
+
+      // Neither sidecar restart nor post-shutdown broadcasts should occur!
+      expect(faultMihomoApplyCalls).toBe(0);
+      expect(faultBroadcasts).toEqual([]);
+
+      // Subsequent calls after shutdown reject immediately with shutting-down error
+      await expect(
+        faultService.installMihomoBinary({
+          downloadUrl:
+            'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/mihomo-linux-amd64-v1.19.10.gz',
+          expectedSha256: 'c'.repeat(64),
+        }),
+      ).rejects.toThrow(/shutting down/i);
+      await expect(
+        faultService.installLimaRuntime({
+          downloadUrl: explicitUrl,
+          expectedSha256: explicitSha,
+        }),
+      ).rejects.toThrow(/shutting down/i);
+      await expect(faultService.prepareLimaBaseVm()).rejects.toThrow(/shutting down/i);
+    } finally {
+      await faultService.shutdown();
     }
   });
 });
