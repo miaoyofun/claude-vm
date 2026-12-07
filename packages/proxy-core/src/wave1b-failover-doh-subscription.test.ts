@@ -416,7 +416,9 @@ describe('Wave 1B: DoH Hijack, Safe SOCKS5 UDP, Same-TZ Failover, Circuit-Breake
       });
     });
 
-    it('severs connections via DELETE /connections with Bearer secret on dedicated Mihomo controller and enforces 1500ms timeout', async () => {
+    it.skipIf(process.platform === 'win32')(
+      'severs connections via DELETE /connections with Bearer secret on dedicated Mihomo controller and enforces 1500ms timeout',
+      async () => {
       const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'claudedeck-cb-mihomo-'));
       tempDirs.push(workDir);
       const binDir = path.join(workDir, 'bin');
