@@ -15,6 +15,269 @@ import {
   type HardwareGpuTuple,
 } from './catalogs.js';
 
+export const DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL = '__claudedeck_native_fn_map__';
+
+/**
+ * Self-contained JS function snippet defining `perturbEdgeSafeImageData(data, width, height, originX, originY, seed, flipY)`.
+ *
+ * Only perturbs non-transparent pixels lying on a 4-connected RGBA color/alpha
+ * transition edge using a two-pass read-then-mutate algorithm (zero neighbor
+ * cascade). Blank canvases and solid-fill rectangles are left 100% untouched,
+ * defeating 2026 solid-fill canvas lie detectors.
+ */
+export const EDGE_SAFE_CANVAS_PERTURB_SNIPPET = `function perturbEdgeSafeImageData(data, width, height, originX, originY, seed, flipY) {
+  if (!data || typeof data.length !== 'number' || data.length < 4 || !seed) {
+    return 0;
+  }
+  const pixelCount = data.length >>> 2;
+  const w = (width | 0) > 0 ? (width | 0) : pixelCount;
+  const h = (height | 0) > 0 ? (height | 0) : Math.max(1, Math.floor(pixelCount / w));
+  if (w <= 0 || h <= 0 || pixelCount < 2) {
+    return 0;
+  }
+
+  let seedInt;
+  if (typeof seed === 'number') {
+    seedInt = (seed >>> 0) || 0x9e3779b9;
+  } else {
+    const s = String(seed);
+    let sh = 0x811c9dc5;
+    for (let i = 0; i < s.length; i += 1) {
+      sh ^= s.charCodeAt(i);
+      sh = Math.imul(sh, 0x01000193) >>> 0;
+    }
+    seedInt = sh || 0x9e3779b9;
+  }
+
+  const hashEdgeCoord = (gx, gy) => {
+    let hv = (seedInt ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
+    hv = Math.imul(hv ^ (hv >>> 15), 0x85ebca6b) >>> 0;
+    hv = Math.imul(hv ^ (hv >>> 13), 0xc2b2ae35) >>> 0;
+    return (hv ^ (hv >>> 16)) >>> 0;
+  };
+
+  const differsFrom = (baseA, baseB) =>
+    data[baseA] !== data[baseB] ||
+    data[baseA + 1] !== data[baseB + 1] ||
+    data[baseA + 2] !== data[baseB + 2] ||
+    data[baseA + 3] !== data[baseB + 3];
+
+  const ox = originX | 0;
+  const oy = originY | 0;
+  const doFlipY = Boolean(flipY);
+  const maxRows = Math.min(h, Math.floor(pixelCount / w));
+  if (maxRows <= 0) {
+    return 0;
+  }
+  const rowStride = w << 2;
+
+  const isEdgePixel = (x, y, base) => {
+    if (x + 1 < w && differsFrom(base, base + 4)) return true;
+    if (x > 0 && differsFrom(base, base - 4)) return true;
+    if (y + 1 < maxRows && differsFrom(base, base + rowStride)) return true;
+    if (y > 0 && differsFrom(base, base - rowStride)) return true;
+    return false;
+  };
+
+  const step = pixelCount > 262144 ? Math.max(1, Math.floor(pixelCount / 65536)) : 1;
+
+  // Pass 1: Read-only edge scan (prevents any neighbor cascade into flat fills)
+  const targetBases = [];
+  const targetHashes = [];
+  for (let y = 0; y < maxRows; y += 1) {
+    const gy = doFlipY ? ((oy + (maxRows - 1 - y)) | 0) : ((oy + y) | 0);
+    const rowBase = y * w;
+    for (let x = 0; x < w; x += step) {
+      const pIdx = rowBase + x;
+      if (pIdx >= pixelCount) break;
+      const base = pIdx << 2;
+      if (data[base + 3] === 0) continue;
+      const hv = hashEdgeCoord((ox + x) | 0, gy);
+      if ((hv & 7) !== 0) continue;
+      if (isEdgePixel(x, y, base)) {
+        targetBases.push(base);
+        targetHashes.push(hv);
+      }
+    }
+  }
+
+  // Fallback for tiny non-uniform canvases where (hv & 7) === 0 missed all edge pixels
+  if (targetBases.length === 0) {
+    const fallbackBases = [];
+    const fallbackHashes = [];
+    for (let y = 0; y < maxRows && fallbackBases.length < 16; y += 1) {
+      const gy = doFlipY ? ((oy + (maxRows - 1 - y)) | 0) : ((oy + y) | 0);
+      const rowBase = y * w;
+      for (let x = 0; x < w && fallbackBases.length < 16; x += 1) {
+        const pIdx = rowBase + x;
+        if (pIdx >= pixelCount) break;
+        const base = pIdx << 2;
+        if (data[base + 3] === 0) continue;
+        if (isEdgePixel(x, y, base)) {
+          fallbackBases.push(base);
+          fallbackHashes.push(hashEdgeCoord((ox + x) | 0, gy));
+        }
+      }
+    }
+    if (fallbackBases.length > 0) {
+      const pickCount = Math.min(4, fallbackBases.length);
+      const start = hashEdgeCoord(w, maxRows) % fallbackBases.length;
+      for (let i = 0; i < pickCount; i += 1) {
+        const k = (start + i) % fallbackBases.length;
+        targetBases.push(fallbackBases[k]);
+        targetHashes.push(fallbackHashes[k]);
+      }
+    }
+  }
+
+  // Pass 2: Apply subtle ±1 single-RGB-channel perturbation exclusively to collected edge pixels
+  for (let i = 0; i < targetBases.length; i += 1) {
+    const base = targetBases[i];
+    const hv = targetHashes[i];
+    const ch = (hv >>> 3) % 3;
+    const delta = ((hv >>> 5) & 1) === 0 ? 1 : -1;
+    const idx = base + ch;
+    const cur = data[idx];
+    data[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + delta;
+  }
+
+  return targetBases.length;
+}`;
+
+/**
+ * TypeScript implementation of the exact edge-safe 2D canvas perturbation
+ * algorithm in `EDGE_SAFE_CANVAS_PERTURB_SNIPPET`. Returns the number of
+ * edge pixels perturbed (always `0` for blank or solid-fill buffers).
+ */
+export function perturbEdgeSafeCanvasBuffer(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  seed: string | number,
+  originX = 0,
+  originY = 0,
+  flipY = false,
+): number {
+  if (data.length < 4 || !seed) {
+    return 0;
+  }
+  const pixelCount = data.length >>> 2;
+  const w = (width | 0) > 0 ? width | 0 : pixelCount;
+  const h = (height | 0) > 0 ? height | 0 : Math.max(1, Math.floor(pixelCount / w));
+  if (w <= 0 || h <= 0 || pixelCount < 2) {
+    return 0;
+  }
+
+  let seedInt: number;
+  if (typeof seed === 'number') {
+    seedInt = seed >>> 0 || 0x9e3779b9;
+  } else {
+    let sh = 0x811c9dc5;
+    for (let i = 0; i < seed.length; i += 1) {
+      sh ^= seed.charCodeAt(i);
+      sh = Math.imul(sh, 0x01000193) >>> 0;
+    }
+    seedInt = sh || 0x9e3779b9;
+  }
+
+  const hashEdgeCoord = (gx: number, gy: number): number => {
+    let hv = (seedInt ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
+    hv = Math.imul(hv ^ (hv >>> 15), 0x85ebca6b) >>> 0;
+    hv = Math.imul(hv ^ (hv >>> 13), 0xc2b2ae35) >>> 0;
+    return (hv ^ (hv >>> 16)) >>> 0;
+  };
+
+  const differsFrom = (baseA: number, baseB: number): boolean =>
+    data[baseA] !== data[baseB] ||
+    data[baseA + 1] !== data[baseB + 1] ||
+    data[baseA + 2] !== data[baseB + 2] ||
+    data[baseA + 3] !== data[baseB + 3];
+
+  const ox = originX | 0;
+  const oy = originY | 0;
+  const maxRows = Math.min(h, Math.floor(pixelCount / w));
+  if (maxRows <= 0) {
+    return 0;
+  }
+  const rowStride = w << 2;
+
+  const isEdgePixel = (x: number, y: number, base: number): boolean => {
+    if (x + 1 < w && differsFrom(base, base + 4)) return true;
+    if (x > 0 && differsFrom(base, base - 4)) return true;
+    if (y + 1 < maxRows && differsFrom(base, base + rowStride)) return true;
+    if (y > 0 && differsFrom(base, base - rowStride)) return true;
+    return false;
+  };
+
+  const step = pixelCount > 262144 ? Math.max(1, Math.floor(pixelCount / 65536)) : 1;
+
+  const targetBases: number[] = [];
+  const targetHashes: number[] = [];
+  for (let y = 0; y < maxRows; y += 1) {
+    const gy = flipY ? (oy + (maxRows - 1 - y)) | 0 : (oy + y) | 0;
+    const rowBase = y * w;
+    for (let x = 0; x < w; x += step) {
+      const pIdx = rowBase + x;
+      if (pIdx >= pixelCount) break;
+      const base = pIdx << 2;
+      if (data[base + 3] === 0) continue;
+      const hv = hashEdgeCoord((ox + x) | 0, gy);
+      if ((hv & 7) !== 0) continue;
+      if (isEdgePixel(x, y, base)) {
+        targetBases.push(base);
+        targetHashes.push(hv);
+      }
+    }
+  }
+
+  if (targetBases.length === 0) {
+    const fallbackBases: number[] = [];
+    const fallbackHashes: number[] = [];
+    for (let y = 0; y < maxRows && fallbackBases.length < 16; y += 1) {
+      const gy = flipY ? (oy + (maxRows - 1 - y)) | 0 : (oy + y) | 0;
+      const rowBase = y * w;
+      for (let x = 0; x < w && fallbackBases.length < 16; x += 1) {
+        const pIdx = rowBase + x;
+        if (pIdx >= pixelCount) break;
+        const base = pIdx << 2;
+        if (data[base + 3] === 0) continue;
+        if (isEdgePixel(x, y, base)) {
+          fallbackBases.push(base);
+          fallbackHashes.push(hashEdgeCoord((ox + x) | 0, gy));
+        }
+      }
+    }
+    if (fallbackBases.length > 0) {
+      const pickCount = Math.min(4, fallbackBases.length);
+      const start = hashEdgeCoord(w, maxRows) % fallbackBases.length;
+      for (let i = 0; i < pickCount; i += 1) {
+        const k = (start + i) % fallbackBases.length;
+        const b = fallbackBases[k];
+        const hv = fallbackHashes[k];
+        if (b !== undefined && hv !== undefined) {
+          targetBases.push(b);
+          targetHashes.push(hv);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < targetBases.length; i += 1) {
+    const base = targetBases[i];
+    const hv = targetHashes[i];
+    if (base === undefined || hv === undefined) continue;
+    const ch = (hv >>> 3) % 3;
+    const delta = ((hv >>> 5) & 1) === 0 ? 1 : -1;
+    const idx = base + ch;
+    const cur = data[idx];
+    if (cur !== undefined) {
+      data[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + delta;
+    }
+  }
+
+  return targetBases.length;
+}
+
 export interface DeepHardwareParityScriptOptions {
   machineId: string;
   osPersona: OsPersona;
@@ -22,6 +285,17 @@ export interface DeepHardwareParityScriptOptions {
   canvasPolicy: CanvasPolicy;
   webglVendorOverride?: string | null;
   webglRendererOverride?: string | null;
+  /**
+   * Optional global symbol key (resolved via `Symbol.for(...)`) used to share the
+   * `Function.prototype.toString` WeakMap across scripts and same-origin iframes.
+   * Defaults to `'__claudedeck_native_fn_map__'`.
+   */
+  sharedNativeMapSymbol?: string | null;
+  /**
+   * Optional per-session guard token for covert `Function.prototype.toString`
+   * WeakMap rendezvous with `isolated-window-manager.ts` (`__cd_wm_<token>`).
+   */
+  realmGuardToken?: string | null;
 }
 
 function normalizeSeedMachineId(machineId: string): string {
@@ -100,17 +374,7 @@ export function selectDeterministicFontAllowlist(
   return allowlist;
 }
 
-/**
- * Builds a self-contained IIFE JavaScript payload safe to execute in both `Window`
- * and `Worker` realms, enforcing:
- * - WeakMap `Function.prototype.toString` native-code masking
- * - Font enumeration isolation (`FontFaceSet.prototype.check` & `queryLocalFonts`)
- * - Layout-safe sub-pixel `TextMetrics` & `DOMRect` micro-perturbation (`±1e-4..±2.5e-3` px)
- * - Extended WebGL1/WebGL2 parameter & extension allowlist parity
- * - WebGPU `features`, `limits`, and `info` parity
- * - WebCodecs & `MediaCapabilities` hardware acceleration parity
- */
-export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptOptions): string {
+function serializeDeepParityConfig(options: DeepHardwareParityScriptOptions): string {
   const normalizedMachineId = normalizeSeedMachineId(options.machineId);
   const validatedPersona = OsPersonaSchema.parse(options.osPersona);
   const validatedWebglPolicy = WebGLPolicySchema.parse(options.webglPolicy);
@@ -132,58 +396,266 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
     .digest('hex')
     .slice(0, 32);
 
-  const serializedConfig = JSON.stringify({
+  const sharedNativeMapSymbol =
+    typeof options.sharedNativeMapSymbol === 'string' && options.sharedNativeMapSymbol.trim()
+      ? options.sharedNativeMapSymbol.trim()
+      : DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL;
+  const realmGuardToken =
+    typeof options.realmGuardToken === 'string' && options.realmGuardToken.trim()
+      ? options.realmGuardToken.trim().toLowerCase()
+      : null;
+
+  return JSON.stringify({
     seedToken: blindedSeedToken,
     osPersona: validatedPersona,
     webglPolicy: validatedWebglPolicy,
     canvasPolicy: validatedCanvasPolicy,
     tuple,
     allowedFontsLower: fontAllowlist.map((f) => f.trim().toLowerCase()),
+    sharedNativeMapSymbol,
+    realmGuardToken,
   }).replace(/</g, '\\u003c');
+}
 
-  return `(() => {
+/**
+ * Builds the core block-scoped JavaScript function body designed to run inside
+ * `patchRealm(G)` (receiving `G`, optional `markAsNative`, and optional
+ * `sharedNativeMap` / `maskedNativeFns` from the surrounding scope) OR inside
+ * `buildDeepParityRealmPatchSource` / `buildDeepHardwareParityScript`.
+ *
+ * Enforces:
+ * - Shared `Function.prototype.toString` WeakMap across top window & iframes
+ * - Font enumeration isolation (`FontFaceSet.prototype.check` & `queryLocalFonts`)
+ * - Layout-safe sub-pixel `TextMetrics` & `DOMRect` micro-perturbation with exact
+ *   `getBoundingClientRect()` === bounding union of `getClientRects()` invariant
+ * - Extended WebGL1/WebGL2 parameter & extension parity with WebIDL receiver brand checks
+ * - WebGPU prototype accessors on `GPUAdapterInfo.prototype` (0 own properties),
+ *   identical `GPUAdapter.prototype.info` & `GPUDevice.prototype.adapterInfo`,
+ *   zero host GPU `device`/`description` leak, and WebIDL receiver brand checks
+ * - WebCodecs & `MediaCapabilities` hardware acceleration parity
+ */
+export function buildDeepParityRealmBody(options: DeepHardwareParityScriptOptions): string {
+  const serializedConfig = serializeDeepParityConfig(options);
+
+  return `{
   'use strict';
   const CONFIG = ${serializedConfig};
   const TUPLE = CONFIG.tuple;
   const MACHINE_SEED = CONFIG.seedToken;
-  const g = typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : window);
+
+  let g = null;
+  try {
+    g =
+      typeof G !== 'undefined' && G
+        ? G
+        : typeof globalThis !== 'undefined'
+          ? globalThis
+          : typeof self !== 'undefined'
+            ? self
+            : window;
+  } catch (_) {
+    return;
+  }
+  if (!g || (typeof g !== 'object' && typeof g !== 'function')) {
+    return;
+  }
+
+  let RObject;
+  let RFunction;
+  let RTypeError;
+  let RPromise;
+  let RFloat32Array;
+  try {
+    RObject = g.Object || Object;
+    RFunction = g.Function || Function;
+    RTypeError = g.TypeError || TypeError;
+    RPromise = g.Promise || Promise;
+    RFloat32Array = typeof g.Float32Array === 'function' ? g.Float32Array : Float32Array;
+    if (!RObject || !RFunction || !RFunction.prototype) {
+      return;
+    }
+  } catch (_) {
+    return;
+  }
 
   const ReflectApply = Reflect.apply;
-  const ObjectDefineProperty = Object.defineProperty;
-  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  const ObjectGetPrototypeOf = Object.getPrototypeOf;
-  const ObjectCreate = Object.create;
-  const ObjectHasOwn = Object.prototype.hasOwnProperty;
+  const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+  const ObjectDefineProperty = RObject.defineProperty;
+  const ObjectGetOwnPropertyDescriptor = RObject.getOwnPropertyDescriptor;
+  const ObjectGetPrototypeOf = RObject.getPrototypeOf;
+  const ObjectSetPrototypeOf = RObject.setPrototypeOf;
+  const ObjectCreate = RObject.create;
+  const ObjectHasOwn = RObject.prototype.hasOwnProperty;
 
   // ---------------------------------------------------------------------------
-  // 0. WeakMap Function.prototype.toString native-code masking
+  // 0. Shared WeakMap Function.prototype.toString native-code masking
   // ---------------------------------------------------------------------------
-  const nativeCodeStrings = new WeakMap();
-  const origFunctionToString = Function.prototype.toString;
+  const externalMarkNative = typeof markAsNative === 'function' ? markAsNative : null;
+  const externalSharedMap =
+    typeof sharedNativeMap !== 'undefined' && sharedNativeMap
+      ? sharedNativeMap
+      : typeof maskedNativeFns !== 'undefined' && maskedNativeFns
+        ? maskedNativeFns
+        : null;
+
+  function isWeakMapLike(candidate) {
+    return Boolean(
+      candidate &&
+        typeof candidate === 'object' &&
+        typeof candidate.has === 'function' &&
+        typeof candidate.get === 'function' &&
+        typeof candidate.set === 'function',
+    );
+  }
+
+  const SHARED_SYM = Symbol.for(CONFIG.sharedNativeMapSymbol);
+  const CD_WM_SYM = CONFIG.realmGuardToken
+    ? Symbol.for('__cd_wm_' + CONFIG.realmGuardToken)
+    : null;
+  const SHARED_PROBE_TOKEN = CONFIG.realmGuardToken || MACHINE_SEED;
+
+  function tryProbeToStringForMap(candidateGlobal) {
+    try {
+      if (
+        !candidateGlobal ||
+        (typeof candidateGlobal !== 'object' && typeof candidateGlobal !== 'function')
+      ) {
+        return null;
+      }
+      const candToString =
+        candidateGlobal.Function &&
+        candidateGlobal.Function.prototype &&
+        candidateGlobal.Function.prototype.toString;
+      if (typeof candToString !== 'function') return null;
+
+      if (CD_WM_SYM && CONFIG.realmGuardToken) {
+        const cdProbe = function () {};
+        cdProbe[CD_WM_SYM] = CONFIG.realmGuardToken;
+        const cdRes = ReflectApply(candToString, cdProbe, []);
+        if (isWeakMapLike(cdRes)) return cdRes;
+      }
+
+      const symProbe = function () {};
+      symProbe[SHARED_SYM] = SHARED_PROBE_TOKEN;
+      const symRes = ReflectApply(candToString, symProbe, []);
+      if (isWeakMapLike(symRes)) return symRes;
+    } catch (_) {}
+    return null;
+  }
+
+  function tryReadSymbolMap(candidateGlobal) {
+    try {
+      if (
+        !candidateGlobal ||
+        (typeof candidateGlobal !== 'object' && typeof candidateGlobal !== 'function')
+      ) {
+        return null;
+      }
+      const desc = ReflectGetOwnPropertyDescriptor(candidateGlobal, SHARED_SYM);
+      if (desc && isWeakMapLike(desc.value)) {
+        return desc.value;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  let alreadyPatchedOnSelf = false;
+  let nativeCodeStrings = null;
+
+  if (!externalMarkNative) {
+    const selfProbed = tryProbeToStringForMap(g);
+    if (selfProbed) {
+      nativeCodeStrings = selfProbed;
+      alreadyPatchedOnSelf = true;
+    } else if (isWeakMapLike(externalSharedMap)) {
+      nativeCodeStrings = externalSharedMap;
+    } else {
+      let topCand = null;
+      let parentCand = null;
+      try { topCand = g.top; } catch (_) {}
+      try { parentCand = g.parent; } catch (_) {}
+      nativeCodeStrings =
+        (topCand && topCand !== g ? tryProbeToStringForMap(topCand) : null) ||
+        (parentCand && parentCand !== g ? tryProbeToStringForMap(parentCand) : null) ||
+        tryReadSymbolMap(g) ||
+        (topCand && topCand !== g ? tryReadSymbolMap(topCand) : null) ||
+        (parentCand && parentCand !== g ? tryReadSymbolMap(parentCand) : null) ||
+        new WeakMap();
+    }
+  } else if (isWeakMapLike(externalSharedMap)) {
+    nativeCodeStrings = externalSharedMap;
+  }
+
+  const wmHas = nativeCodeStrings ? Function.prototype.call.bind(nativeCodeStrings.has) : null;
+  const wmGet = nativeCodeStrings ? Function.prototype.call.bind(nativeCodeStrings.get) : null;
+  const wmSet = nativeCodeStrings ? Function.prototype.call.bind(nativeCodeStrings.set) : null;
+
+  function alignFunctionRealm(fn) {
+    if (typeof fn === 'function' && RFunction && RFunction.prototype) {
+      try {
+        if (ObjectGetPrototypeOf(fn) !== RFunction.prototype) {
+          ObjectSetPrototypeOf(fn, RFunction.prototype);
+        }
+      } catch (_) {}
+    }
+    return fn;
+  }
 
   function maskFunction(fn, name, length) {
     const safeName = typeof name === 'string' ? name : '';
+    if (externalMarkNative) {
+      return externalMarkNative(fn, safeName, length);
+    }
+    alignFunctionRealm(fn);
     try {
       if (typeof length === 'number') {
-        ObjectDefineProperty(fn, 'length', { value: length, configurable: true });
+        ObjectDefineProperty(fn, 'length', {
+          value: length,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
       }
     } catch (_) {}
     try {
-      ObjectDefineProperty(fn, 'name', { value: safeName, configurable: true });
+      ObjectDefineProperty(fn, 'name', {
+        value: safeName,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
     } catch (_) {}
-    nativeCodeStrings.set(fn, 'function ' + safeName + '() { [native code] }');
+    if (wmSet && nativeCodeStrings) {
+      wmSet(nativeCodeStrings, fn, 'function ' + safeName + '() { [native code] }');
+    }
     return fn;
   }
 
   function maskGetter(fn, propName) {
     const getterLabel = 'get ' + propName;
+    if (externalMarkNative) {
+      return externalMarkNative(fn, getterLabel, 0);
+    }
+    alignFunctionRealm(fn);
     try {
-      ObjectDefineProperty(fn, 'length', { value: 0, configurable: true });
+      ObjectDefineProperty(fn, 'length', {
+        value: 0,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
     } catch (_) {}
     try {
-      ObjectDefineProperty(fn, 'name', { value: getterLabel, configurable: true });
+      ObjectDefineProperty(fn, 'name', {
+        value: getterLabel,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
     } catch (_) {}
-    nativeCodeStrings.set(fn, 'function ' + getterLabel + '() { [native code] }');
+    if (wmSet && nativeCodeStrings) {
+      wmSet(nativeCodeStrings, fn, 'function ' + getterLabel + '() { [native code] }');
+    }
     return fn;
   }
 
@@ -196,22 +668,41 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
     return maskFunction(fn, name, length);
   }
 
-  try {
-    const patchedToString = makeConciseNativeFn('toString', 0, function () {
-      if (typeof this === 'function' && nativeCodeStrings.has(this)) {
-        return nativeCodeStrings.get(this);
-      }
-      return ReflectApply(origFunctionToString, this, arguments);
-    });
-    ObjectDefineProperty(Function.prototype, 'toString', {
-      value: patchedToString,
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-  } catch (_) {}
+  if (!externalMarkNative && !alreadyPatchedOnSelf && typeof RFunction.prototype.toString === 'function') {
+    const origFunctionToString = RFunction.prototype.toString;
+    try {
+      const patchedToString = makeConciseNativeFn('toString', 0, function () {
+        if (typeof this !== 'function') {
+          return ReflectApply(origFunctionToString, this, arguments);
+        }
+        if (wmHas && wmGet && nativeCodeStrings && wmHas(nativeCodeStrings, this)) {
+          return wmGet(nativeCodeStrings, this);
+        }
+        const nativeSource = ReflectApply(origFunctionToString, this, arguments);
+        if (nativeSource === 'function () {}' || nativeSource === 'function(){}') {
+          if (CD_WM_SYM && CONFIG.realmGuardToken) {
+            const cdDesc = ReflectGetOwnPropertyDescriptor(this, CD_WM_SYM);
+            if (cdDesc && cdDesc.value === CONFIG.realmGuardToken) {
+              return nativeCodeStrings;
+            }
+          }
+          const symDesc = ReflectGetOwnPropertyDescriptor(this, SHARED_SYM);
+          if (symDesc && symDesc.value === SHARED_PROBE_TOKEN) {
+            return nativeCodeStrings;
+          }
+        }
+        return nativeSource;
+      });
+      ObjectDefineProperty(RFunction.prototype, 'toString', {
+        value: patchedToString,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_) {}
+  }
 
-  function wrapMethod(target, propKey, factory) {
+  function wrapMethod(target, propKey, factory, explicitOrig) {
     if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
     let desc = ObjectGetOwnPropertyDescriptor(target, propKey);
     let owner = target;
@@ -219,7 +710,12 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       owner = ObjectGetPrototypeOf(owner);
       if (owner) desc = ObjectGetOwnPropertyDescriptor(owner, propKey);
     }
-    const orig = desc && typeof desc.value === 'function' ? desc.value : target[propKey];
+    const orig =
+      typeof explicitOrig === 'function'
+        ? explicitOrig
+        : desc && typeof desc.value === 'function'
+          ? desc.value
+          : target[propKey];
     if (typeof orig !== 'function') return;
     const fnName = typeof propKey === 'symbol' ? (orig.name || 'values') : String(propKey);
     const impl = factory(orig);
@@ -424,7 +920,6 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
         return { systemKeyword: true, families: [] };
       }
 
-      // Scan tokens with start/end indices
       const tokens = [];
       let i = 0;
       while (i < src.length) {
@@ -486,7 +981,6 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
           idx += 1;
           continue;
         }
-        // A percentage immediately followed by a size token is font-stretch
         if (
           tokLower.endsWith('%') &&
           LENGTH_RE.test(tokLower) &&
@@ -637,11 +1131,12 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
     if (isWindowRealm) {
       const deniedQueryLocalFonts = makeConciseNativeFn('queryLocalFonts', 0, function () {
         if (typeof g.DOMException === 'function') {
-          return Promise.reject(new g.DOMException('Permission denied', 'NotAllowedError'));
+          return RPromise.reject(new g.DOMException('Permission denied', 'NotAllowedError'));
         }
-        const fallbackErr = new Error('Permission denied');
+        const RError = g.Error || Error;
+        const fallbackErr = new RError('Permission denied');
         fallbackErr.name = 'NotAllowedError';
-        return Promise.reject(fallbackErr);
+        return RPromise.reject(fallbackErr);
       });
 
       const winTarget =
@@ -748,6 +1243,33 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       patchMeasureTextOnProto(g.OffscreenCanvasRenderingContext2D.prototype);
     }
 
+    function buildDomRectLike(x, y, width, height, templateRect) {
+      if (typeof g.DOMRect === 'function' && templateRect instanceof g.DOMRect) {
+        return new g.DOMRect(x, y, width, height);
+      }
+      const left = Math.min(x, x + width);
+      const top = Math.min(y, y + height);
+      const right = Math.max(x, x + width);
+      const bottom = Math.max(y, y + height);
+      const proto =
+        (templateRect && typeof templateRect === 'object' ? ObjectGetPrototypeOf(templateRect) : null) ||
+        (typeof g.DOMRect === 'function' && g.DOMRect.prototype ? g.DOMRect.prototype : RObject.prototype);
+      const out = ObjectCreate(proto);
+      const toJSON = makeConciseNativeFn('toJSON', 0, function () {
+        return { x, y, width, height, top, right, bottom, left };
+      });
+      ObjectDefineProperty(out, 'x', { value: x, writable: true, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'y', { value: y, writable: true, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'width', { value: width, writable: true, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'height', { value: height, writable: true, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'left', { value: left, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'top', { value: top, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'right', { value: right, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'bottom', { value: bottom, enumerable: true, configurable: true });
+      ObjectDefineProperty(out, 'toJSON', { value: toJSON, writable: true, enumerable: false, configurable: true });
+      return out;
+    }
+
     function perturbDomRect(rect, sig) {
       if (!rect || typeof rect !== 'object') return rect;
       const origW = Number(rect.width);
@@ -768,51 +1290,33 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       const y = rawY + dy;
       const width = origW + dw > 0 ? origW + dw : origW + Math.abs(dw);
       const height = origH + dh > 0 ? origH + dh : origH + Math.abs(dh);
-      const left = x;
-      const top = y;
-      const right = x + width;
-      const bottom = y + height;
 
-      if (typeof g.DOMRect === 'function' && rect instanceof g.DOMRect) {
-        return new g.DOMRect(x, y, width, height);
-      }
-
-      const proto = ObjectGetPrototypeOf(rect) || Object.prototype;
-      const out = ObjectCreate(proto);
-      const toJSON = makeConciseNativeFn('toJSON', 0, function () {
-        return { x, y, width, height, top, right, bottom, left };
-      });
-      ObjectDefineProperty(out, 'x', { value: x, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'y', { value: y, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'width', { value: width, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'height', { value: height, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'left', { value: left, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'top', { value: top, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'right', { value: right, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'bottom', { value: bottom, enumerable: true, configurable: true });
-      ObjectDefineProperty(out, 'toJSON', { value: toJSON, writable: true, enumerable: false, configurable: true });
-      return out;
+      return buildDomRectLike(x, y, width, height, rect);
     }
 
-    function perturbDomRectList(rectList, sigPrefix) {
-      if (!rectList || typeof rectList !== 'object') return rectList;
+    function perturbDomRectItems(rectList, sigPrefix) {
+      if (!rectList || typeof rectList !== 'object') return null;
       const len = Number(rectList.length);
-      if (!Number.isFinite(len) || len === 0) return rectList;
-
+      if (!Number.isFinite(len) || len <= 0) return [];
       const items = new Array(len);
       for (let i = 0; i < len; i += 1) {
         const origItem = typeof rectList.item === 'function' ? rectList.item(i) : rectList[i];
         items[i] = perturbDomRect(origItem, sigPrefix + ':' + i);
       }
+      return items;
+    }
 
+    function wrapDomRectListFromItems(rectList, items) {
+      if (!items || items.length === 0) return rectList;
       if (Array.isArray(rectList)) {
         return items;
       }
 
+      const len = items.length;
       const listProto =
         typeof g.DOMRectList === 'function' && g.DOMRectList.prototype
           ? g.DOMRectList.prototype
-          : ObjectGetPrototypeOf(rectList) || Object.prototype;
+          : ObjectGetPrototypeOf(rectList) || RObject.prototype;
       const outList = ObjectCreate(listProto);
       for (let i = 0; i < len; i += 1) {
         ObjectDefineProperty(outList, i, {
@@ -848,6 +1352,77 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       return outList;
     }
 
+    function computeBoundingUnionRect(items, templateRect) {
+      if (!items || items.length === 0) return null;
+      if (items.length === 1) {
+        const only = items[0];
+        if (!only || typeof only !== 'object') return null;
+        return buildDomRectLike(
+          Number(only.x),
+          Number(only.y),
+          Number(only.width),
+          Number(only.height),
+          only,
+        );
+      }
+      let minLeft = Infinity;
+      let minTop = Infinity;
+      let maxRight = -Infinity;
+      let maxBottom = -Infinity;
+      let usedNonEmpty = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const b = items[i];
+        if (!b || typeof b !== 'object') continue;
+        const bw = Number(b.width);
+        const bh = Number(b.height);
+        if (bw === 0 && bh === 0) continue;
+        const l = Number(b.left);
+        const t = Number(b.top);
+        const r = Number(b.right);
+        const bt = Number(b.bottom);
+        if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(bt)) {
+          continue;
+        }
+        usedNonEmpty = true;
+        if (l < minLeft) minLeft = l;
+        if (t < minTop) minTop = t;
+        if (r > maxRight) maxRight = r;
+        if (bt > maxBottom) maxBottom = bt;
+      }
+      if (!usedNonEmpty) {
+        for (let i = 0; i < items.length; i += 1) {
+          const b = items[i];
+          if (!b || typeof b !== 'object') continue;
+          const l = Number(b.left);
+          const t = Number(b.top);
+          const r = Number(b.right);
+          const bt = Number(b.bottom);
+          if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(bt)) {
+            continue;
+          }
+          if (l < minLeft) minLeft = l;
+          if (t < minTop) minTop = t;
+          if (r > maxRight) maxRight = r;
+          if (bt > maxBottom) maxBottom = bt;
+        }
+      }
+      if (
+        !Number.isFinite(minLeft) ||
+        !Number.isFinite(minTop) ||
+        !Number.isFinite(maxRight) ||
+        !Number.isFinite(maxBottom)
+      ) {
+        return null;
+      }
+      return buildDomRectLike(
+        minLeft,
+        minTop,
+        maxRight - minLeft,
+        maxBottom - minTop,
+        templateRect || items[0],
+      );
+    }
+
     function elementSignature(el) {
       if (!el || typeof el !== 'object') return 'el:unknown';
       const tag = typeof el.tagName === 'string' ? el.tagName : '';
@@ -868,30 +1443,108 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
     }
 
     if (typeof g.Element === 'function' && g.Element.prototype) {
-      wrapMethod(g.Element.prototype, 'getBoundingClientRect', (orig) => function () {
-        const rect = ReflectApply(orig, this, arguments);
-        return perturbDomRect(rect, elementSignature(this));
-      });
-      wrapMethod(g.Element.prototype, 'getClientRects', (orig) => function () {
-        const list = ReflectApply(orig, this, arguments);
-        return perturbDomRectList(list, elementSignature(this) + ':cr');
-      });
+      const elProto = g.Element.prototype;
+      const origElGetClientRects =
+        typeof elProto.getClientRects === 'function' ? elProto.getClientRects : null;
+      const origElGetBoundingClientRect =
+        typeof elProto.getBoundingClientRect === 'function' ? elProto.getBoundingClientRect : null;
+
+      if (origElGetBoundingClientRect) {
+        wrapMethod(
+          elProto,
+          'getBoundingClientRect',
+          () => function () {
+            const nativeRect = ReflectApply(origElGetBoundingClientRect, this, arguments);
+            if (!nativeRect || typeof nativeRect !== 'object') return nativeRect;
+            const origW = Number(nativeRect.width);
+            const origH = Number(nativeRect.height);
+            if (!Number.isFinite(origW) || !Number.isFinite(origH) || origW <= 0 || origH <= 0) {
+              return nativeRect;
+            }
+            const sigPrefix = elementSignature(this) + ':cr';
+            if (origElGetClientRects) {
+              try {
+                const nativeList = ReflectApply(origElGetClientRects, this, []);
+                const items = perturbDomRectItems(nativeList, sigPrefix);
+                if (items && items.length > 0) {
+                  const unionRect = computeBoundingUnionRect(items, nativeRect);
+                  if (unionRect) return unionRect;
+                }
+              } catch (_) {}
+            }
+            return perturbDomRect(nativeRect, sigPrefix + ':0');
+          },
+          origElGetBoundingClientRect,
+        );
+      }
+
+      if (origElGetClientRects) {
+        wrapMethod(
+          elProto,
+          'getClientRects',
+          () => function () {
+            const list = ReflectApply(origElGetClientRects, this, arguments);
+            const items = perturbDomRectItems(list, elementSignature(this) + ':cr');
+            return wrapDomRectListFromItems(list, items);
+          },
+          origElGetClientRects,
+        );
+      }
     }
 
     if (typeof g.Range === 'function' && g.Range.prototype) {
-      wrapMethod(g.Range.prototype, 'getBoundingClientRect', (orig) => function () {
-        const rect = ReflectApply(orig, this, arguments);
-        return perturbDomRect(rect, rangeSignature(this));
-      });
-      wrapMethod(g.Range.prototype, 'getClientRects', (orig) => function () {
-        const list = ReflectApply(orig, this, arguments);
-        return perturbDomRectList(list, rangeSignature(this) + ':cr');
-      });
+      const rangeProto = g.Range.prototype;
+      const origRangeGetClientRects =
+        typeof rangeProto.getClientRects === 'function' ? rangeProto.getClientRects : null;
+      const origRangeGetBoundingClientRect =
+        typeof rangeProto.getBoundingClientRect === 'function' ? rangeProto.getBoundingClientRect : null;
+
+      if (origRangeGetBoundingClientRect) {
+        wrapMethod(
+          rangeProto,
+          'getBoundingClientRect',
+          () => function () {
+            const nativeRect = ReflectApply(origRangeGetBoundingClientRect, this, arguments);
+            if (!nativeRect || typeof nativeRect !== 'object') return nativeRect;
+            const origW = Number(nativeRect.width);
+            const origH = Number(nativeRect.height);
+            if (!Number.isFinite(origW) || !Number.isFinite(origH) || origW <= 0 || origH <= 0) {
+              return nativeRect;
+            }
+            const sigPrefix = rangeSignature(this) + ':cr';
+            if (origRangeGetClientRects) {
+              try {
+                const nativeList = ReflectApply(origRangeGetClientRects, this, []);
+                const items = perturbDomRectItems(nativeList, sigPrefix);
+                if (items && items.length > 0) {
+                  const unionRect = computeBoundingUnionRect(items, nativeRect);
+                  if (unionRect) return unionRect;
+                }
+              } catch (_) {}
+            }
+            return perturbDomRect(nativeRect, sigPrefix + ':0');
+          },
+          origRangeGetBoundingClientRect,
+        );
+      }
+
+      if (origRangeGetClientRects) {
+        wrapMethod(
+          rangeProto,
+          'getClientRects',
+          () => function () {
+            const list = ReflectApply(origRangeGetClientRects, this, arguments);
+            const items = perturbDomRectItems(list, rangeSignature(this) + ':cr');
+            return wrapDomRectListFromItems(list, items);
+          },
+          origRangeGetClientRects,
+        );
+      }
     }
   } catch (_) {}
 
   // ---------------------------------------------------------------------------
-  // 3. Extended WebGL1 / WebGL2 Parameter & Extension Parity
+  // 3. Extended WebGL1 / WebGL2 Parameter & Extension Parity (WebIDL Brand Checks)
   // ---------------------------------------------------------------------------
   if (CONFIG.webglPolicy !== 'disabled') {
     try {
@@ -899,148 +1552,329 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       const ALLOWED_EXT_SET = new Set(TUPLE.webglExtensions);
       const ALLOWED_EXT_LOWER = new Set(TUPLE.webglExtensions.map((e) => e.toLowerCase()));
 
-      function patchWebglPrototype(glProto) {
-        if (!glProto) return;
+      const gl1Ctor = typeof g.WebGLRenderingContext === 'function' ? g.WebGLRenderingContext : null;
+      const gl2Ctor = typeof g.WebGL2RenderingContext === 'function' ? g.WebGL2RenderingContext : null;
 
-        if (typeof glProto.getParameter === 'function') {
-          wrapMethod(glProto, 'getParameter', (origGetParameter) => function (pname) {
-            if (this == null || typeof this !== 'object') {
-              return ReflectApply(origGetParameter, this, arguments);
-            }
-            const code = Number(pname);
-            if (code === 0x9245) {
-              return TUPLE.webglVendor;
-            }
-            if (code === 0x9246) {
-              return TUPLE.webglRenderer;
-            }
-            if (ObjectHasOwn.call(WEBGL_PARAMS, code)) {
-              const val = WEBGL_PARAMS[code];
-              if (Array.isArray(val)) {
-                return new Float32Array(val);
+      // Capture raw native originals before mutating either prototype (safe if gl2 inherits gl1 in mocks)
+      const gl1OrigParam = gl1Ctor && gl1Ctor.prototype ? gl1Ctor.prototype.getParameter : null;
+      const gl1OrigSupp = gl1Ctor && gl1Ctor.prototype ? gl1Ctor.prototype.getSupportedExtensions : null;
+      const gl1OrigExt = gl1Ctor && gl1Ctor.prototype ? gl1Ctor.prototype.getExtension : null;
+
+      const gl2OrigParam = gl2Ctor && gl2Ctor.prototype ? gl2Ctor.prototype.getParameter : null;
+      const gl2OrigSupp = gl2Ctor && gl2Ctor.prototype ? gl2Ctor.prototype.getSupportedExtensions : null;
+      const gl2OrigExt = gl2Ctor && gl2Ctor.prototype ? gl2Ctor.prototype.getExtension : null;
+
+      function patchWebglPrototype(glCtor, origGetParam, origGetSupp, origGetExt) {
+        if (!glCtor || !glCtor.prototype) return;
+        const glProto = glCtor.prototype;
+
+        if (typeof origGetParam === 'function') {
+          wrapMethod(
+            glProto,
+            'getParameter',
+            () => function (pname) {
+              if (!(this instanceof glCtor)) {
+                ReflectApply(origGetParam, this, arguments);
+                throw new RTypeError('Illegal invocation');
               }
-              return val;
-            }
-            return ReflectApply(origGetParameter, this, arguments);
-          });
+              if (arguments.length < 1) {
+                return ReflectApply(origGetParam, this, arguments);
+              }
+              const code = Number(pname);
+              if (code === 0x9245) {
+                ReflectApply(origGetParam, this, [0x1f02]);
+                return TUPLE.webglVendor;
+              }
+              if (code === 0x9246) {
+                ReflectApply(origGetParam, this, [0x1f02]);
+                return TUPLE.webglRenderer;
+              }
+              if (ObjectHasOwn.call(WEBGL_PARAMS, code)) {
+                ReflectApply(origGetParam, this, [0x1f02]);
+                const val = WEBGL_PARAMS[code];
+                if (Array.isArray(val)) {
+                  return new RFloat32Array(val);
+                }
+                return val;
+              }
+              return ReflectApply(origGetParam, this, arguments);
+            },
+            origGetParam,
+          );
         }
 
-        if (typeof glProto.getSupportedExtensions === 'function') {
-          wrapMethod(glProto, 'getSupportedExtensions', (origGetSupported) => function () {
-            const exts = ReflectApply(origGetSupported, this, arguments);
-            if (!Array.isArray(exts)) return exts;
-            return exts.filter((name) => ALLOWED_EXT_SET.has(name));
-          });
+        if (typeof origGetSupp === 'function') {
+          wrapMethod(
+            glProto,
+            'getSupportedExtensions',
+            () => function () {
+              if (!(this instanceof glCtor)) {
+                ReflectApply(origGetSupp, this, arguments);
+                throw new RTypeError('Illegal invocation');
+              }
+              const exts = ReflectApply(origGetSupp, this, arguments);
+              if (!Array.isArray(exts)) return exts;
+              return exts.filter((name) => ALLOWED_EXT_SET.has(name));
+            },
+            origGetSupp,
+          );
         }
 
-        if (typeof glProto.getExtension === 'function') {
-          wrapMethod(glProto, 'getExtension', (origGetExtension) => function (name) {
-            if (typeof name === 'string' && !ALLOWED_EXT_LOWER.has(name.toLowerCase())) {
-              return null;
-            }
-            const extObj = ReflectApply(origGetExtension, this, arguments);
-            if (
-              extObj === null &&
-              typeof name === 'string' &&
-              name.toLowerCase() === 'webgl_debug_renderer_info' &&
-              ALLOWED_EXT_LOWER.has('webgl_debug_renderer_info')
-            ) {
-              return {
-                UNMASKED_VENDOR_WEBGL: 0x9245,
-                UNMASKED_RENDERER_WEBGL: 0x9246,
-              };
-            }
-            return extObj;
-          });
+        if (typeof origGetExt === 'function') {
+          wrapMethod(
+            glProto,
+            'getExtension',
+            () => function (name) {
+              if (!(this instanceof glCtor)) {
+                ReflectApply(origGetExt, this, arguments);
+                throw new RTypeError('Illegal invocation');
+              }
+              if (arguments.length < 1) {
+                return ReflectApply(origGetExt, this, arguments);
+              }
+              if (typeof name === 'string' && !ALLOWED_EXT_LOWER.has(name.toLowerCase())) {
+                ReflectApply(origGetExt, this, ['']);
+                return null;
+              }
+              const extObj = ReflectApply(origGetExt, this, arguments);
+              if (
+                extObj === null &&
+                typeof name === 'string' &&
+                name.toLowerCase() === 'webgl_debug_renderer_info' &&
+                ALLOWED_EXT_LOWER.has('webgl_debug_renderer_info')
+              ) {
+                return {
+                  UNMASKED_VENDOR_WEBGL: 0x9245,
+                  UNMASKED_RENDERER_WEBGL: 0x9246,
+                };
+              }
+              return extObj;
+            },
+            origGetExt,
+          );
         }
       }
 
-      if (typeof g.WebGLRenderingContext === 'function') {
-        patchWebglPrototype(g.WebGLRenderingContext.prototype);
+      if (gl1Ctor) {
+        patchWebglPrototype(gl1Ctor, gl1OrigParam, gl1OrigSupp, gl1OrigExt);
       }
-      if (typeof g.WebGL2RenderingContext === 'function') {
-        patchWebglPrototype(g.WebGL2RenderingContext.prototype);
+      if (gl2Ctor) {
+        patchWebglPrototype(gl2Ctor, gl2OrigParam, gl2OrigSupp, gl2OrigExt);
       }
     } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
-  // 4. WebGPU features, limits, and adapter info parity
+  // 4. WebGPU Prototype Accessors, GPUAdapter.info / GPUDevice.adapterInfo Parity
+  //    & WebIDL Receiver Brand Checks (Zero Own Properties, Zero Host GPU Leak)
   // ---------------------------------------------------------------------------
   try {
-    const FEATURE_LIST = Object.freeze([...TUPLE.webgpuFeatures]);
+    const FEATURE_LIST = RObject.freeze([...TUPLE.webgpuFeatures]);
     const FEATURE_SET = new Set(FEATURE_LIST);
     const LIMITS_OVERRIDES = TUPLE.webgpuLimits;
 
     const featuresMemo = new WeakMap();
     const limitsMemo = new WeakMap();
-    const infoMemo = new WeakMap();
 
-    function buildGpuFeaturesObject() {
-      const baseProto =
-        typeof g.GPUSupportedFeatures === 'function' && g.GPUSupportedFeatures.prototype
-          ? g.GPUSupportedFeatures.prototype
-          : Object.prototype;
-      const obj = ObjectCreate(baseProto);
+    // Genuine WebIDL instance tracking (prevents Object.create(Proto) instanceof forgery)
+    const validAdapterInfos = new WeakSet();
+    const validAdapterFeatures = new WeakMap();
+    const validAdapterLimits = new WeakMap();
+    const validAdapters = new WeakSet();
+    const validDevices = new WeakSet();
+    let hasTrackedFactoryAdapter = false;
+    let hasTrackedFactoryDevice = false;
 
+    const hasGpuAdapterInfoCtor =
+      typeof g.GPUAdapterInfo === 'function' && Boolean(g.GPUAdapterInfo.prototype);
+    const infoProto = hasGpuAdapterInfoCtor
+      ? g.GPUAdapterInfo.prototype
+      : ObjectCreate(RObject.prototype);
+
+    const infoFields = {
+      vendor: TUPLE.webgpuVendor,
+      architecture: TUPLE.webgpuArchitecture,
+      device: '',
+      description: '',
+      subgroupMinSize: TUPLE.webgpuSubgroupMinSize,
+      subgroupMaxSize: TUPLE.webgpuSubgroupMaxSize,
+      isFallbackAdapter: false,
+    };
+
+    // Single shared GPUAdapterInfo instance with 0 own properties
+    const sharedInfoObj = ObjectCreate(infoProto);
+    validAdapterInfos.add(sharedInfoObj);
+
+    const infoFieldKeys = RObject.keys(infoFields);
+    for (let i = 0; i < infoFieldKeys.length; i += 1) {
+      const key = infoFieldKeys[i];
+      const val = infoFields[key];
+      wrapGetter(infoProto, key, () => function () {
+        if (
+          !this ||
+          (typeof this !== 'object' && typeof this !== 'function') ||
+          !validAdapterInfos.has(this)
+        ) {
+          throw new RTypeError('Illegal invocation');
+        }
+        return val;
+      });
+    }
+
+    // GPUSupportedFeatures.prototype methods & size getter backed by validAdapterFeatures WeakMap
+    const hasGpuFeaturesCtor =
+      typeof g.GPUSupportedFeatures === 'function' && Boolean(g.GPUSupportedFeatures.prototype);
+    const featuresProto = hasGpuFeaturesCtor ? g.GPUSupportedFeatures.prototype : null;
+
+    function requireValidFeatureSet(receiver) {
+      if (!receiver || (typeof receiver !== 'object' && typeof receiver !== 'function')) {
+        throw new RTypeError('Illegal invocation');
+      }
+      const featureSet = validAdapterFeatures.get(receiver);
+      if (!featureSet) {
+        throw new RTypeError('Illegal invocation');
+      }
+      return featureSet;
+    }
+
+    function installFeatureSetMembers(targetProtoOrObj) {
       const hasFn = makeConciseNativeFn('has', 1, function (feature) {
-        return FEATURE_SET.has(String(feature));
+        return requireValidFeatureSet(this).has(String(feature));
       });
       const valuesFn = makeConciseNativeFn('values', 0, function () {
-        return FEATURE_SET.values();
+        return requireValidFeatureSet(this).values();
       });
       const keysFn = makeConciseNativeFn('keys', 0, function () {
-        return FEATURE_SET.keys();
+        return requireValidFeatureSet(this).keys();
       });
       const entriesFn = makeConciseNativeFn('entries', 0, function () {
-        return FEATURE_SET.entries();
+        return requireValidFeatureSet(this).entries();
       });
       const forEachFn = makeConciseNativeFn('forEach', 1, function (callbackFn, thisArg) {
+        const featureSet = requireValidFeatureSet(this);
         if (typeof callbackFn !== 'function') {
-          throw new TypeError(String(callbackFn) + ' is not a function');
+          throw new RTypeError(String(callbackFn) + ' is not a function');
         }
-        for (let i = 0; i < FEATURE_LIST.length; i += 1) {
-          const item = FEATURE_LIST[i];
-          ReflectApply(callbackFn, thisArg, [item, item, obj]);
-        }
-      });
-      const sizeGetter = ObjectGetOwnPropertyDescriptor(
-        { get size() { return FEATURE_LIST.length; } },
-        'size',
-      ).get;
-      maskGetter(sizeGetter, 'size');
-
-      ObjectDefineProperty(obj, 'size', { get: sizeGetter, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, 'has', { value: hasFn, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, 'values', { value: valuesFn, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, 'keys', { value: keysFn, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, 'entries', { value: entriesFn, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, 'forEach', { value: forEachFn, writable: true, enumerable: true, configurable: true });
-      ObjectDefineProperty(obj, Symbol.iterator, {
-        value: valuesFn,
-        writable: true,
-        enumerable: false,
-        configurable: true,
+        featureSet.forEach((item) => {
+          ReflectApply(callbackFn, thisArg, [item, item, this]);
+        });
       });
 
+      wrapGetter(targetProtoOrObj, 'size', () => function () {
+        return requireValidFeatureSet(this).size;
+      });
+      try {
+        ObjectDefineProperty(targetProtoOrObj, 'has', {
+          value: hasFn,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        ObjectDefineProperty(targetProtoOrObj, 'values', {
+          value: valuesFn,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        ObjectDefineProperty(targetProtoOrObj, 'keys', {
+          value: keysFn,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        ObjectDefineProperty(targetProtoOrObj, 'entries', {
+          value: entriesFn,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        ObjectDefineProperty(targetProtoOrObj, 'forEach', {
+          value: forEachFn,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        ObjectDefineProperty(targetProtoOrObj, Symbol.iterator, {
+          value: valuesFn,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      } catch (_) {}
+    }
+
+    if (featuresProto) {
+      installFeatureSetMembers(featuresProto);
+    }
+
+    function buildGpuFeaturesObject() {
+      const obj = ObjectCreate(featuresProto || RObject.prototype);
+      validAdapterFeatures.set(obj, FEATURE_SET);
+      if (!featuresProto) {
+        installFeatureSetMembers(obj);
+      }
       return obj;
     }
 
-    function buildGpuLimitsObject(origLimits) {
-      const baseProto =
-        typeof g.GPUSupportedLimits === 'function' && g.GPUSupportedLimits.prototype
-          ? g.GPUSupportedLimits.prototype
-          : origLimits && typeof origLimits === 'object'
-            ? ObjectGetPrototypeOf(origLimits)
-            : Object.prototype;
-      const obj = ObjectCreate(baseProto || Object.prototype);
+    // GPUSupportedLimits.prototype getters backed by validAdapterLimits WeakMap
+    const hasGpuLimitsCtor =
+      typeof g.GPUSupportedLimits === 'function' && Boolean(g.GPUSupportedLimits.prototype);
+    const limitsProto = hasGpuLimitsCtor ? g.GPUSupportedLimits.prototype : null;
+    const origLimitProtoGetters = new Map();
+    const installedLimitProtoKeys = new Set();
 
-      const merged = {};
+    function ensureLimitGetterOnProto(key) {
+      if (!limitsProto || installedLimitProtoKeys.has(key)) return;
+      installedLimitProtoKeys.add(key);
+      wrapGetter(limitsProto, key, () => function () {
+        if (!this || (typeof this !== 'object' && typeof this !== 'function')) {
+          throw new RTypeError('Illegal invocation');
+        }
+        const limitsMap = validAdapterLimits.get(this);
+        if (!limitsMap) {
+          throw new RTypeError('Illegal invocation');
+        }
+        return ObjectHasOwn.call(limitsMap, key) ? limitsMap[key] : undefined;
+      });
+    }
+
+    if (limitsProto) {
+      const existingProtoKeys = RObject.getOwnPropertyNames(limitsProto);
+      for (let i = 0; i < existingProtoKeys.length; i += 1) {
+        const k = existingProtoKeys[i];
+        if (k === 'constructor') continue;
+        const d = ObjectGetOwnPropertyDescriptor(limitsProto, k);
+        if (d && typeof d.get === 'function') {
+          origLimitProtoGetters.set(k, d.get);
+        }
+      }
+      origLimitProtoGetters.forEach((_origGetter, k) => {
+        ensureLimitGetterOnProto(k);
+      });
+      const initialLimitKeys = RObject.keys(LIMITS_OVERRIDES);
+      for (let i = 0; i < initialLimitKeys.length; i += 1) {
+        ensureLimitGetterOnProto(initialLimitKeys[i]);
+      }
+      ensureLimitGetterOnProto('subgroupMinSize');
+      ensureLimitGetterOnProto('subgroupMaxSize');
+    }
+
+    function buildGpuLimitsObject(origLimits) {
+      const merged = ObjectCreate(null);
       if (origLimits && typeof origLimits === 'object') {
+        origLimitProtoGetters.forEach((origGetter, k) => {
+          try {
+            const v = ReflectApply(origGetter, origLimits, []);
+            if (typeof v === 'number') {
+              merged[k] = v;
+            }
+          } catch (_) {}
+        });
+
         const seen = new Set();
         let cur = origLimits;
-        while (cur && cur !== Object.prototype) {
-          const keys = Object.getOwnPropertyNames(cur);
+        while (cur && cur !== limitsProto && cur !== RObject.prototype && cur !== Object.prototype) {
+          const keys = RObject.getOwnPropertyNames(cur);
           for (let i = 0; i < keys.length; i += 1) {
             const k = keys[i];
             if (k === 'constructor' || seen.has(k)) continue;
@@ -1056,7 +1890,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
         }
       }
 
-      const overrideKeys = Object.keys(LIMITS_OVERRIDES);
+      const overrideKeys = RObject.keys(LIMITS_OVERRIDES);
       for (let i = 0; i < overrideKeys.length; i += 1) {
         const k = overrideKeys[i];
         merged[k] = LIMITS_OVERRIDES[k];
@@ -1064,12 +1898,40 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       merged.subgroupMinSize = TUPLE.webgpuSubgroupMinSize;
       merged.subgroupMaxSize = TUPLE.webgpuSubgroupMaxSize;
 
-      const allKeys = Object.keys(merged);
+      if (limitsProto) {
+        const mergedKeys = RObject.keys(merged);
+        for (let i = 0; i < mergedKeys.length; i += 1) {
+          ensureLimitGetterOnProto(mergedKeys[i]);
+        }
+        const obj = ObjectCreate(limitsProto);
+        validAdapterLimits.set(obj, merged);
+        return obj;
+      }
+
+      const fallbackProto =
+        origLimits && typeof origLimits === 'object'
+          ? ObjectGetPrototypeOf(origLimits)
+          : RObject.prototype;
+      const obj = ObjectCreate(fallbackProto || RObject.prototype);
+      validAdapterLimits.set(obj, merged);
+
+      const allKeys = RObject.keys(merged);
       for (let i = 0; i < allKeys.length; i += 1) {
         const key = allKeys[i];
         const val = merged[key];
         const propGetter = ObjectGetOwnPropertyDescriptor(
-          { get [key]() { return val; } },
+          {
+            get [key]() {
+              if (
+                !this ||
+                (typeof this !== 'object' && typeof this !== 'function') ||
+                !validAdapterLimits.has(this)
+              ) {
+                throw new RTypeError('Illegal invocation');
+              }
+              return val;
+            },
+          },
           key,
         ).get;
         maskGetter(propGetter, key);
@@ -1083,85 +1945,167 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       return obj;
     }
 
-    function patchGpuOwnerPrototype(gpuProto, includeInfo) {
-      if (!gpuProto) return;
+    function patchGpuOwnerPrototype(gpuCtor, infoPropName, validOwnerSet, getHasTracked) {
+      if (typeof gpuCtor !== 'function' || !gpuCtor.prototype) return null;
+      const gpuProto = gpuCtor.prototype;
 
-      wrapGetter(gpuProto, 'features', () => function () {
-        if (this && typeof this === 'object') {
-          let cached = featuresMemo.get(this);
-          if (!cached) {
-            cached = buildGpuFeaturesObject();
-            featuresMemo.set(this, cached);
-          }
-          return cached;
+      const origFeaturesDesc = ObjectGetOwnPropertyDescriptor(gpuProto, 'features');
+      const origLimitsDesc = ObjectGetOwnPropertyDescriptor(gpuProto, 'limits');
+      const origNativeFeaturesGet =
+        origFeaturesDesc && typeof origFeaturesDesc.get === 'function' ? origFeaturesDesc.get : null;
+      const origNativeLimitsGet =
+        origLimitsDesc && typeof origLimitsDesc.get === 'function' ? origLimitsDesc.get : null;
+
+      function assertValidOwner(receiver, origGet) {
+        if (!receiver || (typeof receiver !== 'object' && typeof receiver !== 'function')) {
+          if (origGet) ReflectApply(origGet, receiver, []);
+          throw new RTypeError('Illegal invocation');
         }
-        return buildGpuFeaturesObject();
+        if (!(receiver instanceof gpuCtor)) {
+          if (origGet) ReflectApply(origGet, receiver, []);
+          throw new RTypeError('Illegal invocation');
+        }
+        if (getHasTracked() && !validOwnerSet.has(receiver)) {
+          throw new RTypeError('Illegal invocation');
+        }
+        if (origGet) {
+          return ReflectApply(origGet, receiver, []);
+        }
+        const fallbackBrandGet = origNativeLimitsGet || origNativeFeaturesGet;
+        if (fallbackBrandGet) {
+          ReflectApply(fallbackBrandGet, receiver, []);
+        }
+        return undefined;
+      }
+
+      wrapGetter(gpuProto, 'features', (origGet) => function () {
+        assertValidOwner(this, origGet);
+        let cached = featuresMemo.get(this);
+        if (!cached) {
+          cached = buildGpuFeaturesObject();
+          featuresMemo.set(this, cached);
+        }
+        return cached;
       });
 
       wrapGetter(gpuProto, 'limits', (origGet) => function () {
-        if (this && typeof this === 'object') {
-          let cached = limitsMemo.get(this);
-          if (!cached) {
-            let origLimits = null;
-            if (origGet) {
-              try {
-                origLimits = ReflectApply(origGet, this, []);
-              } catch (_) {}
-            }
-            cached = buildGpuLimitsObject(origLimits);
-            limitsMemo.set(this, cached);
-          }
-          return cached;
+        const origLimits = assertValidOwner(this, origGet);
+        let cached = limitsMemo.get(this);
+        if (!cached) {
+          cached = buildGpuLimitsObject(origLimits);
+          limitsMemo.set(this, cached);
         }
-        return buildGpuLimitsObject(null);
+        return cached;
       });
 
-      if (includeInfo && 'info' in gpuProto) {
-        wrapGetter(gpuProto, 'info', (origGet) => function () {
-          if (this && typeof this === 'object') {
-            let cached = infoMemo.get(this);
-            if (!cached) {
-              let origInfo = null;
-              if (origGet) {
-                try {
-                  origInfo = ReflectApply(origGet, this, []);
-                } catch (_) {}
-              }
-              const infoProto =
-                typeof g.GPUAdapterInfo === 'function' && g.GPUAdapterInfo.prototype
-                  ? g.GPUAdapterInfo.prototype
-                  : origInfo && typeof origInfo === 'object'
-                    ? ObjectGetPrototypeOf(origInfo)
-                    : Object.prototype;
-              const infoObj = ObjectCreate(infoProto || Object.prototype);
-              const fields = {
-                vendor: TUPLE.webgpuVendor,
-                architecture: TUPLE.webgpuArchitecture,
-                device: origInfo && typeof origInfo.device === 'string' ? origInfo.device : '',
-                description: origInfo && typeof origInfo.description === 'string' ? origInfo.description : '',
-                subgroupMinSize: TUPLE.webgpuSubgroupMinSize,
-                subgroupMaxSize: TUPLE.webgpuSubgroupMaxSize,
-              };
-              for (const [k, v] of Object.entries(fields)) {
-                const getter = ObjectGetOwnPropertyDescriptor({ get [k]() { return v; } }, k).get;
-                maskGetter(getter, k);
-                ObjectDefineProperty(infoObj, k, { get: getter, enumerable: true, configurable: true });
-              }
-              cached = infoObj;
-              infoMemo.set(this, cached);
-            }
-            return cached;
+      if (infoPropName) {
+        wrapGetter(gpuProto, infoPropName, (origGet) => function () {
+          // Invoke native brand check only; never inspect or copy origInfo.device/description
+          assertValidOwner(this, origGet);
+          const nativeBrandGet = origNativeLimitsGet || origNativeFeaturesGet;
+          if (nativeBrandGet && nativeBrandGet !== origGet) {
+            ReflectApply(nativeBrandGet, this, []);
           }
-          return undefined;
+          return sharedInfoObj;
         });
       }
+
+      return { assertValidOwner, origNativeLimitsGet, origNativeFeaturesGet };
+    }
+
+    const gpuRequestAdapterTarget =
+      typeof g.GPU === 'function' &&
+      g.GPU.prototype &&
+      typeof g.GPU.prototype.requestAdapter === 'function'
+        ? g.GPU.prototype
+        : g.navigator &&
+            g.navigator.gpu &&
+            typeof g.navigator.gpu.requestAdapter === 'function'
+          ? ObjectGetPrototypeOf(g.navigator.gpu) &&
+            typeof ObjectGetPrototypeOf(g.navigator.gpu).requestAdapter === 'function'
+            ? ObjectGetPrototypeOf(g.navigator.gpu)
+            : g.navigator.gpu
+          : null;
+
+    if (gpuRequestAdapterTarget) {
+      wrapMethod(gpuRequestAdapterTarget, 'requestAdapter', (origRequestAdapter) => function () {
+        const res = ReflectApply(origRequestAdapter, this, arguments);
+        return RPromise.resolve(res).then((adapter) => {
+          if (adapter && typeof adapter === 'object') {
+            hasTrackedFactoryAdapter = true;
+            validAdapters.add(adapter);
+          }
+          return adapter;
+        });
+      });
     }
 
     if (typeof g.GPUAdapter === 'function' && g.GPUAdapter.prototype) {
-      patchGpuOwnerPrototype(g.GPUAdapter.prototype, true);
+      const adapterPatch = patchGpuOwnerPrototype(
+        g.GPUAdapter,
+        'info',
+        validAdapters,
+        () => hasTrackedFactoryAdapter,
+      );
+      if (typeof g.GPUAdapter.prototype.requestDevice === 'function') {
+        wrapMethod(g.GPUAdapter.prototype, 'requestDevice', (origRequestDevice) => function () {
+          try {
+            if (adapterPatch) {
+              adapterPatch.assertValidOwner(
+                this,
+                adapterPatch.origNativeLimitsGet || adapterPatch.origNativeFeaturesGet,
+              );
+            } else if (!(this instanceof g.GPUAdapter)) {
+              throw new RTypeError('Illegal invocation');
+            }
+          } catch (err) {
+            return RPromise.reject(err);
+          }
+          const res = ReflectApply(origRequestDevice, this, arguments);
+          return RPromise.resolve(res).then((device) => {
+            if (device && typeof device === 'object') {
+              hasTrackedFactoryDevice = true;
+              validDevices.add(device);
+            }
+            return device;
+          });
+        });
+      }
+      if (typeof g.GPUAdapter.prototype.requestAdapterInfo === 'function') {
+        wrapMethod(g.GPUAdapter.prototype, 'requestAdapterInfo', (origReqInfo) => function () {
+          try {
+            if (adapterPatch) {
+              adapterPatch.assertValidOwner(
+                this,
+                adapterPatch.origNativeLimitsGet || adapterPatch.origNativeFeaturesGet,
+              );
+            } else if (!(this instanceof g.GPUAdapter)) {
+              throw new RTypeError('Illegal invocation');
+            }
+          } catch (err) {
+            return RPromise.reject(err);
+          }
+          if (typeof origReqInfo === 'function') {
+            try {
+              const maybePromise = ReflectApply(origReqInfo, this, arguments);
+              if (maybePromise && typeof maybePromise.then === 'function') {
+                return maybePromise.then(() => sharedInfoObj);
+              }
+            } catch (err) {
+              return RPromise.reject(err);
+            }
+          }
+          return RPromise.resolve(sharedInfoObj);
+        });
+      }
     }
     if (typeof g.GPUDevice === 'function' && g.GPUDevice.prototype) {
-      patchGpuOwnerPrototype(g.GPUDevice.prototype, false);
+      patchGpuOwnerPrototype(
+        g.GPUDevice,
+        'adapterInfo',
+        validDevices,
+        () => hasTrackedFactoryDevice,
+      );
     }
   } catch (_) {}
 
@@ -1194,7 +2138,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
         return res;
       }
       try {
-        const patched = ObjectCreate(ObjectGetPrototypeOf(res) || Object.prototype);
+        const patched = ObjectCreate(ObjectGetPrototypeOf(res) || RObject.prototype);
         const copyKeys = ['supported', 'smooth', 'keySystemAccess', 'configuration'];
         for (let i = 0; i < copyKeys.length; i += 1) {
           const k = copyKeys[i];
@@ -1223,7 +2167,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
 
     if (typeof g.VideoDecoder === 'function' && typeof g.VideoDecoder.isConfigSupported === 'function') {
       wrapMethod(g.VideoDecoder, 'isConfigSupported', (origIsSupported) => function (config) {
-        return Promise.resolve(ReflectApply(origIsSupported, this, arguments)).then((res) => {
+        return RPromise.resolve(ReflectApply(origIsSupported, this, arguments)).then((res) => {
           if (
             config &&
             typeof config === 'object' &&
@@ -1242,7 +2186,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
 
     if (typeof g.VideoEncoder === 'function' && typeof g.VideoEncoder.isConfigSupported === 'function') {
       wrapMethod(g.VideoEncoder, 'isConfigSupported', (origIsSupported) => function (config) {
-        return Promise.resolve(ReflectApply(origIsSupported, this, arguments)).then((res) => {
+        return RPromise.resolve(ReflectApply(origIsSupported, this, arguments)).then((res) => {
           if (
             config &&
             typeof config === 'object' &&
@@ -1272,7 +2216,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
 
     if (mcTarget) {
       wrapMethod(mcTarget, 'decodingInfo', (origDecodingInfo) => function (configuration) {
-        return Promise.resolve(ReflectApply(origDecodingInfo, this, arguments)).then((res) => {
+        return RPromise.resolve(ReflectApply(origDecodingInfo, this, arguments)).then((res) => {
           const contentType =
             configuration &&
             configuration.video &&
@@ -1288,7 +2232,7 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
 
       if (typeof mcTarget.encodingInfo === 'function') {
         wrapMethod(mcTarget, 'encodingInfo', (origEncodingInfo) => function (configuration) {
-          return Promise.resolve(ReflectApply(origEncodingInfo, this, arguments)).then((res) => {
+          return RPromise.resolve(ReflectApply(origEncodingInfo, this, arguments)).then((res) => {
             const contentType =
               configuration &&
               configuration.video &&
@@ -1304,6 +2248,50 @@ export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptO
       }
     }
   } catch (_) {}
-})();
-`;
+}`;
+}
+
+/**
+ * Builds an idempotent JS function expression string:
+ * `(G, markAsNative?, sharedNativeMap?) => void`
+ *
+ * Intended to be evaluated once and invoked inside `isolated-window-manager.ts`'s
+ * `patchRealm(childWin)` so every dynamically created `<iframe>` inherits full
+ * deep hardware parity and shares the exact same `Function.prototype.toString` WeakMap.
+ */
+export function buildDeepParityRealmPatchSource(
+  options: DeepHardwareParityScriptOptions,
+): string {
+  const body = buildDeepParityRealmBody(options);
+  return `(() => {
+  'use strict';
+  const __cdDeepPatchedRealms = new WeakSet();
+  return function patchDeepParityForRealm(G, markAsNative, sharedNativeMap) {
+    const target =
+      typeof G !== 'undefined' && G
+        ? G
+        : typeof globalThis !== 'undefined'
+          ? globalThis
+          : typeof self !== 'undefined'
+            ? self
+            : window;
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
+      return;
+    }
+    if (__cdDeepPatchedRealms.has(target)) {
+      return;
+    }
+    __cdDeepPatchedRealms.add(target);
+${body}
+  };
+})()`;
+}
+
+/**
+ * Builds a self-contained IIFE JavaScript payload safe to execute standalone in both
+ * `Window` and `Worker` realms, wrapping `buildDeepParityRealmPatchSource`.
+ */
+export function buildDeepHardwareParityScript(options: DeepHardwareParityScriptOptions): string {
+  const patchSource = buildDeepParityRealmPatchSource(options);
+  return `(${patchSource})(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : window));\n`;
 }

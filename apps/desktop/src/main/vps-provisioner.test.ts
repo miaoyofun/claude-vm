@@ -278,6 +278,14 @@ describe('Ephemeral-SSH RemoteVpsProvisioner (Zero Host ~/.ssh Correlation)', ()
     expect(capturedStdin).toContain('/opt/claude-vm-server/claude-vm-server.cjs');
     expect(capturedStdin).toContain('claude-vm-server.service');
     expect(capturedStdin).toContain(Buffer.from(bundleContent).toString('base64'));
+    // Canonical apps/server env var names in /etc/claude-vm-server/server.env (P0-1)
+    expect(capturedStdin).toContain('CLAUDE_VM_PORT=9443');
+    expect(capturedStdin).toContain(`CLAUDE_VM_TUNNEL_TOKEN=${pemResult.credentialToken}`);
+    expect(capturedStdin).toContain('CLAUDE_VM_CERT_PATH=/etc/claude-vm-server/tls.crt');
+    expect(capturedStdin).toContain('CLAUDE_VM_KEY_PATH=/etc/claude-vm-server/tls.key');
+    expect(capturedStdin).not.toContain('CLAUDE_VM_TOKEN=');
+    expect(capturedStdin).not.toContain('CLAUDE_VM_TLS_CERT=');
+    expect(capturedStdin).not.toContain('CLAUDE_VM_TLS_KEY=');
 
     // 2. Provision with sshPassword containing special characters (uses cached known_hosts key!)
     const complexPassword = `S3cr3t!'$"\\backtick\`pw`;

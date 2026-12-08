@@ -984,4 +984,143 @@ describe('@claudedeck/server', () => {
       await expect(startRemoteServer({ host: badHost, port: 0 })).rejects.toThrow(/Invalid host/i);
     }
   });
+
+  it('supports legacy CLAUDE_VM_TOKEN + CLAUDE_VM_TLS_CERT + CLAUDE_VM_TLS_KEY env vars and fails closed when partial or mismatched', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'claude-vm-legacy-env-'));
+    tempDirs.push(tmpDir);
+
+    const legacyToken = 'legacy-vps-provisioner-token-abcdef123456';
+    const tlsA = await generateSelfSignedTlsCert({
+      commonName: 'claude-vm-legacy-a',
+      sanDns: ['localhost'],
+      sanIps: ['127.0.0.1'],
+    });
+    const tlsB = await generateSelfSignedTlsCert({
+      commonName: 'claude-vm-legacy-b',
+      sanDns: ['localhost'],
+      sanIps: ['127.0.0.1'],
+    });
+
+    const certAPath = path.join(tmpDir, 'cert-a.pem');
+    const keyAPath = path.join(tmpDir, 'key-a.pem');
+    const keyBPath = path.join(tmpDir, 'key-b.pem');
+    await Promise.all([
+      fs.promises.writeFile(certAPath, tlsA.certPem, { mode: 0o644 }),
+      fs.promises.writeFile(keyAPath, tlsA.keyPem, { mode: 0o600 }),
+      fs.promises.writeFile(keyBPath, tlsB.keyPem, { mode: 0o600 }),
+    ]);
+
+    // 1. parseServerCliArgs accepts legacy CLAUDE_VM_TOKEN + CLAUDE_VM_TLS_CERT + CLAUDE_VM_TLS_KEY
+    const legacyParsed = parseServerCliArgs(['--host', '127.0.0.1', '--port', '0'], {
+      CLAUDE_VM_TOKEN: legacyToken,
+      CLAUDE_VM_TLS_CERT: certAPath,
+      CLAUDE_VM_TLS_KEY: keyAPath,
+    });
+    expect(legacyParsed.token).toBe(legacyToken);
+    expect(legacyParsed.certPath).toBe(certAPath);
+    expect(legacyParsed.keyPath).toBe(keyAPath);
+
+    // 2. Canonical CLAUDE_VM_TUNNEL_TOKEN / CLAUDE_VM_CERT_PATH / CLAUDE_VM_KEY_PATH and CLAUDEDECK_* take precedence over legacy names
+    const precedenceParsed = parseServerCliArgs([], {
+      CLAUDE_VM_TUNNEL_TOKEN: 'canonical-token-12345678',
+      CLAUDE_VM_TOKEN: legacyToken,
+      CLAUDEDECK_CERT_PATH: '/etc/claudedeck/cert.pem',
+      CLAUDE_VM_TLS_CERT: certAPath,
+      CLAUDEDECK_KEY_PATH: '/etc/claudedeck/key.pem',
+      CLAUDE_VM_TLS_KEY: keyAPath,
+    });
+    expect(precedenceParsed.token).toBe('canonical-token-12345678');
+    expect(precedenceParsed.certPath).toBe('/etc/claudedeck/cert.pem');
+    expect(precedenceParsed.keyPath).toBe('/etc/claudedeck/key.pem');
+
+    // 3. parseServerCliArgs fails closed on short CLAUDE_VM_TOKEN or partial legacy TLS env vars
+    expect(() => parseServerCliArgs([], { CLAUDE_VM_TOKEN: 'short' })).toThrow(
+      /CLAUDE_VM_TOKEN requires a string of at least 8 characters/i,
+    );
+    expect(() => parseServerCliArgs([], { CLAUDE_VM_TLS_CERT: certAPath })).toThrow(
+      /Fail-closed.*CLAUDE_VM_TLS_CERT/i,
+    );
+    expect(() => parseServerCliArgs([], { CLAUDE_VM_TLS_KEY: keyAPath })).toThrow(
+      /Fail-closed.*CLAUDE_VM_TLS_KEY/i,
+    );
+
+    // 4. Boot startRemoteServer via parsed legacy config and verify pinned TunnelClient works
+    const parsedInstance = await startRemoteServer(legacyParsed);
+    running.push(parsedInstance);
+    expect(parsedInstance.token).toBe(legacyToken);
+    expect(parsedInstance.fingerprintSha256).toBe(tlsA.fingerprintSha256);
+
+    const client = new TunnelClient({
+      endpointUrl: parsedInstance.endpointUrl,
+      pinnedCertSha256: tlsA.fingerprintSha256,
+      token: legacyToken,
+      sessionId: 'legacy-env-session',
+    });
+    await client.connect();
+    expect((await client.ping()).pong).toBe(true);
+    await client.close();
+
+    // 5. Direct startRemoteServer() call picks up legacy process.env vars and fails closed on partial/mismatched TLS env vars
+    const envKeys = [
+      'CLAUDE_VM_TUNNEL_TOKEN',
+      'CLAUDEDECK_TUNNEL_TOKEN',
+      'CLAUDE_VM_TOKEN',
+      'CLAUDE_VM_TUNNEL_TOKEN_FILE',
+      'CLAUDEDECK_TUNNEL_TOKEN_FILE',
+      'CLAUDE_VM_CERT_PATH',
+      'CLAUDEDECK_CERT_PATH',
+      'CLAUDE_VM_TLS_CERT',
+      'CLAUDE_VM_KEY_PATH',
+      'CLAUDEDECK_KEY_PATH',
+      'CLAUDE_VM_TLS_KEY',
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
+    try {
+      process.env.CLAUDE_VM_TOKEN = legacyToken;
+      process.env.CLAUDE_VM_TLS_CERT = certAPath;
+      process.env.CLAUDE_VM_TLS_KEY = keyAPath;
+
+      const envInstance = await startRemoteServer({
+        host: '127.0.0.1',
+        port: 0,
+        publicHost: '127.0.0.1',
+      });
+      running.push(envInstance);
+      expect(envInstance.token).toBe(legacyToken);
+      expect(envInstance.fingerprintSha256).toBe(tlsA.fingerprintSha256);
+
+      // Partial legacy TLS keypair (only CLAUDE_VM_TLS_CERT set) fails closed
+      delete process.env.CLAUDE_VM_TLS_KEY;
+      await expect(
+        startRemoteServer({ host: '127.0.0.1', port: 0 }),
+      ).rejects.toThrow(/partial TLS keypair/i);
+
+      // Partial legacy TLS keypair (only CLAUDE_VM_TLS_KEY set) fails closed
+      delete process.env.CLAUDE_VM_TLS_CERT;
+      process.env.CLAUDE_VM_TLS_KEY = keyAPath;
+      await expect(
+        startRemoteServer({ host: '127.0.0.1', port: 0 }),
+      ).rejects.toThrow(/partial TLS keypair/i);
+
+      // Mismatched legacy TLS cert + key (cert A with key B) fails closed on startup
+      process.env.CLAUDE_VM_TLS_CERT = certAPath;
+      process.env.CLAUDE_VM_TLS_KEY = keyBPath;
+      await expect(
+        startRemoteServer({ host: '127.0.0.1', port: 0 }),
+      ).rejects.toThrow(/key values mismatch|mismatch/i);
+    } finally {
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = savedEnv[key];
+        }
+      }
+    }
+  });
 });

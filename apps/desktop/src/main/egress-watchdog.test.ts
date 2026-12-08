@@ -1,10 +1,17 @@
+import net from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import {
   EgressWatchdogAlertSchema,
   EgressWatchdogStateSchema,
   type EgressCheckResult,
 } from '@claudedeck/shared';
-import { EgressDriftWatchdog, type ActiveWatchdogTarget } from './egress-watchdog.js';
+import {
+  DEFAULT_TRANSIENT_RETRY_DELAY_MS,
+  EgressDriftWatchdog,
+  probeLocalLoopbackTcpPort,
+  type ActiveWatchdogTarget,
+  type ProbeProfileEgressOptions,
+} from './egress-watchdog.js';
 
 function makeEgressResult(overrides: Partial<EgressCheckResult> = {}): EgressCheckResult {
   return {
@@ -476,6 +483,352 @@ describe('EgressDriftWatchdog & Fleet IP Collision Circuit-Breaker', () => {
       p_null_base_asn: 'asn-changed',
       p_null_base_tz: 'country-or-tz-changed',
       p_null_base_ip: 'ip-changed',
+    });
+  });
+
+  it('recovers cleanly on strike-2 rotated GeoIP retry when local loopback tunnel is alive (P0-6)', async () => {
+    // Bind a real local loopback TCP listener to exercise the real 500ms loopback TCP liveness check
+    const listener = net.createServer();
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', () => resolve()));
+    const address = listener.address();
+    const alivePort = typeof address === 'object' && address ? address.port : 0;
+    expect(alivePort).toBeGreaterThan(0);
+
+    try {
+      expect(await probeLocalLoopbackTcpPort(alivePort, 500)).toBe(true);
+
+      const probeCalls: Array<{ profileId: string; options?: ProbeProfileEgressOptions }> = [];
+      const sleptDurations: number[] = [];
+      let strikesObservedDuringRetryWait = 0;
+      const severed: string[] = [];
+
+      const watchdog = new EgressDriftWatchdog({
+        listActiveTargets: () => [makeTarget({ mixedPort: alivePort })],
+        sleep: async (ms) => {
+          sleptDurations.push(ms);
+          strikesObservedDuringRetryWait = watchdog.getTransientProbeStrikes(ALPHA_ID);
+        },
+        probeProfileEgress: async (profileId, options) => {
+          probeCalls.push({ profileId, options });
+          if ((options?.attempt ?? 1) === 1) {
+            return makeEgressResult({
+              ok: false,
+              exitIp: null,
+              timezone: null,
+              error: 'GeoIP HTTP 429 Too Many Requests from ipwho.is',
+            });
+          }
+          // Strike 2 succeeds cleanly via rotated provider
+          return makeEgressResult();
+        },
+        severActiveSockets: async (profileId) => {
+          severed.push(profileId);
+        },
+        onDriftSevered: async () => {},
+      });
+
+      const state = await watchdog.probeNow();
+      expect(probeCalls).toEqual([
+        { profileId: ALPHA_ID, options: { attempt: 1, providerOffset: 0 } },
+        { profileId: ALPHA_ID, options: { attempt: 2, providerOffset: 1 } },
+      ]);
+      expect(sleptDurations).toEqual([DEFAULT_TRANSIENT_RETRY_DELAY_MS]);
+      expect(strikesObservedDuringRetryWait).toBe(1);
+      expect(watchdog.getTransientProbeStrikes(ALPHA_ID)).toBe(0);
+      expect(severed).toEqual([]);
+      expect(state.totalSeveredCount).toBe(0);
+      expect(state.alerts).toHaveLength(0);
+    } finally {
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
+
+  it('severs cleanly when persistent probe-failed fails both strike 1 and strike 2', async () => {
+    const probeCalls: ProbeProfileEgressOptions[] = [];
+    const sleptMs: number[] = [];
+    const alerts: string[] = [];
+    let activeTargets = [makeTarget({ mixedPort: 17890 })];
+
+    const watchdog = new EgressDriftWatchdog({
+      retryDelayMs: 25,
+      checkLocalTunnelAlive: async () => true,
+      sleep: async (ms) => {
+        sleptMs.push(ms);
+      },
+      listActiveTargets: () => activeTargets,
+      probeProfileEgress: async (_id, options) => {
+        probeCalls.push(options ?? {});
+        return makeEgressResult({
+          ok: false,
+          exitIp: null,
+          timezone: null,
+          error: `Upstream GeoIP timeout (attempt ${options?.attempt ?? 1})`,
+        });
+      },
+      severActiveSockets: async () => {},
+      onDriftSevered: async (alert) => {
+        alerts.push(alert.reason);
+        activeTargets = activeTargets.filter((t) => t.profileId !== alert.profileId);
+      },
+    });
+
+    const state = await watchdog.probeNow();
+    expect(probeCalls).toEqual([
+      { attempt: 1, providerOffset: 0 },
+      { attempt: 2, providerOffset: 1 },
+    ]);
+    expect(sleptMs).toEqual([25]);
+    expect(alerts).toEqual(['probe-failed']);
+    expect(state.totalSeveredCount).toBe(1);
+    expect(state.alerts[0]!.reason).toBe('probe-failed');
+    expect(state.alerts[0]!.detail).toMatch(/strike-2/i);
+    expect(watchdog.getTransientProbeStrikes(ALPHA_ID)).toBe(0);
+
+    // Strike 2 returning drifted IP must also sever immediately with 'ip-changed'
+    const driftAlerts: string[] = [];
+    let driftTargets = [makeTarget({ mixedPort: 17892 })];
+    const driftOnRetryWatchdog = new EgressDriftWatchdog({
+      retryDelayMs: 0,
+      checkLocalTunnelAlive: async () => true,
+      listActiveTargets: () => driftTargets,
+      probeProfileEgress: async (_id, options) => {
+        if ((options?.attempt ?? 1) === 1) {
+          return makeEgressResult({
+            ok: false,
+            exitIp: null,
+            timezone: null,
+            error: 'GeoIP HTTP 429',
+          });
+        }
+        return makeEgressResult({ exitIp: '203.0.113.250' });
+      },
+      severActiveSockets: async () => {},
+      onDriftSevered: async (alert) => {
+        driftAlerts.push(alert.reason);
+        driftTargets = driftTargets.filter((t) => t.profileId !== alert.profileId);
+      },
+    });
+    const driftState = await driftOnRetryWatchdog.probeNow();
+    expect(driftAlerts).toEqual(['ip-changed']);
+    expect(driftState.alerts[0]!.currentExitIp).toBe('203.0.113.250');
+  });
+
+  it('severs immediately on strike 1 without waiting when local tunnel port is dead or returns ECONNREFUSED', async () => {
+    // Allocate then close a local port so 127.0.0.1:${deadPort} deterministically refuses connections
+    const tempServer = net.createServer();
+    await new Promise<void>((resolve) => tempServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = tempServer.address();
+    const deadPort = typeof addr === 'object' && addr ? addr.port : 0;
+    await new Promise<void>((resolve) => tempServer.close(() => resolve()));
+    expect(deadPort).toBeGreaterThan(0);
+    expect(await probeLocalLoopbackTcpPort(deadPort, 500)).toBe(false);
+
+    // 1. Dead loopback TCP port on real 127.0.0.1:${deadPort} -> zero sleep, single probe, immediate sever
+    const deadPortProbeCalls: ProbeProfileEgressOptions[] = [];
+    const deadPortSleeps: number[] = [];
+    const deadPortSevered: string[] = [];
+    const deadPortWatchdog = new EgressDriftWatchdog({
+      retryDelayMs: 4000,
+      sleep: async (ms) => {
+        deadPortSleeps.push(ms);
+      },
+      listActiveTargets: () => [makeTarget({ mixedPort: deadPort })],
+      probeProfileEgress: async (_id, options) => {
+        deadPortProbeCalls.push(options ?? {});
+        return makeEgressResult({
+          ok: false,
+          exitIp: null,
+          timezone: null,
+          error: 'GeoIP probe failed',
+        });
+      },
+      severActiveSockets: async (id) => {
+        deadPortSevered.push(id);
+      },
+      onDriftSevered: async () => {},
+    });
+
+    const deadState = await deadPortWatchdog.probeNow();
+    expect(deadPortProbeCalls).toEqual([{ attempt: 1, providerOffset: 0 }]);
+    expect(deadPortSleeps).toEqual([]);
+    expect(deadPortSevered).toEqual([ALPHA_ID]);
+    expect(deadState.alerts[0]!.reason).toBe('probe-failed');
+
+    // 2. ECONNREFUSED probe error -> zero sleep, single probe, immediate sever even if checkLocalTunnelAlive isn't called
+    const refusedSleeps: number[] = [];
+    const refusedCalls: ProbeProfileEgressOptions[] = [];
+    let tunnelCheckCalled = false;
+    const refusedWatchdog = new EgressDriftWatchdog({
+      retryDelayMs: 4000,
+      checkLocalTunnelAlive: async () => {
+        tunnelCheckCalled = true;
+        return true;
+      },
+      sleep: async (ms) => {
+        refusedSleeps.push(ms);
+      },
+      listActiveTargets: () => [makeTarget({ mixedPort: 17891 })],
+      probeProfileEgress: async (_id, options) => {
+        refusedCalls.push(options ?? {});
+        return makeEgressResult({
+          ok: false,
+          exitIp: null,
+          timezone: null,
+          error: 'connect ECONNREFUSED 127.0.0.1:17891',
+        });
+      },
+      severActiveSockets: async () => {},
+      onDriftSevered: async () => {},
+    });
+
+    const refusedState = await refusedWatchdog.probeNow();
+    expect(refusedCalls).toEqual([{ attempt: 1, providerOffset: 0 }]);
+    expect(refusedSleeps).toEqual([]);
+    expect(tunnelCheckCalled).toBe(false);
+    expect(refusedState.totalSeveredCount).toBe(1);
+    expect(refusedState.alerts[0]!.reason).toBe('probe-failed');
+  });
+
+  it('preserves zero-tolerance single-strike immediate severing for ip-changed, asn-changed, country-or-tz-changed, and fleet-ip-collision', async () => {
+    const probeCounts = new Map<string, number>();
+    const sleptMs: number[] = [];
+    let tunnelCheckCalls = 0;
+    const severedReasons = new Map<string, string>();
+
+    const targets: ActiveWatchdogTarget[] = [
+      makeTarget({
+        profileId: '22222222-2222-4222-8222-222222222201',
+        profileName: 'IP Drift',
+        egressLockMode: 'strict-ip',
+        baselineExitIp: '198.51.100.1',
+        baselineAsn: 'AS7922',
+        baselineCountryCode: 'US',
+        baselineTimezone: 'America/New_York',
+        mixedPort: 18001,
+      }),
+      makeTarget({
+        profileId: '22222222-2222-4222-8222-222222222202',
+        profileName: 'ASN Drift',
+        egressLockMode: 'strict-asn-tz',
+        baselineExitIp: '198.51.100.2',
+        baselineAsn: 'AS7922',
+        baselineCountryCode: 'US',
+        baselineTimezone: 'America/New_York',
+        mixedPort: 18002,
+      }),
+      makeTarget({
+        profileId: '22222222-2222-4222-8222-222222222203',
+        profileName: 'TZ Drift',
+        egressLockMode: 'country-tz',
+        baselineExitIp: '198.51.100.3',
+        baselineAsn: 'AS7922',
+        baselineCountryCode: 'US',
+        baselineTimezone: 'America/New_York',
+        mixedPort: 18003,
+      }),
+      makeTarget({
+        profileId: '22222222-2222-4222-8222-222222222204',
+        profileName: 'Collision Primary',
+        egressLockMode: 'strict-ip',
+        baselineExitIp: '198.51.100.4',
+        baselineAsn: 'AS7922',
+        baselineCountryCode: 'US',
+        baselineTimezone: 'America/New_York',
+        activatedAtMs: 1_000,
+        mixedPort: 18004,
+      }),
+      makeTarget({
+        profileId: '22222222-2222-4222-8222-222222222205',
+        profileName: 'Collision Secondary',
+        egressLockMode: 'strict-ip',
+        baselineExitIp: '198.51.100.4',
+        baselineAsn: 'AS7922',
+        baselineCountryCode: 'US',
+        baselineTimezone: 'America/New_York',
+        activatedAtMs: 2_000,
+        mixedPort: 18005,
+      }),
+    ];
+
+    const responses = new Map<string, EgressCheckResult>([
+      [
+        '22222222-2222-4222-8222-222222222201',
+        makeEgressResult({
+          exitIp: '203.0.113.1',
+          asn: 'AS7922',
+          countryCode: 'US',
+          timezone: 'America/New_York',
+        }),
+      ],
+      [
+        '22222222-2222-4222-8222-222222222202',
+        makeEgressResult({
+          exitIp: '198.51.100.2',
+          asn: 'AS15169',
+          countryCode: 'US',
+          timezone: 'America/New_York',
+        }),
+      ],
+      [
+        '22222222-2222-4222-8222-222222222203',
+        makeEgressResult({
+          exitIp: '198.51.100.3',
+          asn: 'AS7922',
+          countryCode: 'GB',
+          timezone: 'Europe/London',
+        }),
+      ],
+      [
+        '22222222-2222-4222-8222-222222222204',
+        makeEgressResult({
+          exitIp: '198.51.100.4',
+          asn: 'AS7922',
+          countryCode: 'US',
+          timezone: 'America/New_York',
+        }),
+      ],
+      [
+        '22222222-2222-4222-8222-222222222205',
+        makeEgressResult({
+          exitIp: '198.51.100.4',
+          asn: 'AS7922',
+          countryCode: 'US',
+          timezone: 'America/New_York',
+        }),
+      ],
+    ]);
+
+    const watchdog = new EgressDriftWatchdog({
+      retryDelayMs: 4000,
+      checkLocalTunnelAlive: async () => {
+        tunnelCheckCalls += 1;
+        return true;
+      },
+      sleep: async (ms) => {
+        sleptMs.push(ms);
+      },
+      listActiveTargets: () => targets,
+      probeProfileEgress: async (id) => {
+        probeCounts.set(id, (probeCounts.get(id) ?? 0) + 1);
+        return responses.get(id)!;
+      },
+      severActiveSockets: async () => {},
+      onDriftSevered: async (alert) => {
+        severedReasons.set(alert.profileId, alert.reason);
+      },
+    });
+
+    await watchdog.probeNow();
+    expect(sleptMs).toEqual([]);
+    expect(tunnelCheckCalls).toBe(0);
+    for (const target of targets) {
+      expect(probeCounts.get(target.profileId)).toBe(1);
+    }
+    expect(Object.fromEntries(severedReasons)).toEqual({
+      '22222222-2222-4222-8222-222222222201': 'ip-changed',
+      '22222222-2222-4222-8222-222222222202': 'asn-changed',
+      '22222222-2222-4222-8222-222222222203': 'country-or-tz-changed',
+      '22222222-2222-4222-8222-222222222205': 'fleet-ip-collision',
     });
   });
 });

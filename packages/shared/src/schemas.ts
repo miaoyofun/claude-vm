@@ -200,6 +200,49 @@ export const FingerprintIdentitySchema = z
   });
 export type FingerprintIdentity = z.infer<typeof FingerprintIdentitySchema>;
 
+export const IpReputationClassSchema = z.enum([
+  'residential-isp',
+  'mobile',
+  'business',
+  'datacenter-hosting',
+  'proxy-vpn',
+  'unknown',
+]);
+export type IpReputationClass = z.infer<typeof IpReputationClassSchema>;
+
+export const IpReputationRiskSchema = z.enum(['low', 'medium', 'high']);
+export type IpReputationRisk = z.infer<typeof IpReputationRiskSchema>;
+
+export const EgressServiceProbeStatusSchema = z.enum([
+  'ok',
+  'challenged',
+  'tls-blocked',
+  'http-blocked',
+  'timeout',
+  'skipped',
+]);
+export type EgressServiceProbeStatus = z.infer<typeof EgressServiceProbeStatusSchema>;
+
+export const EgressServiceProbeItemSchema = z.object({
+  status: EgressServiceProbeStatusSchema,
+  httpStatus: z.number().int().min(100).max(599).nullable().default(null),
+  latencyMs: z.number().int().min(0).nullable().default(null),
+  detail: z.string().max(240).nullable().default(null),
+});
+export type EgressServiceProbeItem = z.infer<typeof EgressServiceProbeItemSchema>;
+
+export const EgressServiceReachabilityMatrixSchema = z.object({
+  checkedAt: z.string(),
+  claudeWeb: EgressServiceProbeItemSchema,
+  anthropicApi: EgressServiceProbeItemSchema,
+  googleOauth: EgressServiceProbeItemSchema,
+  stripeCheckout: EgressServiceProbeItemSchema,
+  cloudflareTurnstile: EgressServiceProbeItemSchema,
+});
+export type EgressServiceReachabilityMatrix = z.infer<
+  typeof EgressServiceReachabilityMatrixSchema
+>;
+
 export const GeoAlignmentStateSchema = z
   .object({
     timezoneMode: TimezoneModeSchema.default('auto-from-proxy'),
@@ -212,6 +255,10 @@ export const GeoAlignmentStateSchema = z
     resolvedLocale: z.string().regex(/^(?:en_[A-Z]{2}|zh_CN)\.UTF-8$/).default('en_US.UTF-8'),
     resolvedBrowserLang: z.string().regex(/^(?:en-[A-Z]{2}|zh-CN)$/).default('en-US'),
     lastVerifiedAt: z.string().datetime().nullable().default(null),
+    ispOrg: z.string().nullable().optional(),
+    ipClass: IpReputationClassSchema.optional(),
+    reputationRisk: IpReputationRiskSchema.optional(),
+    serviceMatrix: EgressServiceReachabilityMatrixSchema.nullable().optional(),
   })
   .superRefine((geo, ctx) => {
     const expectsZh = geo.localeMode === 'zh_CN';
@@ -297,6 +344,10 @@ export const ProxyNodeSchema = z.object({
   verifiedExitIp: z.string().nullable().default(null),
   verifiedCountryCode: z.string().regex(/^[A-Z]{2}$/).nullable().default(null),
   verifiedTimezone: z.string().nullable().default(null),
+  ispOrg: z.string().nullable().optional(),
+  ipClass: IpReputationClassSchema.optional(),
+  reputationRisk: IpReputationRiskSchema.optional(),
+  serviceMatrix: EgressServiceReachabilityMatrixSchema.nullable().optional(),
 });
 export type ProxyNode = z.infer<typeof ProxyNodeSchema>;
 
@@ -338,6 +389,76 @@ export const ProxySourceSchema = z.object({
 });
 export type ProxySource = z.infer<typeof ProxySourceSchema>;
 
+const FORBIDDEN_DOMAIN_SUFFIX_TLDS = new Set([
+  'localhost',
+  'local',
+  'internal',
+  'localdomain',
+  'arpa',
+  'lan',
+  'home',
+  'intranet',
+  'private',
+  'invalid',
+]);
+
+const DOMAIN_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DOMAIN_TLD_REGEX = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
+
+export const StrictDomainSuffixSchema = z
+  .string()
+  .min(3)
+  .max(128)
+  .refine((val) => !/\s/.test(val), {
+    message: 'Domain suffix must not contain whitespace',
+  })
+  .transform((val) => val.toLowerCase())
+  .refine(
+    (val) => {
+      if (
+        val.includes('://') ||
+        val.includes('*') ||
+        val.startsWith('.') ||
+        val.endsWith('.') ||
+        val.includes('..')
+      ) {
+        return false;
+      }
+      const labels = val.split('.');
+      if (labels.length < 2) {
+        return false;
+      }
+      for (const label of labels) {
+        if (!DOMAIN_LABEL_REGEX.test(label)) {
+          return false;
+        }
+      }
+      const tld = labels[labels.length - 1]!;
+      if (!DOMAIN_TLD_REGEX.test(tld)) {
+        return false;
+      }
+      if (FORBIDDEN_DOMAIN_SUFFIX_TLDS.has(tld)) {
+        return false;
+      }
+      return true;
+    },
+    {
+      message:
+        'Domain suffix must be a valid public DNS suffix (e.g. stripe.com) without wildcards, schemes, IPs, or local/internal TLDs',
+    },
+  );
+export type StrictDomainSuffix = z.infer<typeof StrictDomainSuffixSchema>;
+
+export const DomainExitOverrideSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(80),
+  domainSuffixes: z.array(StrictDomainSuffixSchema).min(1).max(16),
+  targetMode: z.enum(['node', 'chain']),
+  targetId: z.string().min(1).max(128),
+  enabled: z.boolean().default(true),
+});
+export type DomainExitOverride = z.infer<typeof DomainExitOverrideSchema>;
+
 export const ProxyBindingSchema = z.object({
   mode: z.enum(['node', 'chain']).default('node'),
   targetId: z.string().nullable().default(null),
@@ -345,6 +466,7 @@ export const ProxyBindingSchema = z.object({
   egressLockMode: EgressLockModeSchema.default('strict-asn-tz'),
   enableSameTzFailover: z.boolean().default(false),
   standbyNodeIds: z.array(z.string().min(1)).max(8).default([]),
+  domainExitOverrides: z.array(DomainExitOverrideSchema).max(8).default([]),
   dedicatedMixedPort: z.number().int().min(1024).max(65535),
   dedicatedDnsPort: z.number().int().min(1024).max(65535),
 });
@@ -394,6 +516,7 @@ export const ProfileSchema = z.object({
   notes: z.string().max(1000).default(''),
   accentColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default('#6366f1'),
   runtimeMode: RuntimeModeSchema.default('local-container'),
+  partitionEpoch: z.number().int().min(0).default(0),
   fingerprint: FingerprintIdentitySchema,
   geo: GeoAlignmentStateSchema,
   proxy: ProxyBindingSchema,
@@ -420,6 +543,10 @@ export const EgressCheckResultSchema = z.object({
   latencyMs: z.number().nullable(),
   checkedAt: z.string().datetime(),
   error: z.string().nullable(),
+  ispOrg: z.string().nullable().optional(),
+  ipClass: IpReputationClassSchema.optional(),
+  reputationRisk: IpReputationRiskSchema.optional(),
+  serviceMatrix: EgressServiceReachabilityMatrixSchema.nullable().optional(),
 });
 export type EgressCheckResult = z.infer<typeof EgressCheckResultSchema>;
 
@@ -503,6 +630,11 @@ export const TranslationSettingsSchema = z.object({
 });
 export type TranslationSettings = z.infer<typeof TranslationSettingsSchema>;
 
+export const RuntimeSettingsSchema = z.object({
+  baseVmKeepWarmMinutes: z.number().int().min(0).max(120).default(20),
+});
+export type RuntimeSettings = z.infer<typeof RuntimeSettingsSchema>;
+
 export const DeckStateSchema = z.object({
   version: z.literal(1),
   profiles: z.array(ProfileSchema).default([]),
@@ -510,6 +642,7 @@ export const DeckStateSchema = z.object({
   proxyNodes: z.array(ProxyNodeSchema).default([]),
   proxyChains: z.array(ProxyChainSchema).default([]),
   translationSettings: TranslationSettingsSchema.optional(),
+  runtimeSettings: RuntimeSettingsSchema.default({ baseVmKeepWarmMinutes: 20 }),
 });
 export type DeckState = z.infer<typeof DeckStateSchema>;
 

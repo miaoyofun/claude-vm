@@ -24,6 +24,7 @@ import {
   type GuestTerminalSessionSnapshot,
   type HandoffAccountSessionInput,
   type HandoffAccountSessionResult,
+  type HostClipboardImageResult,
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
@@ -49,6 +50,8 @@ import {
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PasteVncImageInput,
+  type PasteVncImageResult,
   type PrepareBaseVmInput,
   type PrepareBaseVmResult,
   type Profile,
@@ -242,6 +245,9 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
       files: enrichedFiles,
     });
   },
+  pasteImageToVnc(input: PasteVncImageInput): Promise<PasteVncImageResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_PASTE_VNC_IMAGE, input);
+  },
   getRuntimeStatus(profileId: string): Promise<RuntimeInstanceInfo | null> {
     return ipcRenderer.invoke(IPC_CHANNELS.RUNTIME_STATUS, profileId);
   },
@@ -373,6 +379,9 @@ const bridgeApi: PreloadClaudeDeckBridgeApi = {
   },
   writeClipboardText(text: string, options?: { profileId?: string }): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_WRITE_TEXT, text, options);
+  },
+  readHostClipboardImagePng(): Promise<HostClipboardImageResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLIPBOARD_READ_IMAGE_PNG);
   },
   onStateChanged(listener: () => void): () => void {
     if (typeof listener !== 'function') {

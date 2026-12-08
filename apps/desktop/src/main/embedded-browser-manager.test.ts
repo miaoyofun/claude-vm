@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { generateFingerprint } from '@claudedeck/fingerprint';
 import {
@@ -10,14 +13,20 @@ import {
 } from '@claudedeck/shared';
 import {
   EmbeddedBrowserManager,
+  MAX_EMBEDDED_DOWNLOADS_PER_PROFILE,
   MAX_EMBEDDED_TABS_PER_PROFILE,
+  buildSafeProfileDownloadSlug,
+  classifyChromiumLoadError,
   parseLoopbackOAuthCallbackUrl,
+  sanitizeDownloadFileName,
+  type EmbeddedDownloadItemLike,
   type EmbeddedWebContentsViewConstructorOptions,
   type EmbeddedWebContentsViewLike,
   type HostBaseWindowLike,
 } from './embedded-browser-manager.js';
 import {
   IsolatedWindowManager,
+  resolveProfilePartition,
   type Bounds,
   type ElectronRuntimeLike,
   type IsolatedWindowSessionLike,
@@ -36,6 +45,7 @@ function makeProfile(
     resolvedTimezone?: string | null;
     resolvedExitIp?: string | null;
     osPersona?: 'macos' | 'windows' | 'linux';
+    partitionEpoch?: number;
   } = {},
 ): Profile {
   const nowIso = new Date().toISOString();
@@ -89,10 +99,90 @@ function makeProfile(
       autoDispatch: false,
     },
     status: 'running',
+    partitionEpoch: overrides.partitionEpoch ?? 0,
     lastError: null,
     createdAt: nowIso,
     updatedAt: nowIso,
   });
+}
+
+class MockDownloadItem implements EmbeddedDownloadItemLike {
+  public filename: string;
+  public savePath: string | null = null;
+  public totalBytes: number;
+  public receivedBytes: number;
+  public cancelled = false;
+  private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+
+  constructor(filename: string, totalBytes = 1024, receivedBytes = 0) {
+    this.filename = filename;
+    this.totalBytes = totalBytes;
+    this.receivedBytes = receivedBytes;
+  }
+
+  public getFilename(): string {
+    return this.filename;
+  }
+
+  public setSavePath(savePath: string): void {
+    this.savePath = savePath;
+  }
+
+  public getSavePath(): string {
+    return this.savePath ?? '';
+  }
+
+  public getTotalBytes(): number {
+    return this.totalBytes;
+  }
+
+  public getReceivedBytes(): number {
+    return this.receivedBytes;
+  }
+
+  public cancel(): void {
+    this.cancelled = true;
+  }
+
+  public on(event: string, listener: (...args: unknown[]) => void): unknown {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    return this;
+  }
+
+  public once(event: string, listener: (...args: unknown[]) => void): unknown {
+    const wrapper = (...args: unknown[]): void => {
+      const list = this.listeners.get(event) ?? [];
+      this.listeners.set(
+        event,
+        list.filter((fn) => fn !== wrapper),
+      );
+      listener(...args);
+    };
+    return this.on(event, wrapper);
+  }
+
+  public emitUpdated(state: 'progressing' | 'interrupted', receivedBytes?: number, totalBytes?: number): void {
+    if (typeof receivedBytes === 'number') {
+      this.receivedBytes = receivedBytes;
+    }
+    if (typeof totalBytes === 'number') {
+      this.totalBytes = totalBytes;
+    }
+    for (const fn of [...(this.listeners.get('updated') ?? [])]) {
+      fn({}, state);
+    }
+  }
+
+  public emitDone(state: 'completed' | 'cancelled' | 'interrupted', receivedBytes?: number): void {
+    if (typeof receivedBytes === 'number') {
+      this.receivedBytes = receivedBytes;
+    }
+    for (const fn of [...(this.listeners.get('done') ?? [])]) {
+      fn({}, state);
+    }
+  }
 }
 
 class MockEmbeddedWebContentsView implements EmbeddedWebContentsViewLike {
@@ -113,6 +203,13 @@ class MockEmbeddedWebContentsView implements EmbeddedWebContentsViewLike {
   public stopCalls = 0;
   public closeCalls = 0;
   public focused = false;
+  public zoomFactor = 1;
+  public zoomFactorCalls: number[] = [];
+  public findInPageCalls: Array<{
+    text: string;
+    options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean };
+  }> = [];
+  public stopFindInPageCalls: string[] = [];
   public editCalls: string[] = [];
   public cdpCommands: Array<{
     method: string;
@@ -288,6 +385,18 @@ class MockEmbeddedWebContentsView implements EmbeddedWebContentsViewLike {
       selectAll: (): void => {
         this.editCalls.push('selectAll');
       },
+      findInPage: (text, options): number => {
+        this.findInPageCalls.push({ text, options });
+        return this.findInPageCalls.length;
+      },
+      stopFindInPage: (action): void => {
+        this.stopFindInPageCalls.push(action);
+      },
+      setZoomFactor: (factor): void => {
+        this.zoomFactor = factor;
+        this.zoomFactorCalls.push(factor);
+      },
+      getZoomFactor: (): number => this.zoomFactor,
       close: (): void => {
         this.closeCalls += 1;
         this.destroyed = true;
@@ -350,9 +459,18 @@ interface RecordedSessionRecord {
       ) => void)
     | null;
   clearStorageDataCalls: number;
+  sessionListeners: Map<string, Array<(...args: unknown[]) => void>>;
 }
 
-function createTestHarness() {
+interface TestHarnessOptions {
+  onWorkbenchNavigate?: (ev: WorkbenchNavigationEvent) => void;
+  getDownloadsRootDir?: () => string;
+  revealHostFile?: (filePath: string) => void | Promise<void>;
+  pushHostFileToVm?: (profileId: string, hostFilePath: string, fileName: string) => Promise<void>;
+  oauthAutoCloseDelayMs?: number;
+}
+
+function createTestHarness(options: TestHarnessOptions = {}) {
   const sessionsByPartition = new Map<string, RecordedSessionRecord>();
   const sessionInstances = new Map<string, IsolatedWindowSessionLike>();
   const createdViews: MockEmbeddedWebContentsView[] = [];
@@ -419,6 +537,7 @@ function createTestHarness() {
           userAgentCalls: [],
           beforeRequestListener: null,
           clearStorageDataCalls: 0,
+          sessionListeners: new Map<string, Array<(...args: unknown[]) => void>>(),
         };
         sessionsByPartition.set(partition, rec);
 
@@ -437,6 +556,20 @@ function createTestHarness() {
           },
           setUserAgent(userAgent: string, acceptLanguages?: string) {
             rec.userAgentCalls.push({ userAgent, acceptLanguages });
+          },
+          on(event: string, listener: (...args: unknown[]) => void) {
+            const list = rec.sessionListeners.get(event) ?? [];
+            list.push(listener);
+            rec.sessionListeners.set(event, list);
+            return ses;
+          },
+          removeListener(event: string, listener: (...args: unknown[]) => void) {
+            const list = rec.sessionListeners.get(event) ?? [];
+            rec.sessionListeners.set(
+              event,
+              list.filter((fn) => fn !== listener),
+            );
+            return ses;
           },
           webRequest: {
             onBeforeRequest(listener) {
@@ -500,7 +633,10 @@ function createTestHarness() {
       return view;
     },
     onStateChanged: (snap) => stateSnapshots.push(snap),
-    onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+    onWorkbenchNavigate: (ev) => {
+      workbenchEvents.push(ev);
+      options.onWorkbenchNavigate?.(ev);
+    },
     onLoopbackOAuthCallback: async (params) => {
       loopbackCalls.push(params);
       return loopbackResponse;
@@ -509,11 +645,16 @@ function createTestHarness() {
       claudeProtocolCalls.push(params);
       return claudeProtocolResponse;
     },
+    getDownloadsRootDir: options.getDownloadsRootDir,
+    revealHostFile: options.revealHostFile,
+    pushHostFileToVm: options.pushHostFileToVm,
+    oauthAutoCloseDelayMs: options.oauthAutoCloseDelayMs,
   });
 
   return {
     manager,
     isolatedWindowManager,
+    electronModule: electronRuntime,
     hostWindow,
     childViews,
     addChildCalls,
@@ -525,6 +666,16 @@ function createTestHarness() {
     workbenchEvents,
     loopbackCalls,
     claudeProtocolCalls,
+    emitSession(partition: string, event: string, ...args: unknown[]) {
+      const rec = sessionsByPartition.get(partition);
+      const list = rec?.sessionListeners.get(event) ?? [];
+      for (const listener of [...list]) {
+        listener(...args);
+      }
+    },
+    getSessionListenerCount(partition: string, event: string): number {
+      return sessionsByPartition.get(partition)?.sessionListeners.get(event)?.length ?? 0;
+    },
     setHostDestroyed(val: boolean) {
       hostDestroyed = val;
     },
@@ -1709,8 +1860,17 @@ describe('EmbeddedBrowserManager', () => {
       'https://unreachable.example/docs/start',
     );
     expect(harness.stateSnapshots[0]!.tabs[0]!.url).not.toContain('chrome-error://');
+    expect(harness.stateSnapshots[0]!.tabs[0]!.loadError).toEqual(
+      expect.objectContaining({
+        errorCode: -105,
+        errorDescription: 'ERR_NAME_NOT_RESOLVED',
+        failedUrl: 'https://unreachable.example/docs/start',
+        category: 'dns-error',
+      }),
+    );
 
-    // 5. Window zoom factor scales native WebContentsView.setBounds(...)
+    // 5. While loadError is active, native WebContentsView stays hidden so React error card renders cleanly;
+    // once recovery starts (did-start-loading), native view mounts and scales setBounds by window zoom
     hostZoomFactor = 1.25;
     await failManager.handleManage(failingProfile, {
       action: 'set-viewport',
@@ -1718,6 +1878,12 @@ describe('EmbeddedBrowserManager', () => {
       visible: true,
       bounds: { x: 200, y: 80, width: 1000, height: 600 },
     });
+    expect(harness.childViews).toEqual([]);
+    expect(capturedFailView!.visible).toBe(false);
+
+    capturedFailView!.emitWebContents('did-start-loading');
+    expect(harness.childViews).toEqual([capturedFailView!]);
+    expect(capturedFailView!.visible).toBe(true);
     expect(capturedFailView!.bounds).toEqual({
       x: 250,
       y: 100,
@@ -1737,5 +1903,911 @@ describe('EmbeddedBrowserManager', () => {
       bounds: { x: 0, y: 0, width: 0, height: 0 },
     });
     expect(sessionsMap.has(failingProfile.id)).toBe(false);
+  });
+
+  it('classifies Chromium load errors, auto-hides native view on did-fail-load, ignores ERR_ABORTED & subframes, and restores view on recovery', async () => {
+    expect(classifyChromiumLoadError(-130, 'ERR_PROXY_CONNECTION_FAILED')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-111, 'ERR_TUNNEL_CONNECTION_FAILED')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-101, 'ERR_CONNECTION_RESET')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-102, 'ERR_CONNECTION_REFUSED')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-138, 'ERR_NETWORK_ACCESS_DENIED')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-999, 'CUSTOM_PROXY_ERROR')).toBe('proxy-blocked');
+    expect(classifyChromiumLoadError(-107, 'ERR_SSL_PROTOCOL_ERROR')).toBe('tls-error');
+    expect(classifyChromiumLoadError(-113, 'ERR_SSL_VERSION_OR_CIPHER_MISMATCH')).toBe('tls-error');
+    expect(classifyChromiumLoadError(-202, 'ERR_CERT_AUTHORITY_INVALID')).toBe('tls-error');
+    expect(classifyChromiumLoadError(-299, 'ERR_CERT_END')).toBe('tls-error');
+    expect(classifyChromiumLoadError(-999, 'CUSTOM_TLS_HANDSHAKE')).toBe('tls-error');
+    expect(classifyChromiumLoadError(-105, 'ERR_NAME_NOT_RESOLVED')).toBe('dns-error');
+    expect(classifyChromiumLoadError(-137, 'ERR_NAME_RESOLUTION_FAILED')).toBe('dns-error');
+    expect(classifyChromiumLoadError(-999, 'DNS_PROBE_FINISHED_NXDOMAIN')).toBe('dns-error');
+    expect(classifyChromiumLoadError(-7, 'ERR_TIMED_OUT')).toBe('timeout');
+    expect(classifyChromiumLoadError(-118, 'ERR_CONNECTION_TIMED_OUT')).toBe('timeout');
+    expect(classifyChromiumLoadError(-999, 'REQUEST_TIMED_OUT')).toBe('timeout');
+    expect(classifyChromiumLoadError(-106, 'ERR_INTERNET_DISCONNECTED')).toBe('network-error');
+
+    const harness = createTestHarness();
+    const profile = makeProfile({ name: 'LoadError-AutoHide-Profile' });
+    const bounds: EmbeddedBrowserBounds = { x: 240, y: 72, width: 1000, height: 680 };
+
+    const openSnap = await harness.manager.handleManage(profile, {
+      action: 'open-tab',
+      profileId: profile.id,
+      url: 'https://claude.ai/chat',
+    });
+    const tab1Id = openSnap.tabs[0]!.tabId;
+    const view1 = harness.createdViews[0]!;
+
+    await harness.manager.handleManage(profile, {
+      action: 'set-viewport',
+      profileId: profile.id,
+      visible: true,
+      bounds,
+    });
+    expect(harness.childViews).toEqual([view1]);
+    expect(view1.visible).toBe(true);
+
+    // Subframe error MUST be ignored and keep native view mounted
+    view1.emitWebContents(
+      'did-fail-load',
+      {},
+      -130,
+      'ERR_PROXY_CONNECTION_FAILED',
+      'https://ads.example/frame',
+      false,
+    );
+    expect(harness.childViews).toEqual([view1]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError,
+    ).toBeNull();
+
+    // ERR_ABORTED (-3) MUST be ignored and keep native view mounted
+    view1.emitWebContents('did-fail-load', {}, -3, 'ERR_ABORTED', 'https://claude.ai/chat', true);
+    expect(harness.childViews).toEqual([view1]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError,
+    ).toBeNull();
+
+    // Main-frame proxy error populates structured loadError and auto-hides native view
+    // Real Chromium keeps getURL() at the failed https:// URL (virtual URL) rather than chrome-error://!
+    harness.stateSnapshots.length = 0;
+    view1.historyEntries.push('https://claude.ai/chat');
+    view1.historyIndex = view1.historyEntries.length - 1;
+    view1.emitWebContents(
+      'did-fail-load',
+      {},
+      -130,
+      'ERR_PROXY_CONNECTION_FAILED',
+      'https://claude.ai/chat',
+      true,
+    );
+    expect(harness.childViews).toEqual([]);
+    expect(view1.visible).toBe(false);
+    expect(harness.stateSnapshots.at(-1)?.tabs[0]?.loadError).toEqual(
+      expect.objectContaining({
+        errorCode: -130,
+        errorDescription: 'ERR_PROXY_CONNECTION_FAILED',
+        failedUrl: 'https://claude.ai/chat',
+        category: 'proxy-blocked',
+      }),
+    );
+
+    // Chromium's follow-up did-stop-loading & virtual-URL did-finish-load MUST NOT wipe loadError!
+    view1.emitWebContents('did-stop-loading');
+    view1.emitWebContents('did-finish-load');
+    expect(harness.childViews).toEqual([]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError?.category,
+    ).toBe('proxy-blocked');
+
+    // Opening a healthy second tab mounts tab2's native view; switching back to failed tab1 hides native view again
+    const snap2 = await harness.manager.handleManage(profile, {
+      action: 'open-tab',
+      profileId: profile.id,
+      url: 'https://docs.anthropic.com/',
+    });
+    const view2 = harness.createdViews[1]!;
+    expect(harness.childViews).toEqual([view2]);
+
+    await harness.manager.handleManage(profile, {
+      action: 'activate-tab',
+      profileId: profile.id,
+      tabId: tab1Id,
+    });
+    expect(harness.childViews).toEqual([]);
+    expect(view1.visible).toBe(false);
+
+    // Recovery via did-start-loading clears loadError and immediately re-mounts view1
+    view1.emitWebContents('did-start-loading');
+    expect(harness.childViews).toEqual([view1]);
+    expect(view1.visible).toBe(true);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError,
+    ).toBeNull();
+
+    // TLS error (-202) cleared via did-navigate also restores native view
+    view1.emitWebContents(
+      'did-fail-load',
+      {},
+      -202,
+      'ERR_CERT_AUTHORITY_INVALID',
+      'https://expired.example/',
+      true,
+    );
+    expect(harness.childViews).toEqual([]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError?.category,
+    ).toBe('tls-error');
+
+    view1.historyEntries.push('https://claude.ai/recovered');
+    view1.historyIndex = view1.historyEntries.length - 1;
+    view1.emitWebContents('did-navigate', {}, 'https://claude.ai/recovered');
+    expect(harness.childViews).toEqual([view1]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError,
+    ).toBeNull();
+
+    // Timeout error (-118): same-document did-start-navigation + immediate did-finish-load MUST keep error card mounted,
+    // whereas a real new main-frame did-start-navigation + did-finish-load clears loadError and restores native view
+    view1.emitWebContents(
+      'did-fail-load',
+      {},
+      -118,
+      'ERR_CONNECTION_TIMED_OUT',
+      'https://slow.example/',
+      true,
+    );
+    expect(harness.childViews).toEqual([]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError?.category,
+    ).toBe('timeout');
+
+    // Same-document or subframe navigation does NOT clear failedLoadCommitPending
+    view1.emitWebContents('did-start-navigation', {
+      url: 'https://slow.example/#frag',
+      isSameDocument: true,
+      isMainFrame: true,
+    });
+    view1.emitWebContents('did-finish-load');
+    expect(harness.childViews).toEqual([]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError?.category,
+    ).toBe('timeout');
+
+    // Real main-frame navigation + healthy did-finish-load restores native view
+    view1.emitWebContents('did-start-navigation', {
+      url: 'https://slow.example/',
+      isSameDocument: false,
+      isMainFrame: true,
+    });
+    view1.emitWebContents('did-finish-load');
+    expect(harness.childViews).toEqual([view1]);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .tabs[0]!.loadError,
+    ).toBeNull();
+
+    // Retry via navigate('reload') after a failed navigation clears loadError and retries failedUrl
+    view1.emitWebContents(
+      'did-fail-load',
+      {},
+      -130,
+      'ERR_PROXY_CONNECTION_FAILED',
+      'https://retry-target.example/app',
+      true,
+    );
+    expect(harness.childViews).toEqual([]);
+    const afterRetry = await harness.manager.handleManage(profile, {
+      action: 'navigate',
+      profileId: profile.id,
+      tabId: tab1Id,
+      navAction: 'reload',
+    });
+    expect(afterRetry.tabs[0]!.loadError).toBeNull();
+    expect(harness.childViews).toEqual([view1]);
+    expect(view1.loadedUrls.at(-1)).toBe('https://retry-target.example/app');
+
+    expect(snap2.tabs).toHaveLength(2);
+  });
+
+  it('manages isolated downloads via will-download with strict filename sanitization, non-overwriting paths, reveal-download, push-download-to-vm, and clear-downloads', async () => {
+    expect(sanitizeDownloadFileName('../../evil.exe')).toBe('evil.exe');
+    expect(sanitizeDownloadFileName('..\\..\\Windows\\System32\\cmd.exe')).toBe('cmd.exe');
+    expect(sanitizeDownloadFileName('.hidden-secret')).toBe('hidden-secret');
+    expect(sanitizeDownloadFileName('...')).toBe('download.bin');
+    expect(sanitizeDownloadFileName('\x00\x01/\\..')).toBe('download.bin');
+    expect(sanitizeDownloadFileName(`${'a'.repeat(230)}.pdf`).length).toBeLessThanOrEqual(180);
+    expect(sanitizeDownloadFileName(`${'a'.repeat(230)}.pdf`).endsWith('.pdf')).toBe(true);
+    expect(sanitizeDownloadFileName('年度报告 2026.pdf')).toBe('年度报告 2026.pdf');
+    expect(sanitizeDownloadFileName('CON.txt')).toBe('_CON.txt');
+    expect(sanitizeDownloadFileName('NUL')).toBe('_NUL');
+    expect(sanitizeDownloadFileName('com1')).toBe('_com1');
+    expect(sanitizeDownloadFileName('LPT9.log')).toBe('_LPT9.log');
+
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'claudedeck-embedded-dl-')));
+    try {
+      const revealedPaths: string[] = [];
+      const pushedToVm: Array<{ profileId: string; hostFilePath: string; fileName: string }> = [];
+      const harness = createTestHarness({
+        getDownloadsRootDir: () => tmpRoot,
+        revealHostFile: (filePath) => {
+          revealedPaths.push(filePath);
+        },
+        pushHostFileToVm: async (profileId, hostFilePath, fileName) => {
+          pushedToVm.push({ profileId, hostFilePath, fileName });
+        },
+      });
+
+      const profile = makeProfile({ name: 'Downloads / Isolation US' });
+      const partition = resolveProfilePartition(profile.id, profile.partitionEpoch);
+      const expectedSlug = buildSafeProfileDownloadSlug(profile);
+      const expectedProfileDir = path.resolve(tmpRoot, 'Claude-VM', expectedSlug);
+
+      await harness.manager.handleManage(profile, {
+        action: 'open-tab',
+        profileId: profile.id,
+        url: 'https://claude.ai/files',
+      });
+      await harness.manager.handleManage(profile, {
+        action: 'open-tab',
+        profileId: profile.id,
+        url: 'https://claude.ai/files/2',
+      });
+      const tab1View = harness.createdViews[0]!;
+
+      // Only ONE multiplexed will-download listener registered per partition across multiple tabs
+      expect(harness.getSessionListenerCount(partition, 'will-download')).toBe(1);
+
+      // Unrelated WebContents on same partition MUST be ignored
+      const foreignItem = new MockDownloadItem('foreign.pdf', 500);
+      const foreignWc = new MockEmbeddedWebContentsView().webContents;
+      harness.emitSession(partition, 'will-download', {}, foreignItem, foreignWc);
+      expect(foreignItem.savePath).toBeNull();
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .downloads,
+      ).toEqual([]);
+
+      // Malicious filename ../../evil.exe is sanitized and saved strictly inside <tmpRoot>/Claude-VM/<slug>/
+      const maliciousItem = new MockDownloadItem('../../evil.exe', 2048, 0);
+      harness.emitSession(partition, 'will-download', {}, maliciousItem, tab1View.webContents);
+      expect(maliciousItem.savePath).toBe(path.join(expectedProfileDir, 'evil.exe'));
+      expect(fs.existsSync(expectedProfileDir)).toBe(true);
+
+      // Progress update propagates to snapshot
+      maliciousItem.emitUpdated('progressing', 1024, 2048);
+      const progressingSnap = await harness.manager.handleManage(profile, {
+        action: 'get-state',
+        profileId: profile.id,
+      });
+      expect(progressingSnap.downloads).toHaveLength(1);
+      expect(progressingSnap.downloads[0]).toEqual(
+        expect.objectContaining({
+          fileName: 'evil.exe',
+          savePath: path.join(expectedProfileDir, 'evil.exe'),
+          receivedBytes: 1024,
+          totalBytes: 2048,
+          state: 'progressing',
+          completedAt: null,
+        }),
+      );
+
+      // Concurrent duplicate filename gets non-overwriting suffix "evil (1).exe"
+      const dupItem = new MockDownloadItem('evil.exe', 4096, 0);
+      harness.emitSession(partition, 'will-download', {}, dupItem, tab1View.webContents);
+      expect(dupItem.savePath).toBe(path.join(expectedProfileDir, 'evil (1).exe'));
+
+      // Trying to reveal/push an in-progress download fails closed
+      await expect(
+        harness.manager.handleManage(profile, {
+          action: 'reveal-download',
+          profileId: profile.id,
+          downloadId: progressingSnap.downloads[0]!.id,
+        }),
+      ).rejects.toThrow(/not completed/i);
+
+      // Complete first download on disk and verify reveal-download & push-download-to-vm
+      fs.writeFileSync(maliciousItem.savePath!, Buffer.from('test-payload'));
+      maliciousItem.emitDone('completed', 2048);
+
+      const completedSnap = await harness.manager.handleManage(profile, {
+        action: 'get-state',
+        profileId: profile.id,
+      });
+      const completedDl = completedSnap.downloads.find((d) => d.fileName === 'evil.exe')!;
+      expect(completedDl.state).toBe('completed');
+      expect(completedDl.completedAt).toBeTruthy();
+
+      await harness.manager.handleManage(profile, {
+        action: 'reveal-download',
+        profileId: profile.id,
+        downloadId: completedDl.id,
+      });
+      expect(revealedPaths).toEqual([maliciousItem.savePath]);
+
+      // Omitting downloadId resolves latest completed download
+      await harness.manager.handleManage(profile, {
+        action: 'push-download-to-vm',
+        profileId: profile.id,
+      });
+      expect(pushedToVm).toEqual([
+        {
+          profileId: profile.id,
+          hostFilePath: maliciousItem.savePath,
+          fileName: 'evil.exe',
+        },
+      ]);
+
+      // Symlink escape defense: replacing downloaded file with symlink outside profileDir fails closed
+      const outsideFile = path.join(tmpRoot, 'outside-secret.txt');
+      fs.writeFileSync(outsideFile, 'secret');
+      fs.rmSync(maliciousItem.savePath!, { force: true });
+      fs.symlinkSync(outsideFile, maliciousItem.savePath!);
+      await expect(
+        harness.manager.handleManage(profile, {
+          action: 'push-download-to-vm',
+          profileId: profile.id,
+          downloadId: completedDl.id,
+        }),
+      ).rejects.toThrow(/symlink escape/i);
+
+      // Dangling symlink at candidate savePath MUST be treated as occupied and skipped (never followed)
+      const danglingPath = path.join(expectedProfileDir, 'dangling-target.txt');
+      fs.symlinkSync(path.join(tmpRoot, 'does-not-exist-yet.txt'), danglingPath);
+      const danglingDl = new MockDownloadItem('dangling-target.txt', 128, 0);
+      harness.emitSession(partition, 'will-download', {}, danglingDl, tab1View.webContents);
+      expect(danglingDl.savePath).toBe(path.join(expectedProfileDir, 'dangling-target (1).txt'));
+      danglingDl.emitDone('completed', 128);
+
+      // clear-downloads removes completed/cancelled/interrupted entries while preserving progressing downloads
+      const clearedSnap = await harness.manager.handleManage(profile, {
+        action: 'clear-downloads',
+        profileId: profile.id,
+      });
+      expect(clearedSnap.downloads).toHaveLength(1);
+      expect(clearedSnap.downloads[0]!.fileName).toBe('evil (1).exe');
+      expect(clearedSnap.downloads[0]!.state).toBe('progressing');
+
+      // Cap at MAX_EMBEDDED_DOWNLOADS_PER_PROFILE (20)
+      for (let i = 0; i < 22; i += 1) {
+        const extra = new MockDownloadItem(`batch-${i}.txt`, 64, 64);
+        harness.emitSession(partition, 'will-download', {}, extra, tab1View.webContents);
+        extra.emitDone('completed', 64);
+      }
+      const cappedSnap = await harness.manager.handleManage(profile, {
+        action: 'get-state',
+        profileId: profile.id,
+      });
+      expect(cappedSnap.downloads).toHaveLength(MAX_EMBEDDED_DOWNLOADS_PER_PROFILE);
+
+      // closeProfileTabs disposes the partition download listener and cancels in-flight downloads
+      await harness.manager.closeProfileTabs(profile.id);
+      expect(harness.getSessionListenerCount(partition, 'will-download')).toBe(0);
+      expect(dupItem.cancelled).toBe(true);
+
+      // Medium #7: stale download callbacks firing after closeProfileTabs + reopening a fresh session MUST NOT emit stale snapshots
+      await harness.manager.handleManage(profile, {
+        action: 'open-tab',
+        profileId: profile.id,
+        url: 'https://claude.ai/fresh-session',
+      });
+      const emitCountBeforeStale = harness.stateSnapshots.length;
+      dupItem.emitUpdated('progressing', 2048, 4096);
+      dupItem.emitDone('cancelled', 2048);
+      expect(harness.stateSnapshots.length).toBe(emitCountBeforeStale);
+
+      // Security M-1: symlinked Claude-VM downloads baseDir fails closed and cancels download
+      if (process.platform !== 'win32') {
+        const symlinkRoot = fs.realpathSync(
+          fs.mkdtempSync(path.join(os.tmpdir(), 'claudedeck-embedded-dl-sym-')),
+        );
+        try {
+          const outsideTargetDir = path.join(symlinkRoot, 'outside-target');
+          fs.mkdirSync(outsideTargetDir, { recursive: true });
+          fs.symlinkSync(outsideTargetDir, path.join(symlinkRoot, 'Claude-VM'));
+          const symHarness = createTestHarness({ getDownloadsRootDir: () => symlinkRoot });
+          await symHarness.manager.handleManage(profile, {
+            action: 'open-tab',
+            profileId: profile.id,
+            url: 'https://claude.ai/files',
+          });
+          const symView = symHarness.createdViews[0]!;
+          const blockedItem = new MockDownloadItem('escape.txt', 100, 0);
+          symHarness.emitSession(partition, 'will-download', {}, blockedItem, symView.webContents);
+          expect(blockedItem.savePath).toBeNull();
+          expect(blockedItem.cancelled).toBe(true);
+        } finally {
+          fs.rmSync(symlinkRoot, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports find-in-page, found-in-page, stop-find-in-page, set-zoom clamping (0.5..2.0), and before-input-event keyboard shortcuts', async () => {
+    const harness = createTestHarness();
+    const profile = makeProfile({ name: 'Find-Zoom-Shortcuts-Profile' });
+    const primaryMod = process.platform === 'darwin' ? { meta: true } : { control: true };
+
+    const openSnap = await harness.manager.handleManage(profile, {
+      action: 'open-tab',
+      profileId: profile.id,
+      url: 'https://docs.anthropic.com/en/docs',
+    });
+    const tab1Id = openSnap.tabs[0]!.tabId;
+    const view1 = harness.createdViews[0]!;
+    expect(openSnap.tabs[0]!.zoomFactor).toBe(1);
+    expect(openSnap.findState).toBeNull();
+
+    // 1. find-in-page + found-in-page + empty query + stop-find-in-page
+    const find1 = await harness.manager.handleManage(profile, {
+      action: 'find-in-page',
+      profileId: profile.id,
+      findQuery: 'Claude',
+      findForward: true,
+      findNext: false,
+    });
+    expect(find1.findState).toEqual({
+      active: true,
+      query: 'Claude',
+      activeMatchOrdinal: 0,
+      matches: 0,
+    });
+    expect(view1.findInPageCalls).toEqual([
+      { text: 'Claude', options: { forward: true, findNext: false } },
+    ]);
+
+    view1.emitWebContents('found-in-page', {}, { activeMatchOrdinal: 2, matches: 9, finalUpdate: true });
+    const afterFound = await harness.manager.handleManage(profile, {
+      action: 'get-state',
+      profileId: profile.id,
+    });
+    expect(afterFound.findState).toEqual({
+      active: true,
+      query: 'Claude',
+      activeMatchOrdinal: 2,
+      matches: 9,
+    });
+
+    await harness.manager.handleManage(profile, {
+      action: 'find-in-page',
+      profileId: profile.id,
+      findQuery: 'Claude',
+      findForward: false,
+      findNext: true,
+    });
+    expect(view1.findInPageCalls.at(-1)).toEqual({
+      text: 'Claude',
+      options: { forward: false, findNext: true },
+    });
+
+    const emptyFind = await harness.manager.handleManage(profile, {
+      action: 'find-in-page',
+      profileId: profile.id,
+      findQuery: '',
+    });
+    expect(emptyFind.findState).toEqual({
+      active: true,
+      query: '',
+      activeMatchOrdinal: 0,
+      matches: 0,
+    });
+    expect(view1.stopFindInPageCalls.at(-1)).toBe('clearSelection');
+
+    const stoppedFind = await harness.manager.handleManage(profile, {
+      action: 'stop-find-in-page',
+      profileId: profile.id,
+    });
+    expect(stoppedFind.findState).toBeNull();
+
+    // 2. set-zoom in / out / reset / explicit zoomFactor with clamping [0.5, 2.0]
+    const zIn = await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      tabId: tab1Id,
+      zoomDelta: 'in',
+    });
+    expect(zIn.tabs[0]!.zoomFactor).toBe(1.1);
+    expect(view1.zoomFactor).toBe(1.1);
+
+    await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      zoomFactor: 1.95,
+    });
+    const zClampedMax = await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      zoomDelta: 'in',
+    });
+    expect(zClampedMax.tabs[0]!.zoomFactor).toBe(2);
+    expect(view1.zoomFactor).toBe(2);
+
+    await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      zoomFactor: 0.55,
+    });
+    const zClampedMin = await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      zoomDelta: 'out',
+    });
+    expect(zClampedMin.tabs[0]!.zoomFactor).toBe(0.5);
+    expect(view1.zoomFactor).toBe(0.5);
+
+    const zReset = await harness.manager.handleManage(profile, {
+      action: 'set-zoom',
+      profileId: profile.id,
+      zoomDelta: 'reset',
+    });
+    expect(zReset.tabs[0]!.zoomFactor).toBe(1);
+    expect(view1.zoomFactor).toBe(1);
+
+    // 3. before-input-event shortcuts (Cmd/Ctrl+F, Escape, Cmd/Ctrl+=, -, 0, R, T, W)
+    const preventF = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventF },
+      { type: 'keyDown', key: 'f', ...primaryMod, alt: false },
+    );
+    expect(preventF).toHaveBeenCalledTimes(1);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .findState,
+    ).toEqual({
+      active: true,
+      query: '',
+      activeMatchOrdinal: 0,
+      matches: 0,
+    });
+
+    // Escape closes active find bar
+    const preventEsc = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventEsc },
+      { type: 'keyDown', key: 'Escape', meta: false, control: false, alt: false },
+    );
+    expect(preventEsc).toHaveBeenCalledTimes(1);
+    expect(
+      (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+        .findState,
+    ).toBeNull();
+
+    // Escape when find bar is inactive does NOT preventDefault
+    const preventEscIdle = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventEscIdle },
+      { type: 'keyDown', key: 'Escape', meta: false, control: false, alt: false },
+    );
+    expect(preventEscIdle).not.toHaveBeenCalled();
+
+    // Zoom in (= and +), out (-), reset (0)
+    const preventZoomIn1 = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventZoomIn1 },
+      { type: 'keyDown', key: '=', ...primaryMod, alt: false },
+    );
+    expect(preventZoomIn1).toHaveBeenCalledTimes(1);
+    expect(view1.zoomFactor).toBe(1.1);
+
+    const preventZoomIn2 = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventZoomIn2 },
+      { type: 'keyDown', key: '+', ...primaryMod, shift: true, alt: false },
+    );
+    expect(preventZoomIn2).toHaveBeenCalledTimes(1);
+    expect(view1.zoomFactor).toBe(1.2);
+
+    const preventZoomOut = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventZoomOut },
+      { type: 'keyDown', key: '-', ...primaryMod, alt: false },
+    );
+    expect(preventZoomOut).toHaveBeenCalledTimes(1);
+    expect(view1.zoomFactor).toBe(1.1);
+
+    const preventZoomReset = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventZoomReset },
+      { type: 'keyDown', key: '0', ...primaryMod, alt: false },
+    );
+    expect(preventZoomReset).toHaveBeenCalledTimes(1);
+    expect(view1.zoomFactor).toBe(1);
+
+    // Reload (Cmd/Ctrl+R)
+    const preventReload = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventReload },
+      { type: 'keyDown', key: 'r', ...primaryMod, alt: false },
+    );
+    expect(preventReload).toHaveBeenCalledTimes(1);
+    expect(view1.reloadCalls).toBe(1);
+
+    // Alt-modified or keyUp events are ignored
+    const preventAltT = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventAltT },
+      { type: 'keyDown', key: 't', ...primaryMod, alt: true },
+    );
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventAltT },
+      { type: 'keyUp', key: 't', ...primaryMod, alt: false },
+    );
+    expect(preventAltT).not.toHaveBeenCalled();
+
+    // New tab (Cmd/Ctrl+T) & close active tab (Cmd/Ctrl+W)
+    const preventNewTab = vi.fn();
+    view1.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventNewTab },
+      { type: 'keyDown', key: 't', ...primaryMod, alt: false },
+    );
+    expect(preventNewTab).toHaveBeenCalledTimes(1);
+    await harness.manager.flushPendingOperations();
+    const afterCmdT = await harness.manager.handleManage(profile, {
+      action: 'get-state',
+      profileId: profile.id,
+    });
+    expect(afterCmdT.tabs).toHaveLength(2);
+    expect(afterCmdT.tabs[1]!.url).toBe('https://www.google.com/');
+
+    const view2 = harness.createdViews[1]!;
+    const preventCloseTab = vi.fn();
+    view2.emitWebContents(
+      'before-input-event',
+      { preventDefault: preventCloseTab },
+      { type: 'keyDown', key: 'w', ...primaryMod, alt: false },
+    );
+    expect(preventCloseTab).toHaveBeenCalledTimes(1);
+    await harness.manager.flushPendingOperations();
+    const afterCmdW = await harness.manager.handleManage(profile, {
+      action: 'get-state',
+      profileId: profile.id,
+    });
+    expect(afterCmdW.tabs).toHaveLength(1);
+    expect(afterCmdW.tabs[0]!.tabId).toBe(tab1Id);
+    expect(view2.destroyed).toBe(true);
+  });
+
+  it('auto-closes temporary guest-redirected OAuth tabs after oauthAutoCloseDelayMs on success and keeps tabs open on failure, manual tabs, or user navigation', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createTestHarness({ oauthAutoCloseDelayMs: 1500 });
+      const profile = makeProfile({ name: 'OAuth-AutoClose-Profile' });
+
+      // 1. Guest redirect loopback OAuth success -> auto-closes after 1500ms
+      const guestLoopbackSnap = await harness.manager.openGuestRedirectUrl(profile, {
+        url: 'https://claude.ai/oauth/authorize?client=code',
+        source: 'claude-code',
+      });
+      const guestLoopbackTabId = guestLoopbackSnap.tabs[0]!.tabId;
+      const guestLoopbackView = harness.createdViews[0]!;
+
+      guestLoopbackView.emitWebContents(
+        'will-redirect',
+        { preventDefault: vi.fn(), isMainFrame: true },
+        'http://127.0.0.1:54321/callback?code=ok_autoclose_1',
+      );
+      await harness.manager.flushPendingOperations();
+
+      // Still open right after relay (so user briefly sees confirmation)
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === guestLoopbackTabId),
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await harness.manager.flushPendingOperations();
+
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === guestLoopbackTabId),
+      ).toBe(false);
+      expect(guestLoopbackView.destroyed).toBe(true);
+
+      // 2. Guest redirect claude:// protocol OAuth success -> auto-closes after 1500ms
+      const guestProtoSnap = await harness.manager.openGuestRedirectUrl(profile, {
+        url: 'https://claude.ai/login',
+        source: 'claude-desktop',
+      });
+      const guestProtoTabId = guestProtoSnap.tabs[0]!.tabId;
+      const guestProtoView = harness.createdViews[1]!;
+
+      guestProtoView.emitWebContents(
+        'will-redirect',
+        { preventDefault: vi.fn(), isMainFrame: true },
+        'claude://oauth/callback?code=proto_autoclose_2',
+      );
+      await harness.manager.flushPendingOperations();
+      expect(guestProtoView.destroyed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await harness.manager.flushPendingOperations();
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === guestProtoTabId),
+      ).toBe(false);
+      expect(guestProtoView.destroyed).toBe(true);
+
+      // 3. Guest redirect OAuth FAILURE (ok: false) -> stays OPEN past delay
+      harness.setLoopbackResponse({
+        ok: false,
+        statusCode: 502,
+        error: 'Guest loopback listener unavailable',
+      });
+      const failedOAuthSnap = await harness.manager.openGuestRedirectUrl(profile, {
+        url: 'https://claude.ai/oauth/authorize?client=code',
+        source: 'claude-code',
+      });
+      const failedTabId = failedOAuthSnap.tabs[0]!.tabId;
+      const failedView = harness.createdViews[2]!;
+
+      failedView.emitWebContents(
+        'will-redirect',
+        { preventDefault: vi.fn(), isMainFrame: true },
+        'http://127.0.0.1:54322/callback?code=fail_stay_open',
+      );
+      await harness.manager.flushPendingOperations();
+      await vi.advanceTimersByTimeAsync(5000);
+      await harness.manager.flushPendingOperations();
+
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === failedTabId),
+      ).toBe(true);
+      expect(failedView.destroyed).toBe(false);
+
+      // 4. Manual tab OAuth success -> stays OPEN past delay
+      harness.setLoopbackResponse({ ok: true, statusCode: 200 });
+      const manualSnap = await harness.manager.handleManage(profile, {
+        action: 'open-tab',
+        profileId: profile.id,
+        url: 'https://claude.ai/oauth/authorize',
+      });
+      const manualTabId = manualSnap.tabs.at(-1)!.tabId;
+      const manualView = harness.createdViews[3]!;
+
+      manualView.emitWebContents(
+        'will-redirect',
+        { preventDefault: vi.fn(), isMainFrame: true },
+        'http://127.0.0.1:54323/callback?code=manual_stay_open',
+      );
+      await harness.manager.flushPendingOperations();
+      await vi.advanceTimersByTimeAsync(5000);
+      await harness.manager.flushPendingOperations();
+
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === manualTabId),
+      ).toBe(true);
+
+      // 5. Navigating away before the 1500ms timer fires cancels auto-close
+      const cancelNavSnap = await harness.manager.openGuestRedirectUrl(profile, {
+        url: 'https://claude.ai/oauth/authorize?client=code',
+        source: 'claude-code',
+      });
+      const cancelNavTabId = cancelNavSnap.tabs.at(-1)!.tabId;
+      const cancelNavView = harness.createdViews[4]!;
+
+      cancelNavView.emitWebContents(
+        'will-redirect',
+        { preventDefault: vi.fn(), isMainFrame: true },
+        'http://127.0.0.1:54324/callback?code=nav_cancel_autoclose',
+      );
+      await harness.manager.flushPendingOperations();
+
+      await harness.manager.handleManage(profile, {
+        action: 'navigate',
+        profileId: profile.id,
+        tabId: cancelNavTabId,
+        navAction: 'goto',
+        url: 'https://docs.anthropic.com/',
+      });
+
+      await vi.advanceTimersByTimeAsync(5000);
+      await harness.manager.flushPendingOperations();
+
+      expect(
+        (await harness.manager.handleManage(profile, { action: 'get-state', profileId: profile.id }))
+          .tabs.some((t) => t.tabId === cancelNavTabId),
+      ).toBe(true);
+      expect(cancelNavView.destroyed).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses partitionEpoch via resolveProfilePartition and isolates owner-scoped allowedDataUrls across tabs and external isolated windows', async () => {
+    const harness = createTestHarness();
+    const profile = makeProfile({ name: 'Epoch-OwnerScope-Profile', partitionEpoch: 3 });
+    const expectedPartition = resolveProfilePartition(profile.id, 3);
+    expect(expectedPartition).toBe(`persist:claudedeck-p-${profile.id}-e3`);
+
+    // Metadata snapshot before opening tabs reflects epoch partition
+    const initialSnap = await harness.manager.handleManage(profile, {
+      action: 'get-state',
+      profileId: profile.id,
+    });
+    expect(initialSnap.partition).toBe(expectedPartition);
+
+    // Open two self-test tabs generating data: URLs on the same partition
+    const snap1 = await harness.manager.handleManage(profile, {
+      action: 'open-tab',
+      profileId: profile.id,
+      target: 'self-test',
+    });
+    const tab1Id = snap1.tabs[0]!.tabId;
+    const view1 = harness.createdViews[0]!;
+    expect(snap1.partition).toBe(expectedPartition);
+    expect(view1.options.webPreferences?.partition).toBe(expectedPartition);
+
+    const snap2 = await harness.manager.handleManage(profile, {
+      action: 'open-tab',
+      profileId: profile.id,
+      target: 'self-test',
+    });
+    const tab2Id = snap2.tabs[1]!.tabId;
+    const view2 = harness.createdViews[1]!;
+
+    const tab1DataUrl = view1.loadedUrls.at(-1)!;
+    const tab2DataUrl = view2.loadedUrls.at(-1)!;
+    expect(tab1DataUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+    expect(tab2DataUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+
+    // Also register a sibling external isolated window owner data: URL on the same partition
+    const externalDataUrl = 'data:text/html;charset=utf-8,%3Ch1%3EExternalWindow%3C%2Fh1%3E';
+    await harness.isolatedWindowManager.prepareProfileIsolatedSession(profile, undefined, {
+      ownerId: `isolated-window:${profile.id}`,
+      initialAllowedDataUrl: externalDataUrl,
+    });
+
+    const sesRec = harness.sessionsByPartition.get(expectedPartition)!;
+    const isReqAllowed = (url: string): boolean => {
+      let cancelled = false;
+      sesRec.beforeRequestListener?.({ url }, (resp) => {
+        cancelled = Boolean(resp.cancel);
+      });
+      return !cancelled;
+    };
+
+    expect(isReqAllowed(tab1DataUrl)).toBe(true);
+    expect(isReqAllowed(tab2DataUrl)).toBe(true);
+    expect(isReqAllowed(externalDataUrl)).toBe(true);
+
+    // Closing tab1 revokes ONLY embedded-tab:<tab1Id>; tab2's data URL and external window's data URL stay allowed!
+    await harness.manager.handleManage(profile, {
+      action: 'close-tab',
+      profileId: profile.id,
+      tabId: tab1Id,
+    });
+    expect(isReqAllowed(tab2DataUrl)).toBe(true);
+    expect(isReqAllowed(externalDataUrl)).toBe(true);
+
+    // Closing tab2 revokes embedded-tab:<tab2Id> -> self-test URL is now revoked, while external window's URL STILL stays allowed!
+    await harness.manager.handleManage(profile, {
+      action: 'close-tab',
+      profileId: profile.id,
+      tabId: tab2Id,
+    });
+    expect(isReqAllowed(tab2DataUrl)).toBe(false);
+    expect(isReqAllowed(externalDataUrl)).toBe(true);
   });
 });

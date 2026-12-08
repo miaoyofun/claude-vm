@@ -2152,4 +2152,132 @@ describe('RFC 6143 RFB 3.8 Binary Protocol Client', () => {
       vi.useRealTimers();
     }
   });
+
+  it('pauses FramebufferUpdateRequest polling via setPaused(true) while keeping session & ExtendedClipboard alive, and resumes immediately with incremental request on setPaused(false)', () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Uint8Array[] = [];
+      const rawRects: RfbRawRect[] = [];
+      const cutTexts: string[] = [];
+      let extClipReady = false;
+      const errors: Error[] = [];
+
+      const buildServerExtClipFrame = (flags: number, body?: Uint8Array): Uint8Array => {
+        const payloadLen = 4 + (body ? body.byteLength : 0);
+        const out = new Uint8Array(8 + payloadLen);
+        const view = new DataView(out.buffer);
+        out[0] = 3; // ServerCutText
+        view.setInt32(4, -payloadLen, false);
+        view.setUint32(8, flags >>> 0, false);
+        if (body) out.set(body, 12);
+        return out;
+      };
+
+      const client = new RfbClient({
+        send: (d) => sent.push(new Uint8Array(d)),
+        onRawRect: (r) => rawRects.push(r),
+        onServerCutText: (t) => cutTexts.push(t),
+        onExtendedClipboardReady: (supported) => {
+          extClipReady = supported;
+        },
+        onError: (e) => errors.push(e),
+      });
+
+      expect(client.isPaused()).toBe(false);
+
+      // Complete handshake (1280x720) -> initial full FramebufferUpdateRequest sent
+      client.feed(
+        concatBytes(
+          asciiBytes('RFB 003.008\n'),
+          new Uint8Array([1, 1]),
+          new Uint8Array([0, 0, 0, 0]),
+          buildServerInit(1280, 720, 'Pause-Test-Xvnc'),
+        ),
+      );
+      expect(client.getState()).toBe('connected');
+      sent.length = 0;
+
+      // Schedule a deferred empty-update timer, then pause BEFORE it fires
+      client.feed(buildFramebufferUpdate());
+      client.setPaused(true);
+      expect(client.isPaused()).toBe(true);
+
+      // Advancing past 50ms deferred retry MUST NOT emit FramebufferUpdateRequest
+      vi.advanceTimersByTime(200);
+      expect(sent).toHaveLength(0);
+
+      // In-flight FramebufferUpdate arriving while paused decodes cleanly without requesting next frame
+      const pixel = new Uint8Array([0x11, 0x22, 0x33, 0x00]);
+      client.feed(buildFramebufferUpdate(buildRawRect(4, 8, 1, 1, pixel)));
+      expect(rawRects).toHaveLength(1);
+      expect(rawRects[0]!.x).toBe(4);
+      expect(sent).toHaveLength(0);
+
+      // Direct requestFramebufferUpdate() call while paused is also suppressed
+      client.requestFramebufferUpdate(true);
+      expect(sent).toHaveLength(0);
+
+      // Session stays connected and Extended Clipboard / ServerCutText continue working while paused
+      expect(client.getState()).toBe('connected');
+      client.feed(
+        buildServerExtClipFrame(
+          RFB_EXT_CLIP_ACTION_CAPS |
+            RFB_EXT_CLIP_ACTION_REQUEST |
+            RFB_EXT_CLIP_ACTION_NOTIFY |
+            RFB_EXT_CLIP_ACTION_PROVIDE |
+            RFB_EXT_CLIP_FORMAT_UTF8,
+          new Uint8Array(4),
+        ),
+      );
+      expect(extClipReady).toBe(true);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]![0]).toBe(6); // Extended Clipboard CAPS response
+
+      sent.length = 0;
+      client.sendCutText('clipboard-alive-while-paused');
+      expect(sent).toHaveLength(1);
+      expect(sent[0]![0]).toBe(6); // Extended Clipboard NOTIFY
+
+      client.feed(buildServerCutText(asciiBytes('guest-cut-while-paused')));
+      expect(cutTexts).toEqual(['guest-cut-while-paused']);
+
+      // Unpausing immediately emits a fresh incremental FramebufferUpdateRequest (0,0,1280,720)
+      sent.length = 0;
+      client.setPaused(false);
+      expect(client.isPaused()).toBe(false);
+      expect(sent).toHaveLength(1);
+      const resumeReq = sent[0]!;
+      const reqView = new DataView(resumeReq.buffer);
+      expect(resumeReq.byteLength).toBe(10);
+      expect(resumeReq[0]).toBe(3); // FramebufferUpdateRequest
+      expect(resumeReq[1]).toBe(1); // incremental = 1
+      expect(reqView.getUint16(2, false)).toBe(0);
+      expect(reqView.getUint16(4, false)).toBe(0);
+      expect(reqView.getUint16(6, false)).toBe(1280);
+      expect(reqView.getUint16(8, false)).toBe(720);
+
+      // Calling setPaused(false) redundantly does not emit duplicate requests
+      client.setPaused(false);
+      expect(sent).toHaveLength(1);
+
+      // DesktopSize resize arriving while paused defers full refresh (incremental=0) until resume
+      sent.length = 0;
+      client.setPaused(true);
+      client.feed(buildFramebufferUpdate(buildDesktopSizeRect(1440, 900)));
+      expect(sent).toHaveLength(0);
+      expect(client.getFramebufferSize()).toEqual({ width: 1440, height: 900 });
+
+      client.setPaused(false);
+      expect(sent).toHaveLength(1);
+      const fullReq = sent[0]!;
+      const fullView = new DataView(fullReq.buffer);
+      expect(fullReq[0]).toBe(3);
+      expect(fullReq[1]).toBe(0); // non-incremental full refresh after resize while paused
+      expect(fullView.getUint16(6, false)).toBe(1440);
+      expect(fullView.getUint16(8, false)).toBe(900);
+      expect(errors).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

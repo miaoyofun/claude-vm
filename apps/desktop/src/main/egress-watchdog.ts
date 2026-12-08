@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import type {
   EgressCheckResult,
   EgressLockMode,
@@ -15,6 +16,17 @@ export interface ActiveWatchdogTarget {
   baselineCountryCode: string | null;
   baselineTimezone: string | null;
   activatedAtMs?: number;
+  /** Dedicated local Mihomo mixed proxy loopback port (127.0.0.1:${mixedPort}) used for fast liveness checks. */
+  mixedPort?: number | null;
+  /** Optional loopback host override (defaults to '127.0.0.1'). */
+  proxyHost?: string | null;
+}
+
+export interface ProbeProfileEgressOptions {
+  /** 1-based probe attempt within a sweep (1 = initial probe, 2 = transient strike-2 retry). */
+  attempt?: number;
+  /** Deterministic GeoIP provider rotation offset (0 on initial probe, >=1 on retry). */
+  providerOffset?: number;
 }
 
 export interface EgressDriftWatchdogOptions {
@@ -22,10 +34,21 @@ export interface EgressDriftWatchdogOptions {
   jitterMs?: number;
   maxAlerts?: number;
   maxConcurrency?: number;
+  /** Delay before strike-2 retry on transient GeoIP probe failure when local tunnel is alive (default: 4000ms). */
+  retryDelayMs?: number;
+  /** Timeout for fast local loopback TCP connect check on 127.0.0.1:${mixedPort} (default: 500ms). */
+  localTunnelCheckTimeoutMs?: number;
   now?: () => number;
   random?: () => number;
+  /** Injectable sleep helper for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable local loopback tunnel check (defaults to 500ms TCP connect to 127.0.0.1:${mixedPort}). */
+  checkLocalTunnelAlive?: (target: ActiveWatchdogTarget) => Promise<boolean>;
   listActiveTargets: () => ActiveWatchdogTarget[];
-  probeProfileEgress: (profileId: string) => Promise<EgressCheckResult>;
+  probeProfileEgress: (
+    profileId: string,
+    options?: ProbeProfileEgressOptions,
+  ) => Promise<EgressCheckResult>;
   severActiveSockets: (profileId: string) => Promise<void>;
   onDriftSevered: (alert: EgressWatchdogAlert) => Promise<void>;
   onAlertRecorded?: (alert: EgressWatchdogAlert) => void;
@@ -52,6 +75,65 @@ const DEFAULT_BASE_INTERVAL_MS = 45_000;
 const DEFAULT_JITTER_MS = 12_000;
 const DEFAULT_MAX_ALERTS = 50;
 const DEFAULT_MAX_CONCURRENCY = 3;
+export const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 4_000;
+export const DEFAULT_LOCAL_TUNNEL_CHECK_TIMEOUT_MS = 500;
+
+const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+/**
+ * Fast loopback TCP connect check against the local Mihomo mixed port (`127.0.0.1:${port}`).
+ * Fails closed (`false`) if the port is invalid, the host is non-loopback, connection is refused,
+ * or the timeout expires.
+ */
+export function probeLocalLoopbackTcpPort(
+  port: number,
+  timeoutMs = DEFAULT_LOCAL_TUNNEL_CHECK_TIMEOUT_MS,
+  host = '127.0.0.1',
+): Promise<boolean> {
+  const normalizedHost = host.trim().replace(/^\[|\]$/g, '').toLowerCase() || '127.0.0.1';
+  if (
+    !ALLOWED_LOOPBACK_HOSTS.has(normalizedHost) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    return Promise.resolve(false);
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const socket = net.createConnection({ host: normalizedHost, port });
+    const finish = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(10, Math.floor(timeoutMs)));
+    timer.unref?.();
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function isLocalProxyConnectionRefusedError(errorText: string | null | undefined): boolean {
+  if (typeof errorText !== 'string' || errorText.trim().length === 0) {
+    return false;
+  }
+  return /\bECONNREFUSED\b/i.test(errorText);
+}
 
 function normalizeNonEmpty(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
@@ -131,8 +213,12 @@ export class EgressDriftWatchdog {
   private readonly jitterMs: number;
   private readonly maxAlerts: number;
   private readonly maxConcurrency: number;
+  private readonly retryDelayMs: number;
+  private readonly localTunnelCheckTimeoutMs: number;
   private readonly nowFn: () => number;
   private readonly randomFn: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly checkLocalTunnelAliveFn: (target: ActiveWatchdogTarget) => Promise<boolean>;
   private readonly options: EgressDriftWatchdogOptions;
 
   private running = false;
@@ -143,6 +229,7 @@ export class EgressDriftWatchdog {
   private totalSeveredCount = 0;
   private alerts: EgressWatchdogAlert[] = [];
   private firstSeenSeqByProfile = new Map<string, number>();
+  private transientProbeStrikes = new Map<string, number>();
   private nextSeenSeq = 1;
 
   constructor(options: EgressDriftWatchdogOptions) {
@@ -151,8 +238,33 @@ export class EgressDriftWatchdog {
     this.jitterMs = Math.max(0, options.jitterMs ?? DEFAULT_JITTER_MS);
     this.maxAlerts = Math.max(1, options.maxAlerts ?? DEFAULT_MAX_ALERTS);
     this.maxConcurrency = Math.max(1, Math.floor(options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY));
+    this.retryDelayMs = Math.max(
+      0,
+      Math.floor(options.retryDelayMs ?? DEFAULT_TRANSIENT_RETRY_DELAY_MS),
+    );
+    this.localTunnelCheckTimeoutMs = Math.max(
+      10,
+      Math.floor(options.localTunnelCheckTimeoutMs ?? DEFAULT_LOCAL_TUNNEL_CHECK_TIMEOUT_MS),
+    );
     this.nowFn = options.now ?? (() => Date.now());
     this.randomFn = options.random ?? (() => Math.random());
+    this.sleepFn = options.sleep ?? defaultSleep;
+    this.checkLocalTunnelAliveFn =
+      options.checkLocalTunnelAlive ??
+      ((target: ActiveWatchdogTarget) => {
+        if (typeof target.mixedPort !== 'number' || !Number.isInteger(target.mixedPort)) {
+          return Promise.resolve(false);
+        }
+        return probeLocalLoopbackTcpPort(
+          target.mixedPort,
+          this.localTunnelCheckTimeoutMs,
+          target.proxyHost ?? '127.0.0.1',
+        );
+      });
+  }
+
+  public getTransientProbeStrikes(profileId: string): number {
+    return this.transientProbeStrikes.get(profileId) ?? 0;
   }
 
   public start(): void {
@@ -252,12 +364,49 @@ export class EgressDriftWatchdog {
         this.firstSeenSeqByProfile.delete(knownId);
       }
     }
+    for (const strikeId of this.transientProbeStrikes.keys()) {
+      if (!currentIds.has(strikeId)) {
+        this.transientProbeStrikes.delete(strikeId);
+      }
+    }
     for (const target of targets) {
       if (!this.firstSeenSeqByProfile.has(target.profileId)) {
         this.firstSeenSeqByProfile.set(target.profileId, this.nextSeenSeq++);
       }
     }
     return new Map(this.firstSeenSeqByProfile);
+  }
+
+  private async probeTargetSafely(
+    profileId: string,
+    probeOptions: ProbeProfileEgressOptions,
+  ): Promise<EgressCheckResult> {
+    try {
+      return await this.options.probeProfileEgress(profileId, probeOptions);
+    } catch (err) {
+      return {
+        ok: false,
+        exitIp: null,
+        countryCode: null,
+        countryName: null,
+        city: null,
+        asn: null,
+        timezone: null,
+        alignedLocale: null,
+        alignedBrowserLang: null,
+        latencyMs: null,
+        checkedAt: new Date(this.nowFn()).toISOString(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async safeCheckLocalTunnelAlive(target: ActiveWatchdogTarget): Promise<boolean> {
+    try {
+      return Boolean(await this.checkLocalTunnelAliveFn(target));
+    } catch {
+      return false;
+    }
   }
 
   private runSweepOnce(): Promise<void> {
@@ -284,7 +433,6 @@ export class EgressDriftWatchdog {
     }
 
     const healthySurvivors: EvaluatedTargetProbe[] = [];
-    const immediateTrips: PendingTrip[] = [];
     let cursor = 0;
 
     const workerCount = Math.min(this.maxConcurrency, targets.length);
@@ -292,58 +440,111 @@ export class EgressDriftWatchdog {
       while (cursor < targets.length) {
         const listIndex = cursor++;
         const target = targets[listIndex]!;
-        let egress: EgressCheckResult;
-        try {
-          egress = await this.options.probeProfileEgress(target.profileId);
-        } catch (err) {
-          egress = {
-            ok: false,
-            exitIp: null,
-            countryCode: null,
-            countryName: null,
-            city: null,
-            asn: null,
-            timezone: null,
-            alignedLocale: null,
-            alignedBrowserLang: null,
-            latencyMs: null,
-            checkedAt: new Date(this.nowFn()).toISOString(),
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
+        const egress = await this.probeTargetSafely(target.profileId, {
+          attempt: 1,
+          providerOffset: 0,
+        });
 
         // Re-check target is still active before evaluating or tripping
         if (!this.isTargetStillActive(target.profileId)) {
           this.firstSeenSeqByProfile.delete(target.profileId);
+          this.transientProbeStrikes.delete(target.profileId);
           continue;
         }
 
         const drift = evaluateSingleTargetDrift(target, egress);
-        if (drift !== null) {
-          immediateTrips.push({
-            target,
-            egress,
-            reason: drift.reason,
-            collidingProfileId: null,
-            detail: drift.detail,
-          });
-        } else {
+        if (drift === null) {
+          this.transientProbeStrikes.delete(target.profileId);
           healthySurvivors.push({
             target,
             listIndex,
             firstSeenSeq: seenSnapshot.get(target.profileId) ?? listIndex,
             egress,
           });
+          continue;
         }
+
+        // ZERO-TOLERANCE IMMEDIATE SEVERING (single strike, NO hysteresis!) for confirmed drift:
+        // ip-changed, asn-changed, country-or-tz-changed.
+        if (drift.reason !== 'probe-failed') {
+          this.transientProbeStrikes.delete(target.profileId);
+          await this.tripTarget({
+            target,
+            egress,
+            reason: drift.reason,
+            collidingProfileId: null,
+            detail: drift.detail,
+          });
+          continue;
+        }
+
+        // ONLY for 'probe-failed': verify local Mihomo loopback tunnel is still accepting TCP connections.
+        // Local proxy dead / ECONNREFUSED => ZERO-TOLERANCE IMMEDIATE SEVERING on strike 1!
+        const localTunnelAlive = isLocalProxyConnectionRefusedError(egress.error)
+          ? false
+          : await this.safeCheckLocalTunnelAlive(target);
+
+        if (!localTunnelAlive) {
+          this.transientProbeStrikes.delete(target.profileId);
+          await this.tripTarget({
+            target,
+            egress,
+            reason: 'probe-failed',
+            collidingProfileId: null,
+            detail: drift.detail,
+          });
+          continue;
+        }
+
+        // Local tunnel is alive -> record strike 1, wait retryDelayMs, and perform a single strike-2
+        // retry with rotated GeoIP provider offset to eliminate transient GeoIP 429/timeout false severs.
+        this.transientProbeStrikes.set(target.profileId, 1);
+        await this.sleepFn(this.retryDelayMs);
+
+        if (!this.isTargetStillActive(target.profileId)) {
+          this.firstSeenSeqByProfile.delete(target.profileId);
+          this.transientProbeStrikes.delete(target.profileId);
+          continue;
+        }
+
+        const retryEgress = await this.probeTargetSafely(target.profileId, {
+          attempt: 2,
+          providerOffset: 1,
+        });
+
+        if (!this.isTargetStillActive(target.profileId)) {
+          this.firstSeenSeqByProfile.delete(target.profileId);
+          this.transientProbeStrikes.delete(target.profileId);
+          continue;
+        }
+
+        const retryDrift = evaluateSingleTargetDrift(target, retryEgress);
+        if (retryDrift === null) {
+          this.transientProbeStrikes.delete(target.profileId);
+          healthySurvivors.push({
+            target,
+            listIndex,
+            firstSeenSeq: seenSnapshot.get(target.profileId) ?? listIndex,
+            egress: retryEgress,
+          });
+          continue;
+        }
+
+        this.transientProbeStrikes.set(target.profileId, 2);
+        await this.tripTarget({
+          target,
+          egress: retryEgress,
+          reason: retryDrift.reason,
+          collidingProfileId: null,
+          detail:
+            retryDrift.reason === 'probe-failed'
+              ? `${retryDrift.detail} (confirmed after strike-2 GeoIP retry)`
+              : retryDrift.detail,
+        });
       }
     });
 
     await Promise.all(workers);
-
-    // Trip per-profile drift violations immediately
-    for (const trip of immediateTrips) {
-      await this.tripTarget(trip);
-    }
 
     // 5. Fleet-wide active exitIp collision detection across surviving active profiles
     const byExitIp = new Map<string, EvaluatedTargetProbe[]>();
@@ -438,6 +639,7 @@ export class EgressDriftWatchdog {
     const { target, egress, reason, collidingProfileId, detail } = trip;
     if (!this.isTargetStillActive(target.profileId)) {
       this.firstSeenSeqByProfile.delete(target.profileId);
+      this.transientProbeStrikes.delete(target.profileId);
       return;
     }
 
@@ -465,6 +667,7 @@ export class EgressDriftWatchdog {
     this.alerts = [alert, ...this.alerts].slice(0, this.maxAlerts);
     this.totalSeveredCount += 1;
     this.firstSeenSeqByProfile.delete(target.profileId);
+    this.transientProbeStrikes.delete(target.profileId);
 
     try {
       this.options.onAlertRecorded?.(alert);

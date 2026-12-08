@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { WebPreferences } from 'electron';
 import type { z } from 'zod';
 import {
   EmbeddedBrowserBoundsSchema,
+  EmbeddedBrowserDownloadItemSchema,
+  EmbeddedBrowserFindStateSchema,
+  EmbeddedBrowserLoadErrorSchema,
   EmbeddedBrowserStateSnapshotSchema,
   EmbeddedBrowserTabSchema,
   EmbeddedOAuthRelayEventSchema,
@@ -10,6 +16,9 @@ import {
   WorkbenchNavigationEventSchema,
   type AlignedGeoLocale,
   type EmbeddedBrowserBounds,
+  type EmbeddedBrowserDownloadItem,
+  type EmbeddedBrowserFindState,
+  type EmbeddedBrowserLoadError,
   type EmbeddedBrowserRedirectSource,
   type EmbeddedBrowserStateSnapshot,
   type EmbeddedBrowserTab,
@@ -24,6 +33,7 @@ import {
   buildSelfTestDataUrl,
   escapeHtml,
   isAllowedIsolatedNavigationUrl,
+  resolveProfilePartition,
   validateStrictPublicHttpsUrl,
   type AttachedIsolatedAntiDetectHandle,
   type IsolatedWindowManager,
@@ -34,6 +44,14 @@ import {
 
 export const MAX_EMBEDDED_TABS_PER_PROFILE = 16;
 export const DEFAULT_EMBEDDED_NEW_TAB_URL = 'https://www.google.com/';
+export const MAX_EMBEDDED_DOWNLOADS_PER_PROFILE = 20;
+export const MIN_EMBEDDED_ZOOM_FACTOR = 0.5;
+export const MAX_EMBEDDED_ZOOM_FACTOR = 2.0;
+export const EMBEDDED_ZOOM_STEP = 0.1;
+export const DEFAULT_OAUTH_AUTO_CLOSE_DELAY_MS = 1500;
+const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
+const MAX_DOWNLOAD_FILENAME_LENGTH = 180;
+const WINDOWS_RESERVED_FILENAME_REGEX = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 export type ManageEmbeddedBrowserCommandInput = z.input<typeof ManageEmbeddedBrowserInputSchema>;
 
@@ -97,10 +115,32 @@ export interface EmbeddedTabWebContentsLike extends IsolatedWindowWebContentsLik
   copy?(): void;
   paste?(): void;
   selectAll?(): void;
+  findInPage?(
+    text: string,
+    options?: {
+      forward?: boolean;
+      findNext?: boolean;
+      matchCase?: boolean;
+    },
+  ): number;
+  stopFindInPage?(action: 'clearSelection' | 'keepSelection' | 'activateSelection'): void;
+  setZoomFactor?(factor: number): void;
+  getZoomFactor?(): number;
   close?(opts?: { waitForBeforeUnload?: boolean }): void;
   destroy?(): void;
   focus?(): void;
   readonly navigationHistory?: EmbeddedWebContentsNavigationHistoryLike;
+}
+
+export interface EmbeddedDownloadItemLike {
+  getFilename(): string;
+  setSavePath(savePath: string): void;
+  getSavePath?(): string;
+  getTotalBytes(): number;
+  getReceivedBytes(): number;
+  cancel?(): void;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface EmbeddedWebContentsViewLike {
@@ -124,6 +164,10 @@ export interface EmbeddedElectronRuntimeLike {
   app?: {
     isPackaged?: boolean;
     getName?(): string;
+    getPath?(name: string): string;
+  };
+  shell?: {
+    showItemInFolder(fullPath: string): void;
   };
   WebContentsView?: new (
     options?: EmbeddedWebContentsViewConstructorOptions,
@@ -183,6 +227,29 @@ export interface EmbeddedBrowserManagerOptions {
   onClaudeProtocolCallback?: (
     params: ClaudeProtocolCallbackParams,
   ) => Promise<ClaudeProtocolCallbackResult>;
+  /**
+   * Optional resolver for the host Downloads root directory (defaults to Electron
+   * `app.getPath('downloads')` with fallback to `os.homedir() + '/Downloads'`).
+   */
+  getDownloadsRootDir?: () => string;
+  /**
+   * Optional callback to reveal a completed download file in the host file manager
+   * (defaults to Electron `shell.showItemInFolder(filePath)`).
+   */
+  revealHostFile?: (filePath: string) => void | Promise<void>;
+  /**
+   * Optional callback wired by DeckService to push a downloaded host file directly into the guest VM.
+   */
+  pushHostFileToVm?: (
+    profileId: string,
+    hostFilePath: string,
+    fileName: string,
+  ) => Promise<void>;
+  /**
+   * Delay in milliseconds before automatically closing a temporary guest-redirected OAuth tab
+   * after a successful callback relay (defaults to 1500ms).
+   */
+  oauthAutoCloseDelayMs?: number;
 }
 
 export interface ParsedLoopbackOAuthCallback {
@@ -483,6 +550,205 @@ export function buildOAuthConfirmationDataUrl(params: OAuthConfirmationPageParam
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
+export function classifyChromiumLoadError(
+  errorCode: number,
+  errorDescription: string,
+): EmbeddedBrowserLoadError['category'] {
+  if (
+    errorCode === -130 ||
+    errorCode === -111 ||
+    errorCode === -101 ||
+    errorCode === -102 ||
+    errorCode === -138
+  ) {
+    return 'proxy-blocked';
+  }
+  if (errorCode === -107 || errorCode === -113 || (errorCode <= -200 && errorCode >= -299)) {
+    return 'tls-error';
+  }
+  if (errorCode === -105 || errorCode === -137) {
+    return 'dns-error';
+  }
+  if (errorCode === -7 || errorCode === -118) {
+    return 'timeout';
+  }
+
+  const descUpper = String(errorDescription || '').toUpperCase();
+  if (
+    descUpper.includes('PROXY') ||
+    descUpper.includes('TUNNEL') ||
+    descUpper.includes('CONNECTION_RESET')
+  ) {
+    return 'proxy-blocked';
+  }
+  if (descUpper.includes('SSL') || descUpper.includes('CERT') || descUpper.includes('TLS')) {
+    return 'tls-error';
+  }
+  if (descUpper.includes('NAME_NOT_RESOLVED') || descUpper.includes('DNS')) {
+    return 'dns-error';
+  }
+  if (descUpper.includes('TIMED_OUT')) {
+    return 'timeout';
+  }
+
+  return 'network-error';
+}
+
+export function clampEmbeddedZoomFactor(factor: number): number {
+  if (typeof factor !== 'number' || !Number.isFinite(factor)) {
+    return 1;
+  }
+  const clamped = Math.min(MAX_EMBEDDED_ZOOM_FACTOR, Math.max(MIN_EMBEDDED_ZOOM_FACTOR, factor));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function sanitizeDownloadFileName(rawFileName: string): string {
+  const raw = typeof rawFileName === 'string' ? rawFileName : '';
+  // Strip null bytes and ASCII control characters
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) {
+      cleaned += raw[i]!;
+    }
+  }
+
+  // Keep only the final path segment if path separators were present
+  const segments = cleaned.split(/[/\\]+/).filter((seg) => seg.length > 0);
+  cleaned = segments.at(-1) ?? '';
+
+  // Remove any remaining separators, parent traversal sequences, and unsafe filename characters
+  cleaned = cleaned.replace(/[/\\]/g, '');
+  while (cleaned.includes('..')) {
+    cleaned = cleaned.replace(/\.\./g, '');
+  }
+  cleaned = cleaned.replace(/[:*?"<>|]/g, '_');
+
+  // Strip leading dots/whitespace and trailing dots/whitespace
+  cleaned = cleaned.replace(/^[\s.]+/, '').replace(/[\s.]+$/, '');
+
+  // Neutralize Windows reserved device filenames (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+  if (WINDOWS_RESERVED_FILENAME_REGEX.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+
+  // Truncate to MAX_DOWNLOAD_FILENAME_LENGTH while preserving a reasonable file extension
+  if (cleaned.length > MAX_DOWNLOAD_FILENAME_LENGTH) {
+    const ext = path.extname(cleaned);
+    if (ext && ext.length > 1 && ext.length <= 20 && ext.length < cleaned.length) {
+      const stem = cleaned
+        .slice(0, cleaned.length - ext.length)
+        .slice(0, MAX_DOWNLOAD_FILENAME_LENGTH - ext.length)
+        .replace(/[\s.]+$/, '');
+      cleaned = stem ? `${stem}${ext}` : cleaned.slice(0, MAX_DOWNLOAD_FILENAME_LENGTH);
+    } else {
+      cleaned = cleaned.slice(0, MAX_DOWNLOAD_FILENAME_LENGTH).replace(/[\s.]+$/, '');
+    }
+  }
+
+  cleaned = cleaned.replace(/^[\s.]+/, '').replace(/[\s.]+$/, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'download.bin';
+  }
+  if (WINDOWS_RESERVED_FILENAME_REGEX.test(cleaned)) {
+    const prefixed = `_${cleaned}`;
+    cleaned =
+      prefixed.length > MAX_DOWNLOAD_FILENAME_LENGTH
+        ? prefixed.slice(0, MAX_DOWNLOAD_FILENAME_LENGTH)
+        : prefixed;
+  }
+  return cleaned;
+}
+
+export function buildSafeProfileDownloadSlug(profile: Pick<Profile, 'id' | 'name'>): string {
+  const nameSlug = (typeof profile.name === 'string' ? profile.name : '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 40);
+  const idPrefix = (typeof profile.id === 'string' ? profile.id : '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 8) || 'profile';
+  return nameSlug ? `${nameSlug}-${idPrefix}` : `profile-${idPrefix}`;
+}
+
+function getEmbeddedTabDataUrlOwnerId(tabId: string): string {
+  return `embedded-tab:${tabId}`;
+}
+
+function isPathStrictlyInsideDir(targetPath: string, containerDir: string): boolean {
+  const resolvedContainer = path.resolve(containerDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedContainer, resolvedTarget);
+  return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function pathEntryExistsIncludingSymlinks(targetPath: string): boolean {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') {
+      return false;
+    }
+    // Fail-closed: treat unreadable/permission-denied paths as occupied
+    return true;
+  }
+}
+
+function allocateUniqueDownloadSavePath(
+  profileDir: string,
+  sanitizedFileName: string,
+  reservedPaths: ReadonlySet<string>,
+): { savePath: string; fileName: string } {
+  const resolvedDir = path.resolve(profileDir);
+  const rawExt = path.extname(sanitizedFileName);
+  const ext =
+    rawExt && rawExt.length > 1 && rawExt.length <= 20 && rawExt.length < sanitizedFileName.length
+      ? rawExt
+      : '';
+  const stem = ext ? sanitizedFileName.slice(0, -ext.length) : sanitizedFileName;
+
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    let candidateName: string;
+    if (attempt === 0) {
+      candidateName = sanitizedFileName;
+    } else {
+      const suffix = ` (${attempt})`;
+      const maxStemLen = Math.max(1, MAX_DOWNLOAD_FILENAME_LENGTH - ext.length - suffix.length);
+      const trimmedStem = stem.slice(0, maxStemLen).replace(/[\s.]+$/, '') || 'download';
+      candidateName = `${trimmedStem}${suffix}${ext}`;
+    }
+
+    const candidatePath = path.resolve(resolvedDir, candidateName);
+    if (!isPathStrictlyInsideDir(candidatePath, resolvedDir)) {
+      throw new Error(`Refused unsafe download path outside isolated profile directory.`);
+    }
+    if (!reservedPaths.has(candidatePath) && !pathEntryExistsIncludingSymlinks(candidatePath)) {
+      return { savePath: candidatePath, fileName: candidateName };
+    }
+  }
+
+  for (let retry = 0; retry < 16; retry += 1) {
+    const randomSuffix = ` (${crypto.randomBytes(4).toString('hex')})`;
+    const maxStemLen = Math.max(1, MAX_DOWNLOAD_FILENAME_LENGTH - ext.length - randomSuffix.length);
+    const trimmedStem = stem.slice(0, maxStemLen).replace(/[\s.]+$/, '') || 'download';
+    const fallbackName = `${trimmedStem}${randomSuffix}${ext}`;
+    const fallbackPath = path.resolve(resolvedDir, fallbackName);
+    if (!isPathStrictlyInsideDir(fallbackPath, resolvedDir)) {
+      throw new Error(`Refused unsafe download path outside isolated profile directory.`);
+    }
+    if (!reservedPaths.has(fallbackPath) && !pathEntryExistsIncludingSymlinks(fallbackPath)) {
+      return { savePath: fallbackPath, fileName: fallbackName };
+    }
+  }
+
+  throw new Error('Unable to allocate a unique safe download path.');
+}
+
 interface TrackedEmbeddedTab {
   tabId: string;
   profileId: string;
@@ -495,6 +761,9 @@ interface TrackedEmbeddedTab {
   title: string;
   isLoading: boolean;
   lastLoadFailed: boolean;
+  failedLoadCommitPending: boolean;
+  loadError: EmbeddedBrowserLoadError | null;
+  zoomFactor: number;
   unreadRedirect: boolean;
   openedFromGuestRedirect: boolean;
   redirectSource: EmbeddedBrowserRedirectSource;
@@ -504,6 +773,7 @@ interface TrackedEmbeddedTab {
   inFlightOAuthUrl: string | null;
   lastHandledOAuthUrl: string | null;
   lastHandledOAuthAtMs: number;
+  oauthAutoCloseTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ProfileEmbeddedBrowserSession {
@@ -520,6 +790,14 @@ interface ProfileEmbeddedBrowserSession {
   viewportBounds: EmbeddedBrowserBounds;
   tabs: Map<string, TrackedEmbeddedTab>;
   lastOAuthEvent: EmbeddedOAuthRelayEvent | null;
+  downloads: EmbeddedBrowserDownloadItem[];
+  downloadsSlug: string | null;
+  reservedDownloadPaths: Set<string>;
+  activeDownloadItems: Set<EmbeddedDownloadItemLike>;
+  downloadListenerDisposer: (() => void) | null;
+  downloadListenerPartition: string | null;
+  findState: EmbeddedBrowserFindState | null;
+  findTabId: string | null;
   generation: number;
 }
 
@@ -552,28 +830,30 @@ function deriveFallbackTabTitle(displayUrl: string): string {
   }
 }
 
+async function loadDefaultElectronModule(): Promise<EmbeddedElectronRuntimeLike | null> {
+  try {
+    type RawElectronMod = EmbeddedElectronRuntimeLike;
+    const mod = (await import('electron')) as unknown as RawElectronMod & {
+      default?: RawElectronMod | string;
+    };
+    if (mod.app || mod.shell || mod.WebContentsView) {
+      return mod;
+    }
+    if (mod.default && typeof mod.default === 'object') {
+      return mod.default;
+    }
+  } catch {
+    // Non-Electron runtime (e.g. unit tests)
+  }
+  return null;
+}
+
 async function loadDefaultWebContentsViewCtor(): Promise<
   new (options?: EmbeddedWebContentsViewConstructorOptions) => EmbeddedWebContentsViewLike
 > {
-  type RawElectronMod = {
-    WebContentsView?: unknown;
-  };
-  const mod = (await import('electron')) as unknown as RawElectronMod & {
-    default?: RawElectronMod | string;
-  };
-  if (typeof mod.WebContentsView === 'function') {
-    return mod.WebContentsView as new (
-      options?: EmbeddedWebContentsViewConstructorOptions,
-    ) => EmbeddedWebContentsViewLike;
-  }
-  if (
-    mod.default &&
-    typeof mod.default === 'object' &&
-    typeof mod.default.WebContentsView === 'function'
-  ) {
-    return mod.default.WebContentsView as new (
-      options?: EmbeddedWebContentsViewConstructorOptions,
-    ) => EmbeddedWebContentsViewLike;
+  const mod = await loadDefaultElectronModule();
+  if (typeof mod?.WebContentsView === 'function') {
+    return mod.WebContentsView;
   }
   throw new Error(
     'Electron WebContentsView API is only available inside the Electron 45+ main process.',
@@ -600,6 +880,16 @@ export class EmbeddedBrowserManager {
   private readonly onClaudeProtocolCallback?: (
     params: ClaudeProtocolCallbackParams,
   ) => Promise<ClaudeProtocolCallbackResult>;
+  private readonly getDownloadsRootDir?: () => string;
+  private readonly revealHostFile?: (filePath: string) => void | Promise<void>;
+  private readonly pushHostFileToVm?: (
+    profileId: string,
+    hostFilePath: string,
+    fileName: string,
+  ) => Promise<void>;
+  private readonly oauthAutoCloseDelayMs: number;
+  private cachedDefaultElectron: EmbeddedElectronRuntimeLike | null = null;
+  private electronRuntimeProbeAttempted = false;
 
   private readonly sessions = new Map<string, ProfileEmbeddedBrowserSession>();
   private readonly profileLocks = new Map<string, Promise<void>>();
@@ -624,6 +914,15 @@ export class EmbeddedBrowserManager {
     this.onWorkbenchNavigate = options.onWorkbenchNavigate;
     this.onLoopbackOAuthCallback = options.onLoopbackOAuthCallback;
     this.onClaudeProtocolCallback = options.onClaudeProtocolCallback;
+    this.getDownloadsRootDir = options.getDownloadsRootDir;
+    this.revealHostFile = options.revealHostFile;
+    this.pushHostFileToVm = options.pushHostFileToVm;
+    this.oauthAutoCloseDelayMs =
+      typeof options.oauthAutoCloseDelayMs === 'number' &&
+      Number.isFinite(options.oauthAutoCloseDelayMs) &&
+      options.oauthAutoCloseDelayMs >= 0
+        ? Math.trunc(options.oauthAutoCloseDelayMs)
+        : DEFAULT_OAUTH_AUTO_CLOSE_DELAY_MS;
 
     this.isolatedWindowManager.registerExternalSenderFrameResolver?.((senderFrame) =>
       this.resolveEmbeddedSenderFrame(senderFrame),
@@ -750,12 +1049,13 @@ export class EmbeddedBrowserManager {
   }
 
   private getOrCreateMetadataSession(profile: Profile): ProfileEmbeddedBrowserSession {
+    const resolvedPartition = resolveProfilePartition(profile.id, profile.partitionEpoch ?? 0);
     let session = this.sessions.get(profile.id);
     if (!session) {
       session = {
         profileId: profile.id,
         profileSnapshot: profile,
-        partition: `persist:claudedeck-p-${profile.id}`,
+        partition: resolvedPartition,
         proxyPort: profile.proxy.dedicatedMixedPort,
         appliedTz: profile.geo.resolvedTimezone ?? null,
         appliedLocale: profile.geo.resolvedBrowserLang,
@@ -766,13 +1066,27 @@ export class EmbeddedBrowserManager {
         viewportBounds: { x: 0, y: 0, width: 0, height: 0 },
         tabs: new Map<string, TrackedEmbeddedTab>(),
         lastOAuthEvent: null,
+        downloads: [],
+        downloadsSlug: null,
+        reservedDownloadPaths: new Set<string>(),
+        activeDownloadItems: new Set<EmbeddedDownloadItemLike>(),
+        downloadListenerDisposer: null,
+        downloadListenerPartition: null,
+        findState: null,
+        findTabId: null,
         generation: 0,
       };
       this.sessions.set(profile.id, session);
     } else {
       session.profileSnapshot = profile;
       session.proxyPort = profile.proxy.dedicatedMixedPort;
+      if (session.tabs.size === 0 && session.partition !== resolvedPartition) {
+        this.detachSessionDownloadListener(session);
+        session.partition = resolvedPartition;
+        session.prepared = null;
+      }
       if (!session.prepared) {
+        session.partition = resolvedPartition;
         session.appliedTz = profile.geo.resolvedTimezone ?? null;
         session.appliedLocale = profile.geo.resolvedBrowserLang;
       }
@@ -844,6 +1158,8 @@ export class EmbeddedBrowserManager {
       canGoForward,
       unreadRedirect: tab.unreadRedirect,
       redirectSource: tab.redirectSource,
+      loadError: tab.loadError ? EmbeddedBrowserLoadErrorSchema.parse(tab.loadError) : null,
+      zoomFactor: clampEmbeddedZoomFactor(tab.zoomFactor),
       createdAt: tab.createdAt,
     });
   }
@@ -853,7 +1169,7 @@ export class EmbeddedBrowserManager {
     if (!session) {
       return EmbeddedBrowserStateSnapshotSchema.parse({
         profileId: profile.id,
-        partition: `persist:claudedeck-p-${profile.id}`,
+        partition: resolveProfilePartition(profile.id, profile.partitionEpoch ?? 0),
         proxyPort: profile.proxy.dedicatedMixedPort,
         appliedTz: profile.geo.resolvedTimezone ?? null,
         appliedLocale: profile.geo.resolvedBrowserLang,
@@ -863,6 +1179,8 @@ export class EmbeddedBrowserManager {
         viewportVisible: false,
         tabs: [],
         lastOAuthEvent: null,
+        downloads: [],
+        findState: null,
       });
     }
 
@@ -899,6 +1217,10 @@ export class EmbeddedBrowserManager {
       viewportVisible: session.viewportVisible,
       tabs,
       lastOAuthEvent: session.lastOAuthEvent,
+      downloads: session.downloads
+        .slice(0, MAX_EMBEDDED_DOWNLOADS_PER_PROFILE)
+        .map((d) => EmbeddedBrowserDownloadItemSchema.parse(d)),
+      findState: session.findState ? EmbeddedBrowserFindStateSchema.parse(session.findState) : null,
     });
   }
 
@@ -960,12 +1282,20 @@ export class EmbeddedBrowserManager {
         !activeTab.closing &&
         !isWebContentsDestroyed(activeTab.view.webContents) &&
         activeSession.viewportVisible &&
+        activeTab.loadError === null &&
         bounds.width > 0 &&
         bounds.height > 0,
     );
 
     if (!shouldMount || !hostWindow || !activeSession || !activeTab) {
       this.unmountCurrentView();
+      if (activeTab && !activeTab.closing && activeTab.loadError !== null) {
+        try {
+          activeTab.view.setVisible?.(false);
+        } catch {
+          // Ignore view visibility errors when hiding for error recovery card
+        }
+      }
       return;
     }
 
@@ -1018,18 +1348,72 @@ export class EmbeddedBrowserManager {
     }
   }
 
+  private cancelTabOAuthAutoCloseTimer(tab: TrackedEmbeddedTab): void {
+    if (tab.oauthAutoCloseTimer !== null) {
+      clearTimeout(tab.oauthAutoCloseTimer);
+      tab.oauthAutoCloseTimer = null;
+    }
+  }
+
+  private scheduleOAuthTabAutoClose(
+    session: ProfileEmbeddedBrowserSession,
+    tab: TrackedEmbeddedTab,
+  ): void {
+    if (!tab.openedFromGuestRedirect || tab.redirectSource === 'manual' || tab.closing) {
+      return;
+    }
+    this.cancelTabOAuthAutoCloseTimer(tab);
+    const timer = setTimeout(() => {
+      tab.oauthAutoCloseTimer = null;
+      if (tab.closing) {
+        return;
+      }
+      this.trackBackgroundTask(
+        this.runExclusiveForProfile(session.profileId, async () => {
+          const currentSession = this.sessions.get(session.profileId);
+          if (!currentSession) {
+            return;
+          }
+          const currentTab = currentSession.tabs.get(tab.tabId);
+          if (!currentTab || currentTab !== tab || currentTab.closing) {
+            return;
+          }
+          if (this.removeTabFromSession(currentSession, tab.tabId)) {
+            this.emitStateChangedForSession(currentSession);
+          }
+        }),
+      );
+    }, this.oauthAutoCloseDelayMs);
+    (timer as { unref?: () => void }).unref?.();
+    tab.oauthAutoCloseTimer = timer;
+  }
+
+  private clearTabAllowedDataUrls(
+    session: ProfileEmbeddedBrowserSession,
+    tab: TrackedEmbeddedTab,
+  ): void {
+    const ownerId = getEmbeddedTabDataUrlOwnerId(tab.tabId);
+    if (tab.currentAllowedDataUrl) {
+      session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl, ownerId);
+      tab.currentAllowedDataUrl = null;
+    }
+    if (session.prepared?.clearOwnerDataUrls) {
+      session.prepared.clearOwnerDataUrls(ownerId);
+    } else {
+      this.isolatedWindowManager.clearAllowedDataUrls?.(session.partition, ownerId);
+    }
+  }
+
   private destroyTabResources(
     session: ProfileEmbeddedBrowserSession,
     tab: TrackedEmbeddedTab,
   ): void {
     tab.closing = true;
+    this.cancelTabOAuthAutoCloseTimer(tab);
     if (this.mountedView?.view === tab.view) {
       this.unmountCurrentView();
     }
-    if (tab.currentAllowedDataUrl) {
-      session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl);
-      tab.currentAllowedDataUrl = null;
-    }
+    this.clearTabAllowedDataUrls(session, tab);
     tab.antiDetectHandle.detachCleanly();
     const wc = tab.view.webContents;
     if (!isWebContentsDestroyed(wc)) {
@@ -1072,6 +1456,11 @@ export class EmbeddedBrowserManager {
     const orderedIds = Array.from(session.tabs.keys());
     const removedIdx = orderedIds.indexOf(tabId);
     session.tabs.delete(tabId);
+
+    if (session.findTabId === tabId || session.tabs.size === 0) {
+      session.findState = null;
+      session.findTabId = null;
+    }
 
     if (session.activeTabId === tabId) {
       const nextId =
@@ -1199,16 +1588,23 @@ export class EmbeddedBrowserManager {
     if (tab.closing || isWebContentsDestroyed(tab.view.webContents)) {
       return;
     }
+    const ownerId = getEmbeddedTabDataUrlOwnerId(tab.tabId);
     if (tab.currentAllowedDataUrl && tab.currentAllowedDataUrl !== dataUrl) {
-      session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl);
+      session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl, ownerId);
     }
-    session.prepared?.allowGeneratedDataUrl(dataUrl);
+    session.prepared?.allowGeneratedDataUrl(dataUrl, ownerId);
+    const hadError = tab.loadError !== null;
     tab.currentAllowedDataUrl = dataUrl;
     tab.syntheticDisplayUrl = displayUrl;
     tab.url = displayUrl;
     tab.lastLoadFailed = false;
+    tab.failedLoadCommitPending = false;
+    tab.loadError = null;
     tab.title = title;
     tab.isLoading = false;
+    if (hadError) {
+      this.syncMountedView();
+    }
     if (typeof tab.view.webContents.loadURL === 'function') {
       await tab.view.webContents.loadURL(dataUrl).catch(() => undefined);
     }
@@ -1305,6 +1701,7 @@ export class EmbeddedBrowserManager {
           message: 'OAuth callback relayed to isolated Guest VM',
           timestamp: new Date().toISOString(),
         });
+        this.scheduleOAuthTabAutoClose(session, tab);
       }
     } finally {
       if (tab.inFlightOAuthUrl === parsedCallback.url) {
@@ -1402,6 +1799,7 @@ export class EmbeddedBrowserManager {
           message: 'claude:// OAuth callback delivered to Guest Claude Desktop',
           timestamp: new Date().toISOString(),
         });
+        this.scheduleOAuthTabAutoClose(session, tab);
       }
     } finally {
       if (tab.inFlightOAuthUrl === trimmed) {
@@ -1510,9 +1908,9 @@ export class EmbeddedBrowserManager {
       }
 
       if (isMainFrame) {
+        this.cancelTabOAuthAutoCloseTimer(tab);
         if (tab.currentAllowedDataUrl) {
-          session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl);
-          tab.currentAllowedDataUrl = null;
+          this.clearTabAllowedDataUrls(session, tab);
         }
         tab.syntheticDisplayUrl = null;
       }
@@ -1622,16 +2020,30 @@ export class EmbeddedBrowserManager {
         return;
       }
       if (tab.currentAllowedDataUrl && trimmed === tab.currentAllowedDataUrl) {
+        const hadError = tab.loadError !== null;
+        tab.loadError = null;
+        tab.lastLoadFailed = false;
+        tab.failedLoadCommitPending = false;
+        if (hadError) {
+          this.syncMountedView();
+        }
         this.emitStateChangedForSession(session);
         return;
       }
       if (isAllowedIsolatedNavigationUrl(trimmed)) {
+        this.cancelTabOAuthAutoCloseTimer(tab);
+        const hadError = tab.loadError !== null;
         tab.syntheticDisplayUrl = null;
         tab.lastLoadFailed = false;
+        tab.failedLoadCommitPending = false;
+        tab.loadError = null;
         tab.lastCommittedUrl = trimmed;
         tab.url = trimmed;
         if (!tab.title || tab.title === 'New Tab') {
           tab.title = deriveFallbackTabTitle(trimmed);
+        }
+        if (hadError) {
+          this.syncMountedView();
         }
         this.emitStateChangedForSession(session);
       }
@@ -1651,29 +2063,106 @@ export class EmbeddedBrowserManager {
       }
     });
 
+    wc.on(
+      'did-start-navigation',
+      (
+        eventOrDetails: unknown,
+        maybeUrl?: unknown,
+        maybeIsInPlace?: unknown,
+        maybeIsMainFrame?: unknown,
+      ) => {
+        if (tab.closing || tab.initializingAboutBlank) {
+          return;
+        }
+        const rec =
+          typeof eventOrDetails === 'object' && eventOrDetails !== null
+            ? (eventOrDetails as {
+                url?: unknown;
+                isSameDocument?: unknown;
+                isInPlace?: unknown;
+                isMainFrame?: unknown;
+              })
+            : null;
+        const isMainFrame =
+          typeof rec?.isMainFrame === 'boolean'
+            ? rec.isMainFrame
+            : typeof maybeIsMainFrame === 'boolean'
+              ? maybeIsMainFrame
+              : true;
+        const isSameDocument =
+          typeof rec?.isSameDocument === 'boolean'
+            ? rec.isSameDocument
+            : typeof rec?.isInPlace === 'boolean'
+              ? rec.isInPlace
+              : typeof maybeIsInPlace === 'boolean'
+                ? maybeIsInPlace
+                : false;
+        const navUrl =
+          typeof maybeUrl === 'string'
+            ? maybeUrl.trim()
+            : typeof rec?.url === 'string'
+              ? rec.url.trim()
+              : '';
+        if (isMainFrame && !isSameDocument && !navUrl.startsWith('chrome-error://')) {
+          tab.failedLoadCommitPending = false;
+        }
+      },
+    );
+
     wc.on('did-start-loading', () => {
       if (tab.closing || tab.initializingAboutBlank) {
         return;
       }
+      const hadError = tab.loadError !== null;
       tab.isLoading = true;
+      tab.loadError = null;
+      tab.lastLoadFailed = false;
+      tab.failedLoadCommitPending = false;
+      if (hadError) {
+        this.syncMountedView();
+      }
       this.emitStateChangedForSession(session);
     });
 
-    const onLoadStopped = (): void => {
+    wc.on('did-stop-loading', () => {
       if (tab.closing || tab.initializingAboutBlank) {
         return;
       }
       tab.isLoading = false;
       this.emitStateChangedForSession(session);
-    };
-    wc.on('did-stop-loading', onLoadStopped);
-    wc.on('did-finish-load', onLoadStopped);
+    });
+
+    wc.on('did-finish-load', () => {
+      if (tab.closing || tab.initializingAboutBlank) {
+        return;
+      }
+      tab.isLoading = false;
+      if (tab.failedLoadCommitPending) {
+        tab.failedLoadCommitPending = false;
+        this.emitStateChangedForSession(session);
+        return;
+      }
+      const liveUrl =
+        !isWebContentsDestroyed(wc) && typeof wc.getURL === 'function'
+          ? String(wc.getURL() ?? '').trim()
+          : '';
+      if (!liveUrl.startsWith('chrome-error://')) {
+        const hadError = tab.loadError !== null;
+        tab.loadError = null;
+        tab.lastLoadFailed = false;
+        if (hadError) {
+          this.syncMountedView();
+        }
+      }
+      this.emitStateChangedForSession(session);
+    });
+
     wc.on(
       'did-fail-load',
       (
         _event: unknown,
         errorCode: unknown,
-        _errorDescription: unknown,
+        errorDescription: unknown,
         validatedURL: unknown,
         isMainFrame?: unknown,
       ) => {
@@ -1686,8 +2175,12 @@ export class EmbeddedBrowserManager {
         if (typeof isMainFrame === 'boolean' && !isMainFrame) {
           return;
         }
+        const numericErrorCode =
+          typeof errorCode === 'number' && Number.isFinite(errorCode) ? Math.trunc(errorCode) : -2;
+        const normalizedDescription = String(errorDescription ?? '').slice(0, 300);
         tab.isLoading = false;
         tab.lastLoadFailed = true;
+        tab.failedLoadCommitPending = true;
         if (typeof validatedURL === 'string') {
           const trimmedFailedUrl = validatedURL.trim();
           if (isAllowedIsolatedNavigationUrl(trimmedFailedUrl)) {
@@ -1697,9 +2190,176 @@ export class EmbeddedBrowserManager {
             }
           }
         }
+        const rawFailedUrl =
+          typeof validatedURL === 'string' &&
+          validatedURL.trim().length > 0 &&
+          !validatedURL.trim().startsWith('chrome-error://')
+            ? validatedURL.trim()
+            : tab.url;
+        tab.loadError = {
+          errorCode: numericErrorCode,
+          errorDescription: normalizedDescription,
+          failedUrl: String(rawFailedUrl || tab.url).slice(0, 4096),
+          category: classifyChromiumLoadError(numericErrorCode, normalizedDescription),
+          occurredAt: new Date().toISOString(),
+        };
+        this.syncMountedView();
         this.emitStateChangedForSession(session);
       },
     );
+
+    wc.on('found-in-page', (_event: unknown, result: unknown) => {
+      if (tab.closing || !session.findState?.active) {
+        return;
+      }
+      if (session.findTabId !== null && session.findTabId !== tab.tabId) {
+        return;
+      }
+      const res =
+        typeof result === 'object' && result !== null
+          ? (result as { activeMatchOrdinal?: unknown; matches?: unknown })
+          : null;
+      const matches =
+        typeof res?.matches === 'number' && Number.isFinite(res.matches)
+          ? Math.max(0, Math.trunc(res.matches))
+          : 0;
+      const activeMatchOrdinal =
+        typeof res?.activeMatchOrdinal === 'number' && Number.isFinite(res.activeMatchOrdinal)
+          ? Math.max(0, Math.trunc(res.activeMatchOrdinal))
+          : 0;
+      session.findState = {
+        active: true,
+        query: session.findState.query,
+        activeMatchOrdinal,
+        matches,
+      };
+      this.emitStateChangedForSession(session);
+    });
+
+    wc.on('before-input-event', (event: unknown, input: unknown) => {
+      if (tab.closing || tab.initializingAboutBlank) {
+        return;
+      }
+      const ev =
+        typeof event === 'object' && event !== null
+          ? (event as { preventDefault?: () => void })
+          : null;
+      const keyInput =
+        typeof input === 'object' && input !== null
+          ? (input as {
+              type?: unknown;
+              key?: unknown;
+              meta?: unknown;
+              control?: unknown;
+              alt?: unknown;
+              shift?: unknown;
+            })
+          : null;
+      if (!keyInput || keyInput.type !== 'keyDown' || typeof keyInput.key !== 'string') {
+        return;
+      }
+
+      const key = keyInput.key;
+      const keyLower = key.toLowerCase();
+      const hasMeta = Boolean(keyInput.meta);
+      const hasControl = Boolean(keyInput.control);
+      const hasAlt = Boolean(keyInput.alt);
+      const hasShift = Boolean(keyInput.shift);
+
+      if (key === 'Escape' && !hasMeta && !hasControl && !hasAlt && session.findState?.active) {
+        ev?.preventDefault?.();
+        this.stopFindInPageForSession(session, tab.tabId);
+        this.emitStateChangedForSession(session);
+        return;
+      }
+
+      const cmdOrCtrl = process.platform === 'darwin' ? hasMeta : hasControl;
+      if (!cmdOrCtrl || hasAlt) {
+        return;
+      }
+
+      const activeTab =
+        (session.activeTabId ? session.tabs.get(session.activeTabId) : null) ?? tab;
+
+      if (keyLower === 't' && !hasShift) {
+        ev?.preventDefault?.();
+        this.trackBackgroundTask(
+          this.openTabInternal(session.profileSnapshot, {
+            activate: true,
+            fromGuestRedirect: false,
+            redirectSource: 'manual',
+          }).then(() => undefined),
+        );
+        return;
+      }
+
+      if (keyLower === 'w' && !hasShift) {
+        ev?.preventDefault?.();
+        const targetTabId = activeTab.tabId;
+        this.trackBackgroundTask(
+          this.runExclusiveForProfile(session.profileId, async () => {
+            const currentSession = this.sessions.get(session.profileId);
+            if (!currentSession) {
+              return;
+            }
+            if (this.removeTabFromSession(currentSession, targetTabId)) {
+              this.emitStateChangedForSession(currentSession);
+            }
+          }),
+        );
+        return;
+      }
+
+      if (keyLower === 'r') {
+        ev?.preventDefault?.();
+        const activeWc = activeTab.view.webContents;
+        if (!activeTab.closing && !isWebContentsDestroyed(activeWc)) {
+          const hadError = activeTab.loadError !== null;
+          activeTab.loadError = null;
+          activeTab.lastLoadFailed = false;
+          activeTab.failedLoadCommitPending = false;
+          if (hadError) {
+            this.syncMountedView();
+          }
+          activeWc.reload?.();
+          this.emitStateChangedForSession(session);
+        }
+        return;
+      }
+
+      if (keyLower === 'f' && !hasShift) {
+        ev?.preventDefault?.();
+        session.findTabId = activeTab.tabId;
+        session.findState = {
+          active: true,
+          query: session.findState?.query ?? '',
+          activeMatchOrdinal: 0,
+          matches: 0,
+        };
+        this.emitStateChangedForSession(session);
+        return;
+      }
+
+      if (key === '=' || key === '+') {
+        ev?.preventDefault?.();
+        this.applyZoomToTab(activeTab, { zoomDelta: 'in' });
+        this.emitStateChangedForSession(session);
+        return;
+      }
+
+      if (key === '-' || key === '_') {
+        ev?.preventDefault?.();
+        this.applyZoomToTab(activeTab, { zoomDelta: 'out' });
+        this.emitStateChangedForSession(session);
+        return;
+      }
+
+      if (key === '0' && !hasShift) {
+        ev?.preventDefault?.();
+        this.applyZoomToTab(activeTab, { zoomDelta: 'reset' });
+        this.emitStateChangedForSession(session);
+      }
+    });
 
     wc.on('destroyed', () => {
       if (tab.closing) {
@@ -1709,6 +2369,407 @@ export class EmbeddedBrowserManager {
         this.emitStateChangedForSession(session);
       }
     });
+  }
+
+  private async warmDefaultElectronRuntime(): Promise<void> {
+    if (this.customElectron || this.electronRuntimeProbeAttempted) {
+      return;
+    }
+    this.electronRuntimeProbeAttempted = true;
+    this.cachedDefaultElectron = await loadDefaultElectronModule();
+  }
+
+  private resolveDownloadsRootDir(): string {
+    if (this.getDownloadsRootDir) {
+      try {
+        const customRoot = this.getDownloadsRootDir();
+        if (typeof customRoot === 'string' && customRoot.trim().length > 0) {
+          return path.resolve(customRoot.trim());
+        }
+      } catch {
+        // Fall through to Electron app.getPath / os.homedir fallback
+      }
+    }
+    try {
+      const electronDownloads = this.customElectron?.app?.getPath?.('downloads');
+      if (typeof electronDownloads === 'string' && electronDownloads.trim().length > 0) {
+        return path.resolve(electronDownloads.trim());
+      }
+    } catch {
+      // Fall through
+    }
+    try {
+      const cachedDownloads = this.cachedDefaultElectron?.app?.getPath?.('downloads');
+      if (typeof cachedDownloads === 'string' && cachedDownloads.trim().length > 0) {
+        return path.resolve(cachedDownloads.trim());
+      }
+    } catch {
+      // Fall through
+    }
+    return path.join(os.homedir(), 'Downloads');
+  }
+
+  private resolveProfileDownloadsDir(
+    profile: Profile,
+    session?: ProfileEmbeddedBrowserSession,
+  ): string {
+    const downloadsRoot = this.resolveDownloadsRootDir();
+    const baseDir = path.resolve(downloadsRoot, 'Claude-VM');
+    const safeSlug = session?.downloadsSlug ?? buildSafeProfileDownloadSlug(profile);
+    if (session && !session.downloadsSlug) {
+      session.downloadsSlug = safeSlug;
+    }
+    const profileDir = path.resolve(baseDir, safeSlug);
+    if (!isPathStrictlyInsideDir(profileDir, baseDir)) {
+      throw new Error(`Refused unsafe isolated downloads directory for profile "${profile.id}".`);
+    }
+    return profileDir;
+  }
+
+  private attachSessionDownloadListener(
+    session: ProfileEmbeddedBrowserSession,
+    prepared: PreparedIsolatedProfileSession,
+  ): void {
+    if (
+      session.downloadListenerPartition === prepared.partition &&
+      session.downloadListenerDisposer
+    ) {
+      return;
+    }
+    this.detachSessionDownloadListener(session);
+    if (typeof this.isolatedWindowManager.registerPartitionDownloadListener !== 'function') {
+      return;
+    }
+    session.downloadListenerPartition = prepared.partition;
+    session.downloadListenerDisposer =
+      this.isolatedWindowManager.registerPartitionDownloadListener(
+        prepared.partition,
+        (_event, item, wc) => {
+          this.handlePartitionDownload(
+            session,
+            item as unknown as EmbeddedDownloadItemLike,
+            wc as unknown,
+          );
+        },
+        prepared.session,
+      );
+  }
+
+  private detachSessionDownloadListener(session: ProfileEmbeddedBrowserSession): void {
+    if (session.downloadListenerDisposer) {
+      try {
+        session.downloadListenerDisposer();
+      } catch {
+        // Ignore disposer errors during teardown
+      }
+      session.downloadListenerDisposer = null;
+    }
+    session.downloadListenerPartition = null;
+  }
+
+  private resolveVerifiedProfileDownloadsDir(
+    profile: Profile,
+    session: ProfileEmbeddedBrowserSession,
+    options: { createIfMissing: boolean },
+  ): { baseDir: string; profileDir: string; realBaseDir: string; realProfileDir: string } {
+    const downloadsRoot = this.resolveDownloadsRootDir();
+    const baseDir = path.resolve(downloadsRoot, 'Claude-VM');
+    const profileDir = this.resolveProfileDownloadsDir(profile, session);
+
+    if (options.createIfMissing) {
+      const preBaseStat = fs.lstatSync(baseDir, { throwIfNoEntry: false });
+      if (preBaseStat) {
+        if (preBaseStat.isSymbolicLink() || !preBaseStat.isDirectory()) {
+          throw new Error('Refused unsafe downloads base directory (symlinks forbidden).');
+        }
+      } else {
+        fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+      }
+      const preProfileStat = fs.lstatSync(profileDir, { throwIfNoEntry: false });
+      if (preProfileStat) {
+        if (preProfileStat.isSymbolicLink() || !preProfileStat.isDirectory()) {
+          throw new Error(
+            'Refused unsafe isolated profile downloads directory (symlinks forbidden).',
+          );
+        }
+      } else {
+        fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+      }
+    }
+
+    const baseStat = fs.lstatSync(baseDir, { throwIfNoEntry: false });
+    if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      throw new Error('Refused unsafe downloads base directory (symlinks forbidden).');
+    }
+    const profileStat = fs.lstatSync(profileDir, { throwIfNoEntry: false });
+    if (!profileStat || profileStat.isSymbolicLink() || !profileStat.isDirectory()) {
+      throw new Error('Refused unsafe isolated profile downloads directory (symlinks forbidden).');
+    }
+
+    const realBaseDir = fs.realpathSync(baseDir);
+    const realProfileDir = fs.realpathSync(profileDir);
+    if (!isPathStrictlyInsideDir(realProfileDir, realBaseDir)) {
+      throw new Error(
+        `Refused symlink escape for isolated profile downloads directory "${profile.id}".`,
+      );
+    }
+
+    return { baseDir, profileDir, realBaseDir, realProfileDir };
+  }
+
+  private handlePartitionDownload(
+    session: ProfileEmbeddedBrowserSession,
+    item: EmbeddedDownloadItemLike,
+    wc: unknown,
+  ): void {
+    const ownsWebContents = Array.from(session.tabs.values()).some(
+      (tab) => !tab.closing && (tab.view.webContents as unknown) === wc,
+    );
+    if (!ownsWebContents) {
+      return;
+    }
+
+    let savePath: string;
+    let fileName: string;
+    try {
+      const { realProfileDir } = this.resolveVerifiedProfileDownloadsDir(
+        session.profileSnapshot,
+        session,
+        { createIfMissing: true },
+      );
+
+      const rawFileName = typeof item.getFilename === 'function' ? item.getFilename() : '';
+      const sanitizedFileName = sanitizeDownloadFileName(rawFileName);
+      const allocated = allocateUniqueDownloadSavePath(
+        realProfileDir,
+        sanitizedFileName,
+        session.reservedDownloadPaths,
+      );
+      if (!isPathStrictlyInsideDir(allocated.savePath, realProfileDir)) {
+        throw new Error('Refused download save path escaping isolated profile downloads directory.');
+      }
+      const existingLeafStat = fs.lstatSync(allocated.savePath, { throwIfNoEntry: false });
+      if (existingLeafStat) {
+        throw new Error('Refused download save path targeting an existing file or symlink.');
+      }
+      savePath = allocated.savePath;
+      fileName = allocated.fileName;
+      session.reservedDownloadPaths.add(savePath);
+      session.activeDownloadItems.add(item);
+      item.setSavePath(savePath);
+    } catch {
+      try {
+        item.cancel?.();
+      } catch {
+        // Ignore cancel errors when aborting invalid download target
+      }
+      return;
+    }
+
+    const totalBytes = Math.max(0, Math.trunc(Number(item.getTotalBytes?.() ?? 0) || 0));
+    const receivedBytes = Math.max(0, Math.trunc(Number(item.getReceivedBytes?.() ?? 0) || 0));
+    const record: EmbeddedBrowserDownloadItem = {
+      id: `dl_${crypto.randomBytes(6).toString('hex')}`,
+      fileName,
+      savePath,
+      totalBytes,
+      receivedBytes,
+      state: 'progressing',
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+    };
+
+    session.downloads.unshift(record);
+    if (session.downloads.length > MAX_EMBEDDED_DOWNLOADS_PER_PROFILE) {
+      session.downloads.length = MAX_EMBEDDED_DOWNLOADS_PER_PROFILE;
+    }
+    this.emitStateChangedForSession(session);
+
+    let lastProgressEmitMs = 0;
+    item.on('updated', (_ev: unknown, state: unknown) => {
+      if (this.sessions.get(session.profileId) !== session) {
+        return;
+      }
+      record.receivedBytes = Math.max(
+        0,
+        Math.trunc(Number(item.getReceivedBytes?.() ?? record.receivedBytes) || 0),
+      );
+      const latestTotal = Math.max(
+        0,
+        Math.trunc(Number(item.getTotalBytes?.() ?? record.totalBytes) || 0),
+      );
+      if (latestTotal > 0) {
+        record.totalBytes = latestTotal;
+      }
+      const prevState = record.state;
+      if (state === 'interrupted') {
+        record.state = 'interrupted';
+      } else if (state === 'progressing') {
+        record.state = 'progressing';
+      }
+      const now = Date.now();
+      if (prevState !== record.state || now - lastProgressEmitMs >= DOWNLOAD_PROGRESS_THROTTLE_MS) {
+        lastProgressEmitMs = now;
+        this.emitStateChangedForSession(session);
+      }
+    });
+
+    const onDone = (_ev: unknown, state: unknown): void => {
+      session.reservedDownloadPaths.delete(savePath);
+      session.activeDownloadItems.delete(item);
+      if (this.sessions.get(session.profileId) !== session) {
+        return;
+      }
+      record.receivedBytes = Math.max(
+        0,
+        Math.trunc(Number(item.getReceivedBytes?.() ?? record.receivedBytes) || 0),
+      );
+      const latestTotal = Math.max(
+        0,
+        Math.trunc(Number(item.getTotalBytes?.() ?? record.totalBytes) || 0),
+      );
+      if (latestTotal > 0) {
+        record.totalBytes = latestTotal;
+      } else if (state === 'completed' && record.receivedBytes > record.totalBytes) {
+        record.totalBytes = record.receivedBytes;
+      }
+      record.state =
+        state === 'completed' || state === 'cancelled' || state === 'interrupted'
+          ? state
+          : 'interrupted';
+      record.completedAt = new Date().toISOString();
+      this.emitStateChangedForSession(session);
+    };
+
+    if (typeof item.once === 'function') {
+      item.once('done', onDone);
+    } else {
+      item.on('done', onDone);
+    }
+  }
+
+  private resolveValidatedCompletedDownload(
+    session: ProfileEmbeddedBrowserSession,
+    downloadId?: string,
+  ): { item: EmbeddedBrowserDownloadItem; savePath: string } {
+    const candidate = downloadId
+      ? session.downloads.find((d) => d.id === downloadId)
+      : session.downloads.find((d) => d.state === 'completed');
+
+    if (!candidate) {
+      throw new Error(
+        downloadId
+          ? `Embedded browser download "${downloadId}" not found.`
+          : `No completed downloads found for profile "${session.profileSnapshot.name}".`,
+      );
+    }
+    if (candidate.state !== 'completed') {
+      throw new Error(
+        `Embedded browser download "${candidate.fileName}" is not completed (state: ${candidate.state}).`,
+      );
+    }
+    if (!candidate.savePath) {
+      throw new Error(`Embedded browser download "${candidate.fileName}" has no local save path.`);
+    }
+
+    const { profileDir, realProfileDir } = this.resolveVerifiedProfileDownloadsDir(
+      session.profileSnapshot,
+      session,
+      { createIfMissing: false },
+    );
+    if (
+      !isPathStrictlyInsideDir(candidate.savePath, profileDir) &&
+      !isPathStrictlyInsideDir(candidate.savePath, realProfileDir)
+    ) {
+      throw new Error(
+        `Refused access to download "${candidate.fileName}" outside isolated profile downloads directory.`,
+      );
+    }
+    const leafStat = fs.lstatSync(candidate.savePath, { throwIfNoEntry: false });
+    if (!leafStat) {
+      throw new Error(`Downloaded file "${candidate.fileName}" no longer exists on disk.`);
+    }
+    if (leafStat.isSymbolicLink()) {
+      throw new Error(
+        `Refused symlink escape for download "${candidate.fileName}" outside isolated profile downloads directory.`,
+      );
+    }
+    if (!leafStat.isFile()) {
+      throw new Error(`Downloaded path for "${candidate.fileName}" is not a regular file.`);
+    }
+    const realSavePath = fs.realpathSync(candidate.savePath);
+    if (!isPathStrictlyInsideDir(realSavePath, realProfileDir)) {
+      throw new Error(
+        `Refused symlink escape for download "${candidate.fileName}" outside isolated profile downloads directory.`,
+      );
+    }
+
+    return { item: candidate, savePath: realSavePath };
+  }
+
+  private async revealFileInHostManager(filePath: string): Promise<void> {
+    if (this.revealHostFile) {
+      await this.revealHostFile(filePath);
+      return;
+    }
+    if (typeof this.customElectron?.shell?.showItemInFolder === 'function') {
+      this.customElectron.shell.showItemInFolder(filePath);
+      return;
+    }
+    await this.warmDefaultElectronRuntime();
+    if (typeof this.cachedDefaultElectron?.shell?.showItemInFolder === 'function') {
+      this.cachedDefaultElectron.shell.showItemInFolder(filePath);
+      return;
+    }
+    throw new Error('Host file reveal API is not available in this environment.');
+  }
+
+  private applyZoomToTab(
+    tab: TrackedEmbeddedTab,
+    params: { zoomFactor?: number; zoomDelta?: 'in' | 'out' | 'reset' },
+  ): void {
+    let nextZoom = tab.zoomFactor;
+    if (typeof params.zoomFactor === 'number') {
+      nextZoom = clampEmbeddedZoomFactor(params.zoomFactor);
+    } else if (params.zoomDelta === 'in') {
+      nextZoom = clampEmbeddedZoomFactor(tab.zoomFactor + EMBEDDED_ZOOM_STEP);
+    } else if (params.zoomDelta === 'out') {
+      nextZoom = clampEmbeddedZoomFactor(tab.zoomFactor - EMBEDDED_ZOOM_STEP);
+    } else if (params.zoomDelta === 'reset') {
+      nextZoom = 1;
+    } else {
+      nextZoom = clampEmbeddedZoomFactor(tab.zoomFactor);
+    }
+
+    tab.zoomFactor = nextZoom;
+    const wc = tab.view.webContents;
+    if (!tab.closing && !isWebContentsDestroyed(wc)) {
+      wc.setZoomFactor?.(nextZoom);
+    }
+  }
+
+  private stopFindInPageForSession(
+    session: ProfileEmbeddedBrowserSession,
+    preferredTabId?: string,
+  ): void {
+    const candidateIds = new Set<string>();
+    if (preferredTabId) {
+      candidateIds.add(preferredTabId);
+    }
+    if (session.findTabId) {
+      candidateIds.add(session.findTabId);
+    }
+    if (session.activeTabId) {
+      candidateIds.add(session.activeTabId);
+    }
+    for (const candidateId of candidateIds) {
+      const candidateTab = session.tabs.get(candidateId);
+      if (candidateTab && !candidateTab.closing && !isWebContentsDestroyed(candidateTab.view.webContents)) {
+        candidateTab.view.webContents.stopFindInPage?.('clearSelection');
+      }
+    }
+    session.findState = null;
+    session.findTabId = null;
   }
 
   private async openPopupAsInternalTab(
@@ -1764,10 +2825,13 @@ export class EmbeddedBrowserManager {
     };
 
     assertActive();
+    await this.warmDefaultElectronRuntime();
+    assertActive();
     const prepared = await this.isolatedWindowManager.prepareProfileIsolatedSession(
       effectiveProfile,
       alignedGeoOverride,
       {
+        ownerId: `embedded-browser:${effectiveProfile.id}`,
         surfaceLabel: 'embedded browser',
         assertActive,
       },
@@ -1779,6 +2843,7 @@ export class EmbeddedBrowserManager {
     session.appliedTz = prepared.alignedGeo.tz;
     session.appliedLocale = prepared.alignedGeo.browserLang;
     session.prepared = prepared;
+    this.attachSessionDownloadListener(session, prepared);
 
     return { effectiveProfile, prepared };
   }
@@ -1878,6 +2943,9 @@ export class EmbeddedBrowserManager {
       title: 'New Tab',
       isLoading: false,
       lastLoadFailed: false,
+      failedLoadCommitPending: false,
+      loadError: null,
+      zoomFactor: 1,
       unreadRedirect: params.fromGuestRedirect,
       openedFromGuestRedirect: params.fromGuestRedirect,
       redirectSource: effectiveRedirectSource,
@@ -1887,6 +2955,7 @@ export class EmbeddedBrowserManager {
       inFlightOAuthUrl: null,
       lastHandledOAuthUrl: null,
       lastHandledOAuthAtMs: 0,
+      oauthAutoCloseTimer: null,
     };
 
     this.attachTabWebContentsListeners(session, tab);
@@ -2047,7 +3116,21 @@ export class EmbeddedBrowserManager {
           if (!tab || tab.closing || isWebContentsDestroyed(tab.view.webContents)) {
             throw new Error(`Embedded browser tab "${input.tabId}" not found.`);
           }
+          const prevFindTabId = session.findTabId;
           session.activeTabId = tab.tabId;
+          if (session.findState?.active && prevFindTabId && prevFindTabId !== tab.tabId) {
+            const prevFindTab = session.tabs.get(prevFindTabId);
+            if (prevFindTab && !prevFindTab.closing && !isWebContentsDestroyed(prevFindTab.view.webContents)) {
+              prevFindTab.view.webContents.stopFindInPage?.('clearSelection');
+            }
+            session.findTabId = tab.tabId;
+            session.findState = {
+              active: true,
+              query: session.findState.query,
+              activeMatchOrdinal: 0,
+              matches: 0,
+            };
+          }
           if (session.viewportVisible) {
             tab.unreadRedirect = false;
           }
@@ -2106,20 +3189,26 @@ export class EmbeddedBrowserManager {
                 throw new Error('Navigation action "goto" requires a non-empty URL.');
               }
               const destination = normalizeEmbeddedBrowserInputUrl(input.url);
+              this.cancelTabOAuthAutoCloseTimer(tab);
               tab.redirectSource = 'manual';
               tab.openedFromGuestRedirect = false;
               if (destination.kind === 'https') {
                 if (tab.currentAllowedDataUrl) {
-                  session.prepared?.revokeGeneratedDataUrl(tab.currentAllowedDataUrl);
-                  tab.currentAllowedDataUrl = null;
+                  this.clearTabAllowedDataUrls(session, tab);
                 }
                 if (!tab.lastCommittedUrl.startsWith('https://')) {
                   tab.lastCommittedUrl = 'about:blank';
                 }
+                const hadError = tab.loadError !== null;
                 tab.syntheticDisplayUrl = null;
                 tab.lastLoadFailed = false;
+                tab.failedLoadCommitPending = false;
+                tab.loadError = null;
                 tab.url = destination.url;
                 tab.title = deriveFallbackTabTitle(destination.url);
+                if (hadError) {
+                  this.syncMountedView();
+                }
                 if (typeof wc.loadURL === 'function') {
                   tab.isLoading = true;
                   const loadTask = Promise.resolve(wc.loadURL(destination.url))
@@ -2177,35 +3266,67 @@ export class EmbeddedBrowserManager {
               break;
             }
             case 'reload': {
-              if (typeof wc.reload === 'function') {
+              const prevFailedUrl = tab.loadError?.failedUrl ?? null;
+              const hadError = tab.loadError !== null;
+              tab.loadError = null;
+              tab.lastLoadFailed = false;
+              tab.failedLoadCommitPending = false;
+              if (hadError) {
+                this.syncMountedView();
+              }
+              const liveUrl =
+                typeof wc.getURL === 'function' ? String(wc.getURL() ?? '').trim() : '';
+              const reloadUrl =
+                prevFailedUrl && isAllowedIsolatedNavigationUrl(prevFailedUrl)
+                  ? prevFailedUrl
+                  : tab.lastCommittedUrl.startsWith('https://')
+                    ? tab.lastCommittedUrl
+                    : tab.url;
+              if (
+                (hadError || liveUrl.startsWith('chrome-error://')) &&
+                tab.syntheticDisplayUrl === null &&
+                reloadUrl.startsWith('https://') &&
+                typeof wc.loadURL === 'function'
+              ) {
+                tab.isLoading = true;
+                const reloadTask = Promise.resolve(wc.loadURL(reloadUrl))
+                  .then(() => {
+                    if (!tab.closing && !isWebContentsDestroyed(wc)) {
+                      tab.isLoading =
+                        typeof wc.isLoading === 'function' ? Boolean(wc.isLoading()) : false;
+                      this.emitStateChangedForSession(session);
+                    }
+                  })
+                  .catch(() => {
+                    if (!tab.closing && !isWebContentsDestroyed(wc)) {
+                      tab.isLoading = false;
+                      this.emitStateChangedForSession(session);
+                    }
+                  });
+                this.trackBackgroundTask(reloadTask);
+              } else if (typeof wc.reload === 'function') {
                 wc.reload();
-              } else {
-                const reloadUrl = tab.lastCommittedUrl.startsWith('https://')
-                  ? tab.lastCommittedUrl
-                  : tab.url;
-                if (
-                  tab.syntheticDisplayUrl === null &&
-                  reloadUrl.startsWith('https://') &&
-                  typeof wc.loadURL === 'function'
-                ) {
-                  tab.lastLoadFailed = false;
-                  tab.isLoading = true;
-                  const reloadTask = Promise.resolve(wc.loadURL(reloadUrl))
-                    .then(() => {
-                      if (!tab.closing && !isWebContentsDestroyed(wc)) {
-                        tab.isLoading =
-                          typeof wc.isLoading === 'function' ? Boolean(wc.isLoading()) : false;
-                        this.emitStateChangedForSession(session);
-                      }
-                    })
-                    .catch(() => {
-                      if (!tab.closing && !isWebContentsDestroyed(wc)) {
-                        tab.isLoading = false;
-                        this.emitStateChangedForSession(session);
-                      }
-                    });
-                  this.trackBackgroundTask(reloadTask);
-                }
+              } else if (
+                tab.syntheticDisplayUrl === null &&
+                reloadUrl.startsWith('https://') &&
+                typeof wc.loadURL === 'function'
+              ) {
+                tab.isLoading = true;
+                const reloadTask = Promise.resolve(wc.loadURL(reloadUrl))
+                  .then(() => {
+                    if (!tab.closing && !isWebContentsDestroyed(wc)) {
+                      tab.isLoading =
+                        typeof wc.isLoading === 'function' ? Boolean(wc.isLoading()) : false;
+                      this.emitStateChangedForSession(session);
+                    }
+                  })
+                  .catch(() => {
+                    if (!tab.closing && !isWebContentsDestroyed(wc)) {
+                      tab.isLoading = false;
+                      this.emitStateChangedForSession(session);
+                    }
+                  });
+                this.trackBackgroundTask(reloadTask);
               }
               break;
             }
@@ -2276,6 +3397,135 @@ export class EmbeddedBrowserManager {
         }
         return this.emitStateChangedForSession(session);
       }
+
+      case 'find-in-page': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            throw new Error(`No open embedded browser tabs for profile "${profile.name}".`);
+          }
+          session.profileSnapshot = profile;
+          const targetTabId = input.tabId ?? session.activeTabId;
+          if (!targetTabId) {
+            throw new Error(`No active embedded browser tab for profile "${profile.name}".`);
+          }
+          const tab = session.tabs.get(targetTabId);
+          if (!tab || tab.closing || isWebContentsDestroyed(tab.view.webContents)) {
+            throw new Error(`Embedded browser tab "${targetTabId}" not found.`);
+          }
+          const wc = tab.view.webContents;
+          if (session.findTabId && session.findTabId !== tab.tabId) {
+            const prevTab = session.tabs.get(session.findTabId);
+            if (prevTab && !prevTab.closing && !isWebContentsDestroyed(prevTab.view.webContents)) {
+              prevTab.view.webContents.stopFindInPage?.('clearSelection');
+            }
+          }
+
+          const query = typeof input.findQuery === 'string' ? input.findQuery.slice(0, 200) : '';
+          session.findTabId = tab.tabId;
+          if (!query) {
+            wc.stopFindInPage?.('clearSelection');
+            session.findState = {
+              active: true,
+              query: '',
+              activeMatchOrdinal: 0,
+              matches: 0,
+            };
+          } else {
+            const queryChanged = session.findState?.query !== query;
+            session.findState = {
+              active: true,
+              query,
+              activeMatchOrdinal: queryChanged ? 0 : (session.findState?.activeMatchOrdinal ?? 0),
+              matches: queryChanged ? 0 : (session.findState?.matches ?? 0),
+            };
+            wc.findInPage?.(query, {
+              forward: input.findForward ?? true,
+              findNext: input.findNext ?? false,
+            });
+          }
+          return this.emitStateChangedForSession(session);
+        });
+      }
+
+      case 'stop-find-in-page': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            return this.getProfileStateSnapshot(profile);
+          }
+          session.profileSnapshot = profile;
+          this.stopFindInPageForSession(session, input.tabId);
+          return this.emitStateChangedForSession(session);
+        });
+      }
+
+      case 'set-zoom': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            throw new Error(`No open embedded browser tabs for profile "${profile.name}".`);
+          }
+          session.profileSnapshot = profile;
+          const targetTabId = input.tabId ?? session.activeTabId;
+          if (!targetTabId) {
+            throw new Error(`No active embedded browser tab for profile "${profile.name}".`);
+          }
+          const tab = session.tabs.get(targetTabId);
+          if (!tab || tab.closing || isWebContentsDestroyed(tab.view.webContents)) {
+            throw new Error(`Embedded browser tab "${targetTabId}" not found.`);
+          }
+          this.applyZoomToTab(tab, {
+            zoomFactor: input.zoomFactor,
+            zoomDelta: input.zoomDelta,
+          });
+          return this.emitStateChangedForSession(session);
+        });
+      }
+
+      case 'reveal-download': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            throw new Error(`No completed downloads found for profile "${profile.name}".`);
+          }
+          session.profileSnapshot = profile;
+          const { savePath } = this.resolveValidatedCompletedDownload(session, input.downloadId);
+          await this.revealFileInHostManager(savePath);
+          return this.getProfileStateSnapshot(profile);
+        });
+      }
+
+      case 'push-download-to-vm': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            throw new Error(`No completed downloads found for profile "${profile.name}".`);
+          }
+          session.profileSnapshot = profile;
+          const { item, savePath } = this.resolveValidatedCompletedDownload(
+            session,
+            input.downloadId,
+          );
+          if (!this.pushHostFileToVm) {
+            throw new Error('Pushing downloads to the guest VM is not configured in this host.');
+          }
+          await this.pushHostFileToVm(profile.id, savePath, item.fileName);
+          return this.getProfileStateSnapshot(profile);
+        });
+      }
+
+      case 'clear-downloads': {
+        return this.runExclusiveForProfile(profile.id, async () => {
+          const session = this.sessions.get(profile.id);
+          if (!session) {
+            return this.getProfileStateSnapshot(profile);
+          }
+          session.profileSnapshot = profile;
+          session.downloads = session.downloads.filter((d) => d.state === 'progressing');
+          return this.emitStateChangedForSession(session);
+        });
+      }
     }
   }
 
@@ -2296,6 +3546,19 @@ export class EmbeddedBrowserManager {
         this.visibleProfileId = null;
       }
       this.syncMountedView();
+
+      this.detachSessionDownloadListener(session);
+      for (const activeItem of Array.from(session.activeDownloadItems)) {
+        try {
+          activeItem.cancel?.();
+        } catch {
+          // Ignore download cancellation errors during teardown
+        }
+      }
+      session.activeDownloadItems.clear();
+      session.reservedDownloadPaths.clear();
+      session.findState = null;
+      session.findTabId = null;
 
       const tabs = Array.from(session.tabs.values());
       session.tabs.clear();

@@ -1,4 +1,5 @@
-import type { DisplayIdentity, OsPersona } from '@claudedeck/shared';
+import { createHash } from 'node:crypto';
+import { OsPersonaSchema, type DisplayIdentity, type OsPersona } from '@claudedeck/shared';
 
 export interface HardwareCatalogEntry {
   vendor: 'Lenovo' | 'Dell' | 'HP' | 'ASRock';
@@ -1281,3 +1282,120 @@ export const COMMON_OPTIONAL_FONTS_POOL: readonly string[] = [
   'Manrope',
   'Lora',
 ];
+
+export const OS_PLATFORM_VERSIONS_BY_PERSONA: Readonly<Record<OsPersona, readonly string[]>> = {
+  macos: ['15.2.0', '15.3.1', '15.4.0', '15.4.1', '15.5.0'],
+  windows: ['15.0.0', '19.0.0'],
+  linux: ['6.8.0', '6.11.0', '6.12.0'],
+};
+
+export const SAFE_DEVICE_MEMORY_BUCKETS = [4, 8] as const;
+
+export type SafeDesktopDeviceMemoryGb = (typeof SAFE_DEVICE_MEMORY_BUCKETS)[number];
+export type W3cDeviceMemoryGb = 0.25 | 0.5 | 1 | 2 | 4 | 8;
+
+export interface PersonaArchitectureInfo {
+  readonly architecture: 'arm' | 'x86';
+  readonly bitness: '64';
+  readonly model: string;
+}
+
+/**
+ * Deterministically resolves a realistic 2026 Client-Hints `platformVersion`
+ * string for `(osPersona, seed)` without invoking `Math.random()`.
+ */
+export function resolvePersonaPlatformVersion(osPersona: OsPersona, seed: string): string {
+  const validatedPersona = OsPersonaSchema.parse(osPersona);
+  const normalizedSeed = seed.trim().toLowerCase();
+  const versions = OS_PLATFORM_VERSIONS_BY_PERSONA[validatedPersona];
+  const digest = createHash('sha256')
+    .update(`claudedeck:platform-version:v1:${validatedPersona}:${normalizedSeed}`)
+    .digest();
+  const index = digest.readUInt32BE(0) % versions.length;
+  const selected = versions[index];
+  if (selected === undefined) {
+    throw new Error(`No platform versions configured for osPersona "${validatedPersona}"`);
+  }
+  return selected;
+}
+
+/**
+ * Deterministically derives Client-Hints CPU architecture metadata purely from
+ * the profile's `osPersona` and optional `HardwareGpuTuple` — never inspecting
+ * host `process.arch` or `process.platform`.
+ */
+export function resolvePersonaArchitecture(
+  osPersona: OsPersona,
+  hardwareGpuTuple?: HardwareGpuTuple,
+): PersonaArchitectureInfo {
+  const validatedPersona = OsPersonaSchema.parse(osPersona);
+
+  if (hardwareGpuTuple) {
+    const gpuVendorLower = hardwareGpuTuple.webgpuVendor.trim().toLowerCase();
+    const gpuArchLower = hardwareGpuTuple.webgpuArchitecture.trim().toLowerCase();
+    const glRenderer = hardwareGpuTuple.webglRenderer;
+
+    const isAppleOrArmGpu =
+      gpuVendorLower === 'apple' ||
+      gpuVendorLower === 'arm' ||
+      gpuVendorLower === 'qualcomm' ||
+      gpuArchLower.includes('metal') ||
+      /\bapple\s*m\d/i.test(glRenderer);
+
+    if (isAppleOrArmGpu) {
+      return { architecture: 'arm', bitness: '64', model: '' };
+    }
+
+    const isX86Gpu =
+      gpuVendorLower === 'intel' ||
+      gpuVendorLower === 'amd' ||
+      gpuVendorLower === 'nvidia' ||
+      gpuVendorLower === 'mesa' ||
+      /\b(?:intel|amd|radeon|nvidia|geforce|direct3d|d3d11|mesa|llvmpipe)\b/i.test(glRenderer);
+
+    if (isX86Gpu) {
+      return { architecture: 'x86', bitness: '64', model: '' };
+    }
+  }
+
+  return {
+    architecture: validatedPersona === 'macos' ? 'arm' : 'x86',
+    bitness: '64',
+    model: '',
+  };
+}
+
+/**
+ * Clamps any positive finite memory value strictly to the W3C Device Memory
+ * specification buckets `{0.25, 0.5, 1, 2, 4, 8}` (capped at `<= 8`, never `16`).
+ */
+export function clampW3cDeviceMemory(memoryGb: number): W3cDeviceMemoryGb {
+  if (!Number.isFinite(memoryGb) || memoryGb <= 0) {
+    throw new RangeError(`memoryGb must be a positive number (received ${memoryGb})`);
+  }
+  if (memoryGb <= 0.25) return 0.25;
+  if (memoryGb <= 0.5) return 0.5;
+  if (memoryGb <= 1) return 1;
+  if (memoryGb <= 2) return 2;
+  if (memoryGb <= 4) return 4;
+  return 8;
+}
+
+/**
+ * Deterministically resolves a W3C-safe `navigator.deviceMemory` value
+ * strictly `<= 8` (default buckets `[4, 8]`, never `16`).
+ */
+export function resolveSafeDeviceMemory(
+  seed: string,
+  explicitMemoryGb?: number,
+): W3cDeviceMemoryGb {
+  if (explicitMemoryGb !== undefined) {
+    return clampW3cDeviceMemory(explicitMemoryGb);
+  }
+  const normalizedSeed = seed.trim().toLowerCase();
+  const digest = createHash('sha256')
+    .update(`claudedeck:device-memory:v1:${normalizedSeed}`)
+    .digest();
+  const index = digest.readUInt32BE(0) % SAFE_DEVICE_MEMORY_BUCKETS.length;
+  return SAFE_DEVICE_MEMORY_BUCKETS[index] ?? 8;
+}

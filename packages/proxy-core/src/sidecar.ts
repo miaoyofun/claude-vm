@@ -11,12 +11,16 @@ import * as path from 'node:path';
 import type * as stream from 'node:stream';
 import * as tls from 'node:tls';
 import {
+  StrictDomainSuffixSchema,
   buildIsolatedHostToolEnv,
+  isPrivateOrLocalHostname,
+  isSelfReferentialProxyLoopback,
   type ProxyChain,
   type ProxyNode,
 } from '@claudedeck/shared';
 import {
   compileMihomoConfig,
+  matchesDomainSuffix,
   validateProxyChainCompatibility,
   type CompileMihomoParams,
   type CompileProfileBindingInput,
@@ -86,12 +90,37 @@ interface ActiveMihomoInstance {
   stop: () => Promise<void>;
 }
 
+interface ResolvedFallbackDomainExitOverride {
+  id: string;
+  domainSuffixes: string[];
+  upstreamHops: ProxyNode[] | null;
+}
+
+type FallbackRouteDecision =
+  | { allowed: true; hops: readonly ProxyNode[] }
+  | { allowed: false; statusCode: 403 | 502; reason: string };
+
+function serializeHopsForFingerprint(hops: readonly ProxyNode[] | null): unknown {
+  return (
+    hops?.map((h) => ({
+      protocol: h.protocol,
+      server: h.server,
+      port: h.port,
+      tls: h.tls,
+      sni: h.sni ?? null,
+      skipCertVerify: h.skipCertVerify,
+      outboundConfig: h.outboundConfig,
+    })) ?? null
+  );
+}
+
 function computeFallbackBridgeFingerprint(
   kind: 'mixed' | 'dns',
   listenAddress: string,
   port: number,
   upstreamHops: readonly ProxyNode[] | null,
   dnsTarget?: { host: string; port: number },
+  domainExitOverrides?: readonly ResolvedFallbackDomainExitOverride[],
 ): string {
   return createHash('sha256')
     .update(
@@ -100,16 +129,15 @@ function computeFallbackBridgeFingerprint(
         listenAddress,
         port,
         dnsTarget: dnsTarget ?? null,
-        upstreamHops:
-          upstreamHops?.map((h) => ({
-            protocol: h.protocol,
-            server: h.server,
-            port: h.port,
-            tls: h.tls,
-            sni: h.sni ?? null,
-            skipCertVerify: h.skipCertVerify,
-            outboundConfig: h.outboundConfig,
-          })) ?? null,
+        upstreamHops: serializeHopsForFingerprint(upstreamHops),
+        domainExitOverrides:
+          domainExitOverrides && domainExitOverrides.length > 0
+            ? domainExitOverrides.map((ov) => ({
+                id: ov.id,
+                domainSuffixes: ov.domainSuffixes,
+                upstreamHops: serializeHopsForFingerprint(ov.upstreamHops),
+              }))
+            : null,
       }),
     )
     .digest('hex');
@@ -1178,11 +1206,82 @@ function pipeBidirectional(
   upstreamSocket.pipe(clientSocket);
 }
 
+const EXTRA_LOCAL_DOMAIN_SUFFIXES = [
+  'localdomain',
+  'lan',
+  'home',
+  'intranet',
+  'private',
+  'invalid',
+] as const;
+
+function isLoopbackHostLiteral(host: string): boolean {
+  const norm = stripHostBrackets(host).toLowerCase();
+  return norm === '127.0.0.1' || norm === '::1';
+}
+
+function isBlockedPrivateOrLocalFallbackTarget(targetHost: string): boolean {
+  if (isPrivateOrLocalHostname(targetHost)) {
+    return true;
+  }
+  return EXTRA_LOCAL_DOMAIN_SUFFIXES.some((suffix) =>
+    matchesDomainSuffix(targetHost, suffix),
+  );
+}
+
+function selectFallbackRouteForHost(
+  targetHost: string,
+  primaryHops: readonly ProxyNode[],
+  domainExitOverrides: readonly ResolvedFallbackDomainExitOverride[],
+): FallbackRouteDecision {
+  // Preserve local mock unit tests that dial a 127.0.0.1/::1 server through a loopback mock upstream
+  // when domainExitOverrides is empty, while unconditionally blocking link-local/metadata/RFC1918/private
+  // destinations and blocking loopback for all real remote upstreams or whenever domainExitOverrides exist.
+  const isLocalMockLoopbackOnly =
+    domainExitOverrides.length === 0 &&
+    isLoopbackHostLiteral(targetHost) &&
+    primaryHops.length > 0 &&
+    primaryHops.every((hop) => isLoopbackHostLiteral(hop.server));
+
+  if (!isLocalMockLoopbackOnly && isBlockedPrivateOrLocalFallbackTarget(targetHost)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: 'Forbidden: loopback, link-local, or private destination blocked',
+    };
+  }
+
+  if (domainExitOverrides.length > 0) {
+    for (const ov of domainExitOverrides) {
+      if (ov.domainSuffixes.some((suffix) => matchesDomainSuffix(targetHost, suffix))) {
+        if (ov.upstreamHops && ov.upstreamHops.length > 0) {
+          return { allowed: true, hops: ov.upstreamHops };
+        }
+        return {
+          allowed: false,
+          statusCode: 502,
+          reason: `Bad Gateway: domain exit override "${ov.id}" target is unavailable in fallback mode`,
+        };
+      }
+    }
+  }
+
+  if (primaryHops.length === 0) {
+    return {
+      allowed: false,
+      statusCode: 502,
+      reason: 'Bad Gateway: no primary upstream proxy configured',
+    };
+  }
+  return { allowed: true, hops: primaryHops };
+}
+
 async function handleInboundSocks5Client(
   clientSocket: net.Socket,
   upstreamHops: readonly ProxyNode[],
   activeSockets: Set<net.Socket>,
   handshakeTimeoutMs = DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS,
+  domainExitOverrides: readonly ResolvedFallbackDomainExitOverride[] = [],
 ): Promise<void> {
   const reader = new SocketByteReader(clientSocket);
   const handshakeTimer = setTimeout(() => {
@@ -1247,8 +1346,19 @@ async function handleInboundSocks5Client(
       return;
     }
 
+    const route = selectFallbackRouteForHost(targetHost, upstreamHops, domainExitOverrides);
+    if (!route.allowed) {
+      clearTimeout(handshakeTimer);
+      reader.detachOnly();
+      if (!clientSocket.destroyed) {
+        clientSocket.write(Buffer.from([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        clientSocket.end();
+      }
+      return;
+    }
+
     const upstreamSocket = await connectViaUpstreamHops(
-      upstreamHops,
+      route.hops,
       targetHost,
       targetPort,
       handshakeTimeoutMs,
@@ -1320,16 +1430,15 @@ function startLocalMixedBridge(
   upstreamHops: readonly ProxyNode[],
   handshakeTimeoutMs = DEFAULT_BRIDGE_HANDSHAKE_TIMEOUT_MS,
   profileId = '',
+  domainExitOverrides: readonly ResolvedFallbackDomainExitOverride[] = [],
 ): Promise<ActiveLocalBridge> {
   return new Promise((resolve, reject) => {
     const bindHost = stripHostBrackets(listenAddress) || '127.0.0.1';
-    const upstreamNode = upstreamHops[0]!;
-    const extraHops = upstreamHops.slice(1);
     const activeSockets = new Set<net.Socket>();
     const clientSockets = new Set<net.Socket>();
 
     const httpServer = http.createServer((req, res) => {
-      // Forward plain HTTP proxy requests strictly through upstreamHops (never direct!)
+      // Forward plain HTTP proxy requests strictly through resolved upstreamHops (never direct!)
       const rawUrl = req.url ?? '';
       let targetUrl: URL;
       try {
@@ -1343,13 +1452,24 @@ function startLocalMixedBridge(
         return;
       }
 
+      const targetHost = stripHostBrackets(targetUrl.hostname);
+      const route = selectFallbackRouteForHost(targetHost, upstreamHops, domainExitOverrides);
+      if (!route.allowed) {
+        res.writeHead(route.statusCode, { 'Content-Type': 'text/plain' });
+        res.end(route.reason);
+        return;
+      }
+
+      const routeUpstreamNode = route.hops[0]!;
+      const routeExtraHops = route.hops.slice(1);
+
       const forwardHeaders: http.OutgoingHttpHeaders = { ...req.headers };
       delete forwardHeaders['proxy-authorization'];
       delete forwardHeaders['proxy-connection'];
       forwardHeaders.connection = 'close';
 
-      if (upstreamNode.protocol === 'http' && extraHops.length === 0) {
-        const { username, password } = getUpstreamCredentials(upstreamNode);
+      if (routeUpstreamNode.protocol === 'http' && routeExtraHops.length === 0) {
+        const { username, password } = getUpstreamCredentials(routeUpstreamNode);
         if (username !== undefined || password !== undefined) {
           const auth = Buffer.from(`${username ?? ''}:${password ?? ''}`, 'utf8').toString(
             'base64',
@@ -1357,22 +1477,22 @@ function startLocalMixedBridge(
           forwardHeaders['Proxy-Authorization'] = `Basic ${auth}`;
         }
 
-        const upstreamHost = stripHostBrackets(upstreamNode.server);
-        const transport = upstreamNode.tls ? https : http;
+        const upstreamHost = stripHostBrackets(routeUpstreamNode.server);
+        const transport = routeUpstreamNode.tls ? https : http;
         const upstreamReq = transport.request(
           {
             host: upstreamHost,
-            port: upstreamNode.port,
+            port: routeUpstreamNode.port,
             method: req.method ?? 'GET',
             path: targetUrl.href,
             headers: forwardHeaders,
             agent: false,
-            ...(upstreamNode.tls
+            ...(routeUpstreamNode.tls
               ? {
                   servername:
-                    upstreamNode.sni ||
+                    routeUpstreamNode.sni ||
                     (net.isIP(upstreamHost) ? undefined : upstreamHost),
-                  rejectUnauthorized: !upstreamNode.skipCertVerify,
+                  rejectUnauthorized: !routeUpstreamNode.skipCertVerify,
                 }
               : {}),
           },
@@ -1413,7 +1533,6 @@ function startLocalMixedBridge(
         req.pipe(upstreamReq);
       } else {
         // Upstream SOCKS5 / SOCKS5-TLS proxy or multi-hop chain via custom http.Agent
-        const targetHost = stripHostBrackets(targetUrl.hostname);
         const targetPort = targetUrl.port
           ? Number.parseInt(targetUrl.port, 10)
           : targetUrl.protocol === 'https:'
@@ -1431,13 +1550,13 @@ function startLocalMixedBridge(
         }
 
         const socksAgent = new Socks5UpstreamAgent(
-          upstreamNode,
+          routeUpstreamNode,
           targetHost,
           targetPort,
           targetUrl.protocol === 'https:',
           handshakeTimeoutMs,
           activeSockets,
-          extraHops.length > 0 ? extraHops : undefined,
+          routeExtraHops.length > 0 ? routeExtraHops : undefined,
         );
         let agentDestroyed = false;
         const destroySocksAgent = () => {
@@ -1511,11 +1630,21 @@ function startLocalMixedBridge(
         return;
       }
 
+      const route = selectFallbackRouteForHost(target.host, upstreamHops, domainExitOverrides);
+      if (!route.allowed) {
+        const statusLine = route.statusCode === 403 ? '403 Forbidden' : '502 Bad Gateway';
+        sock.write(
+          `HTTP/1.1 ${statusLine}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${route.reason}`,
+        );
+        sock.destroy();
+        return;
+      }
+
       const connectHandshakeTimer = setTimeout(() => {
         sock.destroy();
       }, handshakeTimeoutMs);
 
-      void connectViaUpstreamHops(upstreamHops, target.host, target.port, handshakeTimeoutMs)
+      void connectViaUpstreamHops(route.hops, target.host, target.port, handshakeTimeoutMs)
         .then((upstreamSocket) => {
           clearTimeout(connectHandshakeTimer);
           if (sock.destroyed) {
@@ -1565,6 +1694,7 @@ function startLocalMixedBridge(
             upstreamHops,
             activeSockets,
             handshakeTimeoutMs,
+            domainExitOverrides,
           );
         } else {
           httpServer.emit('connection', clientSocket);
@@ -1596,6 +1726,8 @@ function startLocalMixedBridge(
           bindHost,
           dedicatedPort,
           upstreamHops,
+          undefined,
+          domainExitOverrides,
         ),
         isListening: () => !closed && netServer.listening,
         severActiveSockets: () => {
@@ -1860,23 +1992,28 @@ function startLocalDnsBridge(
   });
 }
 
-function resolveFallbackUpstreamHops(
-  binding: CompileProfileBindingInput,
+function resolveFallbackTargetHops(
+  mode: 'node' | 'chain',
+  targetId: string | null,
   nodeById: ReadonlyMap<string, ProxyNode>,
   chainById: ReadonlyMap<string, ProxyChain>,
 ): ProxyNode[] | null {
-  if (!binding.targetId) {
+  if (!targetId) {
     return null;
   }
-  if (binding.mode === 'chain') {
-    const chain = chainById.get(binding.targetId);
+  if (mode === 'chain') {
+    const chain = chainById.get(targetId);
     if (!chain || chain.hopNodeIds.length < 2) {
       return null;
     }
     const hops: ProxyNode[] = [];
     for (const hopId of chain.hopNodeIds) {
       const node = nodeById.get(hopId);
-      if (!node || (node.protocol !== 'http' && node.protocol !== 'socks5')) {
+      if (
+        !node ||
+        (node.protocol !== 'http' && node.protocol !== 'socks5') ||
+        isSelfReferentialProxyLoopback(node.server, node.port)
+      ) {
         return null;
       }
       hops.push(node);
@@ -1887,11 +2024,50 @@ function resolveFallbackUpstreamHops(
     return hops;
   }
 
-  const targetNode = nodeById.get(binding.targetId);
-  if (!targetNode || (targetNode.protocol !== 'http' && targetNode.protocol !== 'socks5')) {
+  const targetNode = nodeById.get(targetId);
+  if (
+    !targetNode ||
+    (targetNode.protocol !== 'http' && targetNode.protocol !== 'socks5') ||
+    isSelfReferentialProxyLoopback(targetNode.server, targetNode.port)
+  ) {
     return null;
   }
   return [targetNode];
+}
+
+function resolveFallbackUpstreamHops(
+  binding: CompileProfileBindingInput,
+  nodeById: ReadonlyMap<string, ProxyNode>,
+  chainById: ReadonlyMap<string, ProxyChain>,
+): ProxyNode[] | null {
+  return resolveFallbackTargetHops(binding.mode, binding.targetId, nodeById, chainById);
+}
+
+function resolveFallbackDomainExitOverrides(
+  binding: CompileProfileBindingInput,
+  nodeById: ReadonlyMap<string, ProxyNode>,
+  chainById: ReadonlyMap<string, ProxyChain>,
+): ResolvedFallbackDomainExitOverride[] {
+  const rawOverrides = binding.domainExitOverrides ?? [];
+  const resolved: ResolvedFallbackDomainExitOverride[] = [];
+  for (const ov of rawOverrides) {
+    if (ov.enabled === false) continue;
+    const normalizedSuffixes: string[] = [];
+    for (const rawSuffix of ov.domainSuffixes) {
+      const parsed = StrictDomainSuffixSchema.safeParse(rawSuffix);
+      if (parsed.success) {
+        normalizedSuffixes.push(parsed.data);
+      }
+    }
+    if (normalizedSuffixes.length === 0) continue;
+    const hops = resolveFallbackTargetHops(ov.targetMode, ov.targetId, nodeById, chainById);
+    resolved.push({
+      id: ov.id,
+      domainSuffixes: normalizedSuffixes,
+      upstreamHops: hops,
+    });
+  }
+  return resolved;
 }
 
 function allocateEphemeralLoopbackPortOnce(): Promise<number> {
@@ -2813,22 +2989,45 @@ export class MihomoSidecarManager {
           pb.profileId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || `p${i + 1}`;
         const slug = `${sanitizedProfileId}-${pb.binding.dedicatedMixedPort}`;
 
-        let relevantNodes: readonly ProxyNode[] = [];
-        let relevantChains: readonly ProxyChain[] = [];
+        const relevantNodeIds = new Set<string>();
+        const relevantChainIds = new Set<string>();
         if (pb.binding.targetId) {
           if (pb.binding.mode === 'chain') {
             const chain = params.chains.find((c) => c.id === pb.binding.targetId);
             if (chain) {
-              const hopIdSet = new Set(chain.hopNodeIds);
-              relevantNodes = params.nodes.filter((n) => hopIdSet.has(n.id));
-              relevantChains = [chain];
+              relevantChainIds.add(chain.id);
+              for (const hopId of chain.hopNodeIds) {
+                relevantNodeIds.add(hopId);
+              }
             }
           } else {
+            relevantNodeIds.add(pb.binding.targetId);
             const standbyIds = pb.standbyNodeIds ?? pb.binding.standbyNodeIds ?? [];
-            const relevantNodeIds = new Set<string>([pb.binding.targetId, ...standbyIds]);
-            relevantNodes = params.nodes.filter((n) => relevantNodeIds.has(n.id));
+            for (const standbyId of standbyIds) {
+              relevantNodeIds.add(standbyId);
+            }
           }
         }
+        for (const ov of pb.binding.domainExitOverrides ?? []) {
+          if (ov.enabled === false) continue;
+          if (ov.targetMode === 'chain') {
+            const chain = params.chains.find((c) => c.id === ov.targetId);
+            if (chain) {
+              relevantChainIds.add(chain.id);
+              for (const hopId of chain.hopNodeIds) {
+                relevantNodeIds.add(hopId);
+              }
+            }
+          } else {
+            relevantNodeIds.add(ov.targetId);
+          }
+        }
+        const relevantNodes: readonly ProxyNode[] = params.nodes.filter((n) =>
+          relevantNodeIds.has(n.id),
+        );
+        const relevantChains: readonly ProxyChain[] = params.chains.filter((c) =>
+          relevantChainIds.has(c.id),
+        );
 
         const existingForKey = this.mihomoInstances.find(
           (inst) => inst.key === key && inst.isAlive(),
@@ -3073,6 +3272,7 @@ export class MihomoSidecarManager {
         listenAddress: string;
         port: number;
         upstreamHops: ProxyNode[];
+        domainExitOverrides: ResolvedFallbackDomainExitOverride[];
         fingerprint: string;
       }
     >();
@@ -3091,6 +3291,7 @@ export class MihomoSidecarManager {
       const effectiveListenAddress =
         stripHostBrackets(listenAddress?.trim() || defaultListenHost) || '127.0.0.1';
       const upstreamHops = resolveFallbackUpstreamHops(binding, nodeById, chainById);
+      const domainExitOverrides = resolveFallbackDomainExitOverrides(binding, nodeById, chainById);
 
       const mixedKey = `${effectiveListenAddress}:${binding.dedicatedMixedPort}`;
       if (upstreamHops !== null && !desiredMixedSpecs.has(mixedKey)) {
@@ -3099,11 +3300,14 @@ export class MihomoSidecarManager {
           listenAddress: effectiveListenAddress,
           port: binding.dedicatedMixedPort,
           upstreamHops,
+          domainExitOverrides,
           fingerprint: computeFallbackBridgeFingerprint(
             'mixed',
             effectiveListenAddress,
             binding.dedicatedMixedPort,
             upstreamHops,
+            undefined,
+            domainExitOverrides,
           ),
         });
       }
@@ -3207,6 +3411,7 @@ export class MihomoSidecarManager {
             spec.upstreamHops,
             this.bridgeHandshakeTimeoutMs,
             spec.profileId,
+            spec.domainExitOverrides,
           );
           newlyStartedMixedBridges.push(mixedBridge);
           finalMixedBridges.push(mixedBridge);

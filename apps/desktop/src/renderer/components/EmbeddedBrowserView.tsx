@@ -10,10 +10,14 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
+  Download,
   ExternalLink,
+  FolderOpen,
   Globe,
   Languages,
   Lock,
@@ -21,6 +25,9 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
+  Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   X,
@@ -28,6 +35,8 @@ import {
 import type {
   ClaudeDeckBridgeApi,
   EmbeddedBrowserBounds,
+  EmbeddedBrowserDownloadItem,
+  EmbeddedBrowserLoadError,
   EmbeddedBrowserRedirectSource,
   EmbeddedBrowserStateSnapshot,
   EmbeddedBrowserTab,
@@ -49,6 +58,7 @@ export interface EmbeddedBrowserViewProps {
   onBrowserStateChange?: (snapshot: EmbeddedBrowserStateSnapshot) => void;
   onOpenIsolatedWindow?: (target: IsolatedWindowTarget) => void;
   onLaunchProfile?: () => void;
+  onVerifyEgress?: (profileId: string) => Promise<void> | void;
 }
 
 const EMPTY_BROWSER_TABS: readonly EmbeddedBrowserTab[] = [];
@@ -140,6 +150,63 @@ function formatRedirectSourceLabel(
   return null;
 }
 
+function formatLoadErrorHeading(
+  category: EmbeddedBrowserLoadError['category'],
+  isEn: boolean,
+): string {
+  switch (category) {
+    case 'proxy-blocked':
+      return isEn ? 'Proxy Exit Blocked' : '代理出口连接被拦截';
+    case 'tls-error':
+      return isEn ? 'TLS Handshake Failed' : 'TLS 安全连接失败';
+    case 'dns-error':
+      return isEn ? 'DNS Lookup Failed' : '域名解析失败';
+    case 'timeout':
+      return isEn ? 'Connection Timed Out' : '连接超时';
+    case 'network-error':
+    default:
+      return isEn ? 'Page Failed to Load' : '页面加载失败';
+  }
+}
+
+function extractErrorHostname(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.host || redactBrowserDisplayUrl(rawUrl);
+  } catch {
+    return redactBrowserDisplayUrl(rawUrl) || rawUrl;
+  }
+}
+
+const COMPLETED_DOWNLOAD_PILL_TTL_MS = 10_000;
+
+function pickLatestManagedDownload(
+  downloads: readonly EmbeddedBrowserDownloadItem[],
+  dismissedIds: ReadonlySet<string>,
+): EmbeddedBrowserDownloadItem | null {
+  if (downloads.length === 0) return null;
+  const progressing = downloads.filter(
+    (d) => d.state === 'progressing' && !dismissedIds.has(d.id),
+  );
+  if (progressing.length > 0) {
+    return progressing.reduce((best, cur) => (cur.startedAt >= best.startedAt ? cur : best));
+  }
+  const completed = downloads.filter((d) => d.state === 'completed' && !dismissedIds.has(d.id));
+  if (completed.length > 0) {
+    const latest = completed.reduce((best, cur) =>
+      (cur.completedAt ?? cur.startedAt) >= (best.completedAt ?? best.startedAt) ? cur : best,
+    );
+    if (latest.completedAt) {
+      const completedMs = Date.parse(latest.completedAt);
+      if (Number.isFinite(completedMs) && Date.now() - completedMs >= COMPLETED_DOWNLOAD_PILL_TTL_MS) {
+        return null;
+      }
+    }
+    return latest;
+  }
+  return null;
+}
+
 function measureStageBounds(el: HTMLElement | null): EmbeddedBrowserBounds {
   if (!el) {
     return { x: 0, y: 0, width: 0, height: 0 };
@@ -164,6 +231,7 @@ export function EmbeddedBrowserView({
   onBrowserStateChange,
   onOpenIsolatedWindow,
   onLaunchProfile,
+  onVerifyEgress,
 }: EmbeddedBrowserViewProps) {
   const { isEn, t } = useUiLanguage();
   const canManageBrowser = typeof api.manageEmbeddedBrowser === 'function';
@@ -178,12 +246,21 @@ export function EmbeddedBrowserView({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showTranslator, setShowTranslator] = useState(false);
   const [browserTranslatorSettingsOpen, setBrowserTranslatorSettingsOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [verifyingExit, setVerifyingExit] = useState(false);
+  const [dismissedDownloadIds, setDismissedDownloadIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [anyDomDialogOpen, setAnyDomDialogOpen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.querySelector('dialog[open]')) : false,
   );
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const findBarRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const tabButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const urlFocusedRef = useRef(false);
   urlFocusedRef.current = urlFocused;
@@ -193,6 +270,7 @@ export function EmbeddedBrowserView({
   onBrowserStateChangeRef.current = onBrowserStateChange;
   const lastViewportKeyRef = useRef<string>('');
   const markingReadTabIdRef = useRef<string | null>(null);
+  const prevNativeFindActiveRef = useRef(false);
 
   // Sync controlled browserState prop when matching profile
   useEffect(() => {
@@ -214,6 +292,15 @@ export function EmbeddedBrowserView({
     return tabs[tabs.length - 1] ?? null;
   }, [snapshot?.activeTabId, tabs]);
 
+  const activeLoadError = activeTab?.loadError ?? null;
+  const activeZoomFactor = activeTab?.zoomFactor ?? 1;
+  const showZoomBadge = Boolean(activeTab && Math.abs(activeZoomFactor - 1) > 0.01);
+
+  const visibleDownload = useMemo(
+    () => pickLatestManagedDownload(snapshot?.downloads ?? [], dismissedDownloadIds),
+    [snapshot?.downloads, dismissedDownloadIds],
+  );
+
   const applySnapshot = useCallback((next: EmbeddedBrowserStateSnapshot) => {
     if (next.profileId !== profileIdRef.current) return;
     setInternalSnapshot(next);
@@ -223,6 +310,10 @@ export function EmbeddedBrowserView({
   // Initial fetch & subscription for standalone or live updates
   useEffect(() => {
     setErrorMessage(null);
+    setFindOpen(false);
+    setFindQuery('');
+    setDismissedDownloadIds(new Set());
+    prevNativeFindActiveRef.current = false;
     lastViewportKeyRef.current = '';
     markingReadTabIdRef.current = null;
     if (!canManageBrowser) {
@@ -304,12 +395,78 @@ export function EmbeddedBrowserView({
     };
   }, []);
 
+  // Sync native WebContentsView Cmd+F / Escape findState transitions into React find bar
+  const nativeFindActive = Boolean(snapshot?.findState?.active);
+  useEffect(() => {
+    const wasActive = prevNativeFindActiveRef.current;
+    prevNativeFindActiveRef.current = nativeFindActive;
+    if (nativeFindActive && !wasActive) {
+      setFindOpen(true);
+      if (
+        snapshot?.findState?.query &&
+        typeof document !== 'undefined' &&
+        document.activeElement !== findInputRef.current
+      ) {
+        setFindQuery(snapshot.findState.query);
+      }
+    } else if (!nativeFindActive && wasActive) {
+      setFindOpen(false);
+    }
+  }, [nativeFindActive, snapshot?.findState?.query]);
+
+  // Focus & select find input when find bar opens
+  useEffect(() => {
+    if (!findOpen) return;
+    const input = findInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [findOpen]);
+
+  // Close find bar automatically when all tabs are closed
+  useEffect(() => {
+    if (tabs.length === 0 && findOpen) {
+      setFindOpen(false);
+      setFindQuery('');
+    }
+  }, [tabs.length, findOpen]);
+
+  // Auto-dismiss transient download pill 10s after completion
+  useEffect(() => {
+    if (!visibleDownload || visibleDownload.state !== 'completed') {
+      return;
+    }
+    const completedMs = visibleDownload.completedAt
+      ? Date.parse(visibleDownload.completedAt)
+      : Number.NaN;
+    const elapsed = Number.isFinite(completedMs) ? Math.max(0, Date.now() - completedMs) : 0;
+    const remainingMs = Math.max(0, COMPLETED_DOWNLOAD_PILL_TTL_MS - elapsed);
+    const targetId = visibleDownload.id;
+    const timer = globalThis.setTimeout(() => {
+      setDismissedDownloadIds((prev) => {
+        if (prev.has(targetId)) return prev;
+        const next = new Set(prev);
+        next.add(targetId);
+        return next;
+      });
+    }, remainingMs);
+    return () => {
+      globalThis.clearTimeout(timer);
+    };
+  }, [visibleDownload]);
+
+  const showFindBar = Boolean(
+    findOpen && isInstanceRunning && tabs.length > 0 && !activeLoadError,
+  );
+
   const shouldShowNativeViewport = Boolean(
     isVisible &&
       isInstanceRunning &&
       !hasModalOverlay &&
       !browserTranslatorSettingsOpen &&
       !anyDomDialogOpen &&
+      !activeLoadError &&
       tabs.length > 0,
   );
 
@@ -318,9 +475,23 @@ export function EmbeddedBrowserView({
       if (!canManageBrowser) return;
       const effectiveVisible =
         forceVisibleOverride !== undefined ? forceVisibleOverride : shouldShowNativeViewport;
-      const bounds = effectiveVisible
+      const rawBounds = effectiveVisible
         ? measureStageBounds(stageRef.current)
         : { x: 0, y: 0, width: 0, height: 0 };
+      let bounds = rawBounds;
+      if (effectiveVisible && showFindBar) {
+        const measuredFindHeight = findBarRef.current
+          ? Math.ceil(findBarRef.current.getBoundingClientRect().height)
+          : 0;
+        const topInset = measuredFindHeight > 0 ? measuredFindHeight + 12 : 44;
+        if (rawBounds.height > topInset) {
+          bounds = {
+            ...rawBounds,
+            y: Math.min(16384, rawBounds.y + topInset),
+            height: Math.max(0, rawBounds.height - topInset),
+          };
+        }
+      }
       const viewportKey = `${profile.id}|${effectiveVisible ? '1' : '0'}|${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
       if (lastViewportKeyRef.current === viewportKey) {
         return;
@@ -339,13 +510,13 @@ export function EmbeddedBrowserView({
           }
         });
     },
-    [api, canManageBrowser, profile.id, shouldShowNativeViewport],
+    [api, canManageBrowser, profile.id, shouldShowNativeViewport, showFindBar],
   );
 
-  // Synchronously update or hide native WebContentsView before paint on view switch, modal open, or layout shift
+  // Synchronously update or hide native WebContentsView before paint on view switch, modal open, error card, find bar, or layout shift
   useLayoutEffect(() => {
     syncViewportBounds();
-  }, [syncViewportBounds, showTranslator, errorMessage, layoutShiftKey]);
+  }, [syncViewportBounds, showTranslator, errorMessage, layoutShiftKey, showFindBar, activeLoadError]);
 
   // Guarantee native WebContentsView hides immediately when switching profiles or unmounting
   useLayoutEffect(() => {
@@ -568,6 +739,213 @@ export function EmbeddedBrowserView({
     void handleNavAction('goto', resolvedUrl);
   };
 
+  const handleFindInPage = async (
+    query: string,
+    options?: { findForward?: boolean; findNext?: boolean },
+  ) => {
+    if (!canManageBrowser || !activeTab) return;
+    try {
+      const next = await api.manageEmbeddedBrowser({
+        action: 'find-in-page',
+        profileId: profile.id,
+        tabId: activeTab.tabId,
+        findQuery: query,
+        ...(options?.findForward !== undefined ? { findForward: options.findForward } : {}),
+        ...(options?.findNext !== undefined ? { findNext: options.findNext } : {}),
+      });
+      applySnapshot(next);
+    } catch (err) {
+      setErrorMessage(formatBridgeErrorMessage(err));
+    }
+  };
+
+  const handleCloseFind = async () => {
+    setFindOpen(false);
+    if (!canManageBrowser) return;
+    try {
+      const next = await api.manageEmbeddedBrowser({
+        action: 'stop-find-in-page',
+        profileId: profile.id,
+        ...(activeTab ? { tabId: activeTab.tabId } : {}),
+      });
+      applySnapshot(next);
+    } catch {
+      // Non-fatal on close
+    }
+  };
+
+  const handleZoom = async (zoomDelta: 'in' | 'out' | 'reset') => {
+    if (!canManageBrowser || !activeTab) return;
+    try {
+      const next = await api.manageEmbeddedBrowser({
+        action: 'set-zoom',
+        profileId: profile.id,
+        tabId: activeTab.tabId,
+        zoomDelta,
+      });
+      applySnapshot(next);
+    } catch (err) {
+      setErrorMessage(formatBridgeErrorMessage(err));
+    }
+  };
+
+  const handleDownloadAction = async (
+    action: 'reveal-download' | 'push-download-to-vm',
+    downloadId: string,
+  ) => {
+    if (!canManageBrowser) return;
+    try {
+      const next = await api.manageEmbeddedBrowser({
+        action,
+        profileId: profile.id,
+        downloadId,
+      });
+      applySnapshot(next);
+    } catch (err) {
+      setErrorMessage(formatBridgeErrorMessage(err));
+    }
+  };
+
+  const handleDismissDownloadPill = (downloadId: string) => {
+    setDismissedDownloadIds((prev) => {
+      if (prev.has(downloadId)) return prev;
+      const next = new Set(prev);
+      next.add(downloadId);
+      return next;
+    });
+  };
+
+  const handleVerifyExitFromError = async () => {
+    if (verifyingExit) return;
+    setVerifyingExit(true);
+    try {
+      if (onVerifyEgress) {
+        await onVerifyEgress(profile.id);
+      } else if (typeof api.verifyProfileEgress === 'function') {
+        await api.verifyProfileEgress(profile.id);
+      }
+    } catch (err) {
+      setErrorMessage(
+        formatBridgeErrorMessage(err, t('出口核验失败', 'Failed to verify exit')),
+      );
+    } finally {
+      setVerifyingExit(false);
+    }
+  };
+
+  // Browser keyboard shortcuts while view is active & unobstructed
+  const shortcutHandlersRef = useRef({
+    activeTab,
+    activeLoadError,
+    findOpen,
+    openNewTab: () => void handleOpenTab({ url: DEFAULT_NEW_TAB_URL }),
+    closeActiveTab: (tabId: string) => void handleCloseTab(tabId),
+    reloadActiveTab: () => void handleNavAction('reload'),
+    zoom: (delta: 'in' | 'out' | 'reset') => void handleZoom(delta),
+    closeFind: () => void handleCloseFind(),
+  });
+  shortcutHandlersRef.current = {
+    activeTab,
+    activeLoadError,
+    findOpen,
+    openNewTab: () => void handleOpenTab({ url: DEFAULT_NEW_TAB_URL }),
+    closeActiveTab: (tabId: string) => void handleCloseTab(tabId),
+    reloadActiveTab: () => void handleNavAction('reload'),
+    zoom: (delta: 'in' | 'out' | 'reset') => void handleZoom(delta),
+    closeFind: () => void handleCloseFind(),
+  };
+
+  useEffect(() => {
+    if (
+      !isVisible ||
+      !isInstanceRunning ||
+      hasModalOverlay ||
+      anyDomDialogOpen ||
+      browserTranslatorSettingsOpen
+    ) {
+      return;
+    }
+
+    const handleGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        target.closest('.eb-translator-slot') &&
+        (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')
+      ) {
+        return;
+      }
+
+      const current = shortcutHandlersRef.current;
+
+      if (e.key === 'Escape' && current.findOpen) {
+        e.preventDefault();
+        current.closeFind();
+        return;
+      }
+
+      const hasMod = (e.metaKey || e.ctrlKey) && !e.altKey;
+      if (!hasMod) return;
+
+      const lower = e.key.toLowerCase();
+      if (!e.shiftKey && lower === 't') {
+        e.preventDefault();
+        current.openNewTab();
+        return;
+      }
+      if (!e.shiftKey && lower === 'w' && current.activeTab) {
+        e.preventDefault();
+        current.closeActiveTab(current.activeTab.tabId);
+        return;
+      }
+      if (!e.shiftKey && lower === 'l') {
+        e.preventDefault();
+        urlInputRef.current?.focus();
+        urlInputRef.current?.select();
+        return;
+      }
+      if (lower === 'r' && current.activeTab) {
+        e.preventDefault();
+        current.reloadActiveTab();
+        return;
+      }
+      if (!e.shiftKey && lower === 'f' && current.activeTab && !current.activeLoadError) {
+        e.preventDefault();
+        setFindOpen(true);
+        if (findInputRef.current) {
+          findInputRef.current.focus();
+          findInputRef.current.select();
+        }
+        return;
+      }
+      if ((e.key === '=' || e.key === '+') && current.activeTab) {
+        e.preventDefault();
+        current.zoom('in');
+        return;
+      }
+      if ((e.key === '-' || e.key === '_') && current.activeTab) {
+        e.preventDefault();
+        current.zoom('out');
+        return;
+      }
+      if (e.key === '0' && current.activeTab) {
+        e.preventDefault();
+        current.zoom('reset');
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+    };
+  }, [
+    anyDomDialogOpen,
+    browserTranslatorSettingsOpen,
+    hasModalOverlay,
+    isInstanceRunning,
+    isVisible,
+  ]);
+
   const handleTablistKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (tabs.length <= 1) return;
     const currentIdx = Math.max(
@@ -625,6 +1003,18 @@ export function EmbeddedBrowserView({
                 key={tab.tabId}
                 className={selected ? 'eb-tab eb-tab--active' : 'eb-tab'}
                 data-testid={`embedded-browser-tab-${tab.tabId}`}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                  }
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleCloseTab(tab.tabId);
+                  }
+                }}
               >
                 <button
                   ref={(el) => {
@@ -762,6 +1152,7 @@ export function EmbeddedBrowserView({
 
         <form className="eb-navbar__address-form" onSubmit={handleAddressSubmit}>
           <input
+            ref={urlInputRef}
             type="text"
             className="input input--mono eb-navbar__url-input"
             data-testid="embedded-browser-url-input"
@@ -782,6 +1173,71 @@ export function EmbeddedBrowserView({
         </form>
 
         <div className="eb-navbar__right">
+          {visibleDownload ? (
+            <div
+              className="eb-download-pill"
+              data-testid="eb-download-pill"
+              role="status"
+              aria-live="polite"
+            >
+              <Download size={11} className="eb-download-pill__icon" aria-hidden="true" />
+              <span className="eb-download-pill__name" title={visibleDownload.fileName}>
+                {visibleDownload.fileName}
+              </span>
+              {visibleDownload.state === 'progressing' ? (
+                <span className="eb-download-pill__pct mono" data-testid="eb-download-progress">
+                  {visibleDownload.totalBytes > 0
+                    ? `${Math.min(100, Math.round((visibleDownload.receivedBytes / visibleDownload.totalBytes) * 100))}%`
+                    : '…'}
+                </span>
+              ) : (
+                <span className="eb-download-pill__actions">
+                  <button
+                    type="button"
+                    className="eb-download-pill__btn"
+                    data-testid="eb-download-reveal-btn"
+                    title={t('在访达中显示', 'Reveal in Finder')}
+                    onClick={() => void handleDownloadAction('reveal-download', visibleDownload.id)}
+                  >
+                    <FolderOpen size={11} aria-hidden="true" />
+                    {t('访达显示', 'Reveal')}
+                  </button>
+                  <button
+                    type="button"
+                    className="eb-download-pill__btn"
+                    data-testid="eb-download-push-vm-btn"
+                    title={t('传入虚拟机下载目录', 'Push to VM Downloads')}
+                    onClick={() =>
+                      void handleDownloadAction('push-download-to-vm', visibleDownload.id)
+                    }
+                  >
+                    <Send size={11} aria-hidden="true" />
+                    {t('传入虚拟机', 'To VM')}
+                  </button>
+                  <button
+                    type="button"
+                    className="eb-download-pill__dismiss"
+                    data-testid="eb-download-dismiss-btn"
+                    aria-label={t('关闭下载提示', 'Dismiss download pill')}
+                    onClick={() => handleDismissDownloadPill(visibleDownload.id)}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </span>
+              )}
+            </div>
+          ) : null}
+          {showZoomBadge ? (
+            <button
+              type="button"
+              className="pill-btn eb-zoom-pill mono"
+              data-testid="eb-zoom-pill"
+              title={t('重置缩放为 100% (⌘0)', 'Reset zoom to 100% (⌘0)')}
+              onClick={() => void handleZoom('reset')}
+            >
+              {Math.round(activeZoomFactor * 100)}%
+            </button>
+          ) : null}
           <button
             type="button"
             className="pill-btn"
@@ -851,6 +1307,85 @@ export function EmbeddedBrowserView({
         className="embedded-browser-stage"
         data-testid="embedded-browser-stage"
       >
+        {showFindBar ? (
+          <div
+            ref={findBarRef}
+            className="eb-find-bar"
+            data-testid="eb-find-bar"
+            role="search"
+            aria-label={t('页内查找', 'Find in page')}
+          >
+            <Search size={12} className="eb-find-bar__icon" aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              type="text"
+              className="eb-find-bar__input"
+              data-testid="eb-find-input"
+              aria-label={t('页内查找关键字', 'Find in page query')}
+              placeholder={t('页内查找…', 'Find in page…')}
+              value={findQuery}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setFindQuery(nextVal);
+                void handleFindInPage(nextVal, { findForward: true, findNext: false });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleFindInPage(findQuery, {
+                    findForward: !e.shiftKey,
+                    findNext: true,
+                  });
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  void handleCloseFind();
+                }
+              }}
+            />
+            {findQuery.trim().length > 0 ? (
+              <span className="eb-find-bar__count mono" data-testid="eb-find-count">
+                {snapshot?.findState?.activeMatchOrdinal ?? 0}/{snapshot?.findState?.matches ?? 0}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="eb-find-bar__btn"
+              data-testid="eb-find-prev-btn"
+              aria-label={t('上一个匹配', 'Previous match')}
+              title={t('上一个匹配 (Shift+Enter)', 'Previous match (Shift+Enter)')}
+              disabled={!findQuery.trim()}
+              onClick={() =>
+                void handleFindInPage(findQuery, { findForward: false, findNext: true })
+              }
+            >
+              <ArrowUp size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="eb-find-bar__btn"
+              data-testid="eb-find-next-btn"
+              aria-label={t('下一个匹配', 'Next match')}
+              title={t('下一个匹配 (Enter)', 'Next match (Enter)')}
+              disabled={!findQuery.trim()}
+              onClick={() =>
+                void handleFindInPage(findQuery, { findForward: true, findNext: true })
+              }
+            >
+              <ArrowDown size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="eb-find-bar__btn"
+              data-testid="eb-find-close-btn"
+              aria-label={t('关闭查找栏', 'Close find bar')}
+              title={t('关闭 (Esc)', 'Close (Esc)')}
+              onClick={() => void handleCloseFind()}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
+
         {!isInstanceRunning ? (
           <div className="eb-speed-dial" data-testid="embedded-browser-stopped-overlay">
             <div className="eb-speed-dial__card">
@@ -918,6 +1453,46 @@ export function EmbeddedBrowserView({
                 <Globe size={14} aria-hidden="true" />
                 {t('检测出口 IP', 'Check IP')}
               </button>
+            </div>
+          </div>
+        ) : activeLoadError ? (
+          <div className="eb-stage-backdrop" data-testid="eb-error-card">
+            <div className="eb-error-card" role="alert">
+              <div className="eb-error-card__icon" aria-hidden="true">
+                <ShieldAlert size={22} />
+              </div>
+              <h3 className="eb-error-card__title">
+                {formatLoadErrorHeading(activeLoadError.category, isEn)}
+              </h3>
+              <p className="eb-error-card__meta mono" data-testid="eb-error-meta">
+                {extractErrorHostname(activeLoadError.failedUrl)} ·{' '}
+                {activeLoadError.errorDescription} · :
+                {snapshot?.proxyPort ?? profile.proxy.dedicatedMixedPort}
+              </p>
+              <div className="eb-error-card__actions">
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  data-testid="eb-error-retry-btn"
+                  disabled={busyAction || isProfileBusy}
+                  onClick={() => void handleNavAction('reload')}
+                >
+                  <RotateCw size={12} aria-hidden="true" />
+                  {t('重试', 'Retry')}
+                </button>
+                {onVerifyEgress || typeof api.verifyProfileEgress === 'function' ? (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    data-testid="eb-error-verify-btn"
+                    disabled={verifyingExit || isProfileBusy}
+                    onClick={() => void handleVerifyExitFromError()}
+                  >
+                    <ShieldCheck size={12} aria-hidden="true" />
+                    {verifyingExit ? t('核验中…', 'Verifying…') : t('核验出口', 'Verify Exit')}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : (

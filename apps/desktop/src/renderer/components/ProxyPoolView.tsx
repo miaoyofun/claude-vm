@@ -38,6 +38,7 @@ import {
   type ClaudeDeckBridgeApi,
   type DefaultProxyProtocol,
   type ImportProxyContentInput,
+  type IpReputationClass,
   type LocalProxyClientDiscovery,
   type MihomoInstallInfo,
   type ParsedAutoProxyLine,
@@ -61,6 +62,26 @@ export interface ProxyPoolViewProps {
 const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB strict client-side guard
 const INITIAL_RENDER_ROW_CAP = 200;
 const LARGE_QUICK_PASTE_CHAR_THRESHOLD = 2000;
+
+function formatNodeIpClassPill(
+  ipClass: IpReputationClass | undefined,
+  isEn: boolean,
+): { label: string; warn: boolean } | null {
+  switch (ipClass) {
+    case 'residential-isp':
+      return { label: isEn ? 'Res' : '住宅', warn: false };
+    case 'mobile':
+      return { label: isEn ? 'Mob' : '移动', warn: false };
+    case 'business':
+      return { label: isEn ? 'Biz' : '商宽', warn: false };
+    case 'datacenter-hosting':
+      return { label: isEn ? 'DC' : '机房', warn: true };
+    case 'proxy-vpn':
+      return { label: isEn ? 'VPN' : '代理', warn: true };
+    default:
+      return null;
+  }
+}
 
 const AUTO_FORMAT_EXAMPLES_ZH = [
   '198.51.100.1:8000:账号:密码',
@@ -2110,31 +2131,51 @@ export function ProxyPoolView({
                   </td>
                 </tr>
               ) : (
-                visibleProxyNodes.map((node) => (
-                  <tr key={node.id}>
-                    <th scope="row">
-                      <div className="cell-stack" style={{ gap: '0.25rem' }}>
-                        <span>{node.name}</span>
-                        {node.verifiedCountryCode || node.verifiedTimezone ? (
-                          <div className="badge-row">
-                            <span
-                              className="badge badge--ok mono"
-                              data-testid={`node-verified-geo-${node.id}`}
-                              title={
-                                node.verifiedExitIp
-                                  ? `Verified Exit IP: ${node.verifiedExitIp}`
-                                  : undefined
-                              }
-                            >
-                              <Globe size={10} aria-hidden="true" />
-                              {[node.verifiedCountryCode, node.verifiedTimezone]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </span>
-                          </div>
-                        ) : null}
-                      </div>
-                    </th>
+                visibleProxyNodes.map((node) => {
+                  const ipClassPill = formatNodeIpClassPill(node.ipClass, isEn);
+                  const hasGeoMeta = Boolean(node.verifiedCountryCode || node.verifiedTimezone);
+                  return (
+                    <tr key={node.id}>
+                      <th scope="row">
+                        <div className="cell-stack" style={{ gap: '0.25rem' }}>
+                          <span>{node.name}</span>
+                          {hasGeoMeta || ipClassPill ? (
+                            <div className="badge-row">
+                              {hasGeoMeta ? (
+                                <span
+                                  className="badge badge--ok mono"
+                                  data-testid={`node-verified-geo-${node.id}`}
+                                  title={
+                                    node.verifiedExitIp
+                                      ? `Verified Exit IP: ${node.verifiedExitIp}`
+                                      : undefined
+                                  }
+                                >
+                                  <Globe size={10} aria-hidden="true" />
+                                  {[node.verifiedCountryCode, node.verifiedTimezone]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </span>
+                              ) : null}
+                              {ipClassPill ? (
+                                <span
+                                  className={
+                                    ipClassPill.warn
+                                      ? 'ip-class-pill ip-class-pill--warn'
+                                      : 'ip-class-pill'
+                                  }
+                                  data-testid={`node-ip-class-${node.id}`}
+                                  title={[node.ispOrg, node.ipClass, node.reputationRisk]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                >
+                                  {ipClassPill.label}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      </th>
                     <td data-label={t('协议', 'Protocol')}>
                       <span className="badge badge--cyan">{node.protocol.toUpperCase()}</span>
                     </td>
@@ -2179,8 +2220,9 @@ export function ProxyPoolView({
                         <span className="badge">{t('未测速', 'Unprobed')}</span>
                       )}
                     </td>
-                  </tr>
-                ))
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

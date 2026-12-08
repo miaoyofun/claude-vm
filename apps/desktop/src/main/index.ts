@@ -24,11 +24,13 @@ import {
   ExportTranslationHistoryInputSchema,
   GetGuestPackageInfoInputSchema,
   HandoffAccountSessionInputSchema,
+  HostClipboardImageResultSchema,
   IPC_CHANNELS,
   InstallAppUpdateInputSchema,
   ListGuestFilesInputSchema,
   ManageEgressWatchdogInputSchema,
   ManageProfileSnapshotsInputSchema,
+  PasteVncImageInputSchema,
   ProvisionRemoteVpsInputSchema,
   PullGuestFileInputSchema,
   RefreshProxySourceInputSchema,
@@ -80,7 +82,11 @@ import {
 } from './csp.js';
 import { DeckService } from './deck-service.js';
 import { EmbeddedBrowserManager } from './embedded-browser-manager.js';
-import { IsolatedWindowManager } from './isolated-window-manager.js';
+import {
+  IsolatedWindowManager,
+  resolveProfilePartitionDirName,
+  sweepPendingPartitionDeletesSync,
+} from './isolated-window-manager.js';
 import { filterLegacySecretsEnvelopeForDarwin } from './secret-vault.js';
 import {
   registerIsolatedTranslatorIpcHandlers,
@@ -209,6 +215,72 @@ function migrateLegacyDesktopDataIfNeeded(targetDataDir: string): void {
     }
   } catch {
     // Best-effort non-fatal migration from legacy claudedeck-desktop directory
+  }
+}
+
+export function sweepPendingProfilePartitionsBeforeSessionInit(
+  userDataDir: string,
+  dataDir: string,
+): { removed: string[]; remaining: string[] } {
+  const candidates = [
+    path.join(dataDir, 'state.json'),
+    path.join(dataDir, 'state.json.bak'),
+    path.join(dataDir, 'deck-state.json'),
+  ];
+  let sawAnyStateFile = false;
+  let parsedState: { profiles?: unknown } | null = null;
+
+  for (const candidatePath of candidates) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidatePath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      continue;
+    }
+    sawAnyStateFile = true;
+    try {
+      const raw = fs.readFileSync(candidatePath, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedState = parsed as { profiles?: unknown };
+        break;
+      }
+    } catch {
+      // Try next fallback state file
+    }
+  }
+
+  // If state files exist on disk but none could be parsed safely, defer sweeping until state recovers.
+  if (sawAnyStateFile && parsedState === null) {
+    return { removed: [], remaining: [] };
+  }
+
+  const livePartitionNames = new Set<string>();
+  if (parsedState && Array.isArray(parsedState.profiles)) {
+    for (const rawProfile of parsedState.profiles) {
+      if (!rawProfile || typeof rawProfile !== 'object' || Array.isArray(rawProfile)) {
+        continue;
+      }
+      const id = (rawProfile as { id?: unknown }).id;
+      const partitionEpoch = (rawProfile as { partitionEpoch?: unknown }).partitionEpoch;
+      if (typeof id === 'string' && id.trim().length > 0) {
+        livePartitionNames.add(
+          resolveProfilePartitionDirName(
+            id.trim(),
+            typeof partitionEpoch === 'number' ? partitionEpoch : 0,
+          ),
+        );
+      }
+    }
+  }
+
+  try {
+    return sweepPendingPartitionDeletesSync(userDataDir, livePartitionNames);
+  } catch {
+    return { removed: [], remaining: [] };
   }
 }
 
@@ -741,6 +813,31 @@ function registerIpcHandlers(
     },
   );
   ipcMain.handle(
+    IPC_CHANNELS.RUNTIME_PASTE_VNC_IMAGE,
+    async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_PASTE_VNC_IMAGE}".`,
+        );
+      }
+      const parsed = PasteVncImageInputSchema.parse(rawInput);
+      const isMain = Boolean(
+        mainWindow &&
+          !mainWindow.isDestroyed() &&
+          event.senderFrame === mainWindow.webContents.mainFrame,
+      );
+      if (!isMain) {
+        const auxProfileId = getAuxiliaryProfileIdForFrame(event.senderFrame);
+        if (!auxProfileId || auxProfileId !== parsed.profileId) {
+          throw new Error(
+            `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_PASTE_VNC_IMAGE}".`,
+          );
+        }
+      }
+      return service.pasteImageToVnc(parsed);
+    },
+  );
+  ipcMain.handle(
     IPC_CHANNELS.RUNTIME_STATUS,
     async (event: IpcMainInvokeEvent, profileId: string) => {
       if (
@@ -788,6 +885,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.RUNTIME_LIST_GUEST_FILES,
     async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_LIST_GUEST_FILES}".`,
+        );
+      }
       const parsed = ListGuestFilesInputSchema.parse(rawInput);
       const isMainFrame = Boolean(
         mainWindow &&
@@ -808,6 +910,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.RUNTIME_PULL_GUEST_FILE,
     async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.RUNTIME_PULL_GUEST_FILE}".`,
+        );
+      }
       const parsed = PullGuestFileInputSchema.parse(rawInput);
       const isMainFrame = Boolean(
         mainWindow &&
@@ -935,6 +1042,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.TRANSLATION_TRANSLATE_TEXT,
     async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TRANSLATION_TRANSLATE_TEXT}".`,
+        );
+      }
       const parsed = TranslateTextInputSchema.parse(rawInput);
       const isMainFrame = Boolean(
         mainWindow &&
@@ -955,6 +1067,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.TRANSLATION_GET_STREAM,
     async (event: IpcMainInvokeEvent, profileId: string) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TRANSLATION_GET_STREAM}".`,
+        );
+      }
       const isMainFrame = Boolean(
         mainWindow &&
           !mainWindow.isDestroyed() &&
@@ -974,6 +1091,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.TRANSLATION_CLEAR_STREAM,
     async (event: IpcMainInvokeEvent, profileId: string, clearCache?: boolean) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TRANSLATION_CLEAR_STREAM}".`,
+        );
+      }
       const isMainFrame = Boolean(
         mainWindow &&
           !mainWindow.isDestroyed() &&
@@ -1063,6 +1185,11 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.TRANSLATION_EXPORT_HISTORY,
     async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.TRANSLATION_EXPORT_HISTORY}".`,
+        );
+      }
       const parsed = ExportTranslationHistoryInputSchema.parse(rawInput);
       const isMainFrame = Boolean(
         mainWindow &&
@@ -1178,6 +1305,141 @@ function registerIpcHandlers(
           at: Date.now(),
         };
       }
+    },
+  );
+  const MAX_HOST_CLIPBOARD_PNG_BYTES = 12 * 1024 * 1024;
+  const MAX_HOST_CLIPBOARD_RAW_IMAGE_BYTES = 32 * 1024 * 1024;
+  const hasValidPngSignature = (buf: Buffer): boolean =>
+    buf.byteLength >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a;
+  const parsePngIhdrDimensions = (buf: Buffer): { width: number; height: number } | null => {
+    if (
+      buf.byteLength >= 24 &&
+      hasValidPngSignature(buf) &&
+      buf.subarray(12, 16).toString('ascii') === 'IHDR'
+    ) {
+      return {
+        width: buf.readUInt32BE(16),
+        height: buf.readUInt32BE(20),
+      };
+    }
+    return null;
+  };
+  ipcMain.handle(
+    IPC_CHANNELS.CLIPBOARD_READ_IMAGE_PNG,
+    async (event: IpcMainInvokeEvent) => {
+      if (!isTrustedConsoleOrPopoutFrame(event.senderFrame)) {
+        throw new Error(
+          `Rejected untrusted IPC invocation on channel "${IPC_CHANNELS.CLIPBOARD_READ_IMAGE_PNG}".`,
+        );
+      }
+      const emptyResult = () =>
+        HostClipboardImageResultSchema.parse({
+          hasImage: false,
+          pngBase64: null,
+          width: 0,
+          height: 0,
+          byteLength: 0,
+        });
+      const senderFocused = isSenderBrowserWindowFocused(event);
+      if (!isSmokeTest && !senderFocused) {
+        return emptyResult();
+      }
+
+      const formatPngResult = (
+        pngBuf: Buffer,
+        hintSize?: { width: number; height: number } | null,
+      ) => {
+        if (pngBuf.byteLength === 0) {
+          return emptyResult();
+        }
+        if (pngBuf.byteLength > MAX_HOST_CLIPBOARD_PNG_BYTES) {
+          throw new Error(
+            `Host clipboard PNG exceeds 12 MiB safety limit (${pngBuf.byteLength} bytes).`,
+          );
+        }
+        if (!hasValidPngSignature(pngBuf)) {
+          return emptyResult();
+        }
+        const ihdr = parsePngIhdrDimensions(pngBuf);
+        const resolvedSize =
+          ihdr ??
+          hintSize ??
+          (() => {
+            try {
+              const decoded = nativeImage.createFromBuffer(pngBuf);
+              return decoded.isEmpty() ? { width: 0, height: 0 } : decoded.getSize();
+            } catch {
+              return { width: 0, height: 0 };
+            }
+          })();
+        return HostClipboardImageResultSchema.parse({
+          hasImage: true,
+          pngBase64: pngBuf.toString('base64'),
+          width: Math.max(0, Math.trunc(resolvedSize.width)),
+          height: Math.max(0, Math.trunc(resolvedSize.height)),
+          byteLength: pngBuf.byteLength,
+        });
+      };
+
+      if (typeof clipboard.read === 'function') {
+        const items = await clipboard.read();
+        for (const item of items) {
+          const types = Array.isArray(item?.types) ? item.types : [];
+          const pngType = types.find((t) => t.toLowerCase() === 'image/png');
+          const fallbackImageType =
+            pngType ?? types.find((t) => t.toLowerCase().startsWith('image/'));
+          if (!fallbackImageType) {
+            continue;
+          }
+          const payload = await item.getType(fallbackImageType);
+          if (!payload || typeof (payload as Blob).arrayBuffer !== 'function') {
+            continue;
+          }
+          const blob = payload as Blob;
+          if (fallbackImageType.toLowerCase() === 'image/png') {
+            if (blob.size > MAX_HOST_CLIPBOARD_PNG_BYTES) {
+              throw new Error(
+                `Host clipboard PNG exceeds 12 MiB safety limit (${blob.size} bytes).`,
+              );
+            }
+            const pngBuf = Buffer.from(await blob.arrayBuffer());
+            return formatPngResult(pngBuf);
+          }
+          if (blob.size > MAX_HOST_CLIPBOARD_RAW_IMAGE_BYTES) {
+            throw new Error(
+              `Host clipboard image exceeds safety size limit (${blob.size} bytes).`,
+            );
+          }
+          const rawBuf = Buffer.from(await blob.arrayBuffer());
+          const decoded = nativeImage.createFromBuffer(rawBuf);
+          if (decoded.isEmpty()) {
+            continue;
+          }
+          return formatPngResult(decoded.toPNG(), decoded.getSize());
+        }
+      }
+
+      const legacyReadImage = (
+        clipboard as unknown as {
+          readImage?: () => Electron.NativeImage;
+        }
+      ).readImage;
+      if (typeof legacyReadImage === 'function') {
+        const img = legacyReadImage.call(clipboard);
+        if (img && !img.isEmpty()) {
+          return formatPngResult(img.toPNG(), img.getSize());
+        }
+      }
+
+      return emptyResult();
     },
   );
 
@@ -1483,8 +1745,11 @@ async function runLiveIsolatedWindowSmokeProof(
   await service.closeIsolatedWindow(profile.id);
   let clearPartitionVerified = false;
   const originalClearPartition = isolatedWindowManager.clearProfilePartition.bind(isolatedWindowManager);
-  isolatedWindowManager.clearProfilePartition = async (targetProfileId: string): Promise<void> => {
-    await originalClearPartition(targetProfileId);
+  isolatedWindowManager.clearProfilePartition = async (
+    targetProfileId: string,
+    optionsOrEpoch?: number | { partitionEpoch?: number; previousPartitionEpoch?: number },
+  ): Promise<void> => {
+    await originalClearPartition(targetProfileId, optionsOrEpoch);
     if (targetProfileId === profile.id) {
       clearPartitionVerified = true;
     }
@@ -1498,6 +1763,11 @@ async function runLiveIsolatedWindowSmokeProof(
   if (!clearPartitionVerified) {
     throw new Error(
       'Smoke assertion failed: resetProfileIdentity("full") did not invoke clearProfilePartition.',
+    );
+  }
+  if (resetProfile.partitionEpoch !== (profile.partitionEpoch ?? 0) + 1) {
+    throw new Error(
+      `Smoke assertion failed: full identity reset did not increment partitionEpoch (expected ${(profile.partitionEpoch ?? 0) + 1}, got ${String(resetProfile.partitionEpoch)}).`,
     );
   }
   if (resetProfile.fingerprint.machineId === profile.fingerprint.machineId) {
@@ -1637,8 +1907,10 @@ function attachSmokeTestHarness(
         typeof bridge.openVncPopoutWindow === 'function' &&
         typeof bridge.openHostTerminal === 'function' &&
         typeof bridge.dropFilesToVnc === 'function' &&
+        typeof bridge.pasteImageToVnc === 'function' &&
         typeof bridge.readClipboardText === 'function' &&
         typeof bridge.writeClipboardText === 'function' &&
+        typeof bridge.readHostClipboardImagePng === 'function' &&
         typeof bridge.closeIsolatedWindow === 'function' &&
         typeof bridge.tileIsolatedWindows === 'function' &&
         typeof bridge.listIsolatedWindows === 'function' &&
@@ -1695,8 +1967,8 @@ function attachSmokeTestHarness(
       if (!bridgeReady) {
         throw new Error('Smoke assertion failed: window.claudedeck bridge methods missing.');
       }
-      if (bridgeMethodCount !== 71) {
-        throw new Error('Smoke assertion failed: expected 71 bridge methods, got ' + bridgeMethodCount);
+      if (bridgeMethodCount !== 73) {
+        throw new Error('Smoke assertion failed: expected 73 bridge methods, got ' + bridgeMethodCount);
       }
       if (!sandboxIsolated) {
         throw new Error('Smoke assertion failed: window.require or window.process is exposed.');
@@ -2775,6 +3047,7 @@ if (hasSingleInstanceLock) {
       const smokeLocalProxy = resolveSmokeLocalProxyConfig();
 
       const userDataDir = app.getPath('userData');
+      sweepPendingProfilePartitionsBeforeSessionInit(userDataDir, dataDir);
       const isolatedWindowManager = new IsolatedWindowManager({
         preloadPath: path.resolve(__dirname, '..', 'preload', 'isolated-window.cjs'),
         userDataDir,
@@ -2801,6 +3074,8 @@ if (hasSingleInstanceLock) {
         onWorkbenchNavigate: broadcastWorkbenchNavigate,
         onLoopbackOAuthCallback: (p) => deckService!.relayLoopbackOAuthToGuest(p),
         onClaudeProtocolCallback: (p) => deckService!.deliverClaudeProtocolToGuest(p),
+        pushHostFileToVm: (profileId, hostFilePath, fileName) =>
+          deckService!.pushHostFileToVm(profileId, hostFilePath, fileName),
       });
       activeEmbeddedBrowserManager = embeddedBrowserManager;
 

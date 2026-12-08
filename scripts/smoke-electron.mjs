@@ -381,7 +381,7 @@ async function main() {
       renderedCsp.length === 0 ||
       /(?:^|\s)wss:(?:\s|;|$)/.test(renderedCsp) ||
       parsed.checks?.rootRendered !== true ||
-      parsed.bridgeMethodCount !== 71 ||
+      parsed.bridgeMethodCount !== 73 ||
       typeof parsed.limaInstall?.installed !== 'boolean' ||
       typeof parsed.watchdogStatus?.running !== 'boolean' ||
       typeof parsed.appUpdates?.currentVersion !== 'string' ||

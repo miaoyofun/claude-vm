@@ -45,16 +45,13 @@ const DEFAULT_REMOTE_SERVER_ALLOWED_PATHS = ['/tunnel', '/'] as const;
 
 function pickEnv(
   env: Readonly<Record<string, string | undefined>>,
-  primaryKey: string,
-  fallbackKey: string,
+  ...keys: string[]
 ): { value: string; key: string } | undefined {
-  const primary = env[primaryKey]?.trim();
-  if (primary) {
-    return { value: primary, key: primaryKey };
-  }
-  const fallback = env[fallbackKey]?.trim();
-  if (fallback) {
-    return { value: fallback, key: fallbackKey };
+  for (const key of keys) {
+    const val = env[key]?.trim();
+    if (val) {
+      return { value: val, key };
+    }
   }
   return undefined;
 }
@@ -438,6 +435,7 @@ export async function startRemoteServer(
     process.env,
     'CLAUDE_VM_TUNNEL_TOKEN',
     'CLAUDEDECK_TUNNEL_TOKEN',
+    'CLAUDE_VM_TOKEN',
   );
   const envTokenFile = pickEnv(
     process.env,
@@ -502,8 +500,18 @@ export async function startRemoteServer(
     );
   }
 
-  const envCertPath = pickEnv(process.env, 'CLAUDE_VM_CERT_PATH', 'CLAUDEDECK_CERT_PATH');
-  const envKeyPath = pickEnv(process.env, 'CLAUDE_VM_KEY_PATH', 'CLAUDEDECK_KEY_PATH');
+  const envCertPath = pickEnv(
+    process.env,
+    'CLAUDE_VM_CERT_PATH',
+    'CLAUDEDECK_CERT_PATH',
+    'CLAUDE_VM_TLS_CERT',
+  );
+  const envKeyPath = pickEnv(
+    process.env,
+    'CLAUDE_VM_KEY_PATH',
+    'CLAUDEDECK_KEY_PATH',
+    'CLAUDE_VM_TLS_KEY',
+  );
   const explicitCertPath =
     options.certPath !== undefined && !options.tlsPathsDerivedFromDataDir
       ? options.certPath.trim()
@@ -778,7 +786,12 @@ export function parseServerCliArgs(
     cfg.tokenFileDerivedFromDataDir = false;
   }
 
-  const tokenEnv = pickEnv(env, 'CLAUDE_VM_TUNNEL_TOKEN', 'CLAUDEDECK_TUNNEL_TOKEN');
+  const tokenEnv = pickEnv(
+    env,
+    'CLAUDE_VM_TUNNEL_TOKEN',
+    'CLAUDEDECK_TUNNEL_TOKEN',
+    'CLAUDE_VM_TOKEN',
+  );
   if (!cfg.token && !cfg.tokenFile && tokenEnv) {
     if (tokenEnv.value.length < 8) {
       throw new Error(`${tokenEnv.key} requires a string of at least 8 characters`);
@@ -791,13 +804,23 @@ export function parseServerCliArgs(
     cfg.publicHost = validatePublicHost(publicHostEnv.value);
   }
 
-  const certPathEnv = pickEnv(env, 'CLAUDE_VM_CERT_PATH', 'CLAUDEDECK_CERT_PATH');
+  const certPathEnv = pickEnv(
+    env,
+    'CLAUDE_VM_CERT_PATH',
+    'CLAUDEDECK_CERT_PATH',
+    'CLAUDE_VM_TLS_CERT',
+  );
   if (!cfg.certPath && certPathEnv) {
     cfg.certPath = certPathEnv.value;
     cfg.tlsPathsDerivedFromDataDir = false;
   }
 
-  const keyPathEnv = pickEnv(env, 'CLAUDE_VM_KEY_PATH', 'CLAUDEDECK_KEY_PATH');
+  const keyPathEnv = pickEnv(
+    env,
+    'CLAUDE_VM_KEY_PATH',
+    'CLAUDEDECK_KEY_PATH',
+    'CLAUDE_VM_TLS_KEY',
+  );
   if (!cfg.keyPath && keyPathEnv) {
     cfg.keyPath = keyPathEnv.value;
     cfg.tlsPathsDerivedFromDataDir = false;
@@ -815,7 +838,7 @@ export function parseServerCliArgs(
 
   if (Boolean(cfg.certPath) !== Boolean(cfg.keyPath)) {
     throw new Error(
-      'Fail-closed: both --cert (CLAUDE_VM_CERT_PATH / CLAUDEDECK_CERT_PATH) and --key (CLAUDE_VM_KEY_PATH / CLAUDEDECK_KEY_PATH) must be provided together.',
+      'Fail-closed: both --cert (CLAUDE_VM_CERT_PATH / CLAUDEDECK_CERT_PATH / CLAUDE_VM_TLS_CERT) and --key (CLAUDE_VM_KEY_PATH / CLAUDEDECK_KEY_PATH / CLAUDE_VM_TLS_KEY) must be provided together.',
     );
   }
 

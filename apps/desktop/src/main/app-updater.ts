@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AppUpdateStatus, InstallAppUpdateResult } from '@claudedeck/shared';
 
-export const GITHUB_LATEST_RELEASE_API =
-  'https://api.github.com/repos/miaoyofun/claude-vm/releases/latest';
+export const DEFAULT_UPDATE_REPO_OWNER = 'miaoyofun';
+export const DEFAULT_UPDATE_REPO_NAME = 'claude-vm';
+export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${DEFAULT_UPDATE_REPO_OWNER}/${DEFAULT_UPDATE_REPO_NAME}/releases/latest`;
 
 export const ALLOWED_UPDATE_HOSTS: ReadonlySet<string> = new Set([
   'api.github.com',
@@ -22,8 +23,31 @@ export const METADATA_FETCH_TIMEOUT_MS = 30_000;
 export const BINARY_DOWNLOAD_TIMEOUT_MS = 300_000;
 export const DEFAULT_MACOS_APP_BUNDLE_PATH = '/Applications/Claude-VM.app';
 const SHA256_SUMS_ASSET_NAME = 'SHA256SUMS.txt';
+const SHA256_SUMS_SIG_ASSET_NAME = 'SHA256SUMS.txt.sig';
+const SHA256_SUMS_ALT_SIG_ASSET_NAME = 'SHA256SUMS.sig';
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_VERSION_RE = /^[0-9A-Za-z._-]+$/;
+const ED25519_SIGNATURE_BYTE_LENGTH = 64;
+const MAX_RELEASE_METADATA_BYTES = 512 * 1024; // 512 KiB safety cap for GitHub release metadata JSON
+const MAX_SUMS_MANIFEST_BYTES = 256 * 1024; // 256 KiB safety cap for SHA256SUMS.txt
+const MAX_SIGNATURE_ASSET_BYTES = 16 * 1024; // 16 KiB safety cap for SHA256SUMS.txt.sig
+const SAFE_GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+
+export type UpdateSignatureVerificationMode = 'optional' | 'enforced';
+
+/**
+ * Pinned Ed25519 SPKI PEM public keys (primary + standby rotation slots) used to verify
+ * `SHA256SUMS.txt.sig`. Left empty until `RELEASE_ED25519_PRIVATE_KEY` is configured in
+ * GitHub Actions Secrets and its corresponding public key is pinned here (or provided via
+ * `CLAUDE_VM_UPDATE_PUBKEY_PEM` / `AppUpdaterServiceOptions.pinnedEd25519PublicKeysPem`).
+ */
+export const DEFAULT_PINNED_ED25519_PUBLIC_KEYS_PEM: readonly string[] = [];
+
+export interface Ed25519SignatureVerificationResult {
+  verified: boolean;
+  keyIndex: number | null;
+  reason?: string;
+}
 
 export interface UpdaterCommandResult {
   stdout: string;
@@ -55,6 +79,14 @@ export interface AppUpdaterServiceOptions {
   spawnDetached?: DetachedInstallerSpawner;
   onScheduleRelaunch?: () => void;
   checkPathWritable?: (targetPath: string) => boolean;
+  /** Ed25519 signature policy: 'optional' (backward-compatible default) or 'enforced' (fail-closed). */
+  signatureVerificationMode?: UpdateSignatureVerificationMode;
+  /** Pinned Ed25519 SPKI PEM public keys (primary + standby rotation slots). */
+  pinnedEd25519PublicKeysPem?: readonly string[];
+  /** Optional GitHub repository owner override (defaults to 'miaoyofun'). */
+  repoOwner?: string;
+  /** Optional GitHub repository name override (defaults to 'claude-vm'). */
+  repoName?: string;
 }
 
 interface GithubReleaseAssetPayload {
@@ -185,7 +217,22 @@ export function parseSha256SumsText(content: string): Map<string, string> {
   return map;
 }
 
-export function assertAllowedUpdateUrl(rawUrl: string): URL {
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeGitHubSlug(raw: string | undefined, fallback: string, label: string): string {
+  const candidate = (raw ?? fallback).trim();
+  if (!SAFE_GITHUB_SLUG_RE.test(candidate) || candidate === '.' || candidate === '..') {
+    throw new Error(`Invalid GitHub ${label} identifier: ${JSON.stringify(raw)}`);
+  }
+  return candidate;
+}
+
+export function assertAllowedUpdateUrl(
+  rawUrl: string,
+  repoScope?: { repoOwner?: string; repoName?: string },
+): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -201,6 +248,35 @@ export function assertAllowedUpdateUrl(rawUrl: string): URL {
   const host = parsed.hostname.toLowerCase();
   if (!ALLOWED_UPDATE_HOSTS.has(host)) {
     throw new Error(`Update host "${host}" is not in the strict GitHub release allowlist.`);
+  }
+  if (host === 'github.com' || host === 'api.github.com') {
+    const repoOwner = normalizeGitHubSlug(
+      repoScope?.repoOwner,
+      DEFAULT_UPDATE_REPO_OWNER,
+      'repoOwner',
+    );
+    const repoName = normalizeGitHubSlug(
+      repoScope?.repoName,
+      DEFAULT_UPDATE_REPO_NAME,
+      'repoName',
+    );
+    const pathname = parsed.pathname;
+    if (/(?:%2e|%2f|%5c)/i.test(pathname) || pathname.split('/').includes('..')) {
+      throw new Error(
+        `Update URL path "${pathname}" contains forbidden traversal segments outside the release allowlist.`,
+      );
+    }
+    const ownerPat = escapeRegexLiteral(repoOwner);
+    const repoPat = escapeRegexLiteral(repoName);
+    const allowedPathRe =
+      host === 'github.com'
+        ? new RegExp(`^/${ownerPat}/${repoPat}/releases/`, 'i')
+        : new RegExp(`^/repos/${ownerPat}/${repoPat}/releases/`, 'i');
+    if (!allowedPathRe.test(pathname)) {
+      throw new Error(
+        `Update URL path "${pathname}" on "${host}" is not in the strict ${repoOwner}/${repoName} releases allowlist.`,
+      );
+    }
   }
   return parsed;
 }
@@ -272,6 +348,179 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function normalizePemText(rawPem: string): string {
+  return rawPem.trim().replace(/\\n/g, '\n');
+}
+
+function parsePinnedPublicKeysFromEnv(rawValue: string | undefined): string[] {
+  if (typeof rawValue !== 'string' || rawValue.trim().length === 0) {
+    return [];
+  }
+  const normalized = normalizePemText(rawValue);
+  const pemMatches = normalized.match(
+    /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g,
+  );
+  if (pemMatches && pemMatches.length > 0) {
+    return pemMatches.map((block) => block.trim());
+  }
+  return [normalized];
+}
+
+function decodeEd25519SignatureBytes(signatureRaw: string | Buffer): Buffer | null {
+  if (Buffer.isBuffer(signatureRaw)) {
+    if (signatureRaw.byteLength === ED25519_SIGNATURE_BYTE_LENGTH) {
+      return signatureRaw;
+    }
+    return decodeEd25519SignatureBytes(signatureRaw.toString('utf8'));
+  }
+
+  if (typeof signatureRaw !== 'string') {
+    return null;
+  }
+
+  const trimmed = signatureRaw.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // 128 hex chars => 64-byte raw Ed25519 signature
+  if (/^[0-9a-fA-F]{128}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+
+  // Strict base64 decoding (86 unpadded or 88 padded chars => 64-byte raw Ed25519 signature)
+  const compact = trimmed.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]{86}(?:==)?$/.test(compact)) {
+    return null;
+  }
+  const decoded = Buffer.from(compact, 'base64');
+  if (decoded.byteLength !== ED25519_SIGNATURE_BYTE_LENGTH) {
+    return null;
+  }
+  const canonicalB64 = decoded.toString('base64').replace(/=+$/, '');
+  if (canonicalB64 !== compact.replace(/=+$/, '')) {
+    return null;
+  }
+  return decoded;
+}
+
+/**
+ * Verifies a detached Ed25519 signature over the exact raw bytes of `SHA256SUMS.txt`
+ * against one or more pinned Ed25519 SPKI PEM public keys using Node built-in `node:crypto`.
+ */
+export function verifyManifestEd25519Signature(
+  manifestBytes: Buffer,
+  signatureRaw: string | Buffer,
+  publicKeysPem: readonly string[],
+): Ed25519SignatureVerificationResult {
+  if (!Buffer.isBuffer(manifestBytes) || manifestBytes.byteLength === 0) {
+    return {
+      verified: false,
+      keyIndex: null,
+      reason: 'Manifest bytes are empty or invalid.',
+    };
+  }
+
+  if (!Array.isArray(publicKeysPem) || publicKeysPem.length === 0) {
+    return {
+      verified: false,
+      keyIndex: null,
+      reason: 'No pinned Ed25519 public keys configured.',
+    };
+  }
+
+  const sigBuf = decodeEd25519SignatureBytes(signatureRaw);
+  if (!sigBuf) {
+    return {
+      verified: false,
+      keyIndex: null,
+      reason:
+        'Invalid Ed25519 signature encoding or length (expected 64-byte raw binary, base64, or 128-char hex).',
+    };
+  }
+
+  let validKeyCount = 0;
+  for (let i = 0; i < publicKeysPem.length; i += 1) {
+    const rawKey = publicKeysPem[i];
+    if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
+      continue;
+    }
+    let keyObj: crypto.KeyObject;
+    try {
+      keyObj = crypto.createPublicKey(normalizePemText(rawKey));
+    } catch {
+      continue;
+    }
+    if (keyObj.asymmetricKeyType !== 'ed25519') {
+      continue;
+    }
+    validKeyCount += 1;
+    try {
+      if (crypto.verify(null, manifestBytes, keyObj, sigBuf)) {
+        return { verified: true, keyIndex: i };
+      }
+    } catch {
+      // Try next rotation slot
+    }
+  }
+
+  if (validKeyCount === 0) {
+    return {
+      verified: false,
+      keyIndex: null,
+      reason: 'No valid pinned Ed25519 public key could be parsed.',
+    };
+  }
+
+  return {
+    verified: false,
+    keyIndex: null,
+    reason: 'Ed25519 signature did not match any pinned release public key.',
+  };
+}
+
+async function readBoundedResponseBuffer(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      throw new Error(`${label} Content-Length (${declaredBytes} bytes) exceeds ${maxBytes} byte cap.`);
+    }
+  }
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`${label} exceeded maximum size cap (${maxBytes} bytes).`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks);
+  }
+
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`${label} exceeded maximum size cap (${maxBytes} bytes).`);
+  }
+  return bytes;
+}
+
 export class AppUpdaterService {
   private readonly currentVersion: string;
   private readonly platform: NodeJS.Platform;
@@ -286,8 +535,17 @@ export class AppUpdaterService {
   private readonly spawnDetached: DetachedInstallerSpawner;
   private readonly onScheduleRelaunch?: () => void;
   private readonly checkPathWritable: (targetPath: string) => boolean;
+  private readonly signatureMode: UpdateSignatureVerificationMode;
+  private readonly pinnedEd25519PublicKeysPem: readonly string[];
+  private readonly repoOwner: string;
+  private readonly repoName: string;
+  private readonly latestReleaseApiUrl: string;
 
-  private cachedStatus: { status: AppUpdateStatus; cachedAtMs: number } | null = null;
+  private cachedStatus: {
+    status: AppUpdateStatus;
+    cachedAtMs: number;
+    sumsManifestBytes: Buffer | null;
+  } | null = null;
   private lastCompletedInstall: InstallAppUpdateResult | null = null;
   private installInFlight = false;
 
@@ -305,6 +563,33 @@ export class AppUpdaterService {
     this.spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
     this.onScheduleRelaunch = options.onScheduleRelaunch;
     this.checkPathWritable = options.checkPathWritable ?? defaultCheckPathWritable;
+    this.signatureMode =
+      options.signatureVerificationMode === 'enforced' ||
+      this.env.CLAUDE_VM_ENFORCE_UPDATE_SIG?.trim() === '1'
+        ? 'enforced'
+        : 'optional';
+    if (options.pinnedEd25519PublicKeysPem !== undefined) {
+      this.pinnedEd25519PublicKeysPem = options.pinnedEd25519PublicKeysPem
+        .map((k) => normalizePemText(k))
+        .filter((k) => k.length > 0);
+    } else if (this.env.CLAUDE_VM_UPDATE_PUBKEY_PEM?.trim()) {
+      this.pinnedEd25519PublicKeysPem = parsePinnedPublicKeysFromEnv(
+        this.env.CLAUDE_VM_UPDATE_PUBKEY_PEM,
+      );
+    } else {
+      this.pinnedEd25519PublicKeysPem = DEFAULT_PINNED_ED25519_PUBLIC_KEYS_PEM;
+    }
+    this.repoOwner = normalizeGitHubSlug(
+      options.repoOwner,
+      DEFAULT_UPDATE_REPO_OWNER,
+      'repoOwner',
+    );
+    this.repoName = normalizeGitHubSlug(
+      options.repoName,
+      DEFAULT_UPDATE_REPO_NAME,
+      'repoName',
+    );
+    this.latestReleaseApiUrl = `https://api.github.com/repos/${this.repoOwner}/${this.repoName}/releases/latest`;
   }
 
   public computeCanAutoInstall(): boolean {
@@ -338,13 +623,20 @@ export class AppUpdaterService {
     return false;
   }
 
+  private assertScopedUpdateUrl(rawUrl: string): URL {
+    return assertAllowedUpdateUrl(rawUrl, {
+      repoOwner: this.repoOwner,
+      repoName: this.repoName,
+    });
+  }
+
   private async fetchAllowlisted(
     initialUrl: string,
     acceptHeader = 'application/octet-stream',
     timeoutMs = METADATA_FETCH_TIMEOUT_MS,
     existingSignal?: AbortSignal,
   ): Promise<Response> {
-    let currentUrl = assertAllowedUpdateUrl(initialUrl);
+    let currentUrl = this.assertScopedUpdateUrl(initialUrl);
     const signal = existingSignal ?? AbortSignal.timeout(timeoutMs);
     for (let redirects = 0; redirects <= MAX_UPDATE_REDIRECTS; redirects += 1) {
       const response = await this.fetchImpl(currentUrl.toString(), {
@@ -372,7 +664,7 @@ export class AppUpdaterService {
           throw new Error(`Redirect response (${response.status}) missing Location header.`);
         }
         const resolved = new URL(location, currentUrl).toString();
-        currentUrl = assertAllowedUpdateUrl(resolved);
+        currentUrl = this.assertScopedUpdateUrl(resolved);
         continue;
       }
 
@@ -385,14 +677,19 @@ export class AppUpdaterService {
     throw new Error(`Update download exceeded maximum redirect limit (${MAX_UPDATE_REDIRECTS}).`);
   }
 
-  public async checkForUpdates(options?: { forceRefresh?: boolean }): Promise<AppUpdateStatus> {
+  private async checkForUpdatesInternal(options?: {
+    forceRefresh?: boolean;
+  }): Promise<{ status: AppUpdateStatus; sumsManifestBytes: Buffer | null }> {
     const nowMs = this.nowFn();
     if (
       !options?.forceRefresh &&
       this.cachedStatus !== null &&
       nowMs - this.cachedStatus.cachedAtMs < this.cacheTtlMs
     ) {
-      return { ...this.cachedStatus.status };
+      return {
+        status: { ...this.cachedStatus.status },
+        sumsManifestBytes: this.cachedStatus.sumsManifestBytes,
+      };
     }
 
     const checkedAt = new Date(nowMs).toISOString();
@@ -400,11 +697,20 @@ export class AppUpdaterService {
 
     try {
       const releaseRes = await this.fetchAllowlisted(
-        GITHUB_LATEST_RELEASE_API,
+        this.latestReleaseApiUrl,
         'application/vnd.github+json',
         METADATA_FETCH_TIMEOUT_MS,
       );
-      const payload = (await releaseRes.json()) as GithubReleasePayload;
+      const releaseBytes = await readBoundedResponseBuffer(
+        releaseRes,
+        MAX_RELEASE_METADATA_BYTES,
+        'release metadata',
+      );
+      const parsedRaw: unknown = JSON.parse(releaseBytes.toString('utf8'));
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+        throw new Error('Invalid release metadata JSON payload from GitHub API.');
+      }
+      const payload = parsedRaw as GithubReleasePayload;
       if (payload.draft === true) {
         throw new Error('Latest release is marked as draft.');
       }
@@ -417,7 +723,7 @@ export class AppUpdaterService {
 
       const releaseHtmlUrl =
         typeof payload.html_url === 'string' && payload.html_url.length > 0
-          ? assertAllowedUpdateUrl(payload.html_url).toString()
+          ? this.assertScopedUpdateUrl(payload.html_url).toString()
           : null;
       const releaseNotes = typeof payload.body === 'string' ? payload.body : null;
       const candidateAssetNames = resolveCandidateReleaseAssetNames(
@@ -432,6 +738,8 @@ export class AppUpdaterService {
 
       const assetUrlByName = new Map<string, string>();
       let sumsDownloadUrl: string | null = null;
+      let primarySigUrl: string | null = null;
+      let fallbackSigUrl: string | null = null;
 
       for (const asset of assets) {
         const name = typeof asset?.name === 'string' ? asset.name : '';
@@ -439,11 +747,18 @@ export class AppUpdaterService {
           typeof asset?.browser_download_url === 'string' ? asset.browser_download_url : '';
         if (!name || !url) continue;
         if (name === SHA256_SUMS_ASSET_NAME) {
-          sumsDownloadUrl = assertAllowedUpdateUrl(url).toString();
+          sumsDownloadUrl = this.assertScopedUpdateUrl(url).toString();
+        } else if (name === SHA256_SUMS_SIG_ASSET_NAME) {
+          primarySigUrl = this.assertScopedUpdateUrl(url).toString();
+        } else if (name === SHA256_SUMS_ALT_SIG_ASSET_NAME) {
+          fallbackSigUrl = this.assertScopedUpdateUrl(url).toString();
         } else if (candidateAssetNames.includes(name)) {
-          assetUrlByName.set(name, assertAllowedUpdateUrl(url).toString());
+          assetUrlByName.set(name, this.assertScopedUpdateUrl(url).toString());
         }
       }
+
+      const signatureAssetUrl = primarySigUrl ?? fallbackSigUrl;
+      const signaturePresent = signatureAssetUrl !== null;
 
       const expectedAssetName =
         candidateAssetNames.find((name) => assetUrlByName.has(name)) ??
@@ -454,13 +769,20 @@ export class AppUpdaterService {
         : null;
 
       let expectedSha256: string | null = null;
+      let sumsManifestBytes: Buffer | null = null;
       if (expectedAssetName && sumsDownloadUrl) {
         const sumsRes = await this.fetchAllowlisted(
           sumsDownloadUrl,
           'text/plain',
           METADATA_FETCH_TIMEOUT_MS,
         );
-        const sumsText = await sumsRes.text();
+        // Preserve raw bytes verbatim BEFORE decoding/parsing so Ed25519 verification covers exact wire bytes!
+        sumsManifestBytes = await readBoundedResponseBuffer(
+          sumsRes,
+          MAX_SUMS_MANIFEST_BYTES,
+          SHA256_SUMS_ASSET_NAME,
+        );
+        const sumsText = sumsManifestBytes.toString('utf8');
         const sumsMap = parseSha256SumsText(sumsText);
         expectedSha256 = sumsMap.get(expectedAssetName) ?? null;
       }
@@ -494,29 +816,145 @@ export class AppUpdaterService {
                 ? `Release ${latestVersion} is missing platform artifact ${expectedAssetName}.`
                 : `Release ${latestVersion} is missing a SHA256SUMS.txt entry for ${expectedAssetName}.`
             : null,
+        signatureMode: this.signatureMode,
+        signatureAssetUrl,
+        signaturePresent,
       };
 
       if (status.error === null) {
-        this.cachedStatus = { status, cachedAtMs: nowMs };
+        this.cachedStatus = { status, cachedAtMs: nowMs, sumsManifestBytes };
       }
-      return { ...status };
+      return { status: { ...status }, sumsManifestBytes };
     } catch (err) {
       return {
-        currentVersion: this.currentVersion,
-        latestVersion: null,
-        updateAvailable: false,
-        platform: this.platform,
-        arch: this.arch,
-        assetName: null,
-        assetDownloadUrl: null,
-        expectedSha256: null,
-        releaseNotes: null,
-        releaseHtmlUrl: null,
-        canAutoInstall,
-        checkedAt,
-        error: err instanceof Error ? err.message : String(err),
+        status: {
+          currentVersion: this.currentVersion,
+          latestVersion: null,
+          updateAvailable: false,
+          platform: this.platform,
+          arch: this.arch,
+          assetName: null,
+          assetDownloadUrl: null,
+          expectedSha256: null,
+          releaseNotes: null,
+          releaseHtmlUrl: null,
+          canAutoInstall,
+          checkedAt,
+          error: err instanceof Error ? err.message : String(err),
+          signatureMode: this.signatureMode,
+          signatureAssetUrl: null,
+          signaturePresent: false,
+        },
+        sumsManifestBytes: null,
       };
     }
+  }
+
+  public async checkForUpdates(options?: { forceRefresh?: boolean }): Promise<AppUpdateStatus> {
+    const { status } = await this.checkForUpdatesInternal(options);
+    return status;
+  }
+
+  private async verifyManifestSignaturePolicy(
+    status: AppUpdateStatus,
+    sumsManifestBytes: Buffer | null,
+  ): Promise<boolean> {
+    const hasPinnedKeys = this.pinnedEd25519PublicKeysPem.length > 0;
+    const signatureAssetUrl = status.signatureAssetUrl ?? null;
+
+    if (this.signatureMode === 'enforced') {
+      if (!signatureAssetUrl) {
+        throw new Error(
+          `Ed25519 signature verification required (enforced mode), but release ${status.latestVersion ?? 'unknown'} is missing ${SHA256_SUMS_SIG_ASSET_NAME}.`,
+        );
+      }
+      if (!hasPinnedKeys) {
+        throw new Error(
+          'Ed25519 signature verification required (enforced mode), but no pinned Ed25519 public keys are configured.',
+        );
+      }
+      if (!sumsManifestBytes || sumsManifestBytes.byteLength === 0) {
+        throw new Error(
+          `Ed25519 signature verification required (enforced mode), but ${SHA256_SUMS_ASSET_NAME} raw manifest bytes are unavailable.`,
+        );
+      }
+
+      let sigBytes: Buffer;
+      try {
+        const sigRes = await this.fetchAllowlisted(
+          signatureAssetUrl,
+          'application/octet-stream',
+          METADATA_FETCH_TIMEOUT_MS,
+        );
+        sigBytes = await readBoundedResponseBuffer(
+          sigRes,
+          MAX_SIGNATURE_ASSET_BYTES,
+          SHA256_SUMS_SIG_ASSET_NAME,
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Ed25519 signature verification required (enforced mode): failed to download ${SHA256_SUMS_SIG_ASSET_NAME} (${detail}).`,
+        );
+      }
+
+      const check = verifyManifestEd25519Signature(
+        sumsManifestBytes,
+        sigBytes,
+        this.pinnedEd25519PublicKeysPem,
+      );
+      if (!check.verified) {
+        throw new Error(
+          `Ed25519 signature verification required (enforced mode) failed: ${check.reason ?? 'invalid signature'}`,
+        );
+      }
+      return true;
+    }
+
+    // Optional (backward-compatible) mode:
+    // - If .sig is present AND pinned keys are configured -> verify and FAIL CLOSED on invalid/unreachable sig!
+    // - If .sig is present but no pinned keys are configured yet -> do not claim verified, proceed with SHA-256.
+    // - If .sig is absent -> proceed cleanly with SHA-256 + HTTPS allowlist verification.
+    if (!signatureAssetUrl || !hasPinnedKeys) {
+      return false;
+    }
+
+    if (!sumsManifestBytes || sumsManifestBytes.byteLength === 0) {
+      throw new Error(
+        `Ed25519 signature verification failed: ${SHA256_SUMS_ASSET_NAME} raw manifest bytes are unavailable.`,
+      );
+    }
+
+    let sigBytes: Buffer;
+    try {
+      const sigRes = await this.fetchAllowlisted(
+        signatureAssetUrl,
+        'application/octet-stream',
+        METADATA_FETCH_TIMEOUT_MS,
+      );
+      sigBytes = await readBoundedResponseBuffer(
+        sigRes,
+        MAX_SIGNATURE_ASSET_BYTES,
+        SHA256_SUMS_SIG_ASSET_NAME,
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Ed25519 signature verification failed: unable to download ${SHA256_SUMS_SIG_ASSET_NAME} (${detail}).`,
+      );
+    }
+
+    const check = verifyManifestEd25519Signature(
+      sumsManifestBytes,
+      sigBytes,
+      this.pinnedEd25519PublicKeysPem,
+    );
+    if (!check.verified) {
+      throw new Error(
+        `Ed25519 signature verification failed for ${SHA256_SUMS_ASSET_NAME}: ${check.reason ?? 'invalid signature'}`,
+      );
+    }
+    return true;
   }
 
   private async streamAndVerifyDownload(
@@ -632,13 +1070,14 @@ export class AppUpdaterService {
       }
     }
 
-    let status = await this.checkForUpdates({ forceRefresh: false });
+    let checkResult = await this.checkForUpdatesInternal({ forceRefresh: false });
     if (
       options?.expectedVersion &&
-      status.latestVersion !== normalizeReleaseVersion(options.expectedVersion)
+      checkResult.status.latestVersion !== normalizeReleaseVersion(options.expectedVersion)
     ) {
-      status = await this.checkForUpdates({ forceRefresh: true });
+      checkResult = await this.checkForUpdatesInternal({ forceRefresh: true });
     }
+    const { status, sumsManifestBytes } = checkResult;
 
     if (!status.latestVersion) {
       throw new Error(status.error ?? 'Unable to resolve latest release metadata.');
@@ -677,6 +1116,9 @@ export class AppUpdaterService {
         status.error ?? `Refusing to install non-newer release ${status.latestVersion}.`,
       );
     }
+
+    // Verify Ed25519 manifest signature BEFORE downloading or installing the installer binary!
+    const signatureVerified = await this.verifyManifestSignaturePolicy(status, sumsManifestBytes);
 
     fs.mkdirSync(this.stagingParentDir, { recursive: true });
     const stageDir = fs.mkdtempSync(path.join(this.stagingParentDir, 'claude-vm-upd-'));
@@ -747,6 +1189,7 @@ export class AppUpdaterService {
         relaunchScheduled,
         detail,
         installedAt: new Date(this.nowFn()).toISOString(),
+        signatureVerified,
       };
       this.lastCompletedInstall = completedResult;
       return { ...completedResult };

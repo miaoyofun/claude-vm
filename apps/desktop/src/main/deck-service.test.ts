@@ -1752,16 +1752,21 @@ describe('DeckStateStore & DeckService', () => {
     await service.deleteProxySource(proxies.sources[0]!.id);
     expect(await service.listIsolatedWindows()).toHaveLength(0);
 
-    // 9. resetProfileIdentity('quick') does NOT wipe partition; 'full' & deleteProfile DO wipe partition
+    // 9. resetProfileIdentity('quick') does NOT wipe partition; 'full' wipes old epoch & increments partitionEpoch; deleteProfile wipes active epoch
     const partKeyA = `persist:claudedeck-p-${pA.id}`;
     await service.resetProfileIdentity(pA.id, 'quick');
     expect(partitionClearCounts.get(partKeyA)?.storage ?? 0).toBe(0);
 
-    await service.resetProfileIdentity(pA.id, 'full');
+    const fullResetA = await service.resetProfileIdentity(pA.id, 'full');
+    expect(fullResetA.partitionEpoch).toBe(1);
     expect(partitionClearCounts.get(partKeyA)).toEqual({ storage: 1, cache: 1, authCache: 1 });
 
     await service.deleteProfile(pA.id);
-    expect(partitionClearCounts.get(partKeyA)).toEqual({ storage: 2, cache: 2, authCache: 2 });
+    expect(partitionClearCounts.get(`${partKeyA}-e1`)).toEqual({
+      storage: 1,
+      cache: 1,
+      authCache: 1,
+    });
 
     // 10. importProfilesBackup clears stale geo AND nulls dangling proxy.targetId on fresh DeckService
     const freshProxies = await service.importProxyContent({
@@ -6451,9 +6456,12 @@ describe('DeckStateStore & DeckService', () => {
     };
 
     const runningIds = new Set<string>();
-    const stopBaseVmFlags: Array<boolean | undefined> = [];
+    const stopAllCallsReceived: Array<{
+      stopBaseVm?: boolean;
+      armIdleVmShutdownMinutes?: number;
+    }> = [];
     const runtimeStub: RuntimeDriverLike & {
-      stopAll(options?: { stopBaseVm?: boolean }): Promise<void>;
+      stopAll(options?: { stopBaseVm?: boolean; armIdleVmShutdownMinutes?: number }): Promise<void>;
     } = {
       async start(profile) {
         runningIds.add(profile.id);
@@ -6493,7 +6501,10 @@ describe('DeckStateStore & DeckService', () => {
       },
       async stopAll(options) {
         eventOrder.push('runtime.stopAll');
-        stopBaseVmFlags.push(options?.stopBaseVm);
+        stopAllCallsReceived.push({
+          stopBaseVm: options?.stopBaseVm,
+          armIdleVmShutdownMinutes: options?.armIdleVmShutdownMinutes,
+        });
         runningIds.clear();
       },
       async openSurface(profileId) {
@@ -6758,9 +6769,9 @@ describe('DeckStateStore & DeckService', () => {
       });
       expect(resetDisp.fingerprint.display.customConfigured).toBeUndefined();
 
-      // 6. shutdown() strictly orders windows.closeAll -> immediate mihomo.stop -> runtime.stopAll({ stopBaseVm: true }) -> belt-and-braces mihomo.stop
+      // 6. shutdown() strictly orders windows.closeAll -> immediate mihomo.stop -> runtime.stopAll (default 20m keep-warm) -> belt-and-braces mihomo.stop
       eventOrder.length = 0;
-      stopBaseVmFlags.length = 0;
+      stopAllCallsReceived.length = 0;
       await service.shutdown();
       expect(eventOrder).toEqual([
         'windows.closeAll',
@@ -6768,7 +6779,9 @@ describe('DeckStateStore & DeckService', () => {
         'runtime.stopAll',
         'mihomo.stop',
       ]);
-      expect(stopBaseVmFlags).toEqual([true]);
+      expect(stopAllCallsReceived).toEqual([
+        { stopBaseVm: false, armIdleVmShutdownMinutes: 20 },
+      ]);
     } finally {
       await service.shutdown();
     }
@@ -9296,6 +9309,7 @@ describe('DeckStateStore & DeckService', () => {
         isolatedWindowManager: harness.isolatedWindowManager,
         embeddedBrowserManager: harness.embeddedBrowserManager,
         onWorkbenchNavigate: (ev) => workbenchEvents.push(ev),
+        enableLegacyStreamPoll: true,
         watchdogOptions: { autoStart: false },
         verifyExitFn: async () => ({
           ok: true,
@@ -10244,6 +10258,997 @@ describe('DeckStateStore & DeckService', () => {
       } finally {
         await service.shutdown();
       }
+    });
+  });
+
+  describe('Wave 2C-2 Phase 1 Integrations (partitionEpoch, serviceMatrix, domainExitOverrides, watchdog, VNC PNG paste, keep-warm shutdown, legacy stream poll gate)', () => {
+    it('increments partitionEpoch on full identity reset, passes previous epoch to clearProfilePartition, initializes 0 on create/clone, and protects live epoch during pruneCaches', async () => {
+      const userDataDir = makeWorkspaceTemp('phase1-epoch-ud-');
+      const dataDir = path.join(userDataDir, 'claude-vm-data');
+      const clearCalls: Array<{
+        profileId: string;
+        options?: number | { partitionEpoch?: number; previousPartitionEpoch?: number };
+      }> = [];
+
+      const fakeIsolatedManager = {
+        listOpen: () => [],
+        closeWindow: async () => undefined,
+        closeAll: async () => undefined,
+        closeAllConnectionsForProfile: async () => undefined,
+        clearProfilePartition: async (
+          profileId: string,
+          options?: number | { partitionEpoch?: number; previousPartitionEpoch?: number },
+        ) => {
+          clearCalls.push({ profileId, options });
+        },
+        setOnAccountTelemetrySignal: () => undefined,
+      } as unknown as IsolatedWindowManager;
+
+      const service = new DeckService({
+        dataDir,
+        userDataDir,
+        mihomoManager: createStubMihomo(),
+        isolatedWindowManager: fakeIsolatedManager,
+        watchdogOptions: { autoStart: false },
+      });
+
+      try {
+        const created = await service.createProfile({
+          name: 'Epoch-Alpha',
+          group: 'Phase1',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: null,
+          expectedCountryCode: null,
+          initialMounts: [],
+        });
+        expect(created.partitionEpoch).toBe(0);
+
+        const quickReset = await service.resetProfileIdentity(created.id, 'quick');
+        expect(quickReset.partitionEpoch).toBe(0);
+        expect(clearCalls).toHaveLength(0);
+
+        const fullReset1 = await service.resetProfileIdentity(created.id, 'full');
+        expect(fullReset1.partitionEpoch).toBe(1);
+        expect(clearCalls).toEqual([
+          { profileId: created.id, options: { partitionEpoch: 0 } },
+        ]);
+
+        // Verify pruneCaches preserves Cookies under epoch-1 live partition while reclaiming superseded epoch-0 dir
+        const partRoot = path.join(userDataDir, 'Partitions');
+        const oldEpochDir = path.join(partRoot, `claudedeck-p-${created.id}`);
+        const liveEpochDir = path.join(partRoot, `claudedeck-p-${created.id}-e1`);
+        fs.mkdirSync(path.join(oldEpochDir, 'Cache'), { recursive: true });
+        fs.writeFileSync(path.join(oldEpochDir, 'Cookies'), 'STALE_COOKIE', 'utf8');
+        fs.mkdirSync(path.join(liveEpochDir, 'Cache'), { recursive: true });
+        fs.writeFileSync(path.join(liveEpochDir, 'Cache', 'blob'), 'CACHE_DATA', 'utf8');
+        fs.writeFileSync(path.join(liveEpochDir, 'Cookies'), 'LIVE_EPOCH1_COOKIE', 'utf8');
+
+        await service.pruneCaches({ electronHttpCache: true });
+        expect(fs.existsSync(oldEpochDir)).toBe(false);
+        expect(fs.existsSync(path.join(liveEpochDir, 'Cache'))).toBe(false);
+        expect(fs.readFileSync(path.join(liveEpochDir, 'Cookies'), 'utf8')).toBe(
+          'LIVE_EPOCH1_COOKIE',
+        );
+
+        const fullReset2 = await service.resetProfileIdentity(created.id, 'full');
+        expect(fullReset2.partitionEpoch).toBe(2);
+        expect(clearCalls[1]).toEqual({
+          profileId: created.id,
+          options: { partitionEpoch: 1 },
+        });
+
+        const cloned = await service.cloneProfile(created.id, 'Epoch-Beta');
+        expect(cloned.partitionEpoch).toBe(0);
+
+        await service.deleteProfile(created.id);
+        expect(clearCalls[2]).toEqual({
+          profileId: created.id,
+          options: { partitionEpoch: 2 },
+        });
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('persists ispOrg, ipClass, reputationRisk, and serviceMatrix on verifyProfileEgress and clears stale fields on proxy change or failure', async () => {
+      const dataDir = makeWorkspaceTemp('phase1-egress-matrix-');
+      const verifyCalls: Array<Parameters<NonNullable<ConstructorParameters<typeof DeckService>[0]['verifyExitFn']>>[0]> = [];
+      let shouldFailVerify = false;
+
+      const sampleMatrix = {
+        checkedAt: '2026-12-08T07:00:00.000Z',
+        claudeWeb: { status: 'ok' as const, httpStatus: 200, latencyMs: 42, detail: null },
+        anthropicApi: { status: 'ok' as const, httpStatus: 200, latencyMs: 38, detail: null },
+        googleOauth: { status: 'ok' as const, httpStatus: 200, latencyMs: 51, detail: null },
+        stripeCheckout: {
+          status: 'challenged' as const,
+          httpStatus: 403,
+          latencyMs: 65,
+          detail: 'CF challenge',
+        },
+        cloudflareTurnstile: { status: 'ok' as const, httpStatus: 200, latencyMs: 29, detail: null },
+      };
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: createStubMihomo(),
+        watchdogOptions: { autoStart: false },
+        verifyExitFn: async (opts) => {
+          verifyCalls.push(opts);
+          if (shouldFailVerify) {
+            return {
+              ok: false,
+              exitIp: null,
+              countryCode: null,
+              countryName: null,
+              city: null,
+              asn: null,
+              timezone: null,
+              alignedLocale: null,
+              alignedBrowserLang: null,
+              latencyMs: null,
+              checkedAt: new Date().toISOString(),
+              error: 'Proxy unreachable',
+            };
+          }
+          return {
+            ok: true,
+            exitIp: '198.51.100.21',
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'San Jose',
+            asn: 'AS7922',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 24,
+            checkedAt: new Date().toISOString(),
+            error: null,
+            ispOrg: 'Comcast Cable Communications',
+            ipClass: 'residential-isp',
+            reputationRisk: 'low',
+            serviceMatrix: sampleMatrix,
+          };
+        },
+      });
+
+      try {
+        const proxies1 = await service.addManualProxy({
+          name: 'Resi-SJ',
+          protocol: 'socks5',
+          server: '198.51.100.21',
+          port: 1080,
+          tls: false,
+        });
+        const proxies2 = await service.addManualProxy({
+          name: 'Backup-NY',
+          protocol: 'socks5',
+          server: '198.51.100.22',
+          port: 1080,
+          tls: false,
+        });
+        const node1 = proxies1.nodes[0]!;
+        const node2 = proxies2.nodes.find((n) => n.id !== node1.id)!;
+
+        const profile = await service.createProfile({
+          name: 'Matrix-Profile',
+          group: 'Phase1',
+          tags: [],
+          notes: '',
+          accentColor: '#10b981',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: node1.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        const egress = await service.verifyProfileEgress(profile.id);
+        expect(egress.ok).toBe(true);
+        expect(verifyCalls[0]?.probeServiceMatrix).toBe(true);
+        expect(verifyCalls[0]?.forceServiceMatrixRefresh).toBe(true);
+
+        const refreshedProfile = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+        expect(refreshedProfile.geo.ispOrg).toBe('Comcast Cable Communications');
+        expect(refreshedProfile.geo.ipClass).toBe('residential-isp');
+        expect(refreshedProfile.geo.reputationRisk).toBe('low');
+        expect(refreshedProfile.geo.serviceMatrix).toEqual(sampleMatrix);
+
+        const refreshedNode = (await service.getProxiesState()).nodes.find((n) => n.id === node1.id)!;
+        expect(refreshedNode.ispOrg).toBe('Comcast Cable Communications');
+        expect(refreshedNode.ipClass).toBe('residential-isp');
+        expect(refreshedNode.reputationRisk).toBe('low');
+        expect(refreshedNode.serviceMatrix).toEqual(sampleMatrix);
+
+        // Switching proxy binding clears stale reputation & serviceMatrix on profile.geo
+        const switched = await service.updateProfile({
+          id: profile.id,
+          proxyTargetId: node2.id,
+        });
+        expect(switched.geo.ispOrg).toBeUndefined();
+        expect(switched.geo.ipClass).toBeUndefined();
+        expect(switched.geo.reputationRisk).toBeUndefined();
+        expect(switched.geo.serviceMatrix).toBeUndefined();
+
+        // Re-verify, then fail verification -> stale reputation & serviceMatrix cleared
+        await service.verifyProfileEgress(profile.id);
+        shouldFailVerify = true;
+        const failed = await service.verifyProfileEgress(profile.id);
+        expect(failed.ok).toBe(false);
+        const afterFail = (await service.listProfiles()).find((p) => p.id === profile.id)!;
+        expect(afterFail.geo.ispOrg).toBeUndefined();
+        expect(afterFail.geo.ipClass).toBeUndefined();
+        expect(afterFail.geo.reputationRisk).toBeUndefined();
+        expect(afterFail.geo.serviceMatrix).toBeUndefined();
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('validates & persists domainExitOverrides on create/update, enforces running-profile guard & serviceMatrix isolation, and fails closed when override nodes/chains are deleted or mutated', async () => {
+      const dataDir = makeWorkspaceTemp('phase1-domain-overrides-');
+      const appliedConfigs: Array<Parameters<MihomoManagerLike['applyConfig']>[0]> = [];
+      const removedArtifactCalls: Array<{ profileId: string; runtimeMode?: string }> = [];
+      const sampleServiceMatrix = {
+        checkedAt: '2026-12-08T07:00:00.000Z',
+        claudeWeb: { status: 'ok' as const, httpStatus: 200, latencyMs: 42, detail: null },
+        anthropicApi: { status: 'ok' as const, httpStatus: 200, latencyMs: 38, detail: null },
+        googleOauth: { status: 'ok' as const, httpStatus: 200, latencyMs: 31, detail: null },
+        stripeCheckout: { status: 'ok' as const, httpStatus: 200, latencyMs: 55, detail: null },
+        cloudflareTurnstile: { status: 'ok' as const, httpStatus: 200, latencyMs: 29, detail: null },
+      };
+      const spyMihomo: MihomoManagerLike = {
+        findBinaryPath: () => '/usr/local/bin/mihomo',
+        isRunning: () => true,
+        async applyConfig(params) {
+          appliedConfigs.push(structuredClone(params));
+          return {
+            running: true,
+            binaryPath: '/usr/local/bin/mihomo',
+            usingBinary: true,
+            configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+            fallbackBridgePorts: [],
+          };
+        },
+        async stop() {},
+      };
+
+      const runningSet = new Set<string>();
+      const stubRuntime: RuntimeDriverLike = {
+        async start(profile) {
+          runningSet.add(profile.id);
+          return {
+            profileId: profile.id,
+            status: 'running',
+            runtimeMode: profile.runtimeMode,
+            activeSurfaces: ['claude-desktop'],
+            vncEndpoint: 'vnc://127.0.0.1:5901',
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/Chicago', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profile.id),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async stop(profileId) {
+          runningSet.delete(profileId);
+          return {
+            profileId,
+            status: 'stopped',
+            runtimeMode: 'preview-sandbox',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: null,
+            startedAt: null,
+          };
+        },
+        async stopAll() {
+          runningSet.clear();
+        },
+        getStatus(profileId) {
+          return runningSet.has(profileId)
+            ? {
+                profileId,
+                status: 'running',
+                runtimeMode: 'preview-sandbox',
+                activeSurfaces: ['claude-desktop'],
+                vncEndpoint: 'vnc://127.0.0.1:5901',
+                vncWsEndpoint: null,
+                vncWsToken: null,
+                codeSessionId: null,
+                tunnelConnected: false,
+                appliedEnv: { TZ: 'America/Chicago', LANG: 'en_US.UTF-8' },
+                mountedPaths: [],
+                bundleDir: path.join(dataDir, 'runtimes', profileId),
+                startedAt: new Date().toISOString(),
+              }
+            : null;
+        },
+        removeProfileArtifacts(profileId, options) {
+          removedArtifactCalls.push({ profileId, runtimeMode: options?.runtimeMode });
+        },
+      };
+
+      let subBody = 'proxies:\n  - name: Sub-Stripe-US\n    type: socks5\n    server: 198.51.100.88\n    port: 1080\n';
+
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: spyMihomo,
+        runtimeManager: stubRuntime,
+        watchdogOptions: { autoStart: false },
+        fetchSubscriptionFn: async () => ({ body: subBody, subscriptionUserinfoHeader: null }),
+        verifyExitFn: async () => ({
+          ok: true,
+          exitIp: '198.51.100.40',
+          countryCode: 'US',
+          countryName: 'United States',
+          city: 'Dallas',
+          asn: 'AS7922',
+          timezone: 'America/Chicago',
+          alignedLocale: 'en_US.UTF-8',
+          alignedBrowserLang: 'en-US',
+          latencyMs: 18,
+          checkedAt: new Date().toISOString(),
+          serviceMatrix: sampleServiceMatrix,
+          error: null,
+        }),
+      });
+
+      try {
+        const s1 = await service.addManualProxy({
+          name: 'Primary-US',
+          protocol: 'socks5',
+          server: '198.51.100.40',
+          port: 1080,
+          tls: false,
+        });
+        const s2 = await service.importProxyContent({
+          sourceName: 'Stripe-Dedicated-Source',
+          kind: 'yaml-import',
+          contentOrUrl:
+            'proxies:\n  - name: Stripe-Resi-US\n    type: socks5\n    server: 198.51.100.41\n    port: 1080\n',
+        });
+        const s3 = await service.addManualProxy({
+          name: 'Chain-Exit-UK',
+          protocol: 'socks5',
+          server: '198.51.100.42',
+          port: 1080,
+          tls: false,
+        });
+        const s4 = await service.addManualProxy({
+          name: 'Extra-Hop-CA',
+          protocol: 'socks5',
+          server: '198.51.100.43',
+          port: 1080,
+          tls: false,
+        });
+        const primaryNode = s1.nodes[0]!;
+        const stripeNode = s2.nodes.find((n) => n.name === 'Stripe-Resi-US')!;
+        expect(stripeNode.sourceId).not.toBe(primaryNode.sourceId);
+        const ukNode = s3.nodes.find((n) => n.name === 'Chain-Exit-UK')!;
+        const caNode = s4.nodes.find((n) => n.name === 'Extra-Hop-CA')!;
+        const chainSnap = await service.saveProxyChain({
+          name: 'Resi-Chain',
+          hopNodeIds: [stripeNode.id, ukNode.id],
+        });
+        const chain = chainSnap.chains[0]!;
+
+        // Reject enabled override pointing to nonexistent node
+        await expect(
+          service.createProfile({
+            name: 'Invalid-Override',
+            group: 'Phase1',
+            tags: [],
+            notes: '',
+            accentColor: '#6366f1',
+            runtimeMode: 'preview-sandbox',
+            localeMode: 'en_US',
+            proxyMode: 'node',
+            proxyTargetId: primaryNode.id,
+            expectedCountryCode: 'US',
+            domainExitOverrides: [
+              {
+                id: 'ov-bad',
+                label: 'Missing Node',
+                domainSuffixes: ['stripe.com'],
+                targetMode: 'node',
+                targetId: 'nonexistent-node',
+                enabled: true,
+              },
+            ],
+            initialMounts: [],
+          }),
+        ).rejects.toThrow(/does not exist/i);
+
+        // Reject invalid local/wildcard domain suffix
+        await expect(
+          service.createProfile({
+            name: 'Bad-Domain',
+            group: 'Phase1',
+            tags: [],
+            notes: '',
+            accentColor: '#6366f1',
+            runtimeMode: 'preview-sandbox',
+            localeMode: 'en_US',
+            proxyMode: 'node',
+            proxyTargetId: primaryNode.id,
+            expectedCountryCode: 'US',
+            domainExitOverrides: [
+              {
+                id: 'ov-wild',
+                label: 'Wildcard',
+                domainSuffixes: ['*.stripe.com'],
+                targetMode: 'node',
+                targetId: stripeNode.id,
+                enabled: true,
+              },
+            ],
+            initialMounts: [],
+          }),
+        ).rejects.toThrow();
+
+        const created = await service.createProfile({
+          name: 'Override-Profile',
+          group: 'Phase1',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'preview-sandbox',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: primaryNode.id,
+          expectedCountryCode: 'US',
+          domainExitOverrides: [
+            {
+              id: 'ov-stripe',
+              label: 'Stripe Checkout',
+              domainSuffixes: ['stripe.com', 'stripecdn.com'],
+              targetMode: 'node',
+              targetId: stripeNode.id,
+              enabled: true,
+            },
+          ],
+          initialMounts: [],
+        });
+
+        expect(created.proxy.domainExitOverrides).toHaveLength(1);
+        const lastSyncAfterCreate = appliedConfigs[appliedConfigs.length - 1]!;
+        expect(lastSyncAfterCreate.nodes.map((n) => n.id)).toEqual(
+          expect.arrayContaining([primaryNode.id, stripeNode.id]),
+        );
+        const createdBinding = lastSyncAfterCreate.profileBindings.find(
+          (b) => b.profileId === created.id,
+        )!;
+        expect(createdBinding.binding.domainExitOverrides).toHaveLength(1);
+        expect(createdBinding.binding.domainExitOverrides![0]!.targetId).toBe(stripeNode.id);
+
+        // Code Review Low #13: verifyProfileEgress populates profile.geo.serviceMatrix but MUST NOT copy onto boundNode while an override is enabled!
+        await service.verifyProfileEgress(created.id);
+        const afterVerifyProfile = (await service.listProfiles()).find((p) => p.id === created.id)!;
+        expect(afterVerifyProfile.geo.serviceMatrix).toEqual(sampleServiceMatrix);
+        const primaryAfterVerify = (await service.getProxiesState()).nodes.find(
+          (n) => n.id === primaryNode.id,
+        )!;
+        expect(primaryAfterVerify.serviceMatrix).toBeUndefined();
+
+        // Start profile runtime: modifying domainExitOverrides while running MUST fail closed!
+        await service.startProfileRuntime(created.id);
+        await expect(
+          service.updateProfile({
+            id: created.id,
+            domainExitOverrides: [
+              {
+                id: 'ov-chain',
+                label: 'Billing Chain',
+                domainSuffixes: ['stripe.com'],
+                targetMode: 'chain',
+                targetId: chain.id,
+                enabled: true,
+              },
+            ],
+          }),
+        ).rejects.toThrow(/including domain exit overrides/i);
+
+        // Stop profile -> update domainExitOverrides to target chain -> clears stale serviceMatrix & triggers Mihomo re-sync!
+        await service.stopProfileRuntime(created.id);
+        const syncCountBeforeUpdate = appliedConfigs.length;
+
+        const updated = await service.updateProfile({
+          id: created.id,
+          domainExitOverrides: [
+            {
+              id: 'ov-chain',
+              label: 'Billing Chain',
+              domainSuffixes: ['stripe.com'],
+              targetMode: 'chain',
+              targetId: chain.id,
+              enabled: true,
+            },
+          ],
+        });
+        expect(updated.proxy.domainExitOverrides[0]!.targetMode).toBe('chain');
+        expect(updated.geo.serviceMatrix).toBeUndefined();
+        expect(appliedConfigs.length).toBeGreaterThan(syncCountBeforeUpdate);
+        const lastSyncAfterUpdate = appliedConfigs[appliedConfigs.length - 1]!;
+        expect(lastSyncAfterUpdate.chains.map((c) => c.id)).toContain(chain.id);
+        expect(lastSyncAfterUpdate.nodes.map((n) => n.id)).toEqual(
+          expect.arrayContaining([primaryNode.id, stripeNode.id, ukNode.id]),
+        );
+
+        // saveProxyChain mutating hops of override chain stops running profile and clears geo
+        await service.verifyProfileEgress(created.id);
+        await service.startProfileRuntime(created.id);
+        expect(runningSet.has(created.id)).toBe(true);
+        await service.saveProxyChain({
+          id: chain.id,
+          name: 'Resi-Chain',
+          hopNodeIds: [stripeNode.id, caNode.id],
+        });
+        expect(runningSet.has(created.id)).toBe(false);
+        const afterChainMut = (await service.listProfiles()).find((p) => p.id === created.id)!;
+        expect(afterChainMut.geo.resolvedExitIp).toBeNull();
+
+        // deleteProxyChain stops running profile using that chain in enabled override, retains broken override, and fails closed until rebound!
+        await service.verifyProfileEgress(created.id);
+        await service.startProfileRuntime(created.id);
+        expect(runningSet.has(created.id)).toBe(true);
+        await service.deleteProxyChain(chain.id);
+        expect(runningSet.has(created.id)).toBe(false);
+        const afterChainDel = (await service.listProfiles()).find((p) => p.id === created.id)!;
+        expect(afterChainDel.geo.resolvedExitIp).toBeNull();
+        expect(afterChainDel.proxy.domainExitOverrides).toHaveLength(1);
+        expect(afterChainDel.proxy.domainExitOverrides[0]!.enabled).toBe(true);
+        expect(afterChainDel.proxy.domainExitOverrides[0]!.targetId).toBe(chain.id);
+        // Sidecar sync locked this profile's listener to targetId=null (REJECT) instead of routing to primary!
+        const bindingAfterChainDel = appliedConfigs[appliedConfigs.length - 1]!.profileBindings.find(
+          (b) => b.profileId === created.id,
+        )!;
+        expect(bindingAfterChainDel.binding.targetId).toBeNull();
+        await expect(service.startProfileRuntime(created.id)).rejects.toThrow(
+          /Domain exit override "Billing Chain" target was removed/i,
+        );
+        await expect(service.verifyProfileEgress(created.id)).rejects.toThrow(
+          /Domain exit override "Billing Chain" target was removed/i,
+        );
+
+        // Rebind override to stripeNode, verify & start, then deleteProxySource(stripeNode.sourceId) -> stops running profile & fails closed!
+        await service.updateProfile({
+          id: created.id,
+          domainExitOverrides: [
+            {
+              id: 'ov-stripe-node',
+              label: 'Stripe Resi Node',
+              domainSuffixes: ['stripe.com'],
+              targetMode: 'node',
+              targetId: stripeNode.id,
+              enabled: true,
+            },
+          ],
+        });
+        await service.verifyProfileEgress(created.id);
+        await service.startProfileRuntime(created.id);
+        expect(runningSet.has(created.id)).toBe(true);
+
+        await service.deleteProxySource(stripeNode.sourceId);
+        expect(runningSet.has(created.id)).toBe(false);
+        const afterSrcDel = (await service.listProfiles()).find((p) => p.id === created.id)!;
+        expect(afterSrcDel.geo.resolvedExitIp).toBeNull();
+        expect(afterSrcDel.proxy.targetId).toBe(primaryNode.id);
+        expect(afterSrcDel.proxy.domainExitOverrides).toHaveLength(1);
+        expect(afterSrcDel.proxy.domainExitOverrides[0]!.enabled).toBe(true);
+        const bindingAfterSrcDel = appliedConfigs[appliedConfigs.length - 1]!.profileBindings.find(
+          (b) => b.profileId === created.id,
+        )!;
+        expect(bindingAfterSrcDel.binding.targetId).toBeNull();
+        await expect(service.startProfileRuntime(created.id)).rejects.toThrow(
+          /Domain exit override "Stripe Resi Node" target was removed/i,
+        );
+        await expect(service.verifyProfileEgress(created.id)).rejects.toThrow(
+          /Domain exit override "Stripe Resi Node" target was removed/i,
+        );
+
+        // refreshProxySource dropping a node used in an enabled domainExitOverride stops running profile & fails closed!
+        const subSnap = await service.importProxyContent({
+          sourceName: 'Sub-Override-Pool',
+          kind: 'subscription-url',
+          contentOrUrl: 'https://sub.example.com/override.yaml',
+        });
+        const subSource = subSnap.sources.find((s) => s.name === 'Sub-Override-Pool')!;
+        const subNode = subSnap.nodes.find((n) => n.sourceId === subSource.id)!;
+
+        await service.updateProfile({
+          id: created.id,
+          domainExitOverrides: [
+            {
+              id: 'ov-sub-stripe',
+              label: 'Sub Stripe Exit',
+              domainSuffixes: ['stripe.com'],
+              targetMode: 'node',
+              targetId: subNode.id,
+              enabled: true,
+            },
+          ],
+        });
+        await service.verifyProfileEgress(created.id);
+        await service.startProfileRuntime(created.id);
+        expect(runningSet.has(created.id)).toBe(true);
+
+        // Subscription refresh drops Sub-Stripe-US and replaces it with a different node
+        subBody = 'proxies:\n  - name: Sub-Other-JP\n    type: socks5\n    server: 198.51.100.99\n    port: 1080\n';
+        await service.refreshProxySource(subSource.id);
+        expect(runningSet.has(created.id)).toBe(false);
+        const afterRefresh = (await service.listProfiles()).find((p) => p.id === created.id)!;
+        expect(afterRefresh.geo.resolvedExitIp).toBeNull();
+        expect(afterRefresh.proxy.domainExitOverrides).toHaveLength(1);
+        expect(afterRefresh.proxy.domainExitOverrides[0]!.enabled).toBe(true);
+        await expect(service.startProfileRuntime(created.id)).rejects.toThrow(
+          /Domain exit override "Sub Stripe Exit" target was removed/i,
+        );
+
+        // Rebind/clear overrides -> profile can verify & start again, and boundNode receives serviceMatrix once no enabled overrides remain
+        await service.updateProfile({
+          id: created.id,
+          domainExitOverrides: [],
+        });
+        await service.verifyProfileEgress(created.id);
+        const primaryAfterClear = (await service.getProxiesState()).nodes.find(
+          (n) => n.id === primaryNode.id,
+        )!;
+        expect(primaryAfterClear.serviceMatrix).toEqual(sampleServiceMatrix);
+
+        // High #2 caller verification: full reset and deleteProfile forward runtimeMode to removeProfileArtifacts
+        await service.resetProfileIdentity(created.id, 'full');
+        await service.deleteProfile(created.id);
+        expect(removedArtifactCalls).toEqual([
+          { profileId: created.id, runtimeMode: 'preview-sandbox' },
+          { profileId: created.id, runtimeMode: 'preview-sandbox' },
+        ]);
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it('wires watchdog mixedPort/proxyHost, forwards providerOffset with probeServiceMatrix=false, validates pasteImageToVnc & pushHostFileToVm, honors baseVmKeepWarmMinutes shutdown policy, and disables dead-9229 stream poller by default', async () => {
+      const dataDir = makeWorkspaceTemp('phase1-watchdog-vnc-shutdown-');
+      const watchdogVerifyCalls: Array<{
+        mixedPort: number;
+        providerOffset?: number;
+        probeServiceMatrix?: boolean;
+      }> = [];
+      let pasteCalledWith: { profileId: string; pngBase64: string; width?: number; height?: number } | null = null;
+      let pushCalledWith: { profileId: string; hostFilePath: string; root?: string; guestFileName?: string } | null = null;
+      let streamPollCalls = 0;
+      const stopAllHistory: Array<{ stopBaseVm?: boolean; armIdleVmShutdownMinutes?: number }> = [];
+      const runningIds = new Set<string>();
+      const mihomoEvents: string[] = [];
+
+      const customMihomo: MihomoManagerLike = {
+        findBinaryPath: () => '/usr/local/bin/mihomo',
+        isRunning: () => true,
+        async applyConfig() {
+          return {
+            running: true,
+            binaryPath: '/usr/local/bin/mihomo',
+            usingBinary: true,
+            configPath: path.join(dataDir, 'mihomo', 'mihomo.yaml'),
+            fallbackBridgePorts: [],
+          };
+        },
+        async shutdown() {
+          mihomoEvents.push('mihomo.shutdown');
+        },
+        async stop() {
+          mihomoEvents.push('mihomo.stop');
+        },
+      };
+
+      const stubRuntime: RuntimeDriverLike = {
+        async start(profile) {
+          runningIds.add(profile.id);
+          return {
+            profileId: profile.id,
+            status: 'running',
+            runtimeMode: profile.runtimeMode,
+            activeSurfaces: ['claude-desktop'],
+            vncEndpoint: 'vnc://127.0.0.1:5901',
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profile.id),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async stop(profileId) {
+          runningIds.delete(profileId);
+          return {
+            profileId,
+            status: 'stopped',
+            runtimeMode: 'local-container',
+            activeSurfaces: [],
+            vncEndpoint: null,
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: {},
+            mountedPaths: [],
+            bundleDir: null,
+            startedAt: null,
+          };
+        },
+        async stopAll(options) {
+          mihomoEvents.push('runtime.stopAll');
+          stopAllHistory.push({
+            stopBaseVm: options?.stopBaseVm,
+            armIdleVmShutdownMinutes: options?.armIdleVmShutdownMinutes,
+          });
+          runningIds.clear();
+        },
+        async openSurface(profileId) {
+          return this.getStatus(profileId)!;
+        },
+        getStatus(profileId) {
+          if (!runningIds.has(profileId)) return null;
+          return {
+            profileId,
+            status: 'running',
+            runtimeMode: 'local-container',
+            activeSurfaces: ['claude-desktop'],
+            vncEndpoint: 'vnc://127.0.0.1:5901',
+            vncWsEndpoint: null,
+            vncWsToken: null,
+            codeSessionId: null,
+            tunnelConnected: false,
+            appliedEnv: { TZ: 'America/Los_Angeles', LANG: 'en_US.UTF-8' },
+            mountedPaths: [],
+            bundleDir: path.join(dataDir, 'runtimes', profileId),
+            startedAt: new Date().toISOString(),
+          };
+        },
+        async pasteImageToGuestVnc(profile, input) {
+          pasteCalledWith = {
+            profileId: profile.id,
+            pngBase64: input.pngBase64,
+            width: input.width,
+            height: input.height,
+          };
+          return {
+            ok: true,
+            method: 'xclip-image',
+            width: input.width ?? 100,
+            height: input.height ?? 80,
+            detail: 'Injected into guest clipboard',
+          };
+        },
+        async pushHostFileToGuest(profile, input) {
+          pushCalledWith = {
+            profileId: profile.id,
+            hostFilePath: input.hostFilePath,
+            root: input.root,
+            guestFileName: input.guestFileName,
+          };
+          return {
+            guestPath: `${profile.fingerprint.guestUsers.workspaceHome}/Downloads/${input.guestFileName ?? 'file.bin'}`,
+            bytesWritten: 128,
+          };
+        },
+        async pollGuestClaudeStreamEvents() {
+          streamPollCalls += 1;
+          return { events: [], nextByteOffset: 0 };
+        },
+      };
+
+      let watchdogProbeCount = 0;
+      const service = new DeckService({
+        dataDir,
+        mihomoManager: customMihomo,
+        runtimeManager: stubRuntime,
+        watchdogOptions: {
+          autoStart: false,
+          retryDelayMs: 0,
+          sleep: async () => undefined,
+          checkLocalTunnelAlive: async (target) => {
+            expect(target.proxyHost).toBe('127.0.0.1');
+            expect(typeof target.mixedPort).toBe('number');
+            return true;
+          },
+        },
+        verifyExitFn: async (opts) => {
+          if (opts.probeServiceMatrix === false) {
+            watchdogVerifyCalls.push({
+              mixedPort: opts.mixedPort,
+              providerOffset: opts.providerOffset,
+              probeServiceMatrix: opts.probeServiceMatrix,
+            });
+            watchdogProbeCount += 1;
+            // Strike-1 transient failure triggers strike-2 retry with providerOffset=1
+            if (watchdogProbeCount === 1) {
+              return {
+                ok: false,
+                exitIp: null,
+                countryCode: null,
+                countryName: null,
+                city: null,
+                asn: null,
+                timezone: null,
+                alignedLocale: null,
+                alignedBrowserLang: null,
+                latencyMs: null,
+                checkedAt: new Date().toISOString(),
+                error: 'ETIMEDOUT',
+              };
+            }
+          }
+          return {
+            ok: true,
+            exitIp: '198.51.100.90',
+            countryCode: 'US',
+            countryName: 'United States',
+            city: 'Seattle',
+            asn: 'AS7922',
+            timezone: 'America/Los_Angeles',
+            alignedLocale: 'en_US.UTF-8',
+            alignedBrowserLang: 'en-US',
+            latencyMs: 12,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          };
+        },
+      });
+
+      try {
+        const proxies = await service.addManualProxy({
+          name: 'Seattle-Node',
+          protocol: 'socks5',
+          server: '198.51.100.90',
+          port: 1080,
+          tls: false,
+        });
+        const profile = await service.createProfile({
+          name: 'Watchdog-Vnc-Profile',
+          group: 'Phase1',
+          tags: [],
+          notes: '',
+          accentColor: '#6366f1',
+          runtimeMode: 'local-container',
+          localeMode: 'en_US',
+          proxyMode: 'node',
+          proxyTargetId: proxies.nodes[0]!.id,
+          expectedCountryCode: 'US',
+          initialMounts: [],
+        });
+
+        await service.verifyProfileEgress(profile.id);
+        await service.startProfileRuntime(profile.id);
+
+        // 1. P0-4: Idle dead-9229 stream poller must NOT start or fire by default
+        const internalTimer = (
+          service as unknown as { guestTelemetryTimer: ReturnType<typeof setInterval> | null }
+        ).guestTelemetryTimer;
+        expect(internalTimer).toBeNull();
+        await service.pollActiveGuestRuntimesOnce(Date.now() + 10_000);
+        expect(streamPollCalls).toBe(0);
+
+        // 2. P0-6: Watchdog probe passes mixedPort, keeps probeServiceMatrix=false, and forwards rotated providerOffset on retry
+        const wdState = await service.manageEgressWatchdog({ action: 'probe-now' });
+        expect(wdState.totalSeveredCount).toBe(0);
+        expect(watchdogVerifyCalls).toHaveLength(2);
+        expect(watchdogVerifyCalls[0]).toEqual({
+          mixedPort: profile.proxy.dedicatedMixedPort,
+          providerOffset: 0,
+          probeServiceMatrix: false,
+        });
+        expect(watchdogVerifyCalls[1]).toEqual({
+          mixedPort: profile.proxy.dedicatedMixedPort,
+          providerOffset: 1,
+          probeServiceMatrix: false,
+        });
+
+        // 3. Direction B1: pasteImageToVnc validates payload and delegates to runtimeManager.pasteImageToGuestVnc
+        await expect(
+          service.pasteImageToVnc({
+            profileId: profile.id,
+            pngBase64: '',
+          }),
+        ).rejects.toThrow();
+        const pasteRes = await service.pasteImageToVnc({
+          profileId: profile.id,
+          pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+          width: 1,
+          height: 1,
+        });
+        expect(pasteRes.ok).toBe(true);
+        expect(pasteRes.method).toBe('xclip-image');
+        expect(pasteCalledWith).toMatchObject({
+          profileId: profile.id,
+          width: 1,
+          height: 1,
+        });
+
+        // 4. Direction B2: pushHostFileToVm bridges embedded browser downloads into VM Downloads root
+        await service.pushHostFileToVm(profile.id, '/tmp/example-download.pdf', 'example-download.pdf');
+        expect(pushCalledWith).toEqual({
+          profileId: profile.id,
+          hostFilePath: '/tmp/example-download.pdf',
+          root: 'downloads',
+          guestFileName: 'example-download.pdf',
+        });
+
+        // 5. Warm base VM shutdown policy: default (20m) shuts down Mihomo immediately & keeps base VM warm with 20m idle shutdown
+        mihomoEvents.length = 0;
+        stopAllHistory.length = 0;
+        await service.shutdown();
+        expect(mihomoEvents).toEqual(['mihomo.shutdown', 'runtime.stopAll', 'mihomo.stop']);
+        expect(stopAllHistory).toEqual([
+          { stopBaseVm: false, armIdleVmShutdownMinutes: 20 },
+        ]);
+      } finally {
+        await service.shutdown();
+      }
+
+      // 6. Verify baseVmKeepWarmMinutes = 0 stops base VM immediately on shutdown()
+      const zeroKeepWarmDir = makeWorkspaceTemp('phase1-keepwarm-zero-');
+      const zeroStopCalls: Array<{ stopBaseVm?: boolean; armIdleVmShutdownMinutes?: number }> = [];
+      const zeroService = new DeckService({
+        dataDir: zeroKeepWarmDir,
+        mihomoManager: createStubMihomo(),
+        runtimeSettings: { baseVmKeepWarmMinutes: 0 },
+        watchdogOptions: { autoStart: false },
+        runtimeManager: {
+          ...stubRuntime,
+          async stopAll(options) {
+            zeroStopCalls.push({
+              stopBaseVm: options?.stopBaseVm,
+              armIdleVmShutdownMinutes: options?.armIdleVmShutdownMinutes,
+            });
+          },
+        },
+      });
+      await zeroService.shutdown();
+      expect(zeroStopCalls).toEqual([
+        { stopBaseVm: true, armIdleVmShutdownMinutes: undefined },
+      ]);
+
+      // 7. Verify explicit forceStopBaseVm overrides keep-warm=20
+      const forceStopDir = makeWorkspaceTemp('phase1-force-stop-');
+      const forceStopCalls: Array<{ stopBaseVm?: boolean; armIdleVmShutdownMinutes?: number }> = [];
+      const forceService = new DeckService({
+        dataDir: forceStopDir,
+        mihomoManager: createStubMihomo(),
+        runtimeSettings: { baseVmKeepWarmMinutes: 20 },
+        watchdogOptions: { autoStart: false },
+        runtimeManager: {
+          ...stubRuntime,
+          async stopAll(options) {
+            forceStopCalls.push({
+              stopBaseVm: options?.stopBaseVm,
+              armIdleVmShutdownMinutes: options?.armIdleVmShutdownMinutes,
+            });
+          },
+        },
+      });
+      await forceService.shutdown({ forceStopBaseVm: true });
+      expect(forceStopCalls).toEqual([
+        { stopBaseVm: true, armIdleVmShutdownMinutes: undefined },
+      ]);
     });
   });
 });

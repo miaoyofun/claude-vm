@@ -21,6 +21,7 @@ import {
   sanitizeDiagnosticText,
 } from './components/ActiveWorkbenchView.js';
 import {
+  EmbeddedBrowserView,
   redactBrowserDisplayUrl,
   resolveOmniboxInputToUrl,
 } from './components/EmbeddedBrowserView.js';
@@ -36,11 +37,14 @@ import { LocaleProvider } from './i18n/LocaleContext.js';
 import type {
   AccountDispatchDecision,
   ClaudeDeckBridgeApi,
+  EmbeddedBrowserStateSnapshot,
   FingerprintIdentity,
   FleetAuditReport,
   JailedMountDirEntry,
   JailedMountFilePreview,
+  Profile,
   ProxiesStateSnapshot,
+  ProxyNode,
   RefreshProxySourceResult,
   VerifyAllProfilesEgressResult,
 } from '@claudedeck/shared';
@@ -5747,7 +5751,7 @@ describe('Claude-VM Desktop Console UI', () => {
     render(<App />);
 
     const pill = await screen.findByTestId('sidebar-update-pill');
-    expect(pill.textContent).toContain('新版本 v0.2.1');
+    expect(pill.textContent).toContain('新版本 v0.2.3');
     expect(checkSpy).toHaveBeenCalledWith({ forceRefresh: false });
     expect(screen.queryByRole('dialog')).toBeNull();
 
@@ -5757,7 +5761,7 @@ describe('Claude-VM Desktop Console UI', () => {
       name: /应用内安全更新/i,
     });
     expect(within(updateDialog).getByTestId('update-asset-name').textContent).toContain(
-      'Claude-VM-0.2.1-arm64.dmg',
+      'Claude-VM-0.2.3-arm64.dmg',
     );
     expect(within(updateDialog).getByTestId('update-expected-sha256').textContent).toMatch(
       /^[0-9a-f]{64}$/i,
@@ -5770,11 +5774,11 @@ describe('Claude-VM Desktop Console UI', () => {
 
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith({
-        expectedVersion: '0.2.1',
+        expectedVersion: '0.2.3',
         relaunchAfterInstall: false,
       });
       expect(within(updateDialog).getByTestId('update-install-result').textContent).toContain(
-        'v0.2.1',
+        'v0.2.3',
       );
       expect(screen.queryByTestId('sidebar-update-pill')).toBeNull();
     });
@@ -5784,7 +5788,7 @@ describe('Claude-VM Desktop Console UI', () => {
 
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith({
-        expectedVersion: '0.2.1',
+        expectedVersion: '0.2.3',
         relaunchAfterInstall: true,
       });
     });
@@ -6641,5 +6645,489 @@ describe('Claude-VM Desktop Console UI', () => {
       expect(screen.queryByText('已停止')).toBeNull();
       unmountStatus();
     }
+  });
+
+  it('renders EmbeddedBrowserView error recovery card (hiding native viewport), transient download pill, Cmd+F find bar, zoom badge, and middle-click tab close', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Power UX Pool',
+      kind: 'uri-list',
+      contentOrUrl: 'socks5://u:p@us-sjc.isp.example.net:1080#US-Res-Exit',
+    });
+    const prof = await baseApi.createProfile({
+      name: 'Browser-PowerUX-01',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: proxies.nodes[0]!.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+    await baseApi.startProfileRuntime(prof.id);
+    const runningProf = (await baseApi.listProfiles())[0]!;
+
+    // 1. Error recovery card: hides native WebContentsView (visible: false), triggers reload & onVerifyEgress
+    const onVerifyEgressSpy = vi.fn();
+    const errorSnap: EmbeddedBrowserStateSnapshot = {
+      profileId: runningProf.id,
+      partition: `persist:claudedeck-${runningProf.id}`,
+      proxyPort: runningProf.proxy.dedicatedMixedPort,
+      appliedTz: 'America/Los_Angeles',
+      appliedLocale: 'en-US',
+      cdpOverridesApplied: true,
+      activeTabId: 'tab_err_1',
+      unreadRedirectCount: 0,
+      viewportVisible: false,
+      tabs: [
+        {
+          tabId: 'tab_err_1',
+          url: 'https://checkout.stripe.com/pay',
+          title: 'Stripe Checkout',
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          unreadRedirect: false,
+          redirectSource: 'manual',
+          loadError: {
+            errorCode: -130,
+            errorDescription: 'ERR_PROXY_CONNECTION_FAILED',
+            failedUrl: 'https://checkout.stripe.com/pay?secret=xyz',
+            category: 'proxy-blocked',
+            occurredAt: new Date().toISOString(),
+          },
+          zoomFactor: 1,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      lastOAuthEvent: null,
+      downloads: [],
+      findState: null,
+    };
+    const errorManageSpy = vi.fn(async () => errorSnap);
+    const errorApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      manageEmbeddedBrowser: errorManageSpy,
+    };
+
+    const { unmount: unmountErr } = render(
+      <LocaleProvider>
+        <EmbeddedBrowserView
+          profile={runningProf}
+          api={errorApi}
+          isVisible={true}
+          browserState={errorSnap}
+          onVerifyEgress={onVerifyEgressSpy}
+        />
+      </LocaleProvider>,
+    );
+
+    const errorCard = await screen.findByTestId('eb-error-card');
+    expect(within(errorCard).getByText('代理出口连接被拦截')).toBeTruthy();
+    expect(screen.getByTestId('eb-error-meta').textContent).toContain('checkout.stripe.com');
+    expect(screen.getByTestId('eb-error-meta').textContent).toContain('ERR_PROXY_CONNECTION_FAILED');
+    expect(screen.getByTestId('eb-error-meta').textContent).toContain(
+      `:${runningProf.proxy.dedicatedMixedPort}`,
+    );
+
+    await waitFor(() => {
+      expect(errorManageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'set-viewport',
+          profileId: runningProf.id,
+          visible: false,
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId('eb-error-retry-btn'));
+    await waitFor(() => {
+      expect(errorManageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'navigate',
+          profileId: runningProf.id,
+          tabId: 'tab_err_1',
+          navAction: 'reload',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId('eb-error-verify-btn'));
+    await waitFor(() => {
+      expect(onVerifyEgressSpy).toHaveBeenCalledWith(runningProf.id);
+    });
+    unmountErr();
+
+    // 2. Transient download pill: progressing % -> completed Reveal + Push to VM + dismiss
+    const baseDlSnap: EmbeddedBrowserStateSnapshot = {
+      ...errorSnap,
+      tabs: [{ ...errorSnap.tabs[0]!, loadError: null }],
+      downloads: [
+        {
+          id: 'dl_1',
+          fileName: 'invoice-2026-q4.pdf',
+          savePath: '/tmp/invoice-2026-q4.pdf',
+          totalBytes: 2048,
+          receivedBytes: 1024,
+          state: 'progressing',
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+        },
+      ],
+    };
+    const dlManageSpy = vi.fn(async () => baseDlSnap);
+    const dlApi: ClaudeDeckBridgeApi = {
+      ...baseApi,
+      manageEmbeddedBrowser: dlManageSpy,
+    };
+
+    const { rerender: rerenderDl, unmount: unmountDl } = render(
+      <LocaleProvider>
+        <EmbeddedBrowserView
+          profile={runningProf}
+          api={dlApi}
+          isVisible={true}
+          browserState={baseDlSnap}
+        />
+      </LocaleProvider>,
+    );
+
+    expect(screen.getByTestId('eb-download-pill')).toBeTruthy();
+    expect(screen.getByTestId('eb-download-progress').textContent).toBe('50%');
+
+    const completedDlSnap: EmbeddedBrowserStateSnapshot = {
+      ...baseDlSnap,
+      downloads: [
+        {
+          ...baseDlSnap.downloads[0]!,
+          receivedBytes: 2048,
+          state: 'completed',
+          completedAt: new Date().toISOString(),
+        },
+      ],
+    };
+    dlManageSpy.mockImplementation(async () => completedDlSnap);
+    rerenderDl(
+      <LocaleProvider>
+        <EmbeddedBrowserView
+          profile={runningProf}
+          api={dlApi}
+          isVisible={true}
+          browserState={completedDlSnap}
+        />
+      </LocaleProvider>,
+    );
+
+    fireEvent.click(await screen.findByTestId('eb-download-reveal-btn'));
+    await waitFor(() => {
+      expect(dlManageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'reveal-download',
+          profileId: runningProf.id,
+          downloadId: 'dl_1',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId('eb-download-push-vm-btn'));
+    await waitFor(() => {
+      expect(dlManageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'push-download-to-vm',
+          profileId: runningProf.id,
+          downloadId: 'dl_1',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId('eb-download-dismiss-btn'));
+    expect(screen.queryByTestId('eb-download-pill')).toBeNull();
+    unmountDl();
+
+    // 3. Cmd+F find bar, non-100% zoom pill reset, and middle-click tab close against stateful MockBridge
+    const manageSpy = vi.spyOn(baseApi, 'manageEmbeddedBrowser');
+    const tab1Snap = await baseApi.manageEmbeddedBrowser({
+      action: 'open-tab',
+      profileId: runningProf.id,
+      url: 'https://claude.ai/',
+      activate: true,
+      fromGuestRedirect: false,
+      redirectSource: 'manual',
+    });
+    const tab1Id = tab1Snap.tabs[0]!.tabId;
+    const tab2Snap = await baseApi.manageEmbeddedBrowser({
+      action: 'open-tab',
+      profileId: runningProf.id,
+      url: 'https://docs.anthropic.com/',
+      activate: true,
+      fromGuestRedirect: false,
+      redirectSource: 'manual',
+    });
+    const tab2Id = tab2Snap.tabs[1]!.tabId;
+
+    const { unmount: unmountPower } = render(
+      <LocaleProvider>
+        <EmbeddedBrowserView profile={runningProf} api={baseApi} isVisible={true} />
+      </LocaleProvider>,
+    );
+
+    await screen.findByTestId(`embedded-browser-tab-${tab2Id}`);
+    expect(screen.queryByTestId('eb-zoom-pill')).toBeNull();
+    expect(screen.queryByTestId('eb-find-bar')).toBeNull();
+
+    // Cmd+= zooms in and shows non-100% zoom badge
+    fireEvent.keyDown(window, { key: '=', metaKey: true });
+    const zoomPill = await screen.findByTestId('eb-zoom-pill');
+    expect(zoomPill.textContent).toBe('110%');
+
+    // Clicking zoom pill resets to 100% and hides pill
+    fireEvent.click(zoomPill);
+    await waitFor(() => {
+      expect(screen.queryByTestId('eb-zoom-pill')).toBeNull();
+    });
+
+    // Cmd+F opens floating find bar, typing finds 1/3, Enter steps to 2/3, Escape closes
+    fireEvent.keyDown(window, { key: 'f', metaKey: true });
+    const findInput = (await screen.findByTestId('eb-find-input')) as HTMLInputElement;
+    fireEvent.change(findInput, { target: { value: 'Claude' } });
+    await waitFor(() => {
+      expect(screen.getByTestId('eb-find-count').textContent).toBe('1/3');
+    });
+    fireEvent.keyDown(findInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByTestId('eb-find-count').textContent).toBe('2/3');
+    });
+    fireEvent.keyDown(findInput, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('eb-find-bar')).toBeNull();
+    });
+    expect(manageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'stop-find-in-page', profileId: runningProf.id }),
+    );
+
+    // Middle-click (auxclick button 1) closes tab1 without activating it
+    manageSpy.mockClear();
+    const tab1Container = screen.getByTestId(`embedded-browser-tab-${tab1Id}`);
+    fireEvent(
+      tab1Container,
+      new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }),
+    );
+    await waitFor(() => {
+      expect(manageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'close-tab',
+          profileId: runningProf.id,
+          tabId: tab1Id,
+        }),
+      );
+      expect(screen.queryByTestId(`embedded-browser-tab-${tab1Id}`)).toBeNull();
+    });
+    expect(manageSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'activate-tab', tabId: tab1Id }),
+    );
+    unmountPower();
+  });
+
+  it('renders ProfilesView service reachability strip, IP class & split-exit pills, ProxyPoolView IP class pills, and ProfileFormModal Stripe 1-click override preset', async () => {
+    const baseApi = getBridgeApi({ DEV: false, MODE: 'test' });
+    const proxies = await baseApi.importProxyContent({
+      sourceName: 'Split Egress Pool',
+      kind: 'uri-list',
+      contentOrUrl: [
+        'socks5://u:p@dc-us.vultr.example.net:1080#US-DC-Primary',
+        'socks5://u:p@us-sjc.isp.example.net:1080#US-Res-Stripe',
+      ].join('\n'),
+    });
+    const primaryNode = proxies.nodes[0]!;
+    const secondaryNode = proxies.nodes[1]!;
+
+    const profA = await baseApi.createProfile({
+      name: 'DC-Split-Profile',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#0ea5e9',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: primaryNode.id,
+      expectedCountryCode: 'US',
+      domainExitOverrides: [
+        {
+          id: 'stripe-checkout',
+          label: 'Stripe 支付专用出口',
+          domainSuffixes: ['stripe.com', 'stripe.network', 'stripecdn.com'],
+          targetMode: 'node',
+          targetId: secondaryNode.id,
+          enabled: true,
+        },
+      ],
+      initialMounts: [],
+    });
+    const profB = await baseApi.createProfile({
+      name: 'Res-Clean-Profile',
+      group: 'Prod',
+      tags: [],
+      notes: '',
+      accentColor: '#10b981',
+      runtimeMode: 'local-container',
+      localeMode: 'en_US',
+      proxyMode: 'node',
+      proxyTargetId: secondaryNode.id,
+      expectedCountryCode: 'US',
+      initialMounts: [],
+    });
+
+    const enrichedProfA: Profile = {
+      ...profA,
+      geo: {
+        ...profA.geo,
+        resolvedExitIp: '45.32.10.22',
+        resolvedCountryCode: 'US',
+        resolvedTimezone: 'America/Los_Angeles',
+        ispOrg: 'Vultr Holdings',
+        ipClass: 'datacenter-hosting',
+        reputationRisk: 'medium',
+        serviceMatrix: {
+          checkedAt: new Date().toISOString(),
+          claudeWeb: { status: 'ok', httpStatus: 200, latencyMs: 112, detail: null },
+          anthropicApi: { status: 'ok', httpStatus: 200, latencyMs: 78, detail: null },
+          googleOauth: { status: 'challenged', httpStatus: 403, latencyMs: 190, detail: 'Captcha' },
+          stripeCheckout: { status: 'tls-blocked', httpStatus: null, latencyMs: null, detail: 'TLS reset' },
+          cloudflareTurnstile: { status: 'skipped', httpStatus: null, latencyMs: null, detail: null },
+        },
+      },
+    };
+    const enrichedProfB: Profile = {
+      ...profB,
+      geo: {
+        ...profB.geo,
+        resolvedExitIp: '73.162.88.141',
+        resolvedCountryCode: 'US',
+        resolvedTimezone: 'America/Los_Angeles',
+        ispOrg: 'Comcast Cable',
+        ipClass: 'residential-isp',
+        reputationRisk: 'low',
+        serviceMatrix: null,
+      },
+    };
+
+    const { unmount: unmountProfiles } = render(
+      <LocaleProvider>
+        <ProfilesView
+          profiles={[enrichedProfA, enrichedProfB]}
+          proxyNodes={proxies.nodes}
+          proxyChains={proxies.chains}
+          busyProfileIds={new Set()}
+          api={baseApi}
+          onOpenCreateModal={vi.fn()}
+          onOpenEditModal={vi.fn()}
+          onLaunchProfile={vi.fn()}
+          onStopProfile={vi.fn()}
+          onOpenWorkbench={vi.fn()}
+          onVerifyEgress={vi.fn()}
+          onCloneProfile={vi.fn()}
+          onResetIdentity={vi.fn()}
+          onDeleteProfile={vi.fn()}
+          onSeedDemoSetup={vi.fn()}
+          onBatchVerifyEgress={vi.fn()}
+          onBatchLaunchProfiles={vi.fn()}
+          onBatchStopProfiles={vi.fn()}
+          onTileTwoProfiles={vi.fn()}
+          onOpenIsolatedWindow={vi.fn()}
+          onProfilesImported={vi.fn()}
+        />
+      </LocaleProvider>,
+    );
+
+    const matrixStrip = screen.getByTestId('profile-service-matrix');
+    expect(matrixStrip.textContent).toContain('Claude ✓');
+    expect(matrixStrip.textContent).toContain('API ✓');
+    expect(matrixStrip.textContent).toContain('Google !');
+    expect(matrixStrip.textContent).toContain('Stripe ✗');
+    expect(matrixStrip.textContent).not.toContain('CF');
+
+    const dcPill = screen.getByTestId(`profile-ip-class-${enrichedProfA.id}`);
+    expect(dcPill.textContent).toBe('机房');
+    expect(dcPill.className).toContain('ip-class-pill--warn');
+
+    const resPill = screen.getByTestId(`profile-ip-class-${enrichedProfB.id}`);
+    expect(resPill.textContent).toBe('住宅');
+    expect(resPill.className).not.toContain('ip-class-pill--warn');
+
+    expect(screen.getByTestId('profile-domain-override-pill').textContent).toBe('分流 · Stripe');
+    unmountProfiles();
+
+    // ProxyPoolView node IP class pills
+    const enrichedNodes: ProxyNode[] = [
+      { ...primaryNode, ipClass: 'datacenter-hosting', ispOrg: 'Vultr Holdings' },
+      { ...secondaryNode, ipClass: 'residential-isp', ispOrg: 'Comcast Cable' },
+    ];
+    const { unmount: unmountProxies } = render(
+      <LocaleProvider>
+        <ProxyPoolView
+          proxiesState={{ ...proxies, nodes: enrichedNodes }}
+          api={baseApi}
+          onProxiesUpdated={vi.fn()}
+        />
+      </LocaleProvider>,
+    );
+    expect(screen.getByTestId(`node-ip-class-${primaryNode.id}`).textContent).toBe('机房');
+    expect(screen.getByTestId(`node-ip-class-${secondaryNode.id}`).textContent).toBe('住宅');
+    unmountProxies();
+
+    // ProfileFormModal 1-click Stripe domain exit preset submits domainExitOverrides
+    const createProfileSpy = vi.spyOn(baseApi, 'createProfile');
+    const onSavedSpy = vi.fn();
+    const onCloseSpy = vi.fn();
+    render(
+      <LocaleProvider>
+        <ProfileFormModal
+          open={true}
+          editingProfile={null}
+          proxyNodes={proxies.nodes}
+          proxyChains={proxies.chains}
+          api={baseApi}
+          onClose={onCloseSpy}
+          onSaved={onSavedSpy}
+        />
+      </LocaleProvider>,
+    );
+
+    const nameInput = screen.getByLabelText(/环境名称/i);
+    fireEvent.change(nameInput, { target: { value: 'Stripe-Override-Profile' } });
+
+    const addStripeBtn = screen.getByTestId('add-stripe-override-btn');
+    fireEvent.click(addStripeBtn);
+
+    expect(screen.getByTestId('domain-override-row-stripe-checkout')).toBeTruthy();
+    expect(
+      (screen.getByTestId('domain-override-domains-stripe-checkout') as HTMLInputElement).value,
+    ).toBe('stripe.com, stripe.network, stripecdn.com');
+    expect(
+      (screen.getByTestId('domain-override-target-stripe-checkout') as HTMLSelectElement).value,
+    ).toBe(`node:${secondaryNode.id}`);
+
+    fireEvent.click(screen.getByRole('button', { name: /创建隔离环境/i }));
+    await waitFor(() => {
+      expect(createProfileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Stripe-Override-Profile',
+          domainExitOverrides: [
+            {
+              id: 'stripe-checkout',
+              label: 'Stripe 支付专用出口',
+              domainSuffixes: ['stripe.com', 'stripe.network', 'stripecdn.com'],
+              targetMode: 'node',
+              targetId: secondaryNode.id,
+              enabled: true,
+            },
+          ],
+        }),
+      );
+    });
   });
 });

@@ -29,6 +29,10 @@ import {
 } from 'lucide-react';
 import type {
   ClaudeDeckBridgeApi,
+  DomainExitOverride,
+  EgressServiceProbeItem,
+  EgressServiceReachabilityMatrix,
+  IpReputationClass,
   IsolatedWindowTarget,
   Profile,
   ProxyChain,
@@ -129,6 +133,87 @@ function isProfileVerified(profile: Profile): boolean {
       !profile.lastError &&
       !isProfileCountryMismatch(profile),
   );
+}
+
+function formatProfileIpClassPill(
+  ipClass: IpReputationClass | undefined,
+  isEn: boolean,
+): { label: string; warn: boolean } | null {
+  switch (ipClass) {
+    case 'residential-isp':
+      return { label: isEn ? 'Res' : '住宅', warn: false };
+    case 'mobile':
+      return { label: isEn ? 'Mob' : '移动', warn: false };
+    case 'business':
+      return { label: isEn ? 'Biz' : '商宽', warn: false };
+    case 'datacenter-hosting':
+      return { label: isEn ? 'DC' : '机房', warn: true };
+    case 'proxy-vpn':
+      return { label: isEn ? 'VPN' : '代理', warn: true };
+    default:
+      return null;
+  }
+}
+
+interface ProfileServiceReachabilityChip {
+  key: string;
+  label: string;
+  symbol: '✓' | '!' | '✗';
+  tone: 'ok' | 'warn' | 'err';
+  title: string;
+}
+
+function buildProfileServiceMatrixChips(
+  matrix: EgressServiceReachabilityMatrix | null | undefined,
+): ProfileServiceReachabilityChip[] {
+  if (!matrix) return [];
+  const rows: ReadonlyArray<{ key: string; label: string; probe: EgressServiceProbeItem }> = [
+    { key: 'claudeWeb', label: 'Claude', probe: matrix.claudeWeb },
+    { key: 'anthropicApi', label: 'API', probe: matrix.anthropicApi },
+    { key: 'googleOauth', label: 'Google', probe: matrix.googleOauth },
+    { key: 'stripeCheckout', label: 'Stripe', probe: matrix.stripeCheckout },
+    { key: 'cloudflareTurnstile', label: 'CF', probe: matrix.cloudflareTurnstile },
+  ];
+  const chips: ProfileServiceReachabilityChip[] = [];
+  for (const { key, label, probe } of rows) {
+    if (probe.status === 'skipped') continue;
+    const symbol: '✓' | '!' | '✗' =
+      probe.status === 'ok' ? '✓' : probe.status === 'challenged' ? '!' : '✗';
+    const tone: 'ok' | 'warn' | 'err' =
+      probe.status === 'ok' ? 'ok' : probe.status === 'challenged' ? 'warn' : 'err';
+    const titleParts = [`${label}: ${probe.status}`];
+    if (probe.httpStatus !== null) titleParts.push(`HTTP ${probe.httpStatus}`);
+    if (probe.latencyMs !== null) titleParts.push(`${probe.latencyMs}ms`);
+    if (probe.detail) titleParts.push(probe.detail);
+    chips.push({ key, label, symbol, tone, title: titleParts.join(' · ') });
+  }
+  return chips;
+}
+
+function formatProfileDomainOverridesPill(
+  overrides: readonly DomainExitOverride[] | undefined,
+  isEn: boolean,
+): { label: string; title: string } | null {
+  const enabled = (overrides ?? []).filter((r) => r.enabled);
+  if (enabled.length === 0) return null;
+  const title = enabled.map((r) => `${r.label}: ${r.domainSuffixes.join(', ')}`).join(' | ');
+  if (enabled.length === 1) {
+    const first = enabled[0]!;
+    const isStripe =
+      first.id === 'stripe-checkout' ||
+      first.domainSuffixes.some((d) => d.toLowerCase().includes('stripe'));
+    const shortName = isStripe
+      ? 'Stripe'
+      : first.label.trim().slice(0, 12) || first.domainSuffixes[0] || 'Rule';
+    return {
+      label: isEn ? `Split · ${shortName}` : `分流 · ${shortName}`,
+      title,
+    };
+  }
+  return {
+    label: isEn ? `Split ×${enabled.length}` : `分流 ×${enabled.length}`,
+    title,
+  };
 }
 
 export function ProfilesView({
@@ -1423,6 +1508,12 @@ export function ProfilesView({
                     profile.geo.resolvedCountryCode &&
                     profile.geo.resolvedCountryCode !== profile.proxy.expectedCountryCode,
                 );
+                const ipClassPill = formatProfileIpClassPill(profile.geo.ipClass, isEn);
+                const serviceMatrixChips = buildProfileServiceMatrixChips(profile.geo.serviceMatrix);
+                const domainOverridePill = formatProfileDomainOverridesPill(
+                  profile.proxy.domainExitOverrides,
+                  isEn,
+                );
 
                 return (
                   <tr
@@ -1527,6 +1618,15 @@ export function ProfilesView({
                             </span>
                           )}
                           <span className="badge mono">:{profile.proxy.dedicatedMixedPort}</span>
+                          {domainOverridePill ? (
+                            <span
+                              className="badge badge--cyan domain-override-pill"
+                              data-testid="profile-domain-override-pill"
+                              title={domainOverridePill.title}
+                            >
+                              {domainOverridePill.label}
+                            </span>
+                          ) : null}
                         </div>
 
                         <div className="badge-row">
@@ -1544,6 +1644,26 @@ export function ProfilesView({
                               {t('出口待核验', 'Exit Unverified')}
                             </span>
                           )}
+                          {ipClassPill ? (
+                            <span
+                              className={
+                                ipClassPill.warn
+                                  ? 'ip-class-pill ip-class-pill--warn'
+                                  : 'ip-class-pill'
+                              }
+                              data-testid={`profile-ip-class-${profile.id}`}
+                              title={[
+                                profile.geo.ispOrg,
+                                profile.geo.resolvedAsn,
+                                profile.geo.ipClass,
+                                profile.geo.reputationRisk,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            >
+                              {ipClassPill.label}
+                            </span>
+                          ) : null}
                         </div>
 
                         <div className="badge-row">
@@ -1558,6 +1678,24 @@ export function ProfilesView({
                             LOCK: {profile.geo.resolvedLocale}
                           </span>
                         </div>
+
+                        {serviceMatrixChips.length > 0 ? (
+                          <div
+                            className="service-matrix-strip"
+                            data-testid="profile-service-matrix"
+                            aria-label={t('服务可达性矩阵', 'Service Reachability Matrix')}
+                          >
+                            {serviceMatrixChips.map((chip) => (
+                              <span
+                                key={chip.key}
+                                className={`service-matrix-item service-matrix-item--${chip.tone}`}
+                                title={chip.title}
+                              >
+                                {chip.label} {chip.symbol}
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     </td>
 

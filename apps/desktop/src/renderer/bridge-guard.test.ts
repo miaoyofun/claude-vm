@@ -226,7 +226,7 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
     });
   });
 
-  it('maintains 71-method lockstep with ClaudeDeckBridgeApi and stateful behavior across all Wave 2 & Claude-Cage Workbench methods', async () => {
+  it('maintains 73-method lockstep with ClaudeDeckBridgeApi and stateful behavior across all Wave 2, Claude-Cage Workbench & v0.3.0 methods', async () => {
     resetMockBridgeForTesting();
     const api = getBridgeApi({ DEV: false, MODE: 'test' });
 
@@ -265,6 +265,7 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
       'openVncPopoutWindow',
       'openHostTerminal',
       'dropFilesToVnc',
+      'pasteImageToVnc',
       'listGuestFiles',
       'pullGuestFile',
       'getGuestPackageInfo',
@@ -289,6 +290,7 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
       'importProfilesBackup',
       'readClipboardText',
       'writeClipboardText',
+      'readHostClipboardImagePng',
       'getStorageDiagnostics',
       'pruneCaches',
       'getTranslationState',
@@ -304,8 +306,8 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
       'manageGuestTerminal',
     ];
 
-    expect(expectedMethods).toHaveLength(71);
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(71);
+    expect(expectedMethods).toHaveLength(73);
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(73);
     for (const methodName of expectedMethods) {
       expect(typeof api[methodName]).toBe('function');
     }
@@ -518,7 +520,124 @@ describe('validateMountPathClientPreview & getBridgeApi guard', () => {
       profileId: pSource.id,
     });
     expect(readSnap.unreadRedirectCount).toBe(0);
+    expect(readSnap.tabs[0]?.loadError).toBeNull();
+    expect(readSnap.tabs[0]?.zoomFactor).toBe(1);
+    expect(readSnap.downloads).toEqual([]);
+    expect(readSnap.findState).toBeNull();
+
+    // 10b. v0.3.0 EmbeddedBrowser power actions: find-in-page, stop-find-in-page, set-zoom, downloads
+    const findSnap = await api.manageEmbeddedBrowser({
+      action: 'find-in-page',
+      profileId: pSource.id,
+      tabId: readSnap.tabs[0]!.tabId,
+      findQuery: 'Claude',
+    });
+    expect(findSnap.findState).toEqual({
+      active: true,
+      query: 'Claude',
+      activeMatchOrdinal: 1,
+      matches: 3,
+    });
+    const findNextSnap = await api.manageEmbeddedBrowser({
+      action: 'find-in-page',
+      profileId: pSource.id,
+      tabId: readSnap.tabs[0]!.tabId,
+      findQuery: 'Claude',
+      findForward: true,
+      findNext: true,
+    });
+    expect(findNextSnap.findState?.activeMatchOrdinal).toBe(2);
+    const stopFindSnap = await api.manageEmbeddedBrowser({
+      action: 'stop-find-in-page',
+      profileId: pSource.id,
+      tabId: readSnap.tabs[0]!.tabId,
+    });
+    expect(stopFindSnap.findState).toBeNull();
+
+    const zoomedInSnap = await api.manageEmbeddedBrowser({
+      action: 'set-zoom',
+      profileId: pSource.id,
+      tabId: readSnap.tabs[0]!.tabId,
+      zoomDelta: 'in',
+    });
+    expect(zoomedInSnap.tabs[0]?.zoomFactor).toBeGreaterThan(1);
+    const zoomedResetSnap = await api.manageEmbeddedBrowser({
+      action: 'set-zoom',
+      profileId: pSource.id,
+      tabId: readSnap.tabs[0]!.tabId,
+      zoomDelta: 'reset',
+    });
+    expect(zoomedResetSnap.tabs[0]?.zoomFactor).toBe(1);
+
+    const revealedSnap = await api.manageEmbeddedBrowser({
+      action: 'reveal-download',
+      profileId: pSource.id,
+      downloadId: 'dl_mock_1',
+    });
+    expect(revealedSnap.downloads).toEqual([]);
+    const pushedSnap = await api.manageEmbeddedBrowser({
+      action: 'push-download-to-vm',
+      profileId: pSource.id,
+      downloadId: 'dl_mock_1',
+    });
+    expect(pushedSnap.downloads).toEqual([]);
+    const clearedDownloadsSnap = await api.manageEmbeddedBrowser({
+      action: 'clear-downloads',
+      profileId: pSource.id,
+    });
+    expect(clearedDownloadsSnap.downloads).toEqual([]);
     unsubNav?.();
+
+    // 10c. v0.3.0 Host clipboard PNG & VNC image paste + Egress reputation/serviceMatrix + domainExitOverrides
+    const clipImg = await api.readHostClipboardImagePng();
+    expect(clipImg).toEqual({
+      hasImage: false,
+      pngBase64: null,
+      width: 0,
+      height: 0,
+      byteLength: 0,
+    });
+    const pasteRes = await api.pasteImageToVnc({
+      profileId: pSource.id,
+      pngBase64: 'iVBORw0KGgo=',
+      width: 320,
+      height: 200,
+    });
+    expect(pasteRes).toEqual({
+      ok: true,
+      method: 'xclip-image',
+      width: 320,
+      height: 200,
+      detail: 'Preview sandbox clipboard PNG staged',
+    });
+
+    const egressWithMatrix = await api.verifyProfileEgress(pStandby.id);
+    expect(egressWithMatrix.ok).toBe(true);
+    expect(egressWithMatrix.ispOrg).toBeTruthy();
+    expect(egressWithMatrix.ipClass).toBe('residential-isp');
+    expect(egressWithMatrix.reputationRisk).toBe('low');
+    expect(egressWithMatrix.serviceMatrix?.claudeWeb.status).toBe('ok');
+    expect(egressWithMatrix.serviceMatrix?.stripeCheckout.status).toBe('ok');
+
+    const withOverride = await api.updateProfile({
+      id: pSource.id,
+      domainExitOverrides: [
+        {
+          id: 'stripe-checkout',
+          label: 'Stripe 支付专用出口',
+          domainSuffixes: ['stripe.com', 'stripe.network', 'stripecdn.com'],
+          targetMode: 'node',
+          targetId: subSnap.nodes[1]!.id,
+          enabled: true,
+        },
+      ],
+    });
+    expect(withOverride.proxy.domainExitOverrides).toHaveLength(1);
+    expect(withOverride.proxy.domainExitOverrides[0]?.domainSuffixes).toEqual([
+      'stripe.com',
+      'stripe.network',
+      'stripecdn.com',
+    ]);
 
     // 11. manageGuestTerminal + onGuestTerminalEvent
     await api.startProfileRuntime(pSource.id);

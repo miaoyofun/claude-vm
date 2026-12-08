@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { FingerprintIdentitySchema, type FingerprintIdentity } from '@claudedeck/shared';
 
-import { buildDeepHardwareParityScript } from './realm-script.js';
+import { SAFE_DEVICE_MEMORY_BUCKETS, clampW3cDeviceMemory } from './catalogs.js';
+import {
+  DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
+  EDGE_SAFE_CANVAS_PERTURB_SNIPPET,
+  buildDeepHardwareParityScript,
+} from './realm-script.js';
 
 export interface GuestChromiumMv3BundleOptions {
   identity: FingerprintIdentity;
@@ -20,7 +25,6 @@ export interface GuestChromiumMv3Bundle {
 }
 
 const DEFAULT_CPU_BUCKETS = [4, 8, 12, 16] as const;
-const DEFAULT_MEMORY_BUCKETS = [4, 8] as const;
 
 function sha256UInt32(input: string): number {
   return createHash('sha256').update(input).digest().readUInt32BE(0);
@@ -99,19 +103,10 @@ function resolveCpuCores(machineId: string, explicitCores?: number): number {
 
 function resolveDeviceMemoryGb(machineId: string, explicitMemoryGb?: number): number {
   if (explicitMemoryGb !== undefined) {
-    if (!Number.isFinite(explicitMemoryGb) || explicitMemoryGb <= 0) {
-      throw new RangeError(`memoryGb must be a positive number (received ${explicitMemoryGb})`);
-    }
-    // W3C Device Memory spec clamps navigator.deviceMemory to {0.25, 0.5, 1, 2, 4, 8}
-    if (explicitMemoryGb <= 0.25) return 0.25;
-    if (explicitMemoryGb <= 0.5) return 0.5;
-    if (explicitMemoryGb <= 1) return 1;
-    if (explicitMemoryGb <= 2) return 2;
-    if (explicitMemoryGb <= 4) return 4;
-    return 8;
+    return clampW3cDeviceMemory(explicitMemoryGb);
   }
-  const idx = sha256UInt32(`mv3-mem:${machineId}`) % DEFAULT_MEMORY_BUCKETS.length;
-  return DEFAULT_MEMORY_BUCKETS[idx] ?? 8;
+  const idx = sha256UInt32(`mv3-mem:${machineId}`) % SAFE_DEVICE_MEMORY_BUCKETS.length;
+  return SAFE_DEVICE_MEMORY_BUCKETS[idx] ?? 8;
 }
 
 /**
@@ -164,11 +159,17 @@ export function buildGuestChromiumMv3Bundle(
     TranslateEnabled: false,
   };
 
+  const mv3RealmGuardToken = createHash('sha256')
+    .update(`claudedeck:mv3-wm-token:v1:${validatedIdentity.machineId.trim().toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 32);
+
   const deepHardwareScript = buildDeepHardwareParityScript({
     machineId: validatedIdentity.machineId,
     osPersona: 'linux',
     webglPolicy: validatedIdentity.browserPolicy.webgl,
     canvasPolicy: validatedIdentity.browserPolicy.canvas,
+    realmGuardToken: mv3RealmGuardToken,
   });
 
   const blindedMv3Seed = createHash('sha256')
@@ -184,6 +185,8 @@ export function buildGuestChromiumMv3Bundle(
     languages,
     hardwareConcurrency,
     deviceMemory,
+    realmGuardToken: mv3RealmGuardToken,
+    sharedNativeMapSymbol: DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
   }).replace(/</g, '\\u003c');
 
   const guestCompanionScript = `(() => {
@@ -193,37 +196,85 @@ export function buildGuestChromiumMv3Bundle(
 
   const ReflectApply = Reflect.apply;
   const ReflectConstruct = Reflect.construct;
+  const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
   const ObjectDefineProperty = Object.defineProperty;
   const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const ObjectGetPrototypeOf = Object.getPrototypeOf;
   const ObjectFreeze = Object.freeze;
 
-  const nativeCodeStrings = new WeakMap();
+  const CD_WM_SYM = Symbol.for('__cd_wm_' + GUEST_CFG.realmGuardToken);
+  const SHARED_SYM = Symbol.for(GUEST_CFG.sharedNativeMapSymbol);
+
+  function isWeakMapLike(candidate) {
+    return Boolean(
+      candidate &&
+        typeof candidate === 'object' &&
+        typeof candidate.has === 'function' &&
+        typeof candidate.get === 'function' &&
+        typeof candidate.set === 'function',
+    );
+  }
+
+  function tryProbeToStringMap(candidateGlobal) {
+    try {
+      if (!candidateGlobal || (typeof candidateGlobal !== 'object' && typeof candidateGlobal !== 'function')) {
+        return null;
+      }
+      const candToString =
+        candidateGlobal.Function &&
+        candidateGlobal.Function.prototype &&
+        candidateGlobal.Function.prototype.toString;
+      if (typeof candToString !== 'function') return null;
+      const probe = function () {};
+      probe[CD_WM_SYM] = GUEST_CFG.realmGuardToken;
+      const res = ReflectApply(candToString, probe, []);
+      if (isWeakMapLike(res)) return res;
+    } catch (_) {}
+    return null;
+  }
+
+  let alreadyPatchedToString = false;
+  let nativeCodeStrings = tryProbeToStringMap(g);
+  if (nativeCodeStrings) {
+    alreadyPatchedToString = true;
+  } else {
+    let topCand = null;
+    let parentCand = null;
+    try { topCand = g.top; } catch (_) {}
+    try { parentCand = g.parent; } catch (_) {}
+    nativeCodeStrings =
+      (topCand && topCand !== g ? tryProbeToStringMap(topCand) : null) ||
+      (parentCand && parentCand !== g ? tryProbeToStringMap(parentCand) : null) ||
+      new WeakMap();
+  }
+  const wmHas = Function.prototype.call.bind(nativeCodeStrings.has);
+  const wmGet = Function.prototype.call.bind(nativeCodeStrings.get);
+  const wmSet = Function.prototype.call.bind(nativeCodeStrings.set);
   const origFunctionToString = Function.prototype.toString;
 
   function maskFunction(fn, name, length) {
     const safeName = typeof name === 'string' ? name : '';
     try {
       if (typeof length === 'number') {
-        ObjectDefineProperty(fn, 'length', { value: length, configurable: true });
+        ObjectDefineProperty(fn, 'length', { value: length, writable: false, enumerable: false, configurable: true });
       }
     } catch (_) {}
     try {
-      ObjectDefineProperty(fn, 'name', { value: safeName, configurable: true });
+      ObjectDefineProperty(fn, 'name', { value: safeName, writable: false, enumerable: false, configurable: true });
     } catch (_) {}
-    nativeCodeStrings.set(fn, 'function ' + safeName + '() { [native code] }');
+    wmSet(nativeCodeStrings, fn, 'function ' + safeName + '() { [native code] }');
     return fn;
   }
 
   function maskGetter(fn, propName) {
     const label = 'get ' + propName;
     try {
-      ObjectDefineProperty(fn, 'length', { value: 0, configurable: true });
+      ObjectDefineProperty(fn, 'length', { value: 0, writable: false, enumerable: false, configurable: true });
     } catch (_) {}
     try {
-      ObjectDefineProperty(fn, 'name', { value: label, configurable: true });
+      ObjectDefineProperty(fn, 'name', { value: label, writable: false, enumerable: false, configurable: true });
     } catch (_) {}
-    nativeCodeStrings.set(fn, 'function ' + label + '() { [native code] }');
+    wmSet(nativeCodeStrings, fn, 'function ' + label + '() { [native code] }');
     return fn;
   }
 
@@ -236,20 +287,36 @@ export function buildGuestChromiumMv3Bundle(
     return maskFunction(fn, name, length);
   }
 
-  try {
-    const patchedToString = makeConciseNativeFn('toString', 0, function () {
-      if (typeof this === 'function' && nativeCodeStrings.has(this)) {
-        return nativeCodeStrings.get(this);
-      }
-      return ReflectApply(origFunctionToString, this, arguments);
-    });
-    ObjectDefineProperty(Function.prototype, 'toString', {
-      value: patchedToString,
-      writable: true,
-      enumerable: false,
-      configurable: true,
-    });
-  } catch (_) {}
+  if (!alreadyPatchedToString) {
+    try {
+      const patchedToString = makeConciseNativeFn('toString', 0, function () {
+        if (typeof this !== 'function') {
+          return ReflectApply(origFunctionToString, this, arguments);
+        }
+        if (wmHas(nativeCodeStrings, this)) {
+          return wmGet(nativeCodeStrings, this);
+        }
+        const nativeSource = ReflectApply(origFunctionToString, this, arguments);
+        if (nativeSource === 'function () {}' || nativeSource === 'function(){}') {
+          const cdDesc = ReflectGetOwnPropertyDescriptor(this, CD_WM_SYM);
+          if (cdDesc && cdDesc.value === GUEST_CFG.realmGuardToken) {
+            return nativeCodeStrings;
+          }
+          const symDesc = ReflectGetOwnPropertyDescriptor(this, SHARED_SYM);
+          if (symDesc && symDesc.value === GUEST_CFG.realmGuardToken) {
+            return nativeCodeStrings;
+          }
+        }
+        return nativeSource;
+      });
+      ObjectDefineProperty(Function.prototype, 'toString', {
+        value: patchedToString,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_) {}
+  }
 
   function wrapMethod(target, propKey, factory) {
     if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
@@ -274,12 +341,58 @@ export function buildGuestChromiumMv3Bundle(
     } catch (_) {}
   }
 
+  const RTypeError = g.TypeError || TypeError;
+  const protoIsPrototypeOf = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
+  const objectToString = Function.prototype.call.bind(Object.prototype.toString);
+
   function defineMaskedGetter(target, propName, getterBody) {
     if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
-    const existing = ObjectGetOwnPropertyDescriptor(target, propName);
+    let existing = ObjectGetOwnPropertyDescriptor(target, propName);
+    let owner = target;
+    while (!existing && owner) {
+      owner = ObjectGetPrototypeOf(owner);
+      if (owner) existing = ObjectGetOwnPropertyDescriptor(owner, propName);
+    }
+    const origGet = existing && typeof existing.get === 'function' ? existing.get : null;
+    const isNavProto =
+      (typeof g.Navigator === 'function' && target === g.Navigator.prototype) ||
+      (typeof g.WorkerNavigator === 'function' && target === g.WorkerNavigator.prototype);
     const actualGetter = ObjectGetOwnPropertyDescriptor(
       {
         get [propName]() {
+          if (origGet) {
+            ReflectApply(origGet, this, []);
+            if (isNavProto) {
+              const tag = this && typeof this === 'object' ? objectToString(this) : '';
+              if (
+                !this ||
+                typeof this !== 'object' ||
+                this === target ||
+                (!protoIsPrototypeOf(target, this) &&
+                  tag !== '[object Navigator]' &&
+                  tag !== '[object WorkerNavigator]')
+              ) {
+                throw new RTypeError('Illegal invocation');
+              }
+            }
+          } else if (isNavProto) {
+            if (g.navigator && typeof g.navigator === 'object') {
+              if (this !== g.navigator) {
+                throw new RTypeError('Illegal invocation');
+              }
+            } else if (
+              !this ||
+              typeof this !== 'object' ||
+              this === target ||
+              !protoIsPrototypeOf(target, this)
+            ) {
+              throw new RTypeError('Illegal invocation');
+            }
+          } else if (target !== g && this !== target) {
+            if (!this || typeof this !== 'object' || !protoIsPrototypeOf(target, this)) {
+              throw new RTypeError('Illegal invocation');
+            }
+          }
           return ReflectApply(getterBody, this, []);
         },
       },
@@ -311,12 +424,15 @@ export function buildGuestChromiumMv3Bundle(
   }
 
   // ---------------------------------------------------------------------------
-  // 1. Navigator hardwareConcurrency, deviceMemory, language, and languages
+  // 1. Navigator webdriver, hardwareConcurrency, deviceMemory, language, and languages
   // ---------------------------------------------------------------------------
   try {
     const frozenLanguages = ObjectFreeze([...GUEST_CFG.languages]);
-    const patchNavTarget = (navProto) => {
+    const patchNavTarget = (navProto, includeWebdriver) => {
       if (!navProto) return;
+      if (includeWebdriver) {
+        defineMaskedGetter(navProto, 'webdriver', () => false);
+      }
       defineMaskedGetter(navProto, 'hardwareConcurrency', () => GUEST_CFG.hardwareConcurrency);
       defineMaskedGetter(navProto, 'deviceMemory', () => GUEST_CFG.deviceMemory);
       defineMaskedGetter(navProto, 'language', () => GUEST_CFG.locale);
@@ -324,10 +440,10 @@ export function buildGuestChromiumMv3Bundle(
     };
 
     if (typeof g.Navigator === 'function' && g.Navigator.prototype) {
-      patchNavTarget(g.Navigator.prototype);
+      patchNavTarget(g.Navigator.prototype, true);
     }
     if (typeof g.WorkerNavigator === 'function' && g.WorkerNavigator.prototype) {
-      patchNavTarget(g.WorkerNavigator.prototype);
+      patchNavTarget(g.WorkerNavigator.prototype, false);
     }
     if (
       g.navigator &&
@@ -336,7 +452,7 @@ export function buildGuestChromiumMv3Bundle(
       (typeof g.WorkerNavigator !== 'function' || !(g.navigator instanceof g.WorkerNavigator))
     ) {
       const navProto = ObjectGetPrototypeOf(g.navigator);
-      patchNavTarget(navProto && navProto !== Object.prototype ? navProto : g.navigator);
+      patchNavTarget(navProto && navProto !== Object.prototype ? navProto : g.navigator, true);
     }
   } catch (_) {}
 
@@ -451,56 +567,16 @@ export function buildGuestChromiumMv3Bundle(
   } catch (_) {}
 
   // ---------------------------------------------------------------------------
-  // 3. Deterministic 2D Canvas Noise (when canvasPolicy !== 'block-readback')
+  // 3. Edge-Safe Deterministic 2D Canvas Noise (when canvasPolicy !== 'block-readback')
   // ---------------------------------------------------------------------------
   if (GUEST_CFG.canvasPolicy !== 'block-readback') {
     try {
       const SEED = GUEST_CFG.machineId;
 
-      function applyCanvasNoiseToBuffer(data, width, height) {
-        if (!data || typeof data.length !== 'number' || data.length < 16 || width <= 0 || height <= 0) {
-          return;
-        }
-        const pixelCount = Math.min(Math.floor(data.length / 4), width * height);
-        if (pixelCount < 4) return;
+      ${EDGE_SAFE_CANVAS_PERTURB_SNIPPET}
 
-        // Collect up to 8 deterministic non-transparent pixels (preferring edge transitions)
-        const targets = [];
-        const step = Math.max(1, Math.floor(pixelCount / 64));
-        const startOffset = hash32(SEED + ':cstart:' + pixelCount) % step;
-
-        for (let p = startOffset; p < pixelCount && targets.length < 8; p += step) {
-          const base = p * 4;
-          const alpha = data[base + 3];
-          if (alpha === 0) continue;
-          if (p + 1 < pixelCount) {
-            const nextBase = (p + 1) * 4;
-            const isEdge =
-              data[base] !== data[nextBase] ||
-              data[base + 1] !== data[nextBase + 1] ||
-              data[base + 2] !== data[nextBase + 2];
-            if (isEdge) {
-              targets.push(p);
-            }
-          }
-        }
-
-        if (targets.length === 0) {
-          for (let p = startOffset; p < pixelCount && targets.length < 4; p += step) {
-            if (data[p * 4 + 3] > 0) {
-              targets.push(p);
-            }
-          }
-        }
-
-        for (let i = 0; i < targets.length; i += 1) {
-          const px = targets[i];
-          const ch = hash32(SEED + ':cch:' + px) % 3;
-          const delta = (hash32(SEED + ':cdl:' + px) & 1) === 0 ? 1 : -1;
-          const idx = px * 4 + ch;
-          const cur = data[idx];
-          data[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + delta;
-        }
+      function applyCanvasNoiseToBuffer(data, width, height, originX, originY) {
+        perturbEdgeSafeImageData(data, width, height, originX | 0, originY | 0, SEED, false);
       }
 
       const origGetImageData2D =
@@ -523,10 +599,10 @@ export function buildGuestChromiumMv3Bundle(
           : null;
 
       if (typeof g.CanvasRenderingContext2D === 'function' && g.CanvasRenderingContext2D.prototype) {
-        wrapMethod(g.CanvasRenderingContext2D.prototype, 'getImageData', (orig) => function () {
+        wrapMethod(g.CanvasRenderingContext2D.prototype, 'getImageData', (orig) => function (sx, sy) {
           const imgData = ReflectApply(orig, this, arguments);
           if (imgData && imgData.data) {
-            applyCanvasNoiseToBuffer(imgData.data, imgData.width, imgData.height);
+            applyCanvasNoiseToBuffer(imgData.data, imgData.width, imgData.height, sx | 0, sy | 0);
           }
           return imgData;
         });
@@ -539,10 +615,10 @@ export function buildGuestChromiumMv3Bundle(
         wrapMethod(
           g.OffscreenCanvasRenderingContext2D.prototype,
           'getImageData',
-          (orig) => function () {
+          (orig) => function (sx, sy) {
             const imgData = ReflectApply(orig, this, arguments);
             if (imgData && imgData.data) {
-              applyCanvasNoiseToBuffer(imgData.data, imgData.width, imgData.height);
+              applyCanvasNoiseToBuffer(imgData.data, imgData.width, imgData.height, sx | 0, sy | 0);
             }
             return imgData;
           },
@@ -729,28 +805,119 @@ export function buildGuestChromiumMv3Bundle(
       }
     }
 
-    if (
-      typeof g.AnalyserNode === 'function' &&
-      g.AnalyserNode.prototype &&
-      typeof g.AnalyserNode.prototype.getFloatFrequencyData === 'function'
-    ) {
-      wrapMethod(
-        g.AnalyserNode.prototype,
-        'getFloatFrequencyData',
-        (origGetFreq) => function (array) {
-          const res = ReflectApply(origGetFreq, this, arguments);
-          if (array && typeof array.length === 'number') {
-            for (let i = 0; i < array.length; i += 4) {
-              const v = array[i];
-              if (Number.isFinite(v) && v !== 0) {
-                const h = hash32(AUDIO_SEED + ':freq:' + i);
-                array[i] = v + ((((h & 0xffff) / 0xffff) - 0.5) * 2e-4);
+    if (typeof g.AnalyserNode === 'function' && g.AnalyserNode.prototype) {
+      const analyserProto = g.AnalyserNode.prototype;
+      const RAnalyserNode = g.AnalyserNode;
+      const RTypeError = g.TypeError || TypeError;
+
+      if (typeof analyserProto.getFloatFrequencyData === 'function') {
+        wrapMethod(
+          analyserProto,
+          'getFloatFrequencyData',
+          (origGetFreq) => function (array) {
+            if (!(this instanceof RAnalyserNode)) {
+              ReflectApply(origGetFreq, this, arguments);
+              throw new RTypeError('Illegal invocation');
+            }
+            const res = ReflectApply(origGetFreq, this, arguments);
+            if (array && typeof array.length === 'number' && array.length > 0) {
+              const stride = Math.max(1, Math.min(4, Math.floor(array.length / 16) || 1));
+              for (let i = 0; i < array.length; i += stride) {
+                const v = array[i];
+                if (Number.isFinite(v) && v !== 0) {
+                  const h = hash32(AUDIO_SEED + ':freq:' + i);
+                  array[i] = v + ((((h & 0xffff) / 0xffff) - 0.5) * 2e-4);
+                }
               }
             }
-          }
-          return res;
-        },
-      );
+            return res;
+          },
+        );
+      }
+
+      if (typeof analyserProto.getFloatTimeDomainData === 'function') {
+        wrapMethod(
+          analyserProto,
+          'getFloatTimeDomainData',
+          (origGetFloatTime) => function (array) {
+            if (!(this instanceof RAnalyserNode)) {
+              ReflectApply(origGetFloatTime, this, arguments);
+              throw new RTypeError('Illegal invocation');
+            }
+            const res = ReflectApply(origGetFloatTime, this, arguments);
+            if (array && typeof array.length === 'number' && array.length > 0) {
+              const stride = Math.max(1, Math.min(4, Math.floor(array.length / 16) || 1));
+              for (let i = 0; i < array.length; i += stride) {
+                const v = array[i];
+                if (Number.isFinite(v) && v !== 0) {
+                  const h = hash32(AUDIO_SEED + ':ftime:' + i);
+                  const mag = (1 + ((h >>> 1) & 0x07)) * 1e-6;
+                  const sign = (h & 1) === 0 ? 1 : -1;
+                  const next = v + sign * mag;
+                  array[i] = next > 1 ? v - mag : next < -1 ? v + mag : next;
+                }
+              }
+            }
+            return res;
+          },
+        );
+      }
+
+      if (typeof analyserProto.getByteFrequencyData === 'function') {
+        wrapMethod(
+          analyserProto,
+          'getByteFrequencyData',
+          (origGetByteFreq) => function (array) {
+            if (!(this instanceof RAnalyserNode)) {
+              ReflectApply(origGetByteFreq, this, arguments);
+              throw new RTypeError('Illegal invocation');
+            }
+            const res = ReflectApply(origGetByteFreq, this, arguments);
+            if (array && typeof array.length === 'number' && array.length > 0) {
+              const stride = Math.max(1, Math.min(4, Math.floor(array.length / 16) || 1));
+              for (let i = 0; i < array.length; i += stride) {
+                const v = array[i];
+                if (typeof v === 'number' && v > 0 && v <= 255) {
+                  const h = hash32(AUDIO_SEED + ':bfreq:' + i);
+                  const delta = (h & 1) === 0 ? 1 : -1;
+                  array[i] = v >= 255 ? 254 : v <= 1 ? 2 : v + delta;
+                }
+              }
+            }
+            return res;
+          },
+        );
+      }
+
+      if (typeof analyserProto.getByteTimeDomainData === 'function') {
+        wrapMethod(
+          analyserProto,
+          'getByteTimeDomainData',
+          (origGetByteTime) => function (array) {
+            if (!(this instanceof RAnalyserNode)) {
+              ReflectApply(origGetByteTime, this, arguments);
+              throw new RTypeError('Illegal invocation');
+            }
+            const res = ReflectApply(origGetByteTime, this, arguments);
+            if (array && typeof array.length === 'number' && array.length > 0) {
+              const stride = Math.max(1, Math.min(4, Math.floor(array.length / 16) || 1));
+              for (let i = 0; i < array.length; i += stride) {
+                const v = array[i];
+                if (typeof v === 'number' && v >= 0 && v <= 255 && v !== 128) {
+                  const h = hash32(AUDIO_SEED + ':btime:' + i);
+                  const delta = (h & 1) === 0 ? 1 : -1;
+                  let next = v >= 255 ? 254 : v <= 0 ? 1 : v + delta;
+                  if (next === 128) {
+                    next = v === 127 ? 126 : 130;
+                  }
+                  array[i] = next;
+                }
+              }
+            }
+            return res;
+          },
+        );
+      }
     }
   } catch (_) {}
 })();

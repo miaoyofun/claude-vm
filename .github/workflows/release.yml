@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.2.0)'
+        description: 'Release tag to publish (e.g. v0.2.2)'
         required: true
         type: string
 
@@ -128,8 +128,8 @@ jobs:
           pnpm run build
           pnpm run typecheck
           pnpm run lint
-          pnpm exec vitest run packages/fingerprint packages/fingerprint/src/fingerprint.test.ts packages/runtime-driver/src/lima-installer.test.ts packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/mihomo-installer.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts packages/proxy-core/src/wave1b-failover-doh-subscription.test.ts
-          pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/renderer/rfb/rfb-client.test.ts src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts src/main/egress-watchdog.test.ts src/main/app-updater.test.ts src/main/embedded-browser-manager.test.ts src/main/translation-service.test.ts src/main/vps-provisioner.test.ts
+          pnpm exec vitest run packages/fingerprint packages/runtime-driver/src/lima-installer.test.ts packages/tunnel/src/ws-vnc-bridge.test.ts packages/proxy-core/src/mihomo-installer.test.ts packages/proxy-core/src/surge-parser.test.ts packages/proxy-core/src/local-discovery.test.ts packages/proxy-core/src/translator-bridge.test.ts packages/proxy-core/src/wave1b-failover-doh-subscription.test.ts apps/server/src/server.test.ts
+          pnpm --filter @claudedeck/desktop exec vitest run src/renderer src/main/csp.test.ts src/main/isolated-window-preload.test.ts src/main/iteration2-modules.test.ts src/main/egress-watchdog.test.ts src/main/app-updater.test.ts src/main/embedded-browser-manager.test.ts src/main/translation-service.test.ts src/main/vps-provisioner.test.ts
 
       - name: Package Windows (.exe + Portable .zip)
         shell: bash
@@ -241,7 +241,7 @@ jobs:
       - name: Merge unified SHA256SUMS.txt & verify all platform artifacts
         run: |
           cd release-artifacts
-          rm -f SHA256SUMS.txt
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
           ls -lh
           test -n "$(ls -1 *-macOS-arm64.dmg)"
           test -n "$(ls -1 *-macOS-x64.dmg)"
@@ -252,7 +252,47 @@ jobs:
           LC_ALL=C sha256sum -- * | sort -k2 > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt ./SHA256SUMS.txt
           cat SHA256SUMS.txt
-          shasum -a 256 -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Check optional Ed25519 signing key availability
+        id: ed25519-key
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          if [ -n "${RELEASE_ED25519_PRIVATE_KEY:-}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "RELEASE_ED25519_PRIVATE_KEY secret not set; skipping optional Ed25519 signing of SHA256SUMS.txt."
+          fi
+
+      - name: Sign SHA256SUMS.txt with Ed25519 (optional)
+        if: steps.ed25519-key.outputs.present == 'true'
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const manifestPath = "release-artifacts/SHA256SUMS.txt";
+            const sigPath = "release-artifacts/SHA256SUMS.txt.sig";
+            const rawKey = (process.env.RELEASE_ED25519_PRIVATE_KEY || "").trim().replace(/\\n/g, "\n");
+            if (!rawKey) {
+              throw new Error("RELEASE_ED25519_PRIVATE_KEY is empty.");
+            }
+            const privateKey = crypto.createPrivateKey(rawKey);
+            if (privateKey.asymmetricKeyType !== "ed25519") {
+              throw new Error("Expected Ed25519 private key, got " + (privateKey.asymmetricKeyType || "unknown"));
+            }
+            const manifestBytes = fs.readFileSync(manifestPath);
+            const sigBytes = crypto.sign(null, manifestBytes, privateKey);
+            const publicKey = crypto.createPublicKey(privateKey);
+            if (!crypto.verify(null, manifestBytes, publicKey, sigBytes)) {
+              throw new Error("Ed25519 self-verification of SHA256SUMS.txt.sig failed.");
+            }
+            fs.writeFileSync(sigPath, sigBytes.toString("base64") + "\n", "utf8");
+            console.log("Signed and verified " + sigPath + " (" + sigBytes.length + "-byte Ed25519 signature).");
+          '
 
       - name: Upload Release Artifacts
         uses: softprops/action-gh-release@v3
@@ -267,4 +307,4 @@ jobs:
             release-artifacts/*.zip
             release-artifacts/*.deb
             release-artifacts/*.tar.gz
-            release-artifacts/SHA256SUMS.txt
+            release-artifacts/SHA256SUMS.txt*

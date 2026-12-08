@@ -1,7 +1,10 @@
 import YAML from 'yaml';
 import {
+  StrictDomainSuffixSchema,
   computeProfileSubnetSlot,
+  isSelfReferentialProxyLoopback,
   isValidIanaTimezone,
+  type DomainExitOverride,
   type ProxyBinding,
   type ProxyChain,
   type ProxyNode,
@@ -9,9 +12,14 @@ import {
 
 export type CompileProfileBindingInput = Omit<
   ProxyBinding,
-  'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds'
+  'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds' | 'domainExitOverrides'
 > &
-  Partial<Pick<ProxyBinding, 'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds'>>;
+  Partial<
+    Pick<
+      ProxyBinding,
+      'egressLockMode' | 'enableSameTzFailover' | 'standbyNodeIds' | 'domainExitOverrides'
+    >
+  >;
 
 export interface ProfileProxyAssignment {
   profileId: string;
@@ -74,6 +82,43 @@ const RESERVED_MIHOMO_OUTBOUNDS = new Set([
   '__dns-egress__',
 ]);
 
+export const PRIVATE_IP_REJECT_GUARD_RULES: readonly string[] = [
+  'DST-PORT,53,REJECT',
+  'IP-CIDR,0.0.0.0/8,REJECT,no-resolve',
+  'IP-CIDR,10.0.0.0/8,REJECT,no-resolve',
+  'IP-CIDR,100.64.0.0/10,REJECT,no-resolve',
+  'IP-CIDR,127.0.0.0/8,REJECT,no-resolve',
+  'IP-CIDR,169.254.0.0/16,REJECT,no-resolve',
+  'IP-CIDR,172.16.0.0/12,REJECT,no-resolve',
+  'IP-CIDR,192.168.0.0/16,REJECT,no-resolve',
+  'IP-CIDR,198.18.0.0/15,REJECT,no-resolve',
+  'IP-CIDR,224.0.0.0/4,REJECT,no-resolve',
+  'IP-CIDR,240.0.0.0/4,REJECT,no-resolve',
+  'IP-CIDR6,::/128,REJECT,no-resolve',
+  'IP-CIDR6,::1/128,REJECT,no-resolve',
+  'IP-CIDR6,::ffff:0:0/96,REJECT,no-resolve',
+  'IP-CIDR6,fc00::/7,REJECT,no-resolve',
+  'IP-CIDR6,fe80::/10,REJECT,no-resolve',
+  'IP-CIDR6,ff00::/8,REJECT,no-resolve',
+  'DOMAIN-SUFFIX,localhost,REJECT',
+  'DOMAIN-SUFFIX,local,REJECT',
+  'DOMAIN-SUFFIX,internal,REJECT',
+  'DOMAIN-SUFFIX,home.arpa,REJECT',
+  'DOMAIN-SUFFIX,localdomain,REJECT',
+  'DOMAIN-SUFFIX,lan,REJECT',
+  'DOMAIN-SUFFIX,home,REJECT',
+  'DOMAIN-SUFFIX,intranet,REJECT',
+  'DOMAIN-SUFFIX,private,REJECT',
+  'DOMAIN-SUFFIX,invalid,REJECT',
+];
+
+export function matchesDomainSuffix(hostname: string, suffix: string): boolean {
+  const normHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const normSuffix = suffix.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!normHost || !normSuffix) return false;
+  return normHost === normSuffix || normHost.endsWith(`.${normSuffix}`);
+}
+
 export function allocateDedicatedPorts(
   existingBindings: ReadonlyArray<
     Pick<ProxyBinding, 'dedicatedMixedPort' | 'dedicatedDnsPort'>
@@ -132,7 +177,8 @@ function allocateUniqueProxyName(
   usedNames: Set<string>,
   options?: { allowFailoverGroupPrefix?: boolean },
 ): string {
-  const trimmed = desiredName.trim() || `proxy-${fallbackSuffix}`;
+  const sanitizedDesired = desiredName.replace(/[,\r\n\0]+/g, '-').trim();
+  const trimmed = sanitizedDesired || `proxy-${fallbackSuffix}`;
   const lower = trimmed.toLowerCase();
   const isReserved =
     RESERVED_MIHOMO_OUTBOUNDS.has(lower) ||
@@ -468,8 +514,10 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     proxies.push(buildMihomoProxyObject(node, proxyName));
   }
 
+  const chainById = new Map<string, ProxyChain>();
   const chainExitProxyNameById = new Map<string, string>();
   for (const chain of params.chains) {
+    chainById.set(chain.id, chain);
     if (chain.hopNodeIds.length < 2) {
       warnings.push(
         `Skipped proxy chain "${chain.name}" (${chain.id}): Proxy chain requires at least 2 hops.`,
@@ -531,6 +579,7 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
   const usedDnsPorts = new Set<number>();
   const listeners: Array<Record<string, unknown>> = [];
   const failoverProxyGroups: Array<Record<string, unknown>> = [];
+  const domainExitRoutingRules: string[] = [];
   const activeTargetSet = new Set<string>();
   const activeTargetNames: string[] = [];
   let needsDnsHijackOutbound = false;
@@ -680,13 +729,126 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
       dnsListenerProxy = '__dns-hijack__';
     }
 
+    const rawOverrides: readonly DomainExitOverride[] = binding.domainExitOverrides ?? [];
+    const enabledOverrides = rawOverrides.filter((ov) => ov.enabled !== false);
+    const hasEnabledDomainExitOverrides = enabledOverrides.length > 0;
+
+    if (hasEnabledDomainExitOverrides) {
+      if (enabledOverrides.length > 8) {
+        throw new Error(
+          `Profile "${profileId}" exceeds maximum of 8 enabled domainExitOverrides.`,
+        );
+      }
+
+      const seenSuffixesForListener = new Set<string>();
+      const listenerOverrideRules: string[] = [];
+
+      for (const ov of enabledOverrides) {
+        if (
+          !Array.isArray(ov.domainSuffixes) ||
+          ov.domainSuffixes.length === 0 ||
+          ov.domainSuffixes.length > 16
+        ) {
+          throw new Error(
+            `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" must declare between 1 and 16 domain suffixes.`,
+          );
+        }
+
+        const rawTargetId = typeof ov.targetId === 'string' ? ov.targetId.trim() : '';
+        if (
+          !rawTargetId ||
+          rawTargetId.toUpperCase() === 'DIRECT' ||
+          RESERVED_MIHOMO_OUTBOUNDS.has(rawTargetId.toLowerCase())
+        ) {
+          throw new Error(
+            `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" specifies forbidden or empty target "${String(ov.targetId)}".`,
+          );
+        }
+
+        let overrideTargetName: string;
+        if (ov.targetMode === 'chain') {
+          const chain = chainById.get(rawTargetId);
+          const exitName = chainExitProxyNameById.get(rawTargetId);
+          if (!chain || !exitName) {
+            throw new Error(
+              `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" references unknown or incompatible proxy chain "${rawTargetId}".`,
+            );
+          }
+          for (const hopId of chain.hopNodeIds) {
+            const hopNode = nodeById.get(hopId);
+            if (!hopNode) {
+              throw new Error(
+                `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" chain "${chain.id}" is missing hop node "${hopId}".`,
+              );
+            }
+            if (isSelfReferentialProxyLoopback(hopNode.server, hopNode.port)) {
+              throw new Error(
+                `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" chain "${chain.id}" contains self-referential loopback hop "${hopNode.name}" (${hopNode.server}:${hopNode.port}).`,
+              );
+            }
+          }
+          overrideTargetName = exitName;
+        } else if (ov.targetMode === 'node') {
+          const targetNode = nodeById.get(rawTargetId);
+          const proxyName = nodeProxyNameById.get(rawTargetId);
+          if (!targetNode || !proxyName) {
+            throw new Error(
+              `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" references unknown proxy node "${rawTargetId}".`,
+            );
+          }
+          if (isSelfReferentialProxyLoopback(targetNode.server, targetNode.port)) {
+            throw new Error(
+              `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" references self-referential loopback proxy node "${targetNode.name}" (${targetNode.server}:${targetNode.port}).`,
+            );
+          }
+          overrideTargetName = proxyName;
+        } else {
+          throw new Error(
+            `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" has invalid targetMode "${String(ov.targetMode)}".`,
+          );
+        }
+
+        if (
+          overrideTargetName.toUpperCase() === 'DIRECT' ||
+          RESERVED_MIHOMO_OUTBOUNDS.has(overrideTargetName.toLowerCase())
+        ) {
+          throw new Error(
+            `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" resolved to forbidden outbound "${overrideTargetName}".`,
+          );
+        }
+
+        for (const rawSuffix of ov.domainSuffixes) {
+          const parsedSuffix = StrictDomainSuffixSchema.safeParse(rawSuffix);
+          if (!parsedSuffix.success) {
+            const issueMsg = parsedSuffix.error.issues[0]?.message ?? 'invalid domain suffix';
+            throw new Error(
+              `Domain exit override "${ov.label}" (${ov.id}) for profile "${profileId}" has invalid domain suffix "${String(rawSuffix)}": ${issueMsg}.`,
+            );
+          }
+          const suffix = parsedSuffix.data;
+          if (!seenSuffixesForListener.has(suffix)) {
+            seenSuffixesForListener.add(suffix);
+            listenerOverrideRules.push(
+              `AND,((IN-NAME,${listenerName}),(DOMAIN-SUFFIX,${suffix})),${overrideTargetName}`,
+            );
+          }
+        }
+      }
+
+      domainExitRoutingRules.push(
+        ...listenerOverrideRules,
+        `IN-NAME,${listenerName},${resolvedTarget}`,
+      );
+    }
+
     listeners.push({
       name: listenerName,
       type: 'mixed',
       port: binding.dedicatedMixedPort,
       listen: effectiveListenAddress,
       udp: true,
-      proxy: resolvedTarget,
+      // When enabled domainExitOverrides exist, omit listener `proxy` so Mihomo evaluates top-level `rules`
+      ...(hasEnabledDomainExitOverrides ? {} : { proxy: resolvedTarget }),
     });
 
     listeners.push({
@@ -738,6 +900,11 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
         ]
       : ['127.0.0.1'];
 
+  const rules: string[] =
+    domainExitRoutingRules.length > 0
+      ? [...PRIVATE_IP_REJECT_GUARD_RULES, ...domainExitRoutingRules, 'MATCH,REJECT']
+      : ['DST-PORT,53,REJECT', 'MATCH,REJECT'];
+
   const configObject: Record<string, unknown> = {
     'allow-lan': false,
     'bind-address': defaultListenAddress,
@@ -777,7 +944,7 @@ export function compileMihomoConfig(params: CompileMihomoParams): CompileMihomoR
     proxies,
     ...(proxyGroups.length > 0 ? { 'proxy-groups': proxyGroups } : {}),
     listeners,
-    rules: ['DST-PORT,53,REJECT', 'MATCH,REJECT'],
+    rules,
   };
 
   const yaml = YAML.stringify(configObject);

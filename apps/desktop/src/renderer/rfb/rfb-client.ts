@@ -1026,6 +1026,7 @@ export class RfbClient {
   private desktopName = '';
   private pendingUpdateRects = 0;
   private needsFullUpdateAfterRects = false;
+  private paused = false;
   private emptyUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private serverExtClipboardSupported = false;
   private serverExtClipboardFlags = 0;
@@ -1070,6 +1071,23 @@ export class RfbClient {
     return this.desktopName;
   }
 
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public setPaused(paused: boolean): void {
+    const nextPaused = Boolean(paused);
+    if (this.paused === nextPaused) {
+      return;
+    }
+    this.paused = nextPaused;
+    if (nextPaused) {
+      this.clearEmptyUpdateTimer();
+      return;
+    }
+    this.maybeRequestNextFramebufferUpdate();
+  }
+
   public async waitForIdleForTests(): Promise<void> {
     if (this.pendingProvidePromise) {
       await this.pendingProvidePromise;
@@ -1110,7 +1128,7 @@ export class RfbClient {
   }
 
   public requestFramebufferUpdate(incremental = true): void {
-    if (this.state !== 'connected') return;
+    if (this.state !== 'connected' || this.paused) return;
     this.clearEmptyUpdateTimer();
     this.invokeCallback(() => {
       this.callbacks.send(
@@ -1219,6 +1237,7 @@ export class RfbClient {
     this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
     this.needsFullUpdateAfterRects = false;
+    this.paused = false;
     this.serverExtClipboardSupported = false;
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
@@ -1242,13 +1261,21 @@ export class RfbClient {
     }
   }
 
+  private maybeRequestNextFramebufferUpdate(): void {
+    if (this.pendingUpdateRects === 0 && this.getState() === 'connected' && !this.paused) {
+      const incremental = !this.needsFullUpdateAfterRects;
+      this.needsFullUpdateAfterRects = false;
+      this.requestFramebufferUpdate(incremental);
+    }
+  }
+
   private scheduleDeferredFramebufferUpdate(): void {
-    if (this.state !== 'connected' || this.emptyUpdateTimer !== null) {
+    if (this.state !== 'connected' || this.paused || this.emptyUpdateTimer !== null) {
       return;
     }
     this.emptyUpdateTimer = globalThis.setTimeout(() => {
       this.emptyUpdateTimer = null;
-      if (this.state === 'connected' && this.pendingUpdateRects === 0) {
+      if (this.state === 'connected' && !this.paused && this.pendingUpdateRects === 0) {
         this.requestFramebufferUpdate(true);
       }
     }, EMPTY_UPDATE_RETRY_DELAY_MS);
@@ -1281,6 +1308,7 @@ export class RfbClient {
     this.vncPassword = undefined;
     this.pendingUpdateRects = 0;
     this.needsFullUpdateAfterRects = false;
+    this.paused = false;
     this.serverExtClipboardSupported = false;
     this.serverExtClipboardFlags = 0;
     this.serverExtClipboardMaxUtf8 = 0;
@@ -1551,15 +1579,19 @@ export class RfbClient {
           this.callbacks.send(encodeSetEncodings());
         }
         if (this.getState() === 'connected') {
-          this.callbacks.send(
-            encodeFramebufferUpdateRequest(
-              false,
-              0,
-              0,
-              this.framebufferWidth,
-              this.framebufferHeight,
-            ),
-          );
+          if (this.paused) {
+            this.needsFullUpdateAfterRects = true;
+          } else {
+            this.callbacks.send(
+              encodeFramebufferUpdateRequest(
+                false,
+                0,
+                0,
+                this.framebufferWidth,
+                this.framebufferHeight,
+              ),
+            );
+          }
         }
       });
     }
@@ -1912,11 +1944,7 @@ export class RfbClient {
             rgba: ctx.rgba,
           });
         });
-        if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-          const incremental = !this.needsFullUpdateAfterRects;
-          this.needsFullUpdateAfterRects = false;
-          this.requestFramebufferUpdate(incremental);
-        }
+        this.maybeRequestNextFramebufferUpdate();
         return true;
       }
     }
@@ -1966,11 +1994,7 @@ export class RfbClient {
           this.callbacks.onRawRect?.({ x, y, width, height, rgba });
         });
       }
-      if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-        const incremental = !this.needsFullUpdateAfterRects;
-        this.needsFullUpdateAfterRects = false;
-        this.requestFramebufferUpdate(incremental);
-      }
+      this.maybeRequestNextFramebufferUpdate();
       return true;
     }
 
@@ -2011,11 +2035,7 @@ export class RfbClient {
           });
         });
       }
-      if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-        const incremental = !this.needsFullUpdateAfterRects;
-        this.needsFullUpdateAfterRects = false;
-        this.requestFramebufferUpdate(incremental);
-      }
+      this.maybeRequestNextFramebufferUpdate();
       return true;
     }
 
@@ -2035,11 +2055,7 @@ export class RfbClient {
       this.buffer.consume(12);
       if (width === 0 || height === 0) {
         this.pendingUpdateRects -= 1;
-        if (this.pendingUpdateRects === 0 && this.getState() === 'connected') {
-          const incremental = !this.needsFullUpdateAfterRects;
-          this.needsFullUpdateAfterRects = false;
-          this.requestFramebufferUpdate(incremental);
-        }
+        this.maybeRequestNextFramebufferUpdate();
         return true;
       }
       const rgba = new Uint8ClampedArray(width * height * 4);
@@ -2088,12 +2104,8 @@ export class RfbClient {
         this.callbacks.onDesktopResize?.(width, height);
       });
       if (this.getState() === 'connected') {
-        if (this.pendingUpdateRects === 0) {
-          this.needsFullUpdateAfterRects = false;
-          this.requestFramebufferUpdate(false);
-        } else {
-          this.needsFullUpdateAfterRects = true;
-        }
+        this.needsFullUpdateAfterRects = true;
+        this.maybeRequestNextFramebufferUpdate();
       }
       return true;
     }
@@ -2172,11 +2184,7 @@ export class RfbClient {
         if (sizeChanged) {
           this.needsFullUpdateAfterRects = true;
         }
-        if (this.pendingUpdateRects === 0) {
-          const incremental = !this.needsFullUpdateAfterRects;
-          this.needsFullUpdateAfterRects = false;
-          this.requestFramebufferUpdate(incremental);
-        }
+        this.maybeRequestNextFramebufferUpdate();
       }
       return true;
     }

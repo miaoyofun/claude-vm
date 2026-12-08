@@ -4,13 +4,19 @@ import {
   AuthorizedMountSchema,
   CanvasPolicySchema,
   CustomTranslationChannelSchema,
+  DomainExitOverrideSchema,
   DropVncFilesInputSchema,
   DropVncFilesResultSchema,
   DroppedHostFileItemSchema,
   EgressCheckResultSchema,
   EgressLockModeSchema,
+  EgressServiceProbeItemSchema,
+  EgressServiceProbeStatusSchema,
+  EgressServiceReachabilityMatrixSchema,
   FingerprintIdentitySchema,
   GraphicsBackendSchema,
+  IpReputationClassSchema,
+  IpReputationRiskSchema,
   LocaleModeSchema,
   OpenHostTerminalResultSchema,
   OsPersonaSchema,
@@ -23,6 +29,8 @@ import {
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
   RuntimeModeSchema,
+  RuntimeSettingsSchema,
+  StrictDomainSuffixSchema,
   SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
@@ -39,12 +47,18 @@ import {
   WorkbenchSurfaceSchema,
   type AccountTelemetrySource,
   type CustomTranslationChannel,
+  type DomainExitOverride,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type DroppedHostFileItem,
   type EgressCheckResult,
   type EgressLockMode,
+  type EgressServiceProbeItem,
+  type EgressServiceProbeStatus,
+  type EgressServiceReachabilityMatrix,
   type FingerprintIdentity,
+  type IpReputationClass,
+  type IpReputationRisk,
   type OpenHostTerminalResult,
   type OsPersona,
   type Profile,
@@ -53,6 +67,8 @@ import {
   type ProxyNode,
   type ProxySource,
   type RuntimeInstanceInfo,
+  type RuntimeSettings,
+  type StrictDomainSuffix,
   type SubscriptionQuotaInfo,
   type TranslateTextInput,
   type TranslateTextResult,
@@ -106,6 +122,7 @@ export const IPC_CHANNELS = {
   RUNTIME_OPEN_VNC_WINDOW: 'claudedeck:runtime:open-vnc-window',
   RUNTIME_OPEN_HOST_TERMINAL: 'claudedeck:runtime:open-host-terminal',
   RUNTIME_DROP_VNC_FILES: 'claudedeck:runtime:drop-vnc-files',
+  RUNTIME_PASTE_VNC_IMAGE: 'claudedeck:runtime:paste-vnc-image',
   RUNTIME_LIST_GUEST_FILES: 'claudedeck:runtime:list-guest-files',
   RUNTIME_PULL_GUEST_FILE: 'claudedeck:runtime:pull-guest-file',
   RUNTIME_GUEST_PACKAGE_INFO: 'claudedeck:runtime:guest-package-info',
@@ -134,6 +151,7 @@ export const IPC_CHANNELS = {
 
   CLIPBOARD_READ_TEXT: 'claudedeck:clipboard:read-text',
   CLIPBOARD_WRITE_TEXT: 'claudedeck:clipboard:write-text',
+  CLIPBOARD_READ_IMAGE_PNG: 'claudedeck:clipboard:read-image-png',
 
   STORAGE_DIAGNOSTICS: 'claudedeck:storage:diagnostics',
   STORAGE_PRUNE_CACHES: 'claudedeck:storage:prune-caches',
@@ -167,6 +185,7 @@ export const CreateProfileInputSchema = z.object({
   egressLockMode: EgressLockModeSchema.optional(),
   enableSameTzFailover: z.boolean().optional(),
   standbyNodeIds: z.array(z.string().min(1)).max(8).optional(),
+  domainExitOverrides: z.array(DomainExitOverrideSchema).max(8).optional(),
   fingerprintOverrides: z
     .object({
       hostname: z.string().optional(),
@@ -215,6 +234,7 @@ export const UpdateProfileInputSchema = z.object({
   egressLockMode: EgressLockModeSchema.optional(),
   enableSameTzFailover: z.boolean().optional(),
   standbyNodeIds: z.array(z.string().min(1)).max(8).optional(),
+  domainExitOverrides: z.array(DomainExitOverrideSchema).max(8).optional(),
   osPersona: OsPersonaSchema.nullable().optional(),
   display: z
     .object({
@@ -852,6 +872,9 @@ export const AppUpdateStatusSchema = z.object({
   canAutoInstall: z.boolean(),
   checkedAt: z.string().datetime(),
   error: z.string().nullable().default(null),
+  signatureMode: z.enum(['optional', 'enforced']).optional(),
+  signatureAssetUrl: z.string().nullable().optional(),
+  signaturePresent: z.boolean().optional(),
 });
 export type AppUpdateStatus = z.infer<typeof AppUpdateStatusSchema>;
 
@@ -876,8 +899,35 @@ export const InstallAppUpdateResultSchema = z.object({
   relaunchScheduled: z.boolean(),
   detail: z.string(),
   installedAt: z.string().datetime(),
+  signatureVerified: z.boolean().optional(),
 });
 export type InstallAppUpdateResult = z.infer<typeof InstallAppUpdateResultSchema>;
+
+export const HostClipboardImageResultSchema = z.object({
+  hasImage: z.boolean(),
+  pngBase64: z.string().nullable(),
+  width: z.number().int().min(0),
+  height: z.number().int().min(0),
+  byteLength: z.number().int().min(0),
+});
+export type HostClipboardImageResult = z.infer<typeof HostClipboardImageResultSchema>;
+
+export const PasteVncImageInputSchema = z.object({
+  profileId: z.string().min(1),
+  pngBase64: z.string().min(1).max(18_000_000),
+  width: z.number().int().min(0).max(16384).optional(),
+  height: z.number().int().min(0).max(16384).optional(),
+});
+export type PasteVncImageInput = z.infer<typeof PasteVncImageInputSchema>;
+
+export const PasteVncImageResultSchema = z.object({
+  ok: z.boolean(),
+  method: z.enum(['xclip-image', 'staged-fallback']),
+  width: z.number().int().min(0),
+  height: z.number().int().min(0),
+  detail: z.string(),
+});
+export type PasteVncImageResult = z.infer<typeof PasteVncImageResultSchema>;
 
 export const EgressWatchdogAlertSchema = z.object({
   id: z.string().min(1),
@@ -936,6 +986,15 @@ export const EmbeddedBrowserRedirectSourceSchema = z.enum([
 ]);
 export type EmbeddedBrowserRedirectSource = z.infer<typeof EmbeddedBrowserRedirectSourceSchema>;
 
+export const EmbeddedBrowserLoadErrorSchema = z.object({
+  errorCode: z.number().int(),
+  errorDescription: z.string().max(300),
+  failedUrl: z.string().max(4096),
+  category: z.enum(['proxy-blocked', 'tls-error', 'dns-error', 'timeout', 'network-error']),
+  occurredAt: z.string(),
+});
+export type EmbeddedBrowserLoadError = z.infer<typeof EmbeddedBrowserLoadErrorSchema>;
+
 export const EmbeddedBrowserTabSchema = z.object({
   tabId: z.string().min(1).max(64),
   url: z.string(),
@@ -945,9 +1004,31 @@ export const EmbeddedBrowserTabSchema = z.object({
   canGoForward: z.boolean(),
   unreadRedirect: z.boolean().default(false),
   redirectSource: EmbeddedBrowserRedirectSourceSchema.default('manual'),
+  loadError: EmbeddedBrowserLoadErrorSchema.nullable().default(null),
+  zoomFactor: z.number().min(0.5).max(2.0).default(1),
   createdAt: z.string().datetime(),
 });
 export type EmbeddedBrowserTab = z.infer<typeof EmbeddedBrowserTabSchema>;
+
+export const EmbeddedBrowserDownloadItemSchema = z.object({
+  id: z.string().min(1),
+  fileName: z.string().min(1).max(255),
+  savePath: z.string().max(1024).nullable().default(null),
+  totalBytes: z.number().int().min(0),
+  receivedBytes: z.number().int().min(0),
+  state: z.enum(['progressing', 'completed', 'cancelled', 'interrupted']),
+  startedAt: z.string(),
+  completedAt: z.string().nullable().default(null),
+});
+export type EmbeddedBrowserDownloadItem = z.infer<typeof EmbeddedBrowserDownloadItemSchema>;
+
+export const EmbeddedBrowserFindStateSchema = z.object({
+  active: z.boolean(),
+  query: z.string().max(200),
+  activeMatchOrdinal: z.number().int().min(0),
+  matches: z.number().int().min(0),
+});
+export type EmbeddedBrowserFindState = z.infer<typeof EmbeddedBrowserFindStateSchema>;
 
 export const EmbeddedOAuthRelayEventSchema = z.object({
   kind: z.enum(['loopback-http', 'claude-protocol']),
@@ -1010,6 +1091,40 @@ export const ManageEmbeddedBrowserInputSchema = z.discriminatedUnion('action', [
     profileId: z.string().uuid(),
     tabId: z.string().min(1).max(64).optional(),
   }),
+  z.object({
+    action: z.literal('find-in-page'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64).optional(),
+    findQuery: z.string().max(200).optional(),
+    findForward: z.boolean().optional(),
+    findNext: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal('stop-find-in-page'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64).optional(),
+  }),
+  z.object({
+    action: z.literal('set-zoom'),
+    profileId: z.string().uuid(),
+    tabId: z.string().min(1).max(64).optional(),
+    zoomFactor: z.number().min(0.5).max(2.0).optional(),
+    zoomDelta: z.enum(['in', 'out', 'reset']).optional(),
+  }),
+  z.object({
+    action: z.literal('reveal-download'),
+    profileId: z.string().uuid(),
+    downloadId: z.string().min(1).max(128).optional(),
+  }),
+  z.object({
+    action: z.literal('push-download-to-vm'),
+    profileId: z.string().uuid(),
+    downloadId: z.string().min(1).max(128).optional(),
+  }),
+  z.object({
+    action: z.literal('clear-downloads'),
+    profileId: z.string().uuid(),
+  }),
 ]);
 export type ManageEmbeddedBrowserInput = z.infer<typeof ManageEmbeddedBrowserInputSchema>;
 
@@ -1025,6 +1140,8 @@ export const EmbeddedBrowserStateSnapshotSchema = z.object({
   viewportVisible: z.boolean(),
   tabs: z.array(EmbeddedBrowserTabSchema),
   lastOAuthEvent: EmbeddedOAuthRelayEventSchema.nullable().default(null),
+  downloads: z.array(EmbeddedBrowserDownloadItemSchema).max(20).default([]),
+  findState: EmbeddedBrowserFindStateSchema.nullable().default(null),
 });
 export type EmbeddedBrowserStateSnapshot = z.infer<typeof EmbeddedBrowserStateSnapshotSchema>;
 
@@ -1173,6 +1290,7 @@ export interface ClaudeDeckBridgeApi {
     input: DropVncFilesInput,
     rawDomFiles?: readonly unknown[],
   ): Promise<DropVncFilesResult>;
+  pasteImageToVnc(input: PasteVncImageInput): Promise<PasteVncImageResult>;
   listGuestFiles(input: Partial<ListGuestFilesInput> & { profileId: string }): Promise<ListGuestFilesResult>;
   pullGuestFile(input: Partial<PullGuestFileInput> & { profileId: string; relativePath: string }): Promise<PullGuestFileResult>;
   getGuestPackageInfo(input?: Partial<GetGuestPackageInfoInput>): Promise<GuestPackageInfoResult>;
@@ -1203,6 +1321,7 @@ export interface ClaudeDeckBridgeApi {
 
   readClipboardText(options?: { userInitiated?: boolean; profileId?: string }): Promise<string>;
   writeClipboardText(text: string, options?: { profileId?: string }): Promise<void>;
+  readHostClipboardImagePng(): Promise<HostClipboardImageResult>;
 
   getStorageDiagnostics(): Promise<StorageDiagnosticsReport>;
   pruneCaches(input?: Partial<PruneCachesInput>): Promise<PruneCachesResult>;
@@ -1234,12 +1353,18 @@ export {
   AccountTelemetrySourceSchema,
   AuthorizedMountSchema,
   CustomTranslationChannelSchema,
+  DomainExitOverrideSchema,
   DropVncFilesInputSchema,
   DropVncFilesResultSchema,
   DroppedHostFileItemSchema,
   EgressCheckResultSchema,
   EgressLockModeSchema,
+  EgressServiceProbeItemSchema,
+  EgressServiceProbeStatusSchema,
+  EgressServiceReachabilityMatrixSchema,
   FingerprintIdentitySchema,
+  IpReputationClassSchema,
+  IpReputationRiskSchema,
   OpenHostTerminalResultSchema,
   OsPersonaSchema,
   ProfileSchema,
@@ -1249,6 +1374,8 @@ export {
   ProxySourceSchema,
   RemoteVpsConfigSchema,
   RuntimeInstanceInfoSchema,
+  RuntimeSettingsSchema,
+  StrictDomainSuffixSchema,
   SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
@@ -1264,13 +1391,21 @@ export {
   WorkbenchSurfaceSchema,
   type AccountTelemetrySource,
   type CustomTranslationChannel,
+  type DomainExitOverride,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type DroppedHostFileItem,
   type EgressLockMode,
+  type EgressServiceProbeItem,
+  type EgressServiceProbeStatus,
+  type EgressServiceReachabilityMatrix,
+  type IpReputationClass,
+  type IpReputationRisk,
   type OpenHostTerminalResult,
   type OsPersona,
   type ProfileTranslationStreamSnapshot,
+  type RuntimeSettings,
+  type StrictDomainSuffix,
   type SubscriptionQuotaInfo,
   type TranslateTextInput,
   type TranslateTextResult,

@@ -70,6 +70,7 @@ export interface ActiveWorkbenchViewProps {
   onSelectProfileId: (profileId: string) => void;
   onLaunchProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
+  onVerifyEgress?: (profileId: string) => Promise<void> | void;
   onStateChanged?: () => Promise<void> | void;
 }
 
@@ -1031,6 +1032,7 @@ export function ActiveWorkbenchView({
   onBackToProfiles,
   onLaunchProfile,
   onStopProfile,
+  onVerifyEgress,
   onStateChanged,
 }: ActiveWorkbenchViewProps) {
   const { isEn, t } = useUiLanguage();
@@ -1630,6 +1632,7 @@ export function ActiveWorkbenchView({
     : '';
   const effectiveScale = resolveEffectiveDisplayScale(activeProfile.fingerprint.display);
   const isBrowserPaneVisible = Boolean(isSectionActive && effectiveView === 'browser');
+  const isDesktopPaneVisible = Boolean(isSectionActive && effectiveView === 'claude-desktop');
   const isTerminalPaneVisible = Boolean(isSectionActive && effectiveView === 'claude-code');
   const effectiveHasOverlay = Boolean(
     hasModalOverlay || guestOutboxOpen || headerTranslatorSettingsOpen,
@@ -2423,6 +2426,7 @@ export function ActiveWorkbenchView({
           onBrowserStateChange={onEmbeddedBrowserStateChange}
           onOpenIsolatedWindow={(target) => void handleOpenIsolatedWindow(target)}
           onLaunchProfile={() => onLaunchProfile(activeProfile.id)}
+          onVerifyEgress={onVerifyEgress}
         />
       </div>
 
@@ -2453,6 +2457,7 @@ export function ActiveWorkbenchView({
           pixelRatio={effectiveScale}
           api={api}
           isRunning={activeProfile.status === 'running'}
+          isVisible={isDesktopPaneVisible}
           autoConnect={true}
           compactManagedControls={true}
           streamlinedWorkbenchMode={true}

@@ -6,13 +6,15 @@ const WEBGL_TEXT_REGEX = /^[A-Za-z0-9 ._,():/-]{2,128}$/;
 const REALM_GUARD_TOKEN_REGEX = /^[0-9a-f]{32}$/i;
 const AUDIO_SINK_NAME_REGEX = /^[a-z0-9_-]{4,64}$/i;
 
+const DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL = '__claudedeck_native_fn_map__';
+
 export const ISOLATED_TRANSLATOR_IPC_CHANNELS = {
   GET_CONFIG: 'claudedeck:isolated-i18n:get-config',
   TRANSLATE_INPUT: 'claudedeck:isolated-i18n:translate-input',
   PUSH_OUTPUT: 'claudedeck:isolated-i18n:push-output',
 } as const;
 
-export type AllowedDeviceMemoryGb = 4 | 8 | 16 | 32;
+export type AllowedDeviceMemoryGb = 4 | 8;
 export type AllowedAudioMaxChannels = 2 | 4;
 
 export interface SanitizedIsolatedFingerprint {
@@ -157,7 +159,8 @@ export function parseSanitizedFingerprintArg(
     if (rawMem !== 4 && rawMem !== 8 && rawMem !== 16 && rawMem !== 32) {
       return null;
     }
-    deviceMemory = rawMem;
+    // W3C Device Memory spec caps reported desktop values at <= 8 GB.
+    deviceMemory = rawMem === 4 ? 4 : 8;
   }
 
   let noiseSeed = 0;
@@ -270,6 +273,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       ? 4
       : 2;
 
+  const safeDeviceMemory: AllowedDeviceMemoryGb = fp.deviceMemory === 4 ? 4 : 8;
+
   // Serialize strictly validated numeric/boolean/BCP-47/GPU-ASCII primitives only — zero untrusted text interpolation.
   const safeConfigLiteral = JSON.stringify({
     screenWidth: fp.screenWidth,
@@ -279,7 +284,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     blockCanvasReadback: fp.blockCanvasReadback,
     languages: fp.languages,
     hardwareConcurrency: fp.hardwareConcurrency,
-    deviceMemory: fp.deviceMemory,
+    deviceMemory: safeDeviceMemory,
     noiseSeed: fp.noiseSeed,
     webglVendor: safeWebglVendor,
     webglRenderer: safeWebglRenderer,
@@ -293,6 +298,17 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     const cfg = Object.freeze(${safeConfigLiteral});
     const REALM_GUARD_SYM = Symbol.for(cfg.realmGuardToken);
     const SHARED_WM_SYM = Symbol.for('__cd_wm_' + cfg.realmGuardToken);
+    const SHARED_NATIVE_MAP_SYM = Symbol.for(${JSON.stringify(DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL)});
+
+    const isWeakMapLike = (candidate) =>
+      Boolean(
+        candidate instanceof WeakMap ||
+          (candidate &&
+            typeof candidate === 'object' &&
+            typeof candidate.get === 'function' &&
+            typeof candidate.set === 'function' &&
+            typeof candidate.has === 'function'),
+      );
 
     const tryAcquireSharedWeakMap = (winCandidate) => {
       try {
@@ -305,15 +321,14 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         const probe = function () {};
         probe[SHARED_WM_SYM] = cfg.realmGuardToken;
         const shared = candidateToString.call(probe);
-        if (
-          shared instanceof WeakMap ||
-          (shared &&
-            typeof shared === 'object' &&
-            typeof shared.get === 'function' &&
-            typeof shared.set === 'function' &&
-            typeof shared.has === 'function')
-        ) {
+        if (isWeakMapLike(shared)) {
           return shared;
+        }
+        const symProbe = function () {};
+        symProbe[SHARED_NATIVE_MAP_SYM] = cfg.realmGuardToken;
+        const sharedBySym = candidateToString.call(symProbe);
+        if (isWeakMapLike(sharedBySym)) {
+          return sharedBySym;
         }
       } catch {}
       return null;
@@ -334,11 +349,11 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
     const primaryLang = frozenLangs[0] || 'en-US';
     const primaryBaseLang = primaryLang.split('-')[0].toLowerCase();
 
-    const hashPixelCoord = (gx, gy, seed) => {
-      let h = ((seed >>> 0) ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
-      h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
-      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
-      return (h ^ (h >>> 16)) >>> 0;
+    const hashEdgeCoordWithSeed = (gx, gy, seedInt) => {
+      let hv = (seedInt ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
+      hv = Math.imul(hv ^ (hv >>> 15), 0x85ebca6b) >>> 0;
+      hv = Math.imul(hv ^ (hv >>> 13), 0xc2b2ae35) >>> 0;
+      return (hv ^ (hv >>> 16)) >>> 0;
     };
 
     const perturbImageDataAtOrigin = (data, width, height, originX, originY, seed, flipY = false) => {
@@ -348,25 +363,84 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
       const pixelCount = data.length >>> 2;
       const w = (width | 0) > 0 ? (width | 0) : pixelCount;
       const h = (height | 0) > 0 ? (height | 0) : Math.max(1, Math.floor(pixelCount / w));
+      if (w <= 0 || h <= 0 || pixelCount < 2) {
+        return;
+      }
+      const seedInt = (seed >>> 0) || 0x9e3779b9;
       const ox = originX | 0;
       const oy = originY | 0;
-      let idx = 0;
-      for (let y = 0; y < h && idx < pixelCount; y += 1) {
-        const gy = flipY ? ((oy + (h - 1 - y)) | 0) : ((oy + y) | 0);
-        for (let x = 0; x < w && idx < pixelCount; x += 1, idx += 1) {
-          const base = idx << 2;
-          if (data[base + 3] === 0) {
-            continue;
+      const doFlipY = Boolean(flipY);
+      const maxRows = Math.min(h, Math.floor(pixelCount / w));
+      if (maxRows <= 0) {
+        return;
+      }
+      const rowStride = w << 2;
+      const differsFrom = (baseA, baseB) =>
+        data[baseA] !== data[baseB] ||
+        data[baseA + 1] !== data[baseB + 1] ||
+        data[baseA + 2] !== data[baseB + 2] ||
+        data[baseA + 3] !== data[baseB + 3];
+      const isEdgePixel = (x, y, base) => {
+        if (x + 1 < w && differsFrom(base, base + 4)) return true;
+        if (x > 0 && differsFrom(base, base - 4)) return true;
+        if (y + 1 < maxRows && differsFrom(base, base + rowStride)) return true;
+        if (y > 0 && differsFrom(base, base - rowStride)) return true;
+        return false;
+      };
+      const step = pixelCount > 262144 ? Math.max(1, Math.floor(pixelCount / 65536)) : 1;
+      const targetBases = [];
+      const targetHashes = [];
+      for (let y = 0; y < maxRows; y += 1) {
+        const gy = doFlipY ? ((oy + (maxRows - 1 - y)) | 0) : ((oy + y) | 0);
+        const rowBase = y * w;
+        for (let x = 0; x < w; x += step) {
+          const pIdx = rowBase + x;
+          if (pIdx >= pixelCount) break;
+          const base = pIdx << 2;
+          if (data[base + 3] === 0) continue;
+          const hv = hashEdgeCoordWithSeed((ox + x) | 0, gy, seedInt);
+          if ((hv & 7) !== 0) continue;
+          if (isEdgePixel(x, y, base)) {
+            targetBases.push(base);
+            targetHashes.push(hv);
           }
-          const hv = hashPixelCoord((ox + x) | 0, gy, seed);
-          if ((hv & 3) !== 0) {
-            continue;
-          }
-          const mask = ((hv >>> 2) % 7) + 1;
-          if (mask & 1) data[base] = data[base] ^ 1;
-          if (mask & 2) data[base + 1] = data[base + 1] ^ 1;
-          if (mask & 4) data[base + 2] = data[base + 2] ^ 1;
         }
+      }
+      if (targetBases.length === 0) {
+        const fallbackBases = [];
+        const fallbackHashes = [];
+        for (let y = 0; y < maxRows && fallbackBases.length < 16; y += 1) {
+          const gy = doFlipY ? ((oy + (maxRows - 1 - y)) | 0) : ((oy + y) | 0);
+          const rowBase = y * w;
+          for (let x = 0; x < w && fallbackBases.length < 16; x += 1) {
+            const pIdx = rowBase + x;
+            if (pIdx >= pixelCount) break;
+            const base = pIdx << 2;
+            if (data[base + 3] === 0) continue;
+            if (isEdgePixel(x, y, base)) {
+              fallbackBases.push(base);
+              fallbackHashes.push(hashEdgeCoordWithSeed((ox + x) | 0, gy, seedInt));
+            }
+          }
+        }
+        if (fallbackBases.length > 0) {
+          const pickCount = Math.min(4, fallbackBases.length);
+          const start = hashEdgeCoordWithSeed(w, maxRows, seedInt) % fallbackBases.length;
+          for (let i = 0; i < pickCount; i += 1) {
+            const k = (start + i) % fallbackBases.length;
+            targetBases.push(fallbackBases[k]);
+            targetHashes.push(fallbackHashes[k]);
+          }
+        }
+      }
+      for (let i = 0; i < targetBases.length; i += 1) {
+        const base = targetBases[i];
+        const hv = targetHashes[i];
+        const ch = (hv >>> 3) % 3;
+        const delta = ((hv >>> 5) & 1) === 0 ? 1 : -1;
+        const idx = base + ch;
+        const cur = data[idx];
+        data[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + delta;
       }
     };
 
@@ -554,6 +628,10 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
             }
             const wmDesc = Reflect.getOwnPropertyDescriptor(this, SHARED_WM_SYM);
             if (wmDesc && wmDesc.value === cfg.realmGuardToken) {
+              return maskedNativeFns;
+            }
+            const symWmDesc = Reflect.getOwnPropertyDescriptor(this, SHARED_NATIVE_MAP_SYM);
+            if (symWmDesc && symWmDesc.value === cfg.realmGuardToken) {
               return maskedNativeFns;
             }
           }
@@ -752,8 +830,15 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
 
       const collectFrameElementsFromNode = (root, out) => {
         if (!root || typeof root !== 'object') return;
+        const nt = root.nodeType;
+        if (typeof nt === 'number' && nt !== 1 && nt !== 9 && nt !== 11) {
+          return;
+        }
         if (isFrameLikeElement(root)) {
           out.push(root);
+        }
+        if (typeof root.childElementCount === 'number' && root.childElementCount === 0) {
+          return;
         }
         try {
           if (typeof root.querySelectorAll === 'function') {
@@ -1886,7 +1971,7 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           subgroupMaxSize = 128;
         } else if (v.includes('(nvidia)') || r.includes('nvidia')) {
           vendor = 'nvidia';
-          architecture = r.includes('rtx 40') ? 'ada-lovelace' : 'ampere';
+          architecture = r.includes('rtx 40') ? 'lovelace' : 'ampere';
           subgroupMinSize = 32;
           subgroupMaxSize = 32;
         } else if (v.includes('(amd)') || r.includes('radeon') || r.includes('amd')) {
@@ -1966,6 +2051,9 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         if (typeof RGPUAdapter.prototype.requestAdapterInfo === 'function') {
           const protoReqInfo = {
             requestAdapterInfo() {
+              if (typeof RGPUAdapter === 'function' && !(this instanceof RGPUAdapter)) {
+                return RPromise.reject(makeIllegalInvocation(protoReqInfo));
+              }
               return RPromise.resolve(spoofedGpuInfo);
             },
           }.requestAdapterInfo;
@@ -1986,11 +2074,17 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         const patchedProtoRequestAdapter = cfg.disableWebgl
           ? {
               requestAdapter() {
+                if (typeof RGPU === 'function' && !(this instanceof RGPU)) {
+                  return RPromise.reject(makeIllegalInvocation(patchedProtoRequestAdapter));
+                }
                 return RPromise.resolve(null);
               },
             }.requestAdapter
           : {
               requestAdapter(...args) {
+                if (typeof RGPU === 'function' && !(this instanceof RGPU)) {
+                  return RPromise.reject(makeIllegalInvocation(patchedProtoRequestAdapter));
+                }
                 return RPromise.resolve(origProtoRequestAdapter.apply(this, args)).then((adapter) =>
                   sanitizeGpuAdapter(adapter),
                 );
@@ -2210,6 +2304,9 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           const patchedHtmlGetContext = {
             getContext(type, ...rest) {
               if (cfg.disableWebgl && isBlockedGpuContextType(type)) {
+                if (typeof RHTMLCanvasElement === 'function' && !(this instanceof RHTMLCanvasElement)) {
+                  throw makeIllegalInvocation(patchedHtmlGetContext);
+                }
                 return null;
               }
               const ctx = origHtmlGetContext.call(this, type, ...rest);
@@ -2227,6 +2324,9 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           const patchedOffscreenGetContext = {
             getContext(type, ...rest) {
               if (cfg.disableWebgl && isBlockedGpuContextType(type)) {
+                if (typeof ROffscreenCanvas === 'function' && !(this instanceof ROffscreenCanvas)) {
+                  throw makeIllegalInvocation(patchedOffscreenGetContext);
+                }
                 return null;
               }
               const ctx = origOffscreenGetContext.call(this, type, ...rest);
@@ -2364,7 +2464,8 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
           !RArrayBuffer.isView(pixels) ||
           isDataViewObj(pixels) ||
           typeof pixels.length !== 'number' ||
-          pixels.length === 0
+          pixels.length === 0 ||
+          !cfg.noiseSeed
         ) {
           return;
         }
@@ -2393,29 +2494,84 @@ export function buildPageWorldPolicyScript(fp: SanitizedIsolatedFingerprint): st
         const pTag = viewTagOf(pixels);
         const isFloat = pTag === '[object Float32Array]' || pTag === '[object Float64Array]';
         const maxPixels = Math.min(w * h, Math.floor(avail / channels));
-        let pIdx = 0;
-        for (let y = 0; y < h && pIdx < maxPixels; y += 1) {
+        const maxRows = w > 0 ? Math.min(h, Math.floor(maxPixels / w)) : 0;
+        if (w <= 0 || maxRows <= 0 || maxPixels < 2) return;
+
+        const seedInt = (cfg.noiseSeed >>> 0) || 0x9e3779b9;
+        const rowStride = w * channels;
+        const differsFrom = (baseA, baseB) => {
+          for (let c = 0; c < channels; c += 1) {
+            if (pixels[baseA + c] !== pixels[baseB + c]) return true;
+          }
+          return false;
+        };
+        const isEdgePixel = (x, y, base) => {
+          if (x + 1 < w && differsFrom(base, base + channels)) return true;
+          if (x > 0 && differsFrom(base, base - channels)) return true;
+          if (y + 1 < maxRows && differsFrom(base, base + rowStride)) return true;
+          if (y > 0 && differsFrom(base, base - rowStride)) return true;
+          return false;
+        };
+
+        const step = maxPixels > 262144 ? Math.max(1, Math.floor(maxPixels / 65536)) : 1;
+        const targetBases = [];
+        const targetHashes = [];
+        for (let y = 0; y < maxRows; y += 1) {
           const gy = (oy + y) | 0;
-          for (let x = 0; x < w && pIdx < maxPixels; x += 1, pIdx += 1) {
+          const rowBase = y * w;
+          for (let x = 0; x < w; x += step) {
+            const pIdx = rowBase + x;
+            if (pIdx >= maxPixels) break;
             const base = safeOffset + pIdx * channels;
-            if (channels === 4 && pixels[base + 3] === 0) {
-              continue;
+            if (channels === 4 && pixels[base + 3] === 0) continue;
+            const hv = hashEdgeCoordWithSeed((ox + x) | 0, gy, seedInt);
+            if ((hv & 7) !== 0) continue;
+            if (isEdgePixel(x, y, base)) {
+              targetBases.push(base);
+              targetHashes.push(hv);
             }
-            const hv = hashPixelCoord((ox + x) | 0, gy, cfg.noiseSeed);
-            if ((hv & 3) !== 0) {
-              continue;
+          }
+        }
+
+        if (targetBases.length === 0) {
+          const fallbackBases = [];
+          const fallbackHashes = [];
+          for (let y = 0; y < maxRows && fallbackBases.length < 16; y += 1) {
+            const gy = (oy + y) | 0;
+            const rowBase = y * w;
+            for (let x = 0; x < w && fallbackBases.length < 16; x += 1) {
+              const pIdx = rowBase + x;
+              if (pIdx >= maxPixels) break;
+              const base = safeOffset + pIdx * channels;
+              if (channels === 4 && pixels[base + 3] === 0) continue;
+              if (isEdgePixel(x, y, base)) {
+                fallbackBases.push(base);
+                fallbackHashes.push(hashEdgeCoordWithSeed((ox + x) | 0, gy, seedInt));
+              }
             }
-            const mask = ((hv >>> 2) % 7) + 1;
-            if (isFloat) {
-              const delta = ((hv & 4) === 0 ? 1 : -1) * 1e-6;
-              if (mask & 1) pixels[base] = pixels[base] + delta;
-              if (mask & 2) pixels[base + 1] = pixels[base + 1] + delta;
-              if (mask & 4) pixels[base + 2] = pixels[base + 2] + delta;
-            } else {
-              if (mask & 1) pixels[base] = pixels[base] ^ 1;
-              if (mask & 2) pixels[base + 1] = pixels[base + 1] ^ 1;
-              if (mask & 4) pixels[base + 2] = pixels[base + 2] ^ 1;
+          }
+          if (fallbackBases.length > 0) {
+            const pickCount = Math.min(4, fallbackBases.length);
+            const start = hashEdgeCoordWithSeed(w, maxRows, seedInt) % fallbackBases.length;
+            for (let i = 0; i < pickCount; i += 1) {
+              const k = (start + i) % fallbackBases.length;
+              targetBases.push(fallbackBases[k]);
+              targetHashes.push(fallbackHashes[k]);
             }
+          }
+        }
+
+        for (let i = 0; i < targetBases.length; i += 1) {
+          const base = targetBases[i];
+          const hv = targetHashes[i];
+          const ch = (hv >>> 3) % 3;
+          const sign = ((hv >>> 5) & 1) === 0 ? 1 : -1;
+          const idx = base + ch;
+          if (isFloat) {
+            pixels[idx] = pixels[idx] + sign * 1e-6;
+          } else {
+            const cur = pixels[idx];
+            pixels[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + sign;
           }
         }
       };

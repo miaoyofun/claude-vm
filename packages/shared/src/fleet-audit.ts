@@ -13,7 +13,13 @@ import {
   computeProfileSubnetSlot,
   normalizeHostnameForGuard,
 } from './network-guard.js';
-import type { AuthorizedMount, Profile, ProxyChain, ProxyNode } from './schemas.js';
+import type {
+  AuthorizedMount,
+  DomainExitOverride,
+  Profile,
+  ProxyChain,
+  ProxyNode,
+} from './schemas.js';
 
 export interface FleetAuditOptions {
   homeDir?: string;
@@ -266,6 +272,30 @@ function safeGuestMountPath(guestAlias: string): string {
   } catch {
     return `/workspace/projects/${guestAlias}`;
   }
+}
+
+function domainSuffixCoversHost(rawSuffix: string, rawHost: string): boolean {
+  const suffix = rawSuffix.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const host = rawHost.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!suffix || !host || !suffix.includes('.')) {
+    return false;
+  }
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+function hasEnabledDomainExitOverrideCovering(
+  overrides: readonly DomainExitOverride[] | undefined,
+  targetHost: string,
+): boolean {
+  if (!overrides || overrides.length === 0) {
+    return false;
+  }
+  return overrides.some(
+    (override) =>
+      override.enabled &&
+      override.targetId.trim().length > 0 &&
+      override.domainSuffixes.some((suffix) => domainSuffixCoversHost(suffix, targetHost)),
+  );
 }
 
 export function redactMountErrorDetail(
@@ -931,6 +961,50 @@ export function runFleetIsolationAudit(
           summary: `Profile "${profile.name}" expected country "${profile.proxy.expectedCountryCode}" does not match resolved exit country "${observedCountry}".`,
           remediation:
             'Bind a proxy exiting in the expected country or update expectedCountryCode, then re-verify profile egress.',
+        });
+      } else {
+        passedChecks += 1;
+      }
+    }
+
+    // 2b-iii. Advisory egress IP reputation check (datacenter hosting ASN friction)
+    if (profile.geo.ipClass !== undefined) {
+      totalChecks += 1;
+      if (profile.geo.ipClass === 'datacenter-hosting') {
+        const asnDetails = [profile.geo.resolvedAsn, profile.geo.ispOrg]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .join(' / ');
+        findings.push({
+          id: `datacenter-egress-risk-${profile.id}`,
+          severity: 'warning',
+          category: 'proxy-binding',
+          profileIds: [profile.id],
+          summary: `Profile "${profile.name}" egress IP${asnDetails ? ` (${asnDetails})` : ''} is classified as datacenter-hosting; datacenter ASNs face stricter Cloudflare, Stripe, and Anthropic friction.`,
+          remediation:
+            'Bind a residential ISP, mobile, or clean business proxy exit (or configure domain-scoped secondary exits) to reduce anti-abuse friction.',
+        });
+      } else {
+        passedChecks += 1;
+      }
+    }
+
+    // 2b-iv. Advisory Stripe checkout TLS-block + domain-scoped secondary exit coverage check
+    if (profile.geo.serviceMatrix) {
+      totalChecks += 1;
+      const stripeBlocked = profile.geo.serviceMatrix.stripeCheckout.status === 'tls-blocked';
+      const coveredByDomainExit = hasEnabledDomainExitOverrideCovering(
+        profile.proxy.domainExitOverrides,
+        'stripe.com',
+      );
+      if (stripeBlocked && !coveredByDomainExit) {
+        findings.push({
+          id: `stripe-egress-blocked-${profile.id}`,
+          severity: 'warning',
+          category: 'proxy-binding',
+          profileIds: [profile.id],
+          summary: `Profile "${profile.name}" Stripe checkout egress probe reported tls-blocked with no enabled domain exit override covering "stripe.com".`,
+          remediation:
+            'Add an enabled domainExitOverrides rule covering "stripe.com" (and optionally "js.stripe.com" / "stripe.network") routed via a clean secondary proxy node or chain.',
         });
       } else {
         passedChecks += 1;

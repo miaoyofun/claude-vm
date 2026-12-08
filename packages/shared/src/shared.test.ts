@@ -8,11 +8,21 @@ import {
   AppUpdateStatusSchema,
   AudioDeviceIdentitySchema,
   CheckAppUpdatesInputSchema,
+  CreateProfileInputSchema,
   CustomTranslationChannelSchema,
   DeckStateSchema,
+  DomainExitOverrideSchema,
+  EgressCheckResultSchema,
   EgressLockModeSchema,
+  EgressServiceProbeItemSchema,
+  EgressServiceProbeStatusSchema,
+  EgressServiceReachabilityMatrixSchema,
   EgressWatchdogStateSchema,
+  EmbeddedBrowserDownloadItemSchema,
+  EmbeddedBrowserFindStateSchema,
+  EmbeddedBrowserLoadErrorSchema,
   EmbeddedBrowserStateSnapshotSchema,
+  EmbeddedBrowserTabSchema,
   EnvIsolationError,
   ExportTranslationHistoryInputSchema,
   FleetAuditReportSchema,
@@ -22,11 +32,14 @@ import {
   GuestTerminalOutputEventSchema,
   GuestTerminalSessionSnapshotSchema,
   HandoffAccountSessionInputSchema,
+  HostClipboardImageResultSchema,
   HostnameSchema,
   IPC_CHANNELS,
   InstallAppUpdateResultSchema,
   InstallLimaInputSchema,
   InstallMihomoInputSchema,
+  IpReputationClassSchema,
+  IpReputationRiskSchema,
   LimaInstallInfoSchema,
   LimaInstallResultSchema,
   ListGuestFilesInputSchema,
@@ -41,23 +54,28 @@ import {
   MountSecurityError,
   OpenHostTerminalResultSchema,
   OsPersonaSchema,
+  PasteVncImageInputSchema,
+  PasteVncImageResultSchema,
   PrepareBaseVmInputSchema,
   PrepareBaseVmResultSchema,
   ProfileSchema,
   ProfileTranslationStreamSnapshotSchema,
   ProvisionRemoteVpsInputSchema,
+  ProxyBindingSchema,
   ProxyChainSchema,
   ProxyNodeSchema,
   ProxySourceSchema,
   PruneCachesInputSchema,
   PruneCachesResultSchema,
   PullGuestFileInputSchema,
+  RuntimeSettingsSchema,
   SCRYPT_N_LEGACY,
   SCRYPT_N_V3,
   SmbiosIdentitySchema,
   StorageCategoryEntrySchema,
   StorageCategoryIdSchema,
   StorageDiagnosticsReportSchema,
+  StrictDomainSuffixSchema,
   SubscriptionQuotaInfoSchema,
   TranslateTextInputSchema,
   TranslateTextResultSchema,
@@ -2667,11 +2685,11 @@ describe('@claudedeck/shared security invariants', () => {
   });
 
   describe('v0.1.5 Translation & Host-Terminal schemas, IPC contracts, and security hardening', () => {
-    it('exposes all 71 unique IPC_CHANNELS and validates translation, host-terminal, VNC drop, and Lima onboarding schemas', () => {
+    it('exposes all 73 unique IPC_CHANNELS and validates translation, host-terminal, VNC drop, and Lima onboarding schemas', () => {
       const channelKeys = Object.keys(IPC_CHANNELS);
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelKeys).toHaveLength(71);
-      expect(new Set(channelValues).size).toBe(71);
+      expect(channelKeys).toHaveLength(73);
+      expect(new Set(channelValues).size).toBe(73);
 
       expect(IPC_CHANNELS.RUNTIME_OPEN_HOST_TERMINAL).toBe(
         'claudedeck:runtime:open-host-terminal',
@@ -3209,10 +3227,10 @@ describe('@claudedeck/shared security invariants', () => {
       expect(vmRes.ready).toBe(true);
     });
 
-    it('validates v0.2.0 71-channel IPC lockstep and evolution schemas across all tracks + embedded browser & guest PTY', () => {
+    it('validates v0.2.0 / v0.3.0 73-channel IPC lockstep and evolution schemas across all tracks + embedded browser & guest PTY', () => {
       const channelValues = Object.values(IPC_CHANNELS);
-      expect(channelValues).toHaveLength(71);
-      expect(new Set(channelValues).size).toBe(71);
+      expect(channelValues).toHaveLength(73);
+      expect(new Set(channelValues).size).toBe(73);
 
       expect(EgressLockModeSchema.parse('strict-asn-tz')).toBe('strict-asn-tz');
       expect(OsPersonaSchema.parse('linux')).toBe('linux');
@@ -3407,6 +3425,707 @@ describe('@claudedeck/shared security invariants', () => {
         data: 'claude> ',
       });
       expect(termOut.kind).toBe('data');
+    });
+  });
+
+  describe('v0.3.0 Phase 1 schemas, 73-channel IPC contracts & advisory fleet audit', () => {
+    function makeV030Profile(seed: number, overrides?: {
+      partitionEpoch?: number;
+      ispOrg?: string | null;
+      ipClass?: 'residential-isp' | 'mobile' | 'business' | 'datacenter-hosting' | 'proxy-vpn' | 'unknown';
+      reputationRisk?: 'low' | 'medium' | 'high';
+      serviceMatrix?: {
+        checkedAt: string;
+        claudeWeb: { status: 'ok' | 'challenged' | 'tls-blocked' | 'http-blocked' | 'timeout' | 'skipped'; httpStatus?: number | null; latencyMs?: number | null; detail?: string | null };
+        anthropicApi: { status: 'ok' | 'challenged' | 'tls-blocked' | 'http-blocked' | 'timeout' | 'skipped'; httpStatus?: number | null; latencyMs?: number | null; detail?: string | null };
+        googleOauth: { status: 'ok' | 'challenged' | 'tls-blocked' | 'http-blocked' | 'timeout' | 'skipped'; httpStatus?: number | null; latencyMs?: number | null; detail?: string | null };
+        stripeCheckout: { status: 'ok' | 'challenged' | 'tls-blocked' | 'http-blocked' | 'timeout' | 'skipped'; httpStatus?: number | null; latencyMs?: number | null; detail?: string | null };
+        cloudflareTurnstile: { status: 'ok' | 'challenged' | 'tls-blocked' | 'http-blocked' | 'timeout' | 'skipped'; httpStatus?: number | null; latencyMs?: number | null; detail?: string | null };
+      } | null;
+      domainExitOverrides?: Array<{
+        id: string;
+        label: string;
+        domainSuffixes: string[];
+        targetMode: 'node' | 'chain';
+        targetId: string;
+        enabled?: boolean;
+      }>;
+    }): Profile {
+      const nowIso = new Date().toISOString();
+      const hex2 = (n: number) => (n & 0xff).toString(16).padStart(2, '0');
+      const alphaChar = String.fromCharCode('a'.charCodeAt(0) + (seed % 16));
+      return ProfileSchema.parse({
+        id: crypto.randomUUID(),
+        name: `V030-Profile-${seed}`,
+        group: 'Default',
+        tags: ['v030'],
+        notes: '',
+        accentColor: '#6366f1',
+        runtimeMode: 'local-vm',
+        ...(overrides?.partitionEpoch !== undefined
+          ? { partitionEpoch: overrides.partitionEpoch }
+          : {}),
+        fingerprint: {
+          hostname: `v3-node-${seed}a`,
+          machineId: hex2(seed + 70).repeat(16),
+          hardwareUuid: crypto.randomUUID(),
+          macAddress: `02:8d:9c:40:${hex2(seed)}:01`,
+          gatewayMacAddress: `02:8d:9c:40:${hex2(seed)}:02`,
+          smbios: {
+            vendor: 'Lenovo',
+            productModel: 'ThinkPad T14 Gen 4',
+            systemSerial: `V3S${String(seed).padStart(7, '0')}AA`,
+            boardSerial: `V3B${String(seed).padStart(7, '0')}BB`,
+            chassisSerial: `V3C${String(seed).padStart(7, '0')}CC`,
+          },
+          guestUsers: {
+            workspaceUser: `v3dev${seed}`,
+            workspaceHome: `/home/v3dev${seed}`,
+            browserUser: `v3web${seed}`,
+            browserHome: `/home/v3web${seed}`,
+          },
+          audioDevice: {
+            vendor: 'Focusrite',
+            model: 'Scarlett 2i2',
+            sinkName: `usb_v3_sink_${String(seed).padStart(4, '0')}`,
+            description: 'Focusrite Scarlett 2i2 USB Audio',
+          },
+          display: {
+            screenWidth: 1920,
+            screenHeight: 1080,
+            windowWidth: 1440,
+            windowHeight: 900,
+            pixelRatio: 1,
+          },
+          browserPolicy: {
+            webgl: 'native',
+            canvas: 'native',
+            graphicsBackend: 'auto',
+            extensionName: `V3Policy${seed}`,
+            extensionId: alphaChar.repeat(32),
+          },
+          createdAt: nowIso,
+          rotatedAt: nowIso,
+        },
+        geo: {
+          timezoneMode: 'auto-from-proxy',
+          localeMode: 'en_US',
+          resolvedExitIp: `203.0.113.${20 + seed}`,
+          resolvedCountryCode: 'US',
+          resolvedCity: 'San Jose',
+          resolvedAsn: 'AS14061',
+          resolvedTimezone: 'America/Los_Angeles',
+          resolvedLocale: 'en_US.UTF-8',
+          resolvedBrowserLang: 'en-US',
+          lastVerifiedAt: nowIso,
+          ...(overrides?.ispOrg !== undefined ? { ispOrg: overrides.ispOrg } : {}),
+          ...(overrides?.ipClass !== undefined ? { ipClass: overrides.ipClass } : {}),
+          ...(overrides?.reputationRisk !== undefined
+            ? { reputationRisk: overrides.reputationRisk }
+            : {}),
+          ...(overrides?.serviceMatrix !== undefined
+            ? { serviceMatrix: overrides.serviceMatrix }
+            : {}),
+        },
+        proxy: {
+          mode: 'node',
+          targetId: `node-v3-${seed}`,
+          expectedCountryCode: 'US',
+          ...(overrides?.domainExitOverrides !== undefined
+            ? { domainExitOverrides: overrides.domainExitOverrides }
+            : {}),
+          dedicatedMixedPort: 24700 + seed,
+          dedicatedDnsPort: 34700 + seed,
+        },
+        authorizedMounts: [],
+        remoteVps: null,
+        claudeAccount: {},
+        status: 'stopped',
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    it('defaults partitionEpoch to 0 and baseVmKeepWarmMinutes to 20 for backward-compatible state.json parsing', () => {
+      const legacyProfile = makeV030Profile(1);
+      expect(legacyProfile.partitionEpoch).toBe(0);
+      expect(legacyProfile.proxy.domainExitOverrides).toEqual([]);
+
+      const rotatedProfile = makeV030Profile(2, { partitionEpoch: 4 });
+      expect(rotatedProfile.partitionEpoch).toBe(4);
+
+      expect(
+        ProfileSchema.safeParse({ ...legacyProfile, partitionEpoch: -1 }).success,
+      ).toBe(false);
+      expect(
+        ProfileSchema.safeParse({ ...legacyProfile, partitionEpoch: 1.5 }).success,
+      ).toBe(false);
+
+      // RuntimeSettingsSchema & DeckStateSchema keep-warm defaults
+      expect(RuntimeSettingsSchema.parse({})).toEqual({ baseVmKeepWarmMinutes: 20 });
+      expect(RuntimeSettingsSchema.parse({ baseVmKeepWarmMinutes: 0 })).toEqual({
+        baseVmKeepWarmMinutes: 0,
+      });
+      expect(RuntimeSettingsSchema.parse({ baseVmKeepWarmMinutes: 120 })).toEqual({
+        baseVmKeepWarmMinutes: 120,
+      });
+      expect(RuntimeSettingsSchema.safeParse({ baseVmKeepWarmMinutes: -1 }).success).toBe(false);
+      expect(RuntimeSettingsSchema.safeParse({ baseVmKeepWarmMinutes: 121 }).success).toBe(false);
+      expect(RuntimeSettingsSchema.safeParse({ baseVmKeepWarmMinutes: 10.5 }).success).toBe(false);
+
+      const legacyDeckState = DeckStateSchema.parse({
+        version: 1,
+        profiles: [legacyProfile],
+        proxySources: [],
+        proxyNodes: [],
+        proxyChains: [],
+      });
+      expect(legacyDeckState.runtimeSettings).toEqual({ baseVmKeepWarmMinutes: 20 });
+
+      const customDeckState = DeckStateSchema.parse({
+        version: 1,
+        profiles: [],
+        runtimeSettings: { baseVmKeepWarmMinutes: 45 },
+      });
+      expect(customDeckState.runtimeSettings.baseVmKeepWarmMinutes).toBe(45);
+    });
+
+    it('validates A1 egress reputation, service reachability matrix, StrictDomainSuffixSchema, and DomainExitOverrideSchema', () => {
+      for (const cls of [
+        'residential-isp',
+        'mobile',
+        'business',
+        'datacenter-hosting',
+        'proxy-vpn',
+        'unknown',
+      ] as const) {
+        expect(IpReputationClassSchema.parse(cls)).toBe(cls);
+      }
+      expect(IpReputationClassSchema.safeParse('tor').success).toBe(false);
+
+      for (const risk of ['low', 'medium', 'high'] as const) {
+        expect(IpReputationRiskSchema.parse(risk)).toBe(risk);
+      }
+      expect(IpReputationRiskSchema.safeParse('critical').success).toBe(false);
+
+      for (const st of [
+        'ok',
+        'challenged',
+        'tls-blocked',
+        'http-blocked',
+        'timeout',
+        'skipped',
+      ] as const) {
+        expect(EgressServiceProbeStatusSchema.parse(st)).toBe(st);
+      }
+      expect(EgressServiceProbeStatusSchema.safeParse('unknown').success).toBe(false);
+
+      const defaultProbe = EgressServiceProbeItemSchema.parse({ status: 'ok' });
+      expect(defaultProbe).toEqual({
+        status: 'ok',
+        httpStatus: null,
+        latencyMs: null,
+        detail: null,
+      });
+      expect(
+        EgressServiceProbeItemSchema.safeParse({ status: 'ok', httpStatus: 99 }).success,
+      ).toBe(false);
+      expect(
+        EgressServiceProbeItemSchema.safeParse({ status: 'ok', httpStatus: 600 }).success,
+      ).toBe(false);
+      expect(
+        EgressServiceProbeItemSchema.safeParse({ status: 'ok', latencyMs: -1 }).success,
+      ).toBe(false);
+
+      const matrix = EgressServiceReachabilityMatrixSchema.parse({
+        checkedAt: '2026-12-08T06:00:00.000Z',
+        claudeWeb: { status: 'ok', httpStatus: 200, latencyMs: 140 },
+        anthropicApi: { status: 'ok', httpStatus: 200, latencyMs: 95 },
+        googleOauth: { status: 'ok', httpStatus: 200, latencyMs: 110 },
+        stripeCheckout: {
+          status: 'tls-blocked',
+          httpStatus: null,
+          latencyMs: 320,
+          detail: 'TLS handshake reset by peer',
+        },
+        cloudflareTurnstile: { status: 'challenged', httpStatus: 403, latencyMs: 185 },
+      });
+      expect(matrix.stripeCheckout.status).toBe('tls-blocked');
+      expect(matrix.claudeWeb.detail).toBeNull();
+
+      // Optional A1 fields on EgressCheckResultSchema, GeoAlignmentStateSchema, and ProxyNodeSchema
+      const nowIso = new Date().toISOString();
+      const egressRes = EgressCheckResultSchema.parse({
+        ok: true,
+        exitIp: '203.0.113.42',
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'San Jose',
+        asn: 'AS7922',
+        timezone: 'America/Los_Angeles',
+        alignedLocale: 'en_US.UTF-8',
+        alignedBrowserLang: 'en-US',
+        latencyMs: 120,
+        checkedAt: nowIso,
+        error: null,
+        ispOrg: 'Comcast Cable Communications',
+        ipClass: 'residential-isp',
+        reputationRisk: 'low',
+        serviceMatrix: matrix,
+      });
+      expect(egressRes.ipClass).toBe('residential-isp');
+      expect(egressRes.serviceMatrix?.stripeCheckout.status).toBe('tls-blocked');
+
+      const geoWithMatrix = GeoAlignmentStateSchema.parse({
+        ispOrg: 'DigitalOcean, LLC',
+        ipClass: 'datacenter-hosting',
+        reputationRisk: 'high',
+        serviceMatrix: matrix,
+      });
+      expect(geoWithMatrix.reputationRisk).toBe('high');
+
+      const nodeWithMatrix = ProxyNodeSchema.parse({
+        id: 'node-a1',
+        name: 'US Residential',
+        sourceId: 'src-1',
+        protocol: 'socks5',
+        server: '198.51.100.20',
+        port: 1080,
+        outboundConfig: {},
+        ispOrg: 'AT&T Services',
+        ipClass: 'residential-isp',
+        reputationRisk: 'low',
+        serviceMatrix: matrix,
+      });
+      expect(nodeWithMatrix.ispOrg).toBe('AT&T Services');
+
+      // StrictDomainSuffixSchema valid normalizations
+      expect(StrictDomainSuffixSchema.parse('stripe.com')).toBe('stripe.com');
+      expect(StrictDomainSuffixSchema.parse('JS.Stripe.COM')).toBe('js.stripe.com');
+      expect(StrictDomainSuffixSchema.parse('stripe.network')).toBe('stripe.network');
+      expect(StrictDomainSuffixSchema.parse('sub-1.checkout.co.uk')).toBe('sub-1.checkout.co.uk');
+      expect(StrictDomainSuffixSchema.parse('xn--nxasmq6b.com')).toBe('xn--nxasmq6b.com');
+
+      // StrictDomainSuffixSchema rejections
+      for (const badDomain of [
+        '*.stripe.com',
+        'https://stripe.com',
+        'http://stripe.com',
+        'stripe.com/pay',
+        'stripe.com:443',
+        '1.1.1.1',
+        '127.0.0.1',
+        '192.168.1.1',
+        '::1',
+        '[::1]',
+        'localhost',
+        'api.localhost',
+        'printer.local',
+        'metadata.google.internal',
+        'host.localdomain',
+        'home.arpa',
+        ' stripe.com',
+        'stripe.com ',
+        'stripe .com',
+        '.stripe.com',
+        'stripe.com.',
+        'a..stripe.com',
+        '-bad.com',
+        'bad-.com',
+        'bad_label.com',
+        'ab',
+        `${'a'.repeat(125)}.com`,
+      ]) {
+        expect(StrictDomainSuffixSchema.safeParse(badDomain).success).toBe(false);
+      }
+
+      const override = DomainExitOverrideSchema.parse({
+        id: 'ov-stripe',
+        label: 'Stripe Checkout Clean Exit',
+        domainSuffixes: ['Stripe.COM', 'JS.Stripe.Com', 'stripe.network'],
+        targetMode: 'node',
+        targetId: 'node-res-us-1',
+      });
+      expect(override.enabled).toBe(true);
+      expect(override.domainSuffixes).toEqual(['stripe.com', 'js.stripe.com', 'stripe.network']);
+
+      expect(
+        DomainExitOverrideSchema.safeParse({
+          id: 'ov-empty',
+          label: 'Empty',
+          domainSuffixes: [],
+          targetMode: 'node',
+          targetId: 'node-1',
+        }).success,
+      ).toBe(false);
+
+      // ProxyBinding, CreateProfileInput, UpdateProfileInput domainExitOverrides bounds (max 8)
+      const nineOverrides = Array.from({ length: 9 }, (_, i) => ({
+        id: `ov-${i}`,
+        label: `Rule ${i}`,
+        domainSuffixes: [`s${i}.example.com`],
+        targetMode: 'node' as const,
+        targetId: `node-${i}`,
+      }));
+
+      expect(
+        ProxyBindingSchema.parse({
+          dedicatedMixedPort: 24100,
+          dedicatedDnsPort: 34100,
+          domainExitOverrides: [override],
+        }).domainExitOverrides,
+      ).toHaveLength(1);
+      expect(
+        ProxyBindingSchema.safeParse({
+          dedicatedMixedPort: 24100,
+          dedicatedDnsPort: 34100,
+          domainExitOverrides: nineOverrides,
+        }).success,
+      ).toBe(false);
+
+      const createInput = CreateProfileInputSchema.parse({
+        name: 'With Domain Override',
+        domainExitOverrides: [override],
+      });
+      expect(createInput.domainExitOverrides).toHaveLength(1);
+
+      const updateInput = UpdateProfileInputSchema.parse({
+        id: crypto.randomUUID(),
+        domainExitOverrides: [override],
+      });
+      expect(updateInput.domainExitOverrides).toHaveLength(1);
+      expect(
+        UpdateProfileInputSchema.safeParse({
+          id: crypto.randomUUID(),
+          domainExitOverrides: nineOverrides,
+        }).success,
+      ).toBe(false);
+    });
+
+    it('validates B1 clipboard/VNC image IPC contracts, B2 embedded browser extensions, and Ed25519 updater signature fields', () => {
+      expect(IPC_CHANNELS.CLIPBOARD_READ_IMAGE_PNG).toBe('claudedeck:clipboard:read-image-png');
+      expect(IPC_CHANNELS.RUNTIME_PASTE_VNC_IMAGE).toBe('claudedeck:runtime:paste-vnc-image');
+
+      const clipEmpty = HostClipboardImageResultSchema.parse({
+        hasImage: false,
+        pngBase64: null,
+        width: 0,
+        height: 0,
+        byteLength: 0,
+      });
+      expect(clipEmpty.hasImage).toBe(false);
+
+      const pasteIn = PasteVncImageInputSchema.parse({
+        profileId: '11111111-1111-4111-8111-111111111111',
+        pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        width: 1,
+        height: 1,
+      });
+      expect(pasteIn.width).toBe(1);
+      expect(
+        PasteVncImageInputSchema.safeParse({
+          profileId: '',
+          pngBase64: 'abc',
+        }).success,
+      ).toBe(false);
+      expect(
+        PasteVncImageInputSchema.safeParse({
+          profileId: 'p1',
+          pngBase64: 'abc',
+          width: 20000,
+        }).success,
+      ).toBe(false);
+
+      const pasteRes = PasteVncImageResultSchema.parse({
+        ok: true,
+        method: 'xclip-image',
+        width: 1280,
+        height: 720,
+        detail: 'Injected PNG into guest X11 clipboard and triggered Ctrl+V',
+      });
+      expect(pasteRes.method).toBe('xclip-image');
+      expect(
+        PasteVncImageResultSchema.safeParse({ ...pasteRes, method: 'raw-vnc' }).success,
+      ).toBe(false);
+
+      // B2 embedded browser loadError, zoomFactor, downloads, findState, and new actions
+      const loadError = EmbeddedBrowserLoadErrorSchema.parse({
+        errorCode: -130,
+        errorDescription: 'ERR_PROXY_CONNECTION_FAILED',
+        failedUrl: 'https://claude.ai/login',
+        category: 'proxy-blocked',
+        occurredAt: '2026-12-08T06:00:00.000Z',
+      });
+      expect(loadError.category).toBe('proxy-blocked');
+
+      const nowIso = new Date().toISOString();
+      const tabDefaults = EmbeddedBrowserTabSchema.parse({
+        tabId: 'tab-1',
+        url: 'https://claude.ai',
+        title: 'Claude',
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        createdAt: nowIso,
+      });
+      expect(tabDefaults.loadError).toBeNull();
+      expect(tabDefaults.zoomFactor).toBe(1);
+
+      const tabWithErrorAndZoom = EmbeddedBrowserTabSchema.parse({
+        ...tabDefaults,
+        loadError,
+        zoomFactor: 1.25,
+      });
+      expect(tabWithErrorAndZoom.loadError?.errorCode).toBe(-130);
+      expect(tabWithErrorAndZoom.zoomFactor).toBe(1.25);
+      expect(
+        EmbeddedBrowserTabSchema.safeParse({ ...tabDefaults, zoomFactor: 0.25 }).success,
+      ).toBe(false);
+      expect(
+        EmbeddedBrowserTabSchema.safeParse({ ...tabDefaults, zoomFactor: 2.5 }).success,
+      ).toBe(false);
+
+      const downloadItem = EmbeddedBrowserDownloadItemSchema.parse({
+        id: 'dl-1',
+        fileName: 'invoice.pdf',
+        totalBytes: 4096,
+        receivedBytes: 4096,
+        state: 'completed',
+        startedAt: nowIso,
+        completedAt: nowIso,
+      });
+      expect(downloadItem.savePath).toBeNull();
+      expect(
+        EmbeddedBrowserDownloadItemSchema.safeParse({ ...downloadItem, totalBytes: -1 }).success,
+      ).toBe(false);
+
+      const findState = EmbeddedBrowserFindStateSchema.parse({
+        active: true,
+        query: 'billing',
+        activeMatchOrdinal: 2,
+        matches: 5,
+      });
+      expect(findState.matches).toBe(5);
+
+      const profileId = '11111111-1111-4111-8111-111111111111';
+      const browserSnapDefaults = EmbeddedBrowserStateSnapshotSchema.parse({
+        profileId,
+        partition: `persist:claudedeck-p-${profileId}`,
+        proxyPort: 24100,
+        appliedTz: 'America/Los_Angeles',
+        appliedLocale: 'en-US',
+        activeTabId: 'tab-1',
+        unreadRedirectCount: 0,
+        viewportVisible: true,
+        tabs: [tabWithErrorAndZoom],
+      });
+      expect(browserSnapDefaults.downloads).toEqual([]);
+      expect(browserSnapDefaults.findState).toBeNull();
+
+      const browserSnapFull = EmbeddedBrowserStateSnapshotSchema.parse({
+        ...browserSnapDefaults,
+        downloads: [downloadItem],
+        findState,
+      });
+      expect(browserSnapFull.downloads).toHaveLength(1);
+      expect(browserSnapFull.findState?.query).toBe('billing');
+
+      // New ManageEmbeddedBrowserInputSchema actions
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'find-in-page',
+          profileId,
+          findQuery: 'Stripe',
+          findForward: true,
+          findNext: false,
+        }).action,
+      ).toBe('find-in-page');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'stop-find-in-page',
+          profileId,
+        }).action,
+      ).toBe('stop-find-in-page');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'set-zoom',
+          profileId,
+          zoomDelta: 'in',
+        }).action,
+      ).toBe('set-zoom');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'set-zoom',
+          profileId,
+          zoomFactor: 1.5,
+        }).action,
+      ).toBe('set-zoom');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'reveal-download',
+          profileId,
+          downloadId: 'dl-1',
+        }).action,
+      ).toBe('reveal-download');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'push-download-to-vm',
+          profileId,
+          downloadId: 'dl-1',
+        }).action,
+      ).toBe('push-download-to-vm');
+      expect(
+        ManageEmbeddedBrowserInputSchema.parse({
+          action: 'clear-downloads',
+          profileId,
+        }).action,
+      ).toBe('clear-downloads');
+
+      // Ed25519 backward-compatible updater signature fields
+      const signedUpdateStatus = AppUpdateStatusSchema.parse({
+        currentVersion: '0.2.0',
+        latestVersion: '0.3.0',
+        updateAvailable: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        assetName: 'Claude-VM-0.3.0-macOS-arm64.dmg',
+        assetDownloadUrl:
+          'https://github.com/miaoyofun/claude-vm/releases/download/v0.3.0/Claude-VM-0.3.0-macOS-arm64.dmg',
+        expectedSha256: 'c'.repeat(64),
+        releaseNotes: 'v0.3.0 signed release',
+        releaseHtmlUrl: 'https://github.com/miaoyofun/claude-vm/releases/tag/v0.3.0',
+        canAutoInstall: true,
+        checkedAt: nowIso,
+        signatureMode: 'enforced',
+        signatureAssetUrl:
+          'https://github.com/miaoyofun/claude-vm/releases/download/v0.3.0/Claude-VM-0.3.0-macOS-arm64.dmg.sig',
+        signaturePresent: true,
+      });
+      expect(signedUpdateStatus.signatureMode).toBe('enforced');
+      expect(signedUpdateStatus.signaturePresent).toBe(true);
+
+      const signedInstallResult = InstallAppUpdateResultSchema.parse({
+        ok: true,
+        installedVersion: '0.3.0',
+        assetName: 'Claude-VM-0.3.0-macOS-arm64.dmg',
+        sha256: 'c'.repeat(64),
+        bytesDownloaded: 110_000_000,
+        installMethod: 'macos-dmg-app-swap',
+        relaunchScheduled: false,
+        detail: 'Verified Ed25519 signature and swapped app bundle',
+        installedAt: nowIso,
+        signatureVerified: true,
+      });
+      expect(signedInstallResult.signatureVerified).toBe(true);
+
+      // Bridge API type check for B1 methods
+      type BridgeV030Contract = Pick<
+        ClaudeDeckBridgeApi,
+        'readHostClipboardImagePng' | 'pasteImageToVnc'
+      >;
+      const verifyV030Bridge = (api: BridgeV030Contract): BridgeV030Contract => api;
+      expect(typeof verifyV030Bridge).toBe('function');
+    });
+
+    it('emits advisory datacenter-egress-risk and stripe-egress-blocked warnings in runFleetIsolationAudit', () => {
+      const checkedAt = '2026-12-08T06:00:00.000Z';
+      const healthyMatrix = {
+        checkedAt,
+        claudeWeb: { status: 'ok' as const },
+        anthropicApi: { status: 'ok' as const },
+        googleOauth: { status: 'ok' as const },
+        stripeCheckout: { status: 'ok' as const },
+        cloudflareTurnstile: { status: 'ok' as const },
+      };
+      const stripeBlockedMatrix = {
+        ...healthyMatrix,
+        stripeCheckout: { status: 'tls-blocked' as const, detail: 'TLS reset' },
+      };
+
+      // 1. Residential ISP + healthy matrix -> 100% score, zero findings
+      const cleanProfile = makeV030Profile(10, {
+        ispOrg: 'Comcast Cable',
+        ipClass: 'residential-isp',
+        reputationRisk: 'low',
+        serviceMatrix: healthyMatrix,
+      });
+      const cleanReport = runFleetIsolationAudit([cleanProfile]);
+      expect(cleanReport.scorePercent).toBe(100);
+      expect(cleanReport.findings).toEqual([]);
+
+      // 2. Datacenter hosting + Stripe tls-blocked without override -> both warnings emitted
+      const riskyProfile = makeV030Profile(11, {
+        ispOrg: 'DigitalOcean, LLC',
+        ipClass: 'datacenter-hosting',
+        reputationRisk: 'high',
+        serviceMatrix: stripeBlockedMatrix,
+      });
+      const riskyReport = runFleetIsolationAudit([riskyProfile]);
+      const dcFinding = riskyReport.findings.find(
+        (f) => f.id === `datacenter-egress-risk-${riskyProfile.id}`,
+      );
+      expect(dcFinding).toBeDefined();
+      expect(dcFinding?.severity).toBe('warning');
+      expect(dcFinding?.category).toBe('proxy-binding');
+      expect(dcFinding?.summary).toMatch(/Cloudflare.*Stripe.*Anthropic/i);
+
+      const stripeFinding = riskyReport.findings.find(
+        (f) => f.id === `stripe-egress-blocked-${riskyProfile.id}`,
+      );
+      expect(stripeFinding).toBeDefined();
+      expect(stripeFinding?.severity).toBe('warning');
+      expect(stripeFinding?.category).toBe('proxy-binding');
+      expect(stripeFinding?.summary).toContain('stripe.com');
+
+      // 3. Disabled override or non-apex-only override does NOT clear stripe-egress-blocked
+      const disabledOverrideProfile = makeV030Profile(12, {
+        ipClass: 'business',
+        serviceMatrix: stripeBlockedMatrix,
+        domainExitOverrides: [
+          {
+            id: 'ov-disabled',
+            label: 'Disabled Stripe',
+            domainSuffixes: ['stripe.com'],
+            targetMode: 'node',
+            targetId: 'node-clean',
+            enabled: false,
+          },
+          {
+            id: 'ov-sub-only',
+            label: 'Subdomain only',
+            domainSuffixes: ['js.stripe.com'],
+            targetMode: 'node',
+            targetId: 'node-clean',
+            enabled: true,
+          },
+        ],
+      });
+      const disabledReport = runFleetIsolationAudit([disabledOverrideProfile]);
+      expect(
+        disabledReport.findings.some(
+          (f) => f.id === `stripe-egress-blocked-${disabledOverrideProfile.id}`,
+        ),
+      ).toBe(true);
+
+      // 4. Enabled domainExitOverrides covering stripe.com clears stripe-egress-blocked
+      const mitigatedProfile = makeV030Profile(13, {
+        ipClass: 'business',
+        serviceMatrix: stripeBlockedMatrix,
+        domainExitOverrides: [
+          {
+            id: 'ov-stripe-enabled',
+            label: 'Clean Stripe Exit',
+            domainSuffixes: ['stripe.com', 'stripe.network'],
+            targetMode: 'node',
+            targetId: 'node-clean-res',
+            enabled: true,
+          },
+        ],
+      });
+      const mitigatedReport = runFleetIsolationAudit([mitigatedProfile]);
+      expect(mitigatedReport.findings).toEqual([]);
+      expect(mitigatedReport.scorePercent).toBe(100);
     });
   });
 });

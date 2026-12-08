@@ -2,7 +2,7 @@
   "name": "@claudedeck/desktop",
   "productName": "Claude-VM",
   "description": "Claude-VM Desktop — Apple-minimalist anti-detect multi-profile console for Claude Desktop, Claude Code, and isolated Chromium sessions",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "main": "./dist-electron/main/index.js",

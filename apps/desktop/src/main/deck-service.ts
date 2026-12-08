@@ -64,6 +64,7 @@ import {
   type PushHostFileToGuestResult,
   type RemoteTunnelResilienceOptions,
   type StartRuntimeOptions,
+  type StopAllRuntimeOptions,
   type UpgradeGuestPackagesOptions,
   type UpgradeGuestPackagesResult as DriverUpgradeGuestPackagesResult,
 } from '@claudedeck/runtime-driver';
@@ -74,6 +75,7 @@ import {
   CheckAppUpdatesInputSchema,
   CreateProfileInputSchema,
   DispatchAccountInputSchema,
+  DomainExitOverrideSchema,
   DropVncFilesInputSchema,
   EgressWatchdogStateSchema,
   ExportProfilesBackupInputSchema,
@@ -103,6 +105,8 @@ import {
   ManageProfileSnapshotsResultSchema,
   OpenHostTerminalResultSchema,
   OpenIsolatedWindowInputSchema,
+  PasteVncImageInputSchema,
+  PasteVncImageResultSchema,
   PrepareBaseVmInputSchema,
   ProfileSchema,
   ProvisionRemoteVpsInputSchema,
@@ -118,6 +122,7 @@ import {
   RefreshProxySourceInputSchema,
   RemoteVpsConfigSchema,
   ResetIdentityModeSchema,
+  RuntimeSettingsSchema,
   SaveProxyChainInputSchema,
   StorageDiagnosticsReportSchema,
   UpdateClaudeAccountMetaInputSchema,
@@ -151,6 +156,7 @@ import {
   type ClaudeDeckBridgeApi,
   type CreateProfileInput,
   type DispatchAccountInput,
+  type DomainExitOverride,
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
@@ -169,6 +175,7 @@ import {
   type GuestTerminalSessionSnapshot,
   type HandoffAccountSessionInput,
   type HandoffAccountSessionResult,
+  type HostClipboardImageResult,
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
@@ -194,6 +201,8 @@ import {
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PasteVncImageInput,
+  type PasteVncImageResult,
   type PrepareBaseVmInput,
   type PrepareBaseVmResult,
   type Profile,
@@ -214,6 +223,8 @@ import {
   type RemoteVpsConfig,
   type ResetIdentityMode,
   type RuntimeInstanceInfo,
+  type RuntimeMode,
+  type RuntimeSettings,
   type SaveProxyChainInput,
   type StorageCategoryEntry,
   type StorageDiagnosticsReport,
@@ -235,10 +246,17 @@ import {
   type WorkbenchSurface,
 } from '@claudedeck/shared';
 import { AppUpdaterService, type AppUpdaterServiceOptions } from './app-updater.js';
-import { EgressDriftWatchdog, type EgressDriftWatchdogOptions } from './egress-watchdog.js';
+import {
+  EgressDriftWatchdog,
+  type EgressDriftWatchdogOptions,
+  type ProbeProfileEgressOptions,
+} from './egress-watchdog.js';
 import type { EmbeddedBrowserManager } from './embedded-browser-manager.js';
 import { runFleetIsolationAudit as runFleetIsolationAuditCore } from './fleet-audit.js';
-import type { IsolatedWindowManager } from './isolated-window-manager.js';
+import {
+  resolveProfilePartitionDirName,
+  type IsolatedWindowManager,
+} from './isolated-window-manager.js';
 import {
   decryptProfilesBackupPayloadAsync,
   exportEncryptedProfilesBackupAsync,
@@ -296,7 +314,7 @@ function resolveFallbackDesktopVersion(): string {
   } catch {
     // Fall back to static semver when package.json cannot be read
   }
-  return '0.2.0';
+  return '0.2.2';
 }
 
 function sanitizeHostDownloadBasename(rawRelativePath: string): string {
@@ -597,6 +615,66 @@ function resolveHostScratchRootName(): string {
   return `claudedeck-scratch-${String(uid)}`;
 }
 
+function profileUsesTargetInEnabledOverrides(
+  profile: Profile,
+  nodeIds: ReadonlySet<string>,
+  chainIds: ReadonlySet<string>,
+): boolean {
+  return (profile.proxy.domainExitOverrides ?? []).some(
+    (ov) =>
+      ov.enabled &&
+      ((ov.targetMode === 'node' && nodeIds.has(ov.targetId)) ||
+        (ov.targetMode === 'chain' && chainIds.has(ov.targetId))),
+  );
+}
+
+function findFirstBrokenEnabledOverrideForTargets(
+  profile: Profile,
+  removedNodeIds: ReadonlySet<string>,
+  removedChainIds: ReadonlySet<string>,
+): DomainExitOverride | null {
+  return (
+    (profile.proxy.domainExitOverrides ?? []).find(
+      (ov) =>
+        ov.enabled &&
+        ((ov.targetMode === 'node' && removedNodeIds.has(ov.targetId)) ||
+          (ov.targetMode === 'chain' && removedChainIds.has(ov.targetId))),
+    ) ?? null
+  );
+}
+
+function findBrokenEnabledDomainExitOverride(
+  state: { proxyNodes: readonly ProxyNode[]; proxyChains: readonly ProxyChain[] },
+  profile: Profile,
+): DomainExitOverride | null {
+  const overrides = profile.proxy.domainExitOverrides ?? [];
+  if (overrides.length === 0) {
+    return null;
+  }
+  const nodeIds = new Set(state.proxyNodes.map((n) => n.id));
+  const chainById = new Map(state.proxyChains.map((c) => [c.id, c]));
+  for (const ov of overrides) {
+    if (!ov.enabled) {
+      continue;
+    }
+    if (ov.targetMode === 'node') {
+      if (!nodeIds.has(ov.targetId)) {
+        return ov;
+      }
+    } else if (ov.targetMode === 'chain') {
+      const chain = chainById.get(ov.targetId);
+      if (!chain || chain.hopNodeIds.some((hopId) => !nodeIds.has(hopId))) {
+        return ov;
+      }
+    }
+  }
+  return null;
+}
+
+function formatRemovedDomainOverrideError(override: Pick<DomainExitOverride, 'label'>): string {
+  return `Domain exit override "${override.label}" target was removed; please rebind or delete the override.`;
+}
+
 function setBoundedMapEntry<K, V>(
   map: Map<K, V>,
   key: K,
@@ -667,6 +745,47 @@ function areCanonicalValuesEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonicalizeJsonValue(a)) === JSON.stringify(canonicalizeJsonValue(b));
 }
 
+function buildClearedGeoAlignment(localeMode: Profile['geo']['localeMode']): Profile['geo'] {
+  const defaultLocale = getDefaultLocaleForMode(localeMode);
+  return {
+    timezoneMode: 'auto-from-proxy',
+    localeMode,
+    resolvedExitIp: null,
+    resolvedCountryCode: null,
+    resolvedCity: null,
+    resolvedAsn: null,
+    resolvedTimezone: null,
+    resolvedLocale: defaultLocale.posixLocale,
+    resolvedBrowserLang: defaultLocale.browserLang,
+    lastVerifiedAt: null,
+  };
+}
+
+function readPersistedRuntimeSettingsBestEffort(dataDir: string): RuntimeSettings {
+  const fallback = RuntimeSettingsSchema.parse({});
+  const statePath = path.join(path.resolve(dataDir), 'state.json');
+  try {
+    const stat = fs.lstatSync(statePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return fallback;
+    }
+    const raw = fs.readFileSync(statePath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const candidate = (parsed as { runtimeSettings?: unknown }).runtimeSettings;
+      if (candidate !== undefined) {
+        const checked = RuntimeSettingsSchema.safeParse(candidate);
+        if (checked.success) {
+          return checked.data;
+        }
+      }
+    }
+  } catch {
+    // Fall back to default runtimeSettings when state.json does not exist or cannot be parsed
+  }
+  return fallback;
+}
+
 class AbortedRuntimeStartError extends Error {
   public readonly reason: 'shutdown' | 'mihomo-exit' | 'stopped';
 
@@ -684,7 +803,7 @@ export interface RuntimeDriverLike {
     options?: StartRuntimeOptions,
   ): Promise<RuntimeInstanceInfo>;
   stop(profileId: string): Promise<RuntimeInstanceInfo>;
-  stopAll?(): Promise<void>;
+  stopAll?(options?: StopAllRuntimeOptions): Promise<void>;
   cleanupColdStartOrphans?(preserveProfileIds?: readonly string[]): Promise<string[]>;
   openSurface(profileId: string, surface: WorkbenchSurface): Promise<RuntimeInstanceInfo>;
   getStatus(profileId: string): RuntimeInstanceInfo | null;
@@ -702,6 +821,15 @@ export interface RuntimeDriverLike {
     profile: Profile,
     input: DropVncFilesInput,
   ): Promise<DropVncFilesResult>;
+  pasteImageToGuestVnc?(
+    profile: Profile,
+    input: {
+      profileId?: string;
+      pngBase64: string;
+      width?: number;
+      height?: number;
+    },
+  ): Promise<PasteVncImageResult>;
   listGuestFiles?(
     profile: Profile,
     input?: DriverListGuestFilesInput,
@@ -773,7 +901,10 @@ export interface RuntimeDriverLike {
   inspectBaseVmStatus?(): Promise<BaseVmInspectionResult>;
   prepareBaseVm?(input?: Partial<PrepareBaseVmInput>): Promise<PrepareBaseVmResult>;
   stopBaseVmIfIdle?(): Promise<boolean>;
-  removeProfileArtifacts?(profileId: string): Promise<void> | void;
+  removeProfileArtifacts?(
+    profileId: string,
+    options?: { runtimeMode?: RuntimeMode },
+  ): Promise<void> | void;
   setOnReconnectExhausted?(handler: (profileId: string, err: Error) => void): void;
   setOnRuntimeUnexpectedExit?(
     handler: ((profileId: string, reason: string) => void) | undefined,
@@ -803,7 +934,7 @@ interface RuntimePruneStorageResult {
 }
 
 interface RuntimeStorageCapable {
-  stopAll?(options?: { stopBaseVm?: boolean }): Promise<void>;
+  stopAll?(options?: StopAllRuntimeOptions): Promise<void>;
   inspectStorageFootprint?(
     knownProfileIds?: readonly string[],
   ): Promise<RuntimeStorageFootprintSnapshot>;
@@ -898,12 +1029,25 @@ export interface DeckServiceOptions {
   watchdogOptions?: Partial<
     Pick<
       EgressDriftWatchdogOptions,
-      'baseIntervalMs' | 'jitterMs' | 'maxAlerts' | 'maxConcurrency' | 'now' | 'random'
+      | 'baseIntervalMs'
+      | 'jitterMs'
+      | 'maxAlerts'
+      | 'maxConcurrency'
+      | 'retryDelayMs'
+      | 'localTunnelCheckTimeoutMs'
+      | 'sleep'
+      | 'checkLocalTunnelAlive'
+      | 'now'
+      | 'random'
     >
   > & {
     autoStart?: boolean;
   };
   enableSubscriptionAutoRefresh?: boolean;
+  /** Explicit opt-in for legacy 1.5s guest Claude stream polling (disabled by default since Wave 1D). */
+  enableLegacyStreamPoll?: boolean;
+  /** Optional runtime settings override (defaults to persisted runtimeSettings or baseVmKeepWarmMinutes=20). */
+  runtimeSettings?: Partial<RuntimeSettings>;
   verifyExitFn?: typeof verifyExitThroughProxy;
   probeLatencyFn?: typeof probeNodeTcpLatency;
   installMihomoFn?: typeof installMihomoBinaryCore;
@@ -1008,6 +1152,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
   private readonly probeHostPortsOnAllocate: boolean;
   private readonly portFreeProbe: (port: number, checkUdp?: boolean) => Promise<boolean>;
   private readonly autoExecLima: boolean;
+  private readonly enableLegacyStreamPoll: boolean;
+  private readonly runtimeSettings: RuntimeSettings;
   private coldStartOrphanSweepTriggered = false;
   private coldStartOrphanSweepPromise: Promise<void> | null = null;
   private installingMihomo = false;
@@ -1028,6 +1174,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
         ? path.resolve(options.appBundlePath)
         : null;
     this.autoExecLima = options.autoExecLima ?? false;
+    this.enableLegacyStreamPoll =
+      options.enableLegacyStreamPoll ??
+      process.env.CLAUDE_VM_ENABLE_LEGACY_STREAM_POLL === '1';
+    const persistedRuntimeSettings = readPersistedRuntimeSettingsBestEffort(this.dataDir);
+    this.runtimeSettings = RuntimeSettingsSchema.parse({
+      ...persistedRuntimeSettings,
+      ...(options.runtimeSettings ?? {}),
+    });
     this.probeHostPortsOnAllocate = options.probeHostPorts ?? options.mihomoManager === undefined;
     this.portFreeProbe =
       options.portFreeProbe ?? ((port, checkUdp = false) => this.isLoopbackPortFree(port, checkUdp));
@@ -1143,14 +1297,23 @@ export class DeckService implements ClaudeDeckBridgeApi {
       jitterMs: options.watchdogOptions?.jitterMs,
       maxAlerts: options.watchdogOptions?.maxAlerts,
       maxConcurrency: options.watchdogOptions?.maxConcurrency,
+      retryDelayMs: options.watchdogOptions?.retryDelayMs,
+      localTunnelCheckTimeoutMs: options.watchdogOptions?.localTunnelCheckTimeoutMs,
+      sleep: options.watchdogOptions?.sleep,
+      checkLocalTunnelAlive: options.watchdogOptions?.checkLocalTunnelAlive,
       now: options.watchdogOptions?.now,
       random: options.watchdogOptions?.random,
       listActiveTargets: () => this.listActiveWatchdogTargets(),
-      probeProfileEgress: (profileId: string) => this.probeLiveProfileEgressRaw(profileId),
+      probeProfileEgress: (profileId: string, probeOptions?: ProbeProfileEgressOptions) =>
+        this.probeLiveProfileEgressRaw(profileId, probeOptions),
       severActiveSockets: async (profileId: string) => {
+        const targetProfile = this.store.getState().profiles.find((p) => p.id === profileId);
         await Promise.allSettled([
           this.sidecar.closeActiveConnections?.(profileId),
-          this.isolatedWindowManager?.closeAllConnectionsForProfile(profileId),
+          this.isolatedWindowManager?.closeAllConnectionsForProfile(
+            profileId,
+            targetProfile?.partitionEpoch ?? 0,
+          ),
         ]);
       },
       onDriftSevered: async (alert: EgressWatchdogAlert) => {
@@ -1345,6 +1508,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
         input.standbyNodeIds ?? [],
         input.proxyMode === 'node' ? input.proxyTargetId : null,
       );
+      const normalizedDomainExitOverrides = this.validateAndNormalizeDomainExitOverrides(
+        current,
+        input.domainExitOverrides ?? [],
+      );
 
       const existingFingerprints = current.profiles.map((p) => p.fingerprint);
       const ports = await this.allocateHostAvailablePorts(current.profiles);
@@ -1354,7 +1521,6 @@ export class DeckService implements ClaudeDeckBridgeApi {
         input.fingerprintOverrides?.osPersona !== undefined
           ? { ...rawFingerprint, osPersona: input.fingerprintOverrides.osPersona }
           : rawFingerprint;
-      const defaultLocale = getDefaultLocaleForMode(input.localeMode);
       const nowIso = new Date().toISOString();
 
       const candidate = ProfileSchema.parse({
@@ -1365,19 +1531,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
         notes: input.notes,
         accentColor: input.accentColor,
         runtimeMode: input.runtimeMode,
+        partitionEpoch: 0,
         fingerprint,
-        geo: {
-          timezoneMode: 'auto-from-proxy',
-          localeMode: input.localeMode,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          resolvedLocale: defaultLocale.posixLocale,
-          resolvedBrowserLang: defaultLocale.browserLang,
-          lastVerifiedAt: null,
-        },
+        geo: buildClearedGeoAlignment(input.localeMode),
         proxy: {
           mode: input.proxyMode,
           targetId: input.proxyTargetId,
@@ -1387,6 +1543,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
             ? { enableSameTzFailover: input.enableSameTzFailover }
             : {}),
           standbyNodeIds: normalizedStandbyIds,
+          domainExitOverrides: normalizedDomainExitOverrides,
           dedicatedMixedPort: ports.dedicatedMixedPort,
           dedicatedDnsPort: ports.dedicatedDnsPort,
         },
@@ -1460,6 +1617,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
         : existing.proxy.standbyNodeIds.filter(
             (id) => nextProxyMode !== 'node' || id !== nextProxyTargetId,
           );
+    const nextDomainExitOverrides =
+      input.domainExitOverrides !== undefined
+        ? this.validateAndNormalizeDomainExitOverrides(currentState, input.domainExitOverrides)
+        : existing.proxy.domainExitOverrides;
     const nextLocaleMode = input.localeMode ?? existing.geo.localeMode;
     const nextRuntimeMode = input.runtimeMode ?? existing.runtimeMode;
     const normalizedInputOsPersona = input.osPersona === null ? undefined : input.osPersona;
@@ -1499,12 +1660,18 @@ export class DeckService implements ClaudeDeckBridgeApi {
           input.display.pixelRatio !== existing.fingerprint.display.pixelRatio ||
           existing.fingerprint.display.customConfigured !== true);
 
+    const domainExitOverridesChanging =
+      input.domainExitOverrides !== undefined &&
+      JSON.stringify(nextDomainExitOverrides) !==
+        JSON.stringify(existing.proxy.domainExitOverrides ?? []);
+
     const securityFieldChanging =
       nextProxyMode !== existing.proxy.mode ||
       nextProxyTargetId !== existing.proxy.targetId ||
       nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
       nextLocaleMode !== existing.geo.localeMode ||
       nextRuntimeMode !== existing.runtimeMode ||
+      domainExitOverridesChanging ||
       osPersonaChanging ||
       displayChanging ||
       remoteVpsChanging;
@@ -1518,7 +1685,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       securityFieldChanging
     ) {
       throw new Error(
-        'Cannot modify proxy, locale, display, or runtime target while profile is running or has an open isolated window. Stop the profile and close its isolated window first.',
+        'Cannot modify proxy, locale, display, or runtime target while profile is running or has an open isolated window (including domain exit overrides). Stop the profile and close its isolated window first.',
       );
     }
 
@@ -1531,6 +1698,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     const localeModeChanged = nextLocaleMode !== existing.geo.localeMode;
     const shouldClearLastEgress =
       proxyChanged ||
+      domainExitOverridesChanging ||
       nextExpectedCountryCode !== existing.proxy.expectedCountryCode ||
       localeModeChanged;
 
@@ -1570,22 +1738,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
         : {};
 
     const nextGeo = proxyChanged
-      ? {
-          ...existing.geo,
-          localeMode: nextLocaleMode,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          ...resetLocaleFields,
-          lastVerifiedAt: null,
-        }
-      : {
-          ...existing.geo,
-          localeMode: nextLocaleMode,
-          ...resetLocaleFields,
-        };
+      ? buildClearedGeoAlignment(nextLocaleMode)
+      : (() => {
+          const updatedGeo = {
+            ...existing.geo,
+            localeMode: nextLocaleMode,
+            ...resetLocaleFields,
+          };
+          if (domainExitOverridesChanging) {
+            const { serviceMatrix: _clearedServiceMatrix, ...restGeo } = updatedGeo;
+            return restGeo;
+          }
+          return updatedGeo;
+        })();
 
     const baseNextFingerprint =
       input.display === null
@@ -1647,8 +1812,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
         egressLockMode: nextEgressLockMode,
         enableSameTzFailover: nextEnableSameTzFailover,
         standbyNodeIds: nextStandbyNodeIds,
+        domainExitOverrides: nextDomainExitOverrides,
       },
       remoteVps: nextRemoteVps,
+      lastError:
+        domainExitOverridesChanging && existing.lastError?.startsWith('Domain exit override "')
+          ? null
+          : existing.lastError,
       updatedAt: new Date().toISOString(),
     });
 
@@ -1667,6 +1837,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
         }
         if (nextProxyTargetId !== null) {
           this.assertValidProxyTarget(draft, nextProxyMode, nextProxyTargetId);
+        }
+        if (input.domainExitOverrides !== undefined) {
+          this.validateAndNormalizeDomainExitOverrides(draft, nextDomainExitOverrides);
         }
         this.assertUniqueProfilePortsAndSubnetSlot(draft.profiles, candidate.proxy, existing.id);
         draft.profiles[idx] = candidate;
@@ -1704,7 +1877,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.closeProfileGuestTerminalPtyBestEffort(existing);
       await this.embeddedBrowserManager?.closeProfileTabs(profileId).catch(() => undefined);
       await this.runtimeManager.stop(profileId).catch(() => undefined);
-      await this.isolatedWindowManager?.clearProfilePartition(profileId).catch(() => undefined);
+      await this.isolatedWindowManager
+        ?.clearProfilePartition(profileId, { partitionEpoch: existing.partitionEpoch ?? 0 })
+        .catch(() => undefined);
       this.managedSessionCounts.delete(profileId);
 
       const secretIdsToRemove: string[] = [];
@@ -1723,7 +1898,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         this.vault.deleteSecret(secretId);
       }
 
-      await this.cleanupProfileRuntimeArtifacts(profileId);
+      await this.cleanupProfileRuntimeArtifacts(profileId, { runtimeMode: existing.runtimeMode });
       this.translationService.deleteProfileHistory(profileId);
       this.lastEgressByProfile.delete(profileId);
       this.profileActivatedAtMs.delete(profileId);
@@ -1788,25 +1963,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
         existingFingerprints,
       );
       const nowIso = new Date().toISOString();
-      const sourceDefaultLocale = getDefaultLocaleForMode(sourceSnapshot.geo.localeMode);
 
       const candidate = ProfileSchema.parse({
         ...sourceSnapshot,
         id: crypto.randomUUID(),
         name: (newName?.trim() || `${sourceSnapshot.name} (Clone)`).slice(0, 80),
+        partitionEpoch: 0,
         fingerprint: freshFp,
-        geo: {
-          timezoneMode: 'auto-from-proxy',
-          localeMode: sourceSnapshot.geo.localeMode,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          resolvedLocale: sourceDefaultLocale.posixLocale,
-          resolvedBrowserLang: sourceDefaultLocale.browserLang,
-          lastVerifiedAt: null,
-        },
+        geo: buildClearedGeoAlignment(sourceSnapshot.geo.localeMode),
         proxy: {
           ...sourceSnapshot.proxy,
           dedicatedMixedPort: ports.dedicatedMixedPort,
@@ -1882,9 +2046,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
     const hadEmbeddedTabsBeforeReset = Boolean(
       this.embeddedBrowserManager?.hasOpenTabs(profileId),
     );
+    const previousPartitionEpoch = existingBeforeReset.partitionEpoch ?? 0;
     await this.embeddedBrowserManager?.closeProfileTabs(profileId).catch(() => undefined);
     if (mode === 'full') {
-      await this.isolatedWindowManager?.clearProfilePartition(profileId);
+      await this.isolatedWindowManager?.clearProfilePartition(profileId, {
+        partitionEpoch: previousPartitionEpoch,
+      });
       this.translationService.clearProfileStream(profileId, true);
       this.guestStreamCursors.delete(profileId);
       this.lastGuestStreamPollAt.delete(profileId);
@@ -1915,9 +2082,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
         undefined,
         otherFingerprints,
       );
+      const nextPartitionEpoch =
+        mode === 'full' ? (existing.partitionEpoch ?? 0) + 1 : (existing.partitionEpoch ?? 0);
 
       const updated = ProfileSchema.parse({
         ...existing,
+        partitionEpoch: nextPartitionEpoch,
         fingerprint: rotated,
         claudeAccount:
           mode === 'full'
@@ -1943,7 +2113,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
     });
 
     if (mode === 'full') {
-      await this.cleanupProfileRuntimeArtifacts(profileId);
+      await this.cleanupProfileRuntimeArtifacts(profileId, {
+        runtimeMode: existingBeforeReset.runtimeMode,
+      });
     }
     if (hadEmbeddedTabsBeforeReset && this.embeddedBrowserManager) {
       this.safeEmitEmbeddedBrowserState(
@@ -2415,7 +2587,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
         return { broken, changed, touchingSource };
       };
 
-      const isProfileRemoved = (profile: Profile, brokenChainIds: ReadonlySet<string>): boolean =>
+      const isPrimaryRemoved = (profile: Profile, brokenChainIds: ReadonlySet<string>): boolean =>
         (profile.proxy.mode === 'node' &&
           profile.proxy.targetId !== null &&
           removedNodeIds.has(profile.proxy.targetId)) ||
@@ -2423,13 +2595,18 @@ export class DeckService implements ClaudeDeckBridgeApi {
           profile.proxy.targetId !== null &&
           brokenChainIds.has(profile.proxy.targetId));
 
+      const isProfileRemoved = (profile: Profile, brokenChainIds: ReadonlySet<string>): boolean =>
+        isPrimaryRemoved(profile, brokenChainIds) ||
+        profileUsesTargetInEnabledOverrides(profile, removedNodeIds, brokenChainIds);
+
       const isProfileChanged = (profile: Profile, changedChainIds: ReadonlySet<string>): boolean =>
         (profile.proxy.mode === 'node' &&
           profile.proxy.targetId !== null &&
           changedNodeIds.has(profile.proxy.targetId)) ||
         (profile.proxy.mode === 'chain' &&
           profile.proxy.targetId !== null &&
-          changedChainIds.has(profile.proxy.targetId));
+          changedChainIds.has(profile.proxy.targetId)) ||
+        profileUsesTargetInEnabledOverrides(profile, changedNodeIds, changedChainIds);
 
       const doesProfileUseSource = (
         profile: Profile,
@@ -2441,7 +2618,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
         (profile.proxy.mode === 'chain' &&
           profile.proxy.targetId !== null &&
           touchingChainIds.has(profile.proxy.targetId)) ||
-        profile.proxy.standbyNodeIds.some((id) => survivingNodeIdSet.has(id));
+        profile.proxy.standbyNodeIds.some((id) => survivingNodeIdSet.has(id)) ||
+        profileUsesTargetInEnabledOverrides(profile, survivingNodeIdSet, touchingChainIds);
 
       // Tear down active profiles whose bound node or chain was REMOVED, or CHANGED when not deferring active sessions.
       // During background scheduled auto-refresh (deferActiveSessions=true), active profiles whose bound slot was preserved keep running non-disruptively and defer Mihomo restart until stop!
@@ -2567,7 +2745,27 @@ export class DeckService implements ClaudeDeckBridgeApi {
                 (id) => !removedNodeIds.has(id),
               );
             }
-            const removedBinding = isProfileRemoved(profile, liveBrokenChainIds);
+            if (
+              (removedNodeIds.size > 0 || liveBrokenChainIds.size > 0) &&
+              (profile.proxy.domainExitOverrides?.length ?? 0) > 0
+            ) {
+              // Only strip DISABLED dangling overrides; NEVER strip enabled overrides (must fail closed!).
+              profile.proxy.domainExitOverrides = (profile.proxy.domainExitOverrides ?? []).filter(
+                (ov) =>
+                  ov.enabled ||
+                  !(
+                    (ov.targetMode === 'node' && removedNodeIds.has(ov.targetId)) ||
+                    (ov.targetMode === 'chain' && liveBrokenChainIds.has(ov.targetId))
+                  ),
+              );
+            }
+            const primaryRemoved = isPrimaryRemoved(profile, liveBrokenChainIds);
+            const brokenEnabledOverride = findFirstBrokenEnabledOverrideForTargets(
+              profile,
+              removedNodeIds,
+              liveBrokenChainIds,
+            );
+            const removedBinding = primaryRemoved || brokenEnabledOverride !== null;
             const changedBinding = !removedBinding && isProfileChanged(profile, liveChangedChainIds);
             const usesSource = !removedBinding && doesProfileUseSource(profile, liveTouchingChainIds);
             const isActive =
@@ -2589,16 +2787,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
             if (removedBinding) {
               this.safeCloseVncPopout(profile.id);
-              profile.proxy.targetId = null;
-              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-              profile.geo.resolvedExitIp = null;
-              profile.geo.resolvedCountryCode = null;
-              profile.geo.resolvedCity = null;
-              profile.geo.resolvedAsn = null;
-              profile.geo.resolvedTimezone = null;
-              profile.geo.resolvedLocale = defaultLocale.posixLocale;
-              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-              profile.geo.lastVerifiedAt = null;
+              if (primaryRemoved) {
+                profile.proxy.targetId = null;
+              }
+              if (brokenEnabledOverride && !primaryRemoved) {
+                profile.lastError = formatRemovedDomainOverrideError(brokenEnabledOverride);
+              }
+              profile.geo = buildClearedGeoAlignment(profile.geo.localeMode);
               profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
               profile.updatedAt = nowIso;
               this.lastEgressByProfile.delete(profile.id);
@@ -2617,15 +2812,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
               }
             } else if (changedBinding) {
               this.safeCloseVncPopout(profile.id);
-              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-              profile.geo.resolvedExitIp = null;
-              profile.geo.resolvedCountryCode = null;
-              profile.geo.resolvedCity = null;
-              profile.geo.resolvedAsn = null;
-              profile.geo.resolvedTimezone = null;
-              profile.geo.resolvedLocale = defaultLocale.posixLocale;
-              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-              profile.geo.lastVerifiedAt = null;
+              profile.geo = buildClearedGeoAlignment(profile.geo.localeMode);
               profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
               profile.updatedAt = nowIso;
               this.lastEgressByProfile.delete(profile.id);
@@ -3467,7 +3654,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
               removedNodeIds.has(profile.proxy.targetId)) ||
             (profile.proxy.mode === 'chain' &&
               profile.proxy.targetId !== null &&
-              removedChainIds.has(profile.proxy.targetId))
+              removedChainIds.has(profile.proxy.targetId)) ||
+            profileUsesTargetInEnabledOverrides(profile, removedNodeIds, removedChainIds)
           );
         };
 
@@ -3497,7 +3685,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
                 removedNodeIds.has(profile.proxy.targetId)) ||
               (profile.proxy.mode === 'chain' &&
                 profile.proxy.targetId !== null &&
-                previewBrokenChainIds.has(profile.proxy.targetId)),
+                previewBrokenChainIds.has(profile.proxy.targetId)) ||
+              profileUsesTargetInEnabledOverrides(profile, removedNodeIds, previewBrokenChainIds),
             'proxy source deletion',
           );
 
@@ -3538,24 +3727,44 @@ export class DeckService implements ClaudeDeckBridgeApi {
               }
             }
             if (
+              (removedNodeIds.size > 0 || removedChainIds.size > 0) &&
+              (profile.proxy.domainExitOverrides?.length ?? 0) > 0
+            ) {
+              // Only strip DISABLED dangling overrides; NEVER strip enabled overrides (must fail closed!).
+              const filteredOverrides = (profile.proxy.domainExitOverrides ?? []).filter(
+                (ov) =>
+                  ov.enabled ||
+                  !(
+                    (ov.targetMode === 'node' && removedNodeIds.has(ov.targetId)) ||
+                    (ov.targetMode === 'chain' && removedChainIds.has(ov.targetId))
+                  ),
+              );
+              if (filteredOverrides.length !== (profile.proxy.domainExitOverrides?.length ?? 0)) {
+                profile.proxy.domainExitOverrides = filteredOverrides;
+                profile.updatedAt = nowIso;
+              }
+            }
+            const primaryRemoved =
               (profile.proxy.mode === 'node' &&
-                profile.proxy.targetId &&
+                profile.proxy.targetId !== null &&
                 removedNodeIds.has(profile.proxy.targetId)) ||
               (profile.proxy.mode === 'chain' &&
-                profile.proxy.targetId &&
-                removedChainIds.has(profile.proxy.targetId))
-            ) {
+                profile.proxy.targetId !== null &&
+                removedChainIds.has(profile.proxy.targetId));
+            const brokenEnabledOverride = findFirstBrokenEnabledOverrideForTargets(
+              profile,
+              removedNodeIds,
+              removedChainIds,
+            );
+            if (primaryRemoved || brokenEnabledOverride) {
               this.safeCloseVncPopout(profile.id);
-              profile.proxy.targetId = null;
-              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-              profile.geo.resolvedExitIp = null;
-              profile.geo.resolvedCountryCode = null;
-              profile.geo.resolvedCity = null;
-              profile.geo.resolvedAsn = null;
-              profile.geo.resolvedTimezone = null;
-              profile.geo.resolvedLocale = defaultLocale.posixLocale;
-              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-              profile.geo.lastVerifiedAt = null;
+              if (primaryRemoved) {
+                profile.proxy.targetId = null;
+              }
+              if (brokenEnabledOverride && !primaryRemoved) {
+                profile.lastError = formatRemovedDomainOverrideError(brokenEnabledOverride);
+              }
+              profile.geo = buildClearedGeoAlignment(profile.geo.localeMode);
               profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
               profile.updatedAt = nowIso;
               this.lastEgressByProfile.delete(profile.id);
@@ -3625,12 +3834,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
         );
       };
 
+      const emptyNodeIdSet = new Set<string>();
+      const mutatedChainIdSet = trimmedChainId ? new Set([trimmedChainId]) : new Set<string>();
+
       if (trimmedChainId) {
         await this.stopAffectedProfilesLoop(
           (profile, state) =>
             areChainHopsMutated(state) &&
-            profile.proxy.mode === 'chain' &&
-            profile.proxy.targetId === trimmedChainId,
+            ((profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) ||
+              profileUsesTargetInEnabledOverrides(profile, emptyNodeIdSet, mutatedChainIdSet)),
         );
       }
 
@@ -3655,7 +3867,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
           this.assertNoAffectedProfilesBusy(
             draft.profiles,
             (profile) =>
-              profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId,
+              (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) ||
+              profileUsesTargetInEnabledOverrides(profile, emptyNodeIdSet, mutatedChainIdSet),
             'proxy chain update',
           );
         }
@@ -3677,17 +3890,12 @@ export class DeckService implements ClaudeDeckBridgeApi {
         if (liveHopsChanged && trimmedChainId) {
           const nowIso = new Date().toISOString();
           for (const profile of draft.profiles) {
-            if (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) {
+            if (
+              (profile.proxy.mode === 'chain' && profile.proxy.targetId === trimmedChainId) ||
+              profileUsesTargetInEnabledOverrides(profile, emptyNodeIdSet, mutatedChainIdSet)
+            ) {
               this.safeCloseVncPopout(profile.id);
-              const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-              profile.geo.resolvedExitIp = null;
-              profile.geo.resolvedCountryCode = null;
-              profile.geo.resolvedCity = null;
-              profile.geo.resolvedAsn = null;
-              profile.geo.resolvedTimezone = null;
-              profile.geo.resolvedLocale = defaultLocale.posixLocale;
-              profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-              profile.geo.lastVerifiedAt = null;
+              profile.geo = buildClearedGeoAlignment(profile.geo.localeMode);
               profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
               profile.updatedAt = nowIso;
               this.lastEgressByProfile.delete(profile.id);
@@ -3710,15 +3918,21 @@ export class DeckService implements ClaudeDeckBridgeApi {
 
   public async deleteProxyChain(rawChainId: string): Promise<ProxiesStateSnapshot> {
     const chainId = BoundedEntityIdSchema.parse(rawChainId);
+    const emptyNodeIdSet = new Set<string>();
+    const removedChainIdSet = new Set([chainId]);
     return this.withProxyPoolMutationLock(async () => {
       await this.stopAffectedProfilesLoop(
-        (profile) => profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId,
+        (profile) =>
+          (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) ||
+          profileUsesTargetInEnabledOverrides(profile, emptyNodeIdSet, removedChainIdSet),
       );
 
       this.store.mutate((draft) => {
         this.assertNoAffectedProfilesBusy(
           draft.profiles,
-          (profile) => profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId,
+          (profile) =>
+            (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) ||
+            profileUsesTargetInEnabledOverrides(profile, emptyNodeIdSet, removedChainIdSet),
           'proxy chain deletion',
         );
 
@@ -3730,21 +3944,38 @@ export class DeckService implements ClaudeDeckBridgeApi {
         draft.proxyChains = draft.proxyChains.filter((c) => c.id !== chainId);
         const nowIso = new Date().toISOString();
         for (const profile of draft.profiles) {
-          if (profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId) {
+          if ((profile.proxy.domainExitOverrides?.length ?? 0) > 0) {
+            // Only strip DISABLED dangling overrides; NEVER strip enabled overrides (must fail closed!).
+            const filteredOverrides = (profile.proxy.domainExitOverrides ?? []).filter(
+              (ov) => ov.enabled || !(ov.targetMode === 'chain' && ov.targetId === chainId),
+            );
+            if (filteredOverrides.length !== (profile.proxy.domainExitOverrides?.length ?? 0)) {
+              profile.proxy.domainExitOverrides = filteredOverrides;
+              profile.updatedAt = nowIso;
+            }
+          }
+          const primaryRemoved =
+            profile.proxy.mode === 'chain' && profile.proxy.targetId === chainId;
+          const brokenEnabledOverride = findFirstBrokenEnabledOverrideForTargets(
+            profile,
+            emptyNodeIdSet,
+            removedChainIdSet,
+          );
+          if (primaryRemoved || brokenEnabledOverride) {
             this.safeCloseVncPopout(profile.id);
-            profile.proxy.targetId = null;
-            const defaultLocale = getDefaultLocaleForMode(profile.geo.localeMode);
-            profile.geo.resolvedExitIp = null;
-            profile.geo.resolvedCountryCode = null;
-            profile.geo.resolvedCity = null;
-            profile.geo.resolvedAsn = null;
-            profile.geo.resolvedTimezone = null;
-            profile.geo.resolvedLocale = defaultLocale.posixLocale;
-            profile.geo.resolvedBrowserLang = defaultLocale.browserLang;
-            profile.geo.lastVerifiedAt = null;
+            if (primaryRemoved) {
+              profile.proxy.targetId = null;
+            }
+            if (brokenEnabledOverride && !primaryRemoved) {
+              profile.lastError = formatRemovedDomainOverrideError(brokenEnabledOverride);
+            }
+            profile.geo = buildClearedGeoAlignment(profile.geo.localeMode);
             profile.claudeAccount.activeSessionCount = this.getLiveSessionCount(profile.id);
             profile.updatedAt = nowIso;
             this.lastEgressByProfile.delete(profile.id);
+            this.deferredMihomoSyncProfiles.delete(profile.id);
+            this.frozenActiveProfileNodes.delete(profile.id);
+            this.pendingEgressResetOnStop.delete(profile.id);
           }
         }
       });
@@ -3876,18 +4107,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.store.mutate((draft) => {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (target) {
-          const defaultLocale = getDefaultLocaleForMode(target.geo.localeMode);
-          target.geo = {
-            ...target.geo,
-            resolvedExitIp: null,
-            resolvedCountryCode: null,
-            resolvedCity: null,
-            resolvedAsn: null,
-            resolvedTimezone: null,
-            resolvedLocale: defaultLocale.posixLocale,
-            resolvedBrowserLang: defaultLocale.browserLang,
-            lastVerifiedAt: null,
-          };
+          target.geo = buildClearedGeoAlignment(target.geo.localeMode);
           if (isActiveRuntime) {
             target.status = 'stopped';
           }
@@ -3940,18 +4160,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.store.mutate((draft) => {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (!target) return;
-        const defaultLocale = getDefaultLocaleForMode(target.geo.localeMode);
-        target.geo = {
-          ...target.geo,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          resolvedLocale: defaultLocale.posixLocale,
-          resolvedBrowserLang: defaultLocale.browserLang,
-          lastVerifiedAt: null,
-        };
+        target.geo = buildClearedGeoAlignment(target.geo.localeMode);
         if (isRunningBeforeErr) {
           target.status = 'stopped';
         }
@@ -3976,6 +4185,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
       expectedCountryCode: profile.proxy.expectedCountryCode,
       localeMode: profile.geo.localeMode,
       verifySocks5Handshake: true,
+      probeServiceMatrix: true,
+      forceServiceMatrixRefresh: true,
       ...(this.egressEndpointUrls && this.egressEndpointUrls.length > 0
         ? { endpointUrls: this.egressEndpointUrls }
         : {}),
@@ -4085,6 +4296,14 @@ export class DeckService implements ClaudeDeckBridgeApi {
               ? sanitizedResult.alignedBrowserLang
               : defaultLocale.browserLang,
           lastVerifiedAt: sanitizedResult.checkedAt,
+          ...(sanitizedResult.ispOrg !== undefined ? { ispOrg: sanitizedResult.ispOrg } : {}),
+          ...(sanitizedResult.ipClass !== undefined ? { ipClass: sanitizedResult.ipClass } : {}),
+          ...(sanitizedResult.reputationRisk !== undefined
+            ? { reputationRisk: sanitizedResult.reputationRisk }
+            : {}),
+          ...(sanitizedResult.serviceMatrix !== undefined
+            ? { serviceMatrix: sanitizedResult.serviceMatrix }
+            : {}),
         };
         target.lastError = driftedWhileActive
           ? 'Proxy exit timezone/country changed while profile was active; runtime stopped and isolated window closed (fail-closed).'
@@ -4099,20 +4318,32 @@ export class DeckService implements ClaudeDeckBridgeApi {
             if (sanitizedResult.latencyMs !== null) {
               boundNode.latencyMs = sanitizedResult.latencyMs;
             }
+            if (sanitizedResult.ispOrg !== undefined) {
+              boundNode.ispOrg = sanitizedResult.ispOrg;
+            } else {
+              delete boundNode.ispOrg;
+            }
+            if (sanitizedResult.ipClass !== undefined) {
+              boundNode.ipClass = sanitizedResult.ipClass;
+            } else {
+              delete boundNode.ipClass;
+            }
+            if (sanitizedResult.reputationRisk !== undefined) {
+              boundNode.reputationRisk = sanitizedResult.reputationRisk;
+            } else {
+              delete boundNode.reputationRisk;
+            }
+            if ((target.proxy.domainExitOverrides ?? []).every((r) => !r.enabled)) {
+              if (sanitizedResult.serviceMatrix !== undefined) {
+                boundNode.serviceMatrix = sanitizedResult.serviceMatrix;
+              } else {
+                delete boundNode.serviceMatrix;
+              }
+            }
           }
         }
       } else {
-        target.geo = {
-          ...target.geo,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          resolvedLocale: defaultLocale.posixLocale,
-          resolvedBrowserLang: defaultLocale.browserLang,
-          lastVerifiedAt: null,
-        };
+        target.geo = buildClearedGeoAlignment(target.geo.localeMode);
         target.lastError = sanitizedResult.error ?? 'Proxy egress verification failed.';
       }
 
@@ -4240,7 +4471,9 @@ export class DeckService implements ClaudeDeckBridgeApi {
         ) {
           await this.runtimeManager.stop(profileId).catch(() => undefined);
           if (!this.pendingProfileDeletions.has(profileId)) {
-            await this.cleanupProfileRuntimeArtifacts(profileId).catch(() => undefined);
+            await this.cleanupProfileRuntimeArtifacts(profileId, {
+              runtimeMode: latestProfile.runtimeMode,
+            }).catch(() => undefined);
           }
           throw new Error(`Profile "${profileId}" was deleted during runtime provisioning.`);
         }
@@ -5306,26 +5539,21 @@ export class DeckService implements ClaudeDeckBridgeApi {
           }
         }
 
-        const defaultLocale = getDefaultLocaleForMode(preparedProfile.geo.localeMode);
+        const filteredOverrides = (preparedProfile.proxy.domainExitOverrides ?? []).filter((ov) =>
+          ov.targetMode === 'node'
+            ? validNodeIds.has(ov.targetId)
+            : validChainIds.has(ov.targetId),
+        );
         const validated = ProfileSchema.parse({
           ...preparedProfile,
+          partitionEpoch: 0,
           proxy: {
             ...preparedProfile.proxy,
+            domainExitOverrides: filteredOverrides,
             dedicatedMixedPort: resolvedBinding.dedicatedMixedPort,
             dedicatedDnsPort: resolvedBinding.dedicatedDnsPort,
           },
-          geo: {
-            ...preparedProfile.geo,
-            timezoneMode: 'auto-from-proxy',
-            resolvedExitIp: null,
-            resolvedCountryCode: null,
-            resolvedCity: null,
-            resolvedAsn: null,
-            resolvedTimezone: null,
-            resolvedLocale: defaultLocale.posixLocale,
-            resolvedBrowserLang: defaultLocale.browserLang,
-            lastVerifiedAt: null,
-          },
+          geo: buildClearedGeoAlignment(preparedProfile.geo.localeMode),
           claudeAccount: {
             ...preparedProfile.claudeAccount,
             activeSessionCount: 0,
@@ -5350,7 +5578,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return imported;
   }
 
-  public async shutdown(): Promise<void> {
+  public async shutdown(options?: {
+    stopBaseVm?: boolean;
+    forceStopBaseVm?: boolean;
+  }): Promise<void> {
     this.isShuttingDown = true;
     this.stopSubscriptionAutoRefreshTimer();
     this.stopGuestTelemetryPollingLoop();
@@ -5397,10 +5628,33 @@ export class DeckService implements ClaudeDeckBridgeApi {
       : this.mihomo.stop()
     ).catch(() => undefined);
 
+    const persistedRuntimeSettings = (
+      state as { runtimeSettings?: Partial<RuntimeSettings> }
+    ).runtimeSettings;
+    const rawKeepWarm =
+      persistedRuntimeSettings?.baseVmKeepWarmMinutes ??
+      this.runtimeSettings.baseVmKeepWarmMinutes;
+    const configuredKeepWarm =
+      typeof rawKeepWarm === 'number' && Number.isInteger(rawKeepWarm) && rawKeepWarm >= 0
+        ? Math.min(120, rawKeepWarm)
+        : 20;
+    const stopBaseVm =
+      options?.forceStopBaseVm === true || options?.stopBaseVm === true
+        ? true
+        : options?.stopBaseVm === false
+          ? false
+          : configuredKeepWarm === 0;
+    const armIdleVmShutdownMinutes =
+      !stopBaseVm && configuredKeepWarm > 0 ? configuredKeepWarm : undefined;
+
     const runtimeWithStopAll = this.runtimeManager as RuntimeStorageCapable;
     if (typeof runtimeWithStopAll.stopAll === 'function') {
+      const stopAllOptions: StopAllRuntimeOptions =
+        armIdleVmShutdownMinutes !== undefined
+          ? { stopBaseVm, armIdleVmShutdownMinutes }
+          : { stopBaseVm };
       await this.withBoundedShutdownTimeout(
-        runtimeWithStopAll.stopAll({ stopBaseVm: true }).catch(() => undefined),
+        runtimeWithStopAll.stopAll(stopAllOptions).catch(() => undefined),
         30_000,
       );
     } else {
@@ -5839,6 +6093,26 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
 
     const nodeById = new Map(state.proxyNodes.map((n) => [n.id, n]));
+    for (const override of profile.proxy.domainExitOverrides ?? []) {
+      if (!override.enabled) {
+        continue;
+      }
+      if (override.targetMode === 'node') {
+        if (!nodeById.has(override.targetId)) {
+          throw new Error(formatRemovedDomainOverrideError(override));
+        }
+        requiredNodeIds.add(override.targetId);
+      } else {
+        const overrideChain = state.proxyChains.find((c) => c.id === override.targetId);
+        if (!overrideChain || overrideChain.hopNodeIds.some((hopId) => !nodeById.has(hopId))) {
+          throw new Error(formatRemovedDomainOverrideError(override));
+        }
+        for (const hopId of overrideChain.hopNodeIds) {
+          requiredNodeIds.add(hopId);
+        }
+      }
+    }
+
     for (const nodeId of requiredNodeIds) {
       const node = nodeById.get(nodeId);
       if (!node) {
@@ -6177,9 +6451,15 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
   }
 
-  private async cleanupProfileRuntimeArtifacts(profileId: string): Promise<void> {
+  private async cleanupProfileRuntimeArtifacts(
+    profileId: string,
+    options?: { runtimeMode?: RuntimeMode },
+  ): Promise<void> {
     if (typeof this.runtimeManager.removeProfileArtifacts === 'function') {
-      await this.runtimeManager.removeProfileArtifacts(profileId);
+      await this.runtimeManager.removeProfileArtifacts(
+        profileId,
+        options?.runtimeMode ? { runtimeMode: options.runtimeMode } : undefined,
+      );
     }
     const runtimesRoot = path.resolve(this.dataDir, 'runtimes');
     const runtimeDir = path.resolve(runtimesRoot, profileId);
@@ -6226,6 +6506,27 @@ export class DeckService implements ClaudeDeckBridgeApi {
           const hop = nodeById.get(hopId);
           if (hop) {
             candidateNodes.push(hop);
+          }
+        }
+      }
+    }
+    for (const override of profile.proxy.domainExitOverrides ?? []) {
+      if (!override.enabled) {
+        continue;
+      }
+      if (override.targetMode === 'node') {
+        const node = nodeById.get(override.targetId);
+        if (node) {
+          candidateNodes.push(node);
+        }
+      } else if (override.targetMode === 'chain') {
+        const overrideChain = state.proxyChains.find((c) => c.id === override.targetId);
+        if (overrideChain) {
+          for (const hopId of overrideChain.hopNodeIds) {
+            const hop = nodeById.get(hopId);
+            if (hop) {
+              candidateNodes.push(hop);
+            }
           }
         }
       }
@@ -6587,7 +6888,23 @@ export class DeckService implements ClaudeDeckBridgeApi {
     const referencedChainIds = new Set<string>();
     const standbyByProfile = new Map<string, string[]>();
 
+    if (options?.targetProfile) {
+      const brokenTargetOverride = findBrokenEnabledDomainExitOverride(
+        state,
+        options.targetProfile,
+      );
+      if (brokenTargetOverride) {
+        throw new Error(formatRemovedDomainOverrideError(brokenTargetOverride));
+      }
+    }
+
+    const brokenOverrideProfileIds = new Set<string>();
     for (const profile of state.profiles) {
+      const brokenOverride = findBrokenEnabledDomainExitOverride(state, profile);
+      if (brokenOverride) {
+        brokenOverrideProfileIds.add(profile.id);
+        continue;
+      }
       const { mode, targetId } = profile.proxy;
       if (!targetId) {
         continue;
@@ -6617,6 +6934,24 @@ export class DeckService implements ClaudeDeckBridgeApi {
           }
         }
       }
+      for (const override of profile.proxy.domainExitOverrides ?? []) {
+        if (!override.enabled) {
+          continue;
+        }
+        if (override.targetMode === 'node') {
+          if (nodeById.has(override.targetId)) {
+            referencedNodeIds.add(override.targetId);
+          }
+        } else if (override.targetMode === 'chain') {
+          const overrideChain = chainById.get(override.targetId);
+          if (overrideChain) {
+            referencedChainIds.add(overrideChain.id);
+            for (const hopId of overrideChain.hopNodeIds) {
+              referencedNodeIds.add(hopId);
+            }
+          }
+        }
+      }
     }
 
     // Preserve pre-refresh frozen node definitions for active profiles deferring sidecar restart
@@ -6643,14 +6978,33 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
     const activeChains = state.proxyChains.filter((chain) => referencedChainIds.has(chain.id));
 
-    const profileBindings: ProfileProxyAssignment[] = state.profiles.map((p) => ({
-      profileId: p.id,
-      binding: p.proxy,
-      enableSameTzFailover: p.proxy.enableSameTzFailover,
-      standbyNodeIds: standbyByProfile.get(p.id) ?? p.proxy.standbyNodeIds,
-      primaryVerifiedCountryCode: p.geo.resolvedCountryCode,
-      primaryVerifiedTimezone: p.geo.resolvedTimezone,
-    }));
+    const profileBindings: ProfileProxyAssignment[] = state.profiles.map((p) =>
+      brokenOverrideProfileIds.has(p.id)
+        ? {
+            profileId: p.id,
+            binding: {
+              ...p.proxy,
+              targetId: null,
+              standbyNodeIds: [],
+              domainExitOverrides: [],
+            },
+            enableSameTzFailover: false,
+            standbyNodeIds: [],
+            primaryVerifiedCountryCode: null,
+            primaryVerifiedTimezone: null,
+          }
+        : {
+            profileId: p.id,
+            binding: {
+              ...p.proxy,
+              domainExitOverrides: p.proxy.domainExitOverrides ?? [],
+            },
+            enableSameTzFailover: p.proxy.enableSameTzFailover,
+            standbyNodeIds: standbyByProfile.get(p.id) ?? p.proxy.standbyNodeIds,
+            primaryVerifiedCountryCode: p.geo.resolvedCountryCode,
+            primaryVerifiedTimezone: p.geo.resolvedTimezone,
+          },
+    );
 
     const applyRes = await this.mihomo.applyConfig({
       nodes: rehydratedNodes,
@@ -6738,7 +7092,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
   }
 
   private collectPrunableElectronCacheTargets(
-    knownProfileIds: ReadonlySet<string>,
+    profiles: readonly Profile[],
     openWindowIds: ReadonlySet<string>,
   ): string[] {
     if (!this.userDataDir || !fs.existsSync(this.userDataDir)) {
@@ -6746,6 +7100,13 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     const targets: string[] = [];
     const normalizedDataDir = path.resolve(this.dataDir);
+    const livePartitionDirToProfileId = new Map<string, string>();
+    for (const profile of profiles) {
+      livePartitionDirToProfileId.set(
+        resolveProfilePartitionDirName(profile.id, profile.partitionEpoch ?? 0),
+        profile.id,
+      );
+    }
 
     const pushIfSafeInsideUserData = (candidate: string): void => {
       const resolved = path.resolve(candidate);
@@ -6780,17 +7141,19 @@ export class DeckService implements ClaudeDeckBridgeApi {
           }
           const partPath = path.join(partitionsRoot, entry.name);
           if (entry.name.startsWith('claudedeck-p-')) {
-            const ownerId = entry.name.slice('claudedeck-p-'.length);
-            if (openWindowIds.has(ownerId)) {
-              // Never unlink cache directories underneath an open Isolated Window mid-session!
-              continue;
-            }
-            if (!knownProfileIds.has(ownerId)) {
+            const liveOwnerId = livePartitionDirToProfileId.get(entry.name);
+            if (liveOwnerId !== undefined) {
+              if (openWindowIds.has(liveOwnerId)) {
+                // Never unlink cache directories underneath an open Isolated Window mid-session!
+                continue;
+              }
+            } else {
+              // Orphaned partition (deleted profile or superseded previous partitionEpoch)
               pushIfSafeInsideUserData(partPath);
               continue;
             }
           }
-          // Known stopped partition: ONLY target safe Chromium cache subdirectories, NEVER Cookies / Local Storage / IndexedDB!
+          // Known stopped live partition: ONLY target safe Chromium cache subdirectories, NEVER Cookies / Local Storage / IndexedDB!
           for (const cacheDirName of CHROMIUM_CACHE_DIR_NAMES) {
             pushIfSafeInsideUserData(path.join(partPath, cacheDirName));
           }
@@ -6992,7 +7355,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
     );
 
     const electronCacheTargets = this.collectPrunableElectronCacheTargets(
-      knownProfileIds,
+      state.profiles,
       openWindowIds,
     );
     const electronCacheTargetSet = new Set(electronCacheTargets.map((p) => path.resolve(p)));
@@ -7275,7 +7638,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       });
     } else {
       try {
-        const targets = this.collectPrunableElectronCacheTargets(knownProfileIds, openWindowIds);
+        const targets = this.collectPrunableElectronCacheTargets(state.profiles, openWindowIds);
         const seenBefore = new Set<string>();
         let beforeBytes = 0;
         for (const target of targets) {
@@ -7526,6 +7889,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
     // Handled directly by Electron main process clipboard IPC in desktop runtime
   }
 
+  public async readHostClipboardImagePng(): Promise<HostClipboardImageResult> {
+    // Handled directly by Electron main process clipboard IPC in desktop runtime
+    return {
+      hasImage: false,
+      pngBase64: null,
+      width: 0,
+      height: 0,
+      byteLength: 0,
+    };
+  }
+
   public async controlVncDesktop(
     rawInput: VncTranslatorControlCommand,
   ): Promise<VncTranslatorControlResult> {
@@ -7555,6 +7929,47 @@ export class DeckService implements ClaudeDeckBridgeApi {
       throw new Error('VNC file drop is not supported by the active runtime driver.');
     }
     return this.runtimeManager.dropFilesToGuestVnc(profile, parsed);
+  }
+
+  public async pasteImageToVnc(rawInput: PasteVncImageInput): Promise<PasteVncImageResult> {
+    const parsed = PasteVncImageInputSchema.parse(rawInput);
+    const profileId = ProfileIdUuidSchema.parse(parsed.profileId);
+    const profile = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    if (typeof this.runtimeManager.pasteImageToGuestVnc !== 'function') {
+      throw new Error('VNC PNG image paste is not supported by the active runtime driver.');
+    }
+    const result = await this.runtimeManager.pasteImageToGuestVnc(profile, {
+      profileId: profile.id,
+      pngBase64: parsed.pngBase64,
+      ...(parsed.width !== undefined ? { width: parsed.width } : {}),
+      ...(parsed.height !== undefined ? { height: parsed.height } : {}),
+    });
+    return PasteVncImageResultSchema.parse(result);
+  }
+
+  public async pushHostFileToVm(
+    rawProfileId: string,
+    hostFilePath: string,
+    fileName: string,
+  ): Promise<void> {
+    const profileId = ProfileIdUuidSchema.parse(rawProfileId);
+    const profile = this.store.getState().profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      throw new Error(`Profile "${profileId}" not found.`);
+    }
+    if (typeof this.runtimeManager.pushHostFileToGuest !== 'function') {
+      throw new Error(
+        'Pushing host files to the guest VM is not supported by the active runtime driver.',
+      );
+    }
+    await this.runtimeManager.pushHostFileToGuest(profile, {
+      hostFilePath,
+      root: 'downloads',
+      guestFileName: fileName,
+    });
   }
 
   public async manageEgressWatchdog(
@@ -8368,6 +8783,34 @@ export class DeckService implements ClaudeDeckBridgeApi {
     return candidates[0] ?? null;
   }
 
+  private validateAndNormalizeDomainExitOverrides(
+    state: { proxyNodes: ProxyNode[]; proxyChains: ProxyChain[] },
+    rawOverrides: readonly DomainExitOverride[],
+  ): DomainExitOverride[] {
+    if (rawOverrides.length > 8) {
+      throw new Error('At most 8 domainExitOverrides are allowed per profile.');
+    }
+    const seenIds = new Set<string>();
+    const out: DomainExitOverride[] = [];
+    for (const rawOverride of rawOverrides) {
+      const parsed = DomainExitOverrideSchema.parse(rawOverride);
+      if (seenIds.has(parsed.id)) {
+        throw new Error(`Duplicate domainExitOverride id "${parsed.id}".`);
+      }
+      seenIds.add(parsed.id);
+      const dedupedSuffixes = Array.from(new Set(parsed.domainSuffixes));
+      const normalized: DomainExitOverride = {
+        ...parsed,
+        domainSuffixes: dedupedSuffixes,
+      };
+      if (normalized.enabled) {
+        this.assertValidProxyTarget(state, normalized.targetMode, normalized.targetId);
+      }
+      out.push(normalized);
+    }
+    return out;
+  }
+
   private validateAndDedupeStandbyNodeIds(
     state: { proxyNodes: readonly ProxyNode[] },
     standbyNodeIds: readonly string[],
@@ -8430,18 +8873,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
       this.store.mutate((draft) => {
         const target = draft.profiles.find((p) => p.id === profileId);
         if (!target) return;
-        const defaultLocale = getDefaultLocaleForMode(target.geo.localeMode);
-        target.geo = {
-          ...target.geo,
-          resolvedExitIp: null,
-          resolvedCountryCode: null,
-          resolvedCity: null,
-          resolvedAsn: null,
-          resolvedTimezone: null,
-          resolvedLocale: defaultLocale.posixLocale,
-          resolvedBrowserLang: defaultLocale.browserLang,
-          lastVerifiedAt: null,
-        };
+        target.geo = buildClearedGeoAlignment(target.geo.localeMode);
         target.updatedAt = nowIso;
       });
     }
@@ -8478,12 +8910,17 @@ export class DeckService implements ClaudeDeckBridgeApi {
         baselineCountryCode: profile.geo.resolvedCountryCode,
         baselineTimezone: profile.geo.resolvedTimezone,
         activatedAtMs: this.profileActivatedAtMs.get(profile.id),
+        mixedPort: profile.proxy.dedicatedMixedPort,
+        proxyHost: '127.0.0.1',
       });
     }
     return targets;
   }
 
-  private async probeLiveProfileEgressRaw(profileId: string): Promise<EgressCheckResult> {
+  private async probeLiveProfileEgressRaw(
+    profileId: string,
+    options?: ProbeProfileEgressOptions,
+  ): Promise<EgressCheckResult> {
     const profile = this.store.getState().profiles.find((p) => p.id === profileId);
     if (!profile || !profile.proxy.targetId) {
       return {
@@ -8506,6 +8943,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
       expectedCountryCode: profile.proxy.expectedCountryCode,
       localeMode: profile.geo.localeMode,
       verifySocks5Handshake: true,
+      probeServiceMatrix: false,
+      ...(options?.providerOffset !== undefined
+        ? { providerOffset: options.providerOffset }
+        : {}),
       ...(this.egressEndpointUrls && this.egressEndpointUrls.length > 0
         ? { endpointUrls: this.egressEndpointUrls }
         : {}),
@@ -8745,7 +9186,8 @@ export class DeckService implements ClaudeDeckBridgeApi {
     }
     const hasPollableFunctions =
       typeof this.runtimeManager.pollGuestOpenUrlEvents === 'function' ||
-      typeof this.runtimeManager.pollGuestClaudeStreamEvents === 'function' ||
+      (this.enableLegacyStreamPoll &&
+        typeof this.runtimeManager.pollGuestClaudeStreamEvents === 'function') ||
       typeof this.runtimeManager.probeGuestClaudeAuthTelemetry === 'function';
     const hasActiveVmRuntime =
       hasPollableFunctions &&
@@ -8822,7 +9264,10 @@ export class DeckService implements ClaudeDeckBridgeApi {
           }
         }
 
-        if (typeof this.runtimeManager.pollGuestClaudeStreamEvents === 'function') {
+        if (
+          this.enableLegacyStreamPoll &&
+          typeof this.runtimeManager.pollGuestClaudeStreamEvents === 'function'
+        ) {
           const lastStreamAt = this.lastGuestStreamPollAt.get(profile.id) ?? 0;
           if (nowMs - lastStreamAt >= GUEST_STREAM_POLL_MIN_INTERVAL_MS) {
             this.lastGuestStreamPollAt.set(profile.id, nowMs);

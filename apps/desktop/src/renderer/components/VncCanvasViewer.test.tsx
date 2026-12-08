@@ -4611,4 +4611,529 @@ describe('VncCanvasViewer & RFB Client Hardening', () => {
       mockWs.restore();
     }
   });
+
+  it('pauses RfbClient when isVisible={false} or document is hidden, isolates telemetry updates, and resumes with incremental FramebufferUpdateRequest on isVisible={true}', () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const setPausedSpy = vi.spyOn(RfbClient.prototype, 'setPaused');
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      putImageData: vi.fn(),
+      drawImage: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+    } as unknown as CanvasRenderingContext2D);
+    const origHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVisStateDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    const buildSingleRawRectUpdate = (): ArrayBuffer => {
+      const out = new Uint8Array(4 + 12 + 4);
+      const view = new DataView(out.buffer);
+      out[0] = 0; // FramebufferUpdate
+      view.setUint16(2, 1, false); // numRects = 1
+      view.setUint16(4, 0, false); // x
+      view.setUint16(6, 0, false); // y
+      view.setUint16(8, 1, false); // width
+      view.setUint16(10, 1, false); // height
+      view.setInt32(12, 0, false); // Raw encoding
+      out[16] = 0x10;
+      out[17] = 0x20;
+      out[18] = 0x30;
+      out[19] = 0xff;
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    };
+
+    let toolbarRenders = 0;
+    const ToolbarRenderProbe = () => {
+      toolbarRenders += 1;
+      return null;
+    };
+
+    try {
+      const { rerender } = render(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-PAUSE"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+          isVisible={true}
+          extraToolbarActions={<ToolbarRenderProbe />}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1280, 720, 'KeepAlive-Pause-Desktop');
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1280x720 · 0 rects',
+      );
+
+      // Verify isolated VncTelemetryBadge updates on active 5Hz ticks WITHOUT re-rendering main VncCanvasViewer tree
+      const rendersAfterConnect = toolbarRenders;
+      act(() => {
+        ws.onmessage?.({ data: buildSingleRawRectUpdate() });
+      });
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1280x720 · 1 rects',
+      );
+      expect(toolbarRenders).toBe(rendersAfterConnect);
+
+      // 1. Switch isVisible to false -> pauses RfbClient WITHOUT closing WebSocket
+      ws.send.mockClear();
+      setPausedSpy.mockClear();
+      rerender(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-PAUSE"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+          isVisible={false}
+          extraToolbarActions={<ToolbarRenderProbe />}
+        />,
+      );
+      expect(ws.close).not.toHaveBeenCalled();
+      expect(setPausedSpy).toHaveBeenCalledWith(true);
+
+      // An in-flight FramebufferUpdate while hidden MUST NOT emit FramebufferUpdateRequest or update telemetry DOM
+      act(() => {
+        ws.onmessage?.({ data: buildSingleRawRectUpdate() });
+      });
+      expect(ws.send).not.toHaveBeenCalled();
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1280x720 · 1 rects',
+      );
+
+      // 2. Switch back to isVisible={true} -> resumes RfbClient, emits incremental FramebufferUpdateRequest & catches up telemetry
+      setPausedSpy.mockClear();
+      rerender(
+        <VncCanvasViewer
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-PAUSE"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          isRunning={true}
+          isVisible={true}
+          extraToolbarActions={<ToolbarRenderProbe />}
+        />,
+      );
+      expect(setPausedSpy).toHaveBeenCalledWith(false);
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      const resumeFrame = ws.send.mock.calls[0]![0] as Uint8Array;
+      const resumeView = new DataView(
+        resumeFrame.buffer,
+        resumeFrame.byteOffset,
+        resumeFrame.byteLength,
+      );
+      expect(resumeFrame[0]).toBe(3); // FramebufferUpdateRequest
+      expect(resumeFrame[1]).toBe(1); // incremental = 1
+      expect(resumeView.getUint16(6, false)).toBe(1280);
+      expect(resumeView.getUint16(8, false)).toBe(720);
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1280x720 · 2 rects',
+      );
+
+      // 3. Document visibilitychange ('hidden' -> 'visible') also pauses and resumes cleanly
+      ws.send.mockClear();
+      setPausedSpy.mockClear();
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setPausedSpy).toHaveBeenCalledWith(true);
+
+      act(() => {
+        ws.onmessage?.({ data: buildSingleRawRectUpdate() });
+      });
+      expect(ws.send).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setPausedSpy).toHaveBeenCalledWith(false);
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[0]).toBe(3);
+      expect((ws.send.mock.calls[0]![0] as Uint8Array)[1]).toBe(1);
+      expect(screen.getByTestId('vnc-rfb-telemetry').textContent).toBe(
+        'RFB 3.8 · 1280x720 · 3 rects',
+      );
+    } finally {
+      if (origHiddenDesc) {
+        Object.defineProperty(document, 'hidden', origHiddenDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).hidden;
+      }
+      if (origVisStateDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisStateDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+      getContextSpy.mockRestore();
+      setPausedSpy.mockRestore();
+      vi.useRealTimers();
+      mockWs.restore();
+    }
+  });
+
+  it('pastes host clipboard PNG screenshot via Cmd+V / Ctrl+V without falling through to text paste, and falls back to plain text when no image exists', async () => {
+    vi.useFakeTimers();
+    const mockWs = installMockWebSocket();
+    const origDeck = (window as unknown as { claudedeck?: unknown }).claudedeck;
+    delete (window as unknown as { claudedeck?: unknown }).claudedeck;
+
+    const readHostClipboardImagePng = vi.fn();
+    const pasteImageToVnc = vi.fn();
+    const readClipboardText = vi.fn(async () => 'fallback-plain-text');
+    const writeClipboardText = vi.fn(async () => undefined);
+
+    const decodeKeyFrame = (frame: Uint8Array) => {
+      const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+      return {
+        type: frame[0],
+        down: frame[1] === 1,
+        keysym: view.getUint32(4, false),
+      };
+    };
+
+    try {
+      render(
+        <VncCanvasViewer
+          profileId="prof-img-paste"
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-IMG-PASTE"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          api={{
+            readHostClipboardImagePng,
+            pasteImageToVnc,
+            readClipboardText,
+            writeClipboardText,
+          }}
+          isRunning={true}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1280, 720, 'Screenshot-Paste-Desktop');
+
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+
+      // 1. Cmd+V with host screenshot PNG -> calls pasteImageToVnc, emits guest Ctrl+V, shows 1.5s toast, NEVER calls readClipboardText
+      readHostClipboardImagePng.mockResolvedValueOnce({
+        hasImage: true,
+        pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+        width: 640,
+        height: 480,
+        byteLength: 1024,
+      });
+      pasteImageToVnc.mockResolvedValueOnce({
+        ok: true,
+        method: 'xclip-image',
+        width: 640,
+        height: 480,
+        detail: 'Loaded PNG into guest X11 clipboard',
+      });
+
+      ws.send.mockClear();
+      readClipboardText.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'v', code: 'KeyV', metaKey: true });
+
+      await waitForUnderFakeTimers(() => {
+        expect(pasteImageToVnc).toHaveBeenCalledTimes(1);
+        expect(ws.send).toHaveBeenCalledTimes(4);
+      });
+
+      expect(pasteImageToVnc).toHaveBeenLastCalledWith({
+        profileId: 'prof-img-paste',
+        pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+        width: 640,
+        height: 480,
+      });
+      expect(readClipboardText).not.toHaveBeenCalled();
+
+      expect(decodeKeyFrame(ws.send.mock.calls[0]![0] as Uint8Array)).toEqual({
+        type: 4,
+        down: true,
+        keysym: 0xffe3, // Control_L down
+      });
+      expect(decodeKeyFrame(ws.send.mock.calls[1]![0] as Uint8Array)).toEqual({
+        type: 4,
+        down: true,
+        keysym: 0x0076, // 'v' down
+      });
+      expect(decodeKeyFrame(ws.send.mock.calls[2]![0] as Uint8Array)).toEqual({
+        type: 4,
+        down: false,
+        keysym: 0x0076, // 'v' up
+      });
+      expect(decodeKeyFrame(ws.send.mock.calls[3]![0] as Uint8Array)).toEqual({
+        type: 4,
+        down: false,
+        keysym: 0xffe3, // Control_L up
+      });
+
+      expect(screen.getByTestId('vnc-file-drop-toast').textContent).toContain(
+        '已粘贴截图 640×480',
+      );
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(screen.queryByTestId('vnc-file-drop-toast')).toBeNull();
+
+      // 2. Ctrl+V with staged-fallback shows Downloads toast without sending Ctrl+V or reading plain text
+      readHostClipboardImagePng.mockResolvedValueOnce({
+        hasImage: true,
+        pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC',
+        width: 800,
+        height: 600,
+        byteLength: 2048,
+      });
+      pasteImageToVnc.mockResolvedValueOnce({
+        ok: true,
+        method: 'staged-fallback',
+        width: 800,
+        height: 600,
+        detail: 'Saved to ~/Downloads/clipboard.png',
+      });
+
+      ws.send.mockClear();
+      readClipboardText.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'v', code: 'KeyV', ctrlKey: true });
+
+      await waitForUnderFakeTimers(() => {
+        expect(pasteImageToVnc).toHaveBeenCalledTimes(2);
+        expect(screen.getByTestId('vnc-file-drop-toast').textContent).toContain(
+          '截图已存入虚拟机 Downloads',
+        );
+      });
+      expect(ws.send).not.toHaveBeenCalled();
+      expect(readClipboardText).not.toHaveBeenCalled();
+
+      // 3. Cmd+V when host clipboard has NO image falls back cleanly to plain-text paste
+      readHostClipboardImagePng.mockResolvedValueOnce({
+        hasImage: false,
+        pngBase64: null,
+        width: 0,
+        height: 0,
+        byteLength: 0,
+      });
+
+      ws.send.mockClear();
+      readClipboardText.mockClear();
+      fireEvent.keyDown(imeProxy, { key: 'v', code: 'KeyV', metaKey: true });
+
+      await waitForUnderFakeTimers(() => {
+        expect(readClipboardText).toHaveBeenCalledWith({
+          userInitiated: true,
+          profileId: 'prof-img-paste',
+        });
+        expect(ws.send).toHaveBeenCalledTimes(1); // ClientCutText
+      });
+      expect(pasteImageToVnc).toHaveBeenCalledTimes(2); // NOT called again
+      expect(Array.from(ws.send.mock.calls[0]![0] as Uint8Array)).toEqual(
+        Array.from(encodeClientCutText('fallback-plain-text')),
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(40);
+      });
+      expect(ws.send).toHaveBeenCalledTimes(5); // ClientCutText + 4 Ctrl+V KeyEvents
+    } finally {
+      if (origDeck !== undefined) {
+        (window as unknown as { claudedeck?: unknown }).claudedeck = origDeck;
+      }
+      vi.useRealTimers();
+      mockWs.restore();
+    }
+  });
+
+  it('renders subtle inline 中→英 IME status pill ONLY when global translation is enabled, shows 译中... while translating, and toggles pause state on click', async () => {
+    const mockWs = installMockWebSocket();
+    const origDeck = (window as unknown as { claudedeck?: unknown }).claudedeck;
+    delete (window as unknown as { claudedeck?: unknown }).claudedeck;
+
+    const makeTranslationState = (enabled: boolean): TranslationStateSnapshot => ({
+      settings: {
+        enabled,
+        inputEnabled: true,
+        outputEnabled: true,
+        engine: 'deepseek',
+        autoSendAfterTranslate: false,
+        isolatedSidePanelOpen: true,
+        allowLocalOllama: true,
+        deepseekApiHost: 'https://api.deepseek.com',
+        deepseekModel: 'deepseek-chat',
+        deepseekCustomPrompt: '',
+        ollamaApiHost: 'http://127.0.0.1:11434/v1',
+        ollamaModel: 'qwen2.5:7b',
+        deeplApiHost: '',
+        azureRegion: '',
+        azureMonthlyCharLimit: 1_800_000,
+        dailyUsageEnabled: true,
+        dailyCharLimit: 200_000,
+        dailyTokenLimit: 100_000,
+        glossaryText: '',
+        customChannels: [],
+        externalCorePath: null,
+      },
+      secretPresence: {
+        hasDeepseekApiKey: true,
+        hasDeeplApiKey: false,
+        hasAzureApiKey: false,
+        hasOllamaApiKey: false,
+      },
+      coreInfo: {
+        source: 'bundled-fallback',
+        displayPath: 'translator-core/core/index.mjs',
+        loadedAt: '2026-12-08T00:00:00.000Z',
+      },
+      usage: {
+        dailyAi: { date: '2026-12-08', characters: 0, tokens: 0 },
+        monthlyAzure: { month: '2026-12', characters: 0 },
+      },
+    });
+
+    try {
+      // 1. Global translation disabled -> pill MUST NOT render at all
+      const disabledApi = {
+        getTranslationState: vi.fn(async () => makeTranslationState(false)),
+        translateText: vi.fn(),
+      } as unknown as Partial<ClaudeDeckBridgeApi>;
+
+      const { unmount } = render(
+        <VncCanvasViewer
+          profileId="prof-pill-disabled"
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-PILL-OFF"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          api={disabledApi}
+          isRunning={true}
+          streamlinedWorkbenchMode={true}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(disabledApi.getTranslationState).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.queryByTestId('vnc-ime-translate-pill')).toBeNull();
+      unmount();
+
+      // 2. Global translation enabled -> renders subtle 中→英 pill, shows 译中... during IME translation, toggles on click
+      let resolveTranslate!: (res: {
+        text: string;
+        originalText: string;
+        translated: boolean;
+        skipped: boolean;
+        protectedCount: number;
+        engine: string;
+        direction: 'input' | 'output';
+        warnings: string[];
+      }) => void;
+      const translateText = vi.fn(
+        () =>
+          new Promise<{
+            text: string;
+            originalText: string;
+            translated: boolean;
+            skipped: boolean;
+            protectedCount: number;
+            engine: string;
+            direction: 'input' | 'output';
+            warnings: string[];
+          }>((resolve) => {
+            resolveTranslate = resolve;
+          }),
+      );
+      const enabledApi = {
+        getTranslationState: vi.fn(async () => makeTranslationState(true)),
+        translateText,
+      } as unknown as Partial<ClaudeDeckBridgeApi>;
+
+      render(
+        <VncCanvasViewer
+          profileId="prof-pill-enabled"
+          endpoint="ws://127.0.0.1:6080/vnc"
+          hostname="T14G4-PILL-ON"
+          runtimeMode="local-vm"
+          screenWidth={1280}
+          screenHeight={720}
+          api={enabledApi}
+          isRunning={true}
+          streamlinedWorkbenchMode={true}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('vnc-ime-translate-pill').textContent).toBe('中→英');
+      });
+      const pill = screen.getByTestId('vnc-ime-translate-pill');
+      expect(pill.getAttribute('aria-pressed')).toBe('true');
+
+      // Connect VNC and trigger direct Chinese IME input -> pill switches to 译中... while in-flight
+      fireEvent.click(screen.getByRole('button', { name: /连接 VNC/i }));
+      const ws = mockWs.instances[0]!;
+      completeRfbHandshake(ws, 1280, 720, 'Pill-IME-Desktop');
+
+      const imeProxy = screen.getByTestId('vnc-ime-proxy') as HTMLTextAreaElement;
+      fireEvent.compositionEnd(imeProxy, { data: '你好世界' });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('vnc-ime-translate-pill').textContent).toBe('译中...');
+      });
+
+      await act(async () => {
+        resolveTranslate({
+          text: 'Hello world',
+          originalText: '你好世界',
+          translated: true,
+          skipped: false,
+          protectedCount: 0,
+          engine: 'deepseek',
+          direction: 'input',
+          warnings: [],
+        });
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('vnc-ime-translate-pill').textContent).toBe('中→英');
+      });
+
+      // Clicking the pill toggles input translation off -> shows 中→英 关 and suppresses next translation
+      fireEvent.click(screen.getByTestId('vnc-ime-translate-pill'));
+      expect(screen.getByTestId('vnc-ime-translate-pill').textContent).toBe('中→英 关');
+      expect(screen.getByTestId('vnc-ime-translate-pill').getAttribute('aria-pressed')).toBe(
+        'false',
+      );
+
+      translateText.mockClear();
+      fireEvent.compositionEnd(imeProxy, { data: '不要翻译' });
+      expect(translateText).not.toHaveBeenCalled();
+
+      // Clicking again restores 中→英
+      fireEvent.click(screen.getByTestId('vnc-ime-translate-pill'));
+      expect(screen.getByTestId('vnc-ime-translate-pill').textContent).toBe('中→英');
+      expect(screen.getByTestId('vnc-ime-translate-pill').getAttribute('aria-pressed')).toBe(
+        'true',
+      );
+    } finally {
+      if (origDeck !== undefined) {
+        (window as unknown as { claudedeck?: unknown }).claudedeck = origDeck;
+      }
+      mockWs.restore();
+    }
+  });
 });

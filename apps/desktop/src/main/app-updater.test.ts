@@ -12,6 +12,7 @@ import {
   compareSemver,
   parseSha256SumsText,
   resolveExpectedReleaseAssetName,
+  verifyManifestEd25519Signature,
 } from './app-updater.js';
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -95,16 +96,56 @@ describe('Supply-Chain-Verified Quarantine-Free AppUpdaterService', () => {
     expect(sums.size).toBe(2);
   });
 
-  it('enforces strict HTTPS GitHub host allowlist, validates every redirect hop, and caps redirects at 5', async () => {
-    expect(() => assertAllowedUpdateUrl('https://api.github.com/repos/x/y')).not.toThrow();
+  it('enforces strict HTTPS GitHub host & repo-path allowlist, validates every redirect hop, bounds release metadata size, and caps redirects at 5', async () => {
+    expect(() =>
+      assertAllowedUpdateUrl('https://api.github.com/repos/miaoyofun/claude-vm/releases/latest'),
+    ).not.toThrow();
+    expect(() =>
+      assertAllowedUpdateUrl(
+        'https://github.com/miaoyofun/claude-vm/releases/download/v1.0.0/SHA256SUMS.txt',
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertAllowedUpdateUrl('https://api.github.com/repos/x/y/releases/latest', {
+        repoOwner: 'x',
+        repoName: 'y',
+      }),
+    ).not.toThrow();
     expect(() => assertAllowedUpdateUrl('https://objects.githubusercontent.com/blob')).not.toThrow();
-    expect(() => assertAllowedUpdateUrl('http://github.com/miaoyofun/claude-vm')).toThrow(/HTTPS/i);
+    expect(() =>
+      assertAllowedUpdateUrl('https://api.github.com/repos/attacker/fork/releases/latest'),
+    ).toThrow(/allowlist/i);
+    expect(() =>
+      assertAllowedUpdateUrl('https://github.com/attacker/fork/releases/download/v1.0.0/evil.dmg'),
+    ).toThrow(/allowlist/i);
+    expect(() =>
+      assertAllowedUpdateUrl('https://github.com/miaoyofun/claude-vm/archive/refs/heads/main.zip'),
+    ).toThrow(/allowlist/i);
+    expect(() =>
+      assertAllowedUpdateUrl('https://github.com/miaoyofun/claude-vm/releases/../evil'),
+    ).toThrow(/allowlist/i);
+    expect(() => assertAllowedUpdateUrl('http://github.com/miaoyofun/claude-vm/releases/latest')).toThrow(/HTTPS/i);
     expect(() => assertAllowedUpdateUrl('https://evil-mirror.example.com/update.dmg')).toThrow(
       /allowlist/i,
     );
     expect(() =>
-      assertAllowedUpdateUrl('https://user:secret@github.com/miaoyofun/claude-vm'),
+      assertAllowedUpdateUrl('https://user:secret@github.com/miaoyofun/claude-vm/releases/latest'),
     ).toThrow(/credentials/i);
+
+    // Oversized GitHub release metadata (> 512 KiB) must be rejected by bounded reader
+    const hugeMetaUpdater = new AppUpdaterService({
+      currentVersion: '1.0.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchImpl: async () =>
+        new Response('x'.repeat(512 * 1024 + 64), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    const hugeStatus = await hugeMetaUpdater.checkForUpdates();
+    expect(hugeStatus.updateAvailable).toBe(false);
+    expect(hugeStatus.error).toMatch(/release metadata.*cap|exceeded/i);
 
     // Redirect to disallowed host must fail closed
     const badRedirectUpdater = new AppUpdaterService({
@@ -963,5 +1004,327 @@ describe('Supply-Chain-Verified Quarantine-Free AppUpdaterService', () => {
         }
       }
     }
+  });
+
+  it('verifies Ed25519 manifest signatures across raw/base64/hex formats, enforced/optional switches, tampered fail-closed, and key rotation', async () => {
+    const stageRoot = createTempDir('upd-ed25519-stage-');
+    const linuxDir = createTempDir('upd-ed25519-linux-');
+    const appImageTarget = path.join(linuxDir, 'Claude-VM.AppImage');
+    fs.writeFileSync(appImageTarget, 'old-appimage', { mode: 0o755 });
+
+    // Generate two real ephemeral Ed25519 keypairs (primary + standby rotation slot)
+    const primaryPair = crypto.generateKeyPairSync('ed25519');
+    const standbyPair = crypto.generateKeyPairSync('ed25519');
+    const primaryPubPem = primaryPair.publicKey
+      .export({ type: 'spki', format: 'pem' })
+      .toString();
+    const standbyPubPem = standbyPair.publicKey
+      .export({ type: 'spki', format: 'pem' })
+      .toString();
+
+    const elfBytes = Buffer.concat([
+      Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+      Buffer.from('AppImage-2.0.0-signed'),
+    ]);
+    const elfSha = sha256Hex(elfBytes);
+    const assetName = 'Claude-VM-2.0.0-Linux-x64.AppImage';
+    const manifestText = `${elfSha}  ${assetName}\n`;
+    const manifestBuf = Buffer.from(manifestText, 'utf8');
+    const primaryRawSig = crypto.sign(null, manifestBuf, primaryPair.privateKey);
+    const standbyRawSig = crypto.sign(null, manifestBuf, standbyPair.privateKey);
+
+    // 1. Direct verifyManifestEd25519Signature checks (raw 64-byte, base64, hex, rotation, tamper)
+    expect(verifyManifestEd25519Signature(manifestBuf, primaryRawSig, [primaryPubPem])).toEqual({
+      verified: true,
+      keyIndex: 0,
+    });
+    expect(
+      verifyManifestEd25519Signature(
+        manifestBuf,
+        `${primaryRawSig.toString('base64')}\n`,
+        [primaryPubPem],
+      ),
+    ).toEqual({ verified: true, keyIndex: 0 });
+    expect(
+      verifyManifestEd25519Signature(
+        manifestBuf,
+        Buffer.from(`${primaryRawSig.toString('base64')}\n`, 'utf8'),
+        [primaryPubPem],
+      ),
+    ).toEqual({ verified: true, keyIndex: 0 });
+    expect(
+      verifyManifestEd25519Signature(manifestBuf, primaryRawSig.toString('hex'), [primaryPubPem]),
+    ).toEqual({ verified: true, keyIndex: 0 });
+    // Key rotation: primary #0 does not match, standby #1 succeeds
+    expect(
+      verifyManifestEd25519Signature(manifestBuf, standbyRawSig.toString('base64'), [
+        primaryPubPem,
+        standbyPubPem,
+      ]),
+    ).toEqual({ verified: true, keyIndex: 1 });
+    // Tampered manifest fails closed
+    expect(
+      verifyManifestEd25519Signature(
+        Buffer.from(`${elfSha}  ${assetName}\r\n`, 'utf8'),
+        primaryRawSig,
+        [primaryPubPem],
+      ).verified,
+    ).toBe(false);
+    // Malformed signature & empty key list fail closed
+    expect(
+      verifyManifestEd25519Signature(manifestBuf, 'not-a-valid-signature', [primaryPubPem])
+        .verified,
+    ).toBe(false);
+    expect(verifyManifestEd25519Signature(manifestBuf, primaryRawSig, []).verified).toBe(false);
+
+    const makeMockReleaseFetch = (opts: {
+      sigAssetName?: string | null;
+      sigBody?: string | Buffer;
+      sigStatus?: number;
+      manifestOverride?: string;
+      onBinaryDownload?: () => void;
+    }): typeof fetch => {
+      const sigName = opts.sigAssetName === undefined ? 'SHA256SUMS.txt.sig' : opts.sigAssetName;
+      const assets: Array<{ name: string; browser_download_url: string }> = [
+        {
+          name: assetName,
+          browser_download_url: `https://objects.githubusercontent.com/${assetName}`,
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          browser_download_url: 'https://objects.githubusercontent.com/SHA256SUMS.txt',
+        },
+      ];
+      if (sigName) {
+        assets.push({
+          name: sigName,
+          browser_download_url: `https://objects.githubusercontent.com/${sigName}`,
+        });
+      }
+      return async (url) => {
+        const u = String(url);
+        if (u === GITHUB_LATEST_RELEASE_API) {
+          return new Response(JSON.stringify({ tag_name: 'v2.0.0', assets }), { status: 200 });
+        }
+        if (u.endsWith('/SHA256SUMS.txt')) {
+          return new Response(opts.manifestOverride ?? manifestText, { status: 200 });
+        }
+        if (sigName && u.endsWith(`/${sigName}`)) {
+          const status = opts.sigStatus ?? 200;
+          if (status !== 200) {
+            return new Response('server error', { status });
+          }
+          const payload = opts.sigBody ?? `${primaryRawSig.toString('base64')}\n`;
+          const body = Buffer.isBuffer(payload) ? new Uint8Array(payload) : payload;
+          return new Response(body, { status: 200 });
+        }
+        opts.onBinaryDownload?.();
+        return makeBinaryResponse(elfBytes);
+      };
+    };
+
+    // 2. Valid signature in enforced mode -> succeeds with signatureVerified: true
+    const enforcedOkUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'enforced',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({}),
+    });
+    const enforcedStatus = await enforcedOkUpdater.checkForUpdates();
+    expect(AppUpdateStatusSchema.parse(enforcedStatus)).toBeTruthy();
+    expect(enforcedStatus.signatureMode).toBe('enforced');
+    expect(enforcedStatus.signaturePresent).toBe(true);
+    expect(enforcedStatus.signatureAssetUrl).toBe(
+      'https://objects.githubusercontent.com/SHA256SUMS.txt.sig',
+    );
+    const enforcedInstall = await enforcedOkUpdater.downloadAndInstallUpdate();
+    expect(InstallAppUpdateResultSchema.parse(enforcedInstall)).toBeTruthy();
+    expect(enforcedInstall.ok).toBe(true);
+    expect(enforcedInstall.signatureVerified).toBe(true);
+
+    // 3. Env switch CLAUDE_VM_ENFORCE_UPDATE_SIG=1 + CLAUDE_VM_UPDATE_PUBKEY_PEM + SHA256SUMS.sig alias
+    const envEnforcedUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: {
+        APPIMAGE: appImageTarget,
+        CLAUDE_VM_ENFORCE_UPDATE_SIG: '1',
+        CLAUDE_VM_UPDATE_PUBKEY_PEM: primaryPubPem.replace(/\n/g, '\\n'),
+      },
+      stagingParentDir: stageRoot,
+      fetchImpl: makeMockReleaseFetch({ sigAssetName: 'SHA256SUMS.sig' }),
+    });
+    const envStatus = await envEnforcedUpdater.checkForUpdates();
+    expect(envStatus.signatureMode).toBe('enforced');
+    expect(envStatus.signaturePresent).toBe(true);
+    expect(envStatus.signatureAssetUrl).toBe(
+      'https://objects.githubusercontent.com/SHA256SUMS.sig',
+    );
+    const envInstall = await envEnforcedUpdater.downloadAndInstallUpdate();
+    expect(envInstall.signatureVerified).toBe(true);
+
+    // 4. Missing .sig in enforced mode -> fails closed BEFORE downloading installer binary
+    let binaryDownloadedOnMissingSig = 0;
+    const enforcedMissingSigUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'enforced',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({
+        sigAssetName: null,
+        onBinaryDownload: () => {
+          binaryDownloadedOnMissingSig += 1;
+        },
+      }),
+    });
+    const missingSigStatus = await enforcedMissingSigUpdater.checkForUpdates();
+    expect(missingSigStatus.signatureMode).toBe('enforced');
+    expect(missingSigStatus.signaturePresent).toBe(false);
+    expect(missingSigStatus.signatureAssetUrl).toBeNull();
+    await expect(enforcedMissingSigUpdater.downloadAndInstallUpdate()).rejects.toThrow(
+      /Ed25519 signature verification required/i,
+    );
+    expect(binaryDownloadedOnMissingSig).toBe(0);
+
+    // 5. Enforced mode with no pinned keys -> fails closed BEFORE downloading installer binary
+    let binaryDownloadedOnNoKeys = 0;
+    const enforcedNoKeysUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'enforced',
+      pinnedEd25519PublicKeysPem: [],
+      fetchImpl: makeMockReleaseFetch({
+        onBinaryDownload: () => {
+          binaryDownloadedOnNoKeys += 1;
+        },
+      }),
+    });
+    await expect(enforcedNoKeysUpdater.downloadAndInstallUpdate()).rejects.toThrow(
+      /Ed25519 signature verification required/i,
+    );
+    expect(binaryDownloadedOnNoKeys).toBe(0);
+
+    // 6. Tampered manifest or invalid .sig in optional mode (key pinned & .sig present) -> FAILS CLOSED!
+    let binaryDownloadedOnTamper = 0;
+    const optionalTamperedManifestUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'optional',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({
+        manifestOverride: `${elfSha}  ${assetName}\n# tampered-comment\n`,
+        onBinaryDownload: () => {
+          binaryDownloadedOnTamper += 1;
+        },
+      }),
+    });
+    await expect(optionalTamperedManifestUpdater.downloadAndInstallUpdate()).rejects.toThrow(
+      /Ed25519 signature verification failed/i,
+    );
+    expect(binaryDownloadedOnTamper).toBe(0);
+
+    const optionalBadSigUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'optional',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({
+        sigBody: `${standbyRawSig.toString('base64')}\n`, // signed by unpinned standby key
+        onBinaryDownload: () => {
+          binaryDownloadedOnTamper += 1;
+        },
+      }),
+    });
+    await expect(optionalBadSigUpdater.downloadAndInstallUpdate()).rejects.toThrow(
+      /Ed25519 signature verification failed/i,
+    );
+    expect(binaryDownloadedOnTamper).toBe(0);
+
+    const optionalSigDownloadFailUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'optional',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({
+        sigStatus: 500,
+        onBinaryDownload: () => {
+          binaryDownloadedOnTamper += 1;
+        },
+      }),
+    });
+    await expect(optionalSigDownloadFailUpdater.downloadAndInstallUpdate()).rejects.toThrow(
+      /Ed25519 signature verification failed/i,
+    );
+    expect(binaryDownloadedOnTamper).toBe(0);
+
+    // 7. Missing .sig in optional mode -> succeeds backward-compatibly with signatureVerified: false
+    const optionalLegacyUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'optional',
+      pinnedEd25519PublicKeysPem: [primaryPubPem],
+      fetchImpl: makeMockReleaseFetch({ sigAssetName: null }),
+    });
+    const legacyStatus = await optionalLegacyUpdater.checkForUpdates();
+    expect(legacyStatus.signatureMode).toBe('optional');
+    expect(legacyStatus.signaturePresent).toBe(false);
+    const legacyInstall = await optionalLegacyUpdater.downloadAndInstallUpdate();
+    expect(legacyInstall.ok).toBe(true);
+    expect(legacyInstall.signatureVerified).toBe(false);
+
+    // 8. Present .sig in optional mode with NO pinned keys yet -> proceeds with signatureVerified: false
+    const optionalUnpinnedUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'optional',
+      pinnedEd25519PublicKeysPem: [],
+      fetchImpl: makeMockReleaseFetch({}),
+    });
+    const unpinnedInstall = await optionalUnpinnedUpdater.downloadAndInstallUpdate();
+    expect(unpinnedInstall.ok).toBe(true);
+    expect(unpinnedInstall.signatureVerified).toBe(false);
+
+    // 9. Key rotation: standby key #2 succeeds when primary key #1 doesn't match
+    const rotatedKeyUpdater = new AppUpdaterService({
+      currentVersion: '1.9.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: { APPIMAGE: appImageTarget },
+      stagingParentDir: stageRoot,
+      signatureVerificationMode: 'enforced',
+      pinnedEd25519PublicKeysPem: [primaryPubPem, standbyPubPem],
+      fetchImpl: makeMockReleaseFetch({
+        sigBody: `${standbyRawSig.toString('base64')}\n`,
+      }),
+    });
+    const rotatedInstall = await rotatedKeyUpdater.downloadAndInstallUpdate();
+    expect(rotatedInstall.ok).toBe(true);
+    expect(rotatedInstall.signatureVerified).toBe(true);
   });
 });

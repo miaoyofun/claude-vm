@@ -456,11 +456,11 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       return { nav, ctx2d };
     };
 
-    // Profile A: verify navigator overrides + deterministic repeatability
+    // Profile A: verify navigator overrides (including W3C deviceMemory <= 8 clamping) + deterministic repeatability
     const runA1 = await runWithSeed(0x12345678, 'native');
     expect(runA1.nav.webdriver).toBe(false);
     expect(runA1.nav.hardwareConcurrency).toBe(12);
-    expect(runA1.nav.deviceMemory).toBe(16);
+    expect(runA1.nav.deviceMemory).toBe(8);
 
     const bytesA1 = Array.from(runA1.ctx2d.getImageData(0, 0, 8, 4).data);
     const bytesA2 = Array.from(runA1.ctx2d.getImageData(0, 0, 8, 4).data);
@@ -1478,7 +1478,7 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
       }
     ).gpu.requestAdapter())!;
     expect(spoofedAdapter.info.vendor).toBe('nvidia');
-    expect(spoofedAdapter.info.architecture).toBe('ada-lovelace');
+    expect(spoofedAdapter.info.architecture).toBe('lovelace');
     expect(spoofedAdapter.info.device).toBe('');
     expect(spoofedAdapter.info.description).toBe('');
     expect(spoofedAdapter.info.isFallbackAdapter).toBe(false);
@@ -1489,7 +1489,7 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
 
     const spoofedDevice = await spoofedAdapter.requestDevice();
     expect(spoofedDevice.adapterInfo.vendor).toBe('nvidia');
-    expect(spoofedDevice.adapterInfo.architecture).toBe('ada-lovelace');
+    expect(spoofedDevice.adapterInfo.architecture).toBe('lovelace');
     expect(spoofedDevice.adapterInfo.device).toBe('');
     expect(spoofedDevice.adapterInfo.isFallbackAdapter).toBe(false);
     expect(spoofedDevice.adapterInfo.subgroupMinSize).toBe(32);
@@ -3086,6 +3086,96 @@ describe('isolated-window-preload runtime execution & anti-leak enforcement', ()
     expect(swiftCaps.exts).toEqual(['EXT_color_buffer_float', 'OES_texture_float_linear']);
     expect(swiftCaps.provokingExt).toBeNull();
     expect(swiftCaps.floatExt).toEqual({ ok: 'EXT_color_buffer_float' });
+  });
+
+  it('keeps solid-fill and blank canvases 100% invariant (edge-only perturbation) and applies O(1) leaf/text fast path in collectFrameElementsFromNode', async () => {
+    const script = await runIsolatedPreloadWithPayload({
+      screenWidth: 1920,
+      screenHeight: 1080,
+      pixelRatio: 2,
+      webgl: 'native',
+      canvas: 'native',
+      browserLang: 'en-US',
+      acceptLanguage: 'en-US,en;q=0.9',
+      hardwareConcurrency: 8,
+      deviceMemory: 4,
+      noiseSeed: 0x31415926,
+    });
+    expect(script).toBeTruthy();
+
+    const makeSolidBuffer = (r: number, g: number, b: number, a: number) => {
+      const buf = new Uint8ClampedArray(8 * 8 * 4);
+      for (let i = 0; i < 64; i += 1) {
+        buf[i * 4] = r;
+        buf[i * 4 + 1] = g;
+        buf[i * 4 + 2] = b;
+        buf[i * 4 + 3] = a;
+      }
+      return buf;
+    };
+
+    const querySelectorAllSpy = vi.fn((_sel: string) => []);
+    class FastPathNode {
+      public childNodes: FastPathNode[] = [];
+      public nodeType = 1;
+      public childElementCount = 0;
+      public tagName = 'DIV';
+      public nodeName = 'DIV';
+      appendChild(child: FastPathNode) {
+        this.childNodes.push(child);
+        return child;
+      }
+      querySelectorAll(sel: string) {
+        return querySelectorAllSpy(sel);
+      }
+    }
+
+    const { sandbox } = createDomSandbox();
+    let currentBuf = makeSolidBuffer(120, 180, 210, 255);
+    (
+      sandbox.CanvasRenderingContext2D.prototype as unknown as {
+        getImageData: () => { data: Uint8ClampedArray; width: number; height: number };
+      }
+    ).getImageData = vi.fn(() => ({
+      data: new Uint8ClampedArray(currentBuf),
+      width: 8,
+      height: 8,
+    }));
+    (sandbox as Record<string, unknown>).Node = FastPathNode;
+    (sandbox as Record<string, unknown>).Element = FastPathNode;
+
+    vm.runInNewContext(script!, sandbox);
+
+    const nav = sandbox.navigator as unknown as { deviceMemory: number };
+    expect(nav.deviceMemory).toBe(4);
+
+    const ctx2d = new sandbox.CanvasRenderingContext2D() as unknown as {
+      getImageData(sx: number, sy: number, sw: number, sh: number): { data: Uint8ClampedArray };
+    };
+
+    // Solid-color canvas -> 100% invariant (0 bytes modified)
+    const solidOut = Array.from(ctx2d.getImageData(0, 0, 8, 8).data);
+    expect(solidOut).toEqual(Array.from(currentBuf));
+
+    // Blank transparent canvas -> 100% invariant (0 bytes modified)
+    currentBuf = makeSolidBuffer(0, 0, 0, 0);
+    const blankOut = Array.from(ctx2d.getImageData(0, 0, 8, 8).data);
+    expect(blankOut).toEqual(Array.from(currentBuf));
+
+    // O(1) fast path in collectFrameElementsFromNode: text (3), comment (8), and leaf element (childElementCount=0) never invoke querySelectorAll
+    const container = new FastPathNode();
+    const textNode = Object.assign(new FastPathNode(), { nodeType: 3, nodeName: '#text', tagName: '' });
+    const commentNode = Object.assign(new FastPathNode(), { nodeType: 8, nodeName: '#comment', tagName: '' });
+    const leafSpan = Object.assign(new FastPathNode(), { nodeType: 1, tagName: 'SPAN', nodeName: 'SPAN', childElementCount: 0 });
+    const nonLeafDiv = Object.assign(new FastPathNode(), { nodeType: 1, tagName: 'DIV', nodeName: 'DIV', childElementCount: 2 });
+
+    container.appendChild(textNode);
+    container.appendChild(commentNode);
+    container.appendChild(leafSpan);
+    expect(querySelectorAllSpy).toHaveBeenCalledTimes(0);
+
+    container.appendChild(nonLeafDiv);
+    expect(querySelectorAllSpy).toHaveBeenCalledTimes(1);
   });
 });
 

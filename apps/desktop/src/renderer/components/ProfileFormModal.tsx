@@ -10,21 +10,24 @@ import {
   Server,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
-import type {
-  AuthorizedMount,
-  CanvasPolicy,
-  ClaudeDeckBridgeApi,
-  CreateProfileInput,
-  EgressLockMode,
-  FingerprintIdentity,
-  GraphicsBackend,
-  LocaleMode,
-  Profile,
-  ProxyChain,
-  ProxyNode,
-  RuntimeMode,
-  WebGLPolicy,
+import {
+  DomainExitOverrideSchema,
+  type AuthorizedMount,
+  type CanvasPolicy,
+  type ClaudeDeckBridgeApi,
+  type CreateProfileInput,
+  type DomainExitOverride,
+  type EgressLockMode,
+  type FingerprintIdentity,
+  type GraphicsBackend,
+  type LocaleMode,
+  type Profile,
+  type ProxyChain,
+  type ProxyNode,
+  type RuntimeMode,
+  type WebGLPolicy,
 } from '@claudedeck/shared';
 import { validateMountPathClientPreview } from '../bridge/mount-preview-validator.js';
 import { useUiLanguage } from '../i18n/LocaleContext.js';
@@ -155,6 +158,15 @@ interface DraftMount {
   readOnly: boolean;
 }
 
+interface DraftDomainExitOverride {
+  id: string;
+  label: string;
+  domainsInput: string;
+  targetMode: 'node' | 'chain';
+  targetId: string;
+  enabled: boolean;
+}
+
 function extractAutoGuestAlias(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed === '/' || trimmed === '\\') {
@@ -204,6 +216,7 @@ export function ProfileFormModal({
   const [osPersonaInput, setOsPersonaInput] = useState<'' | 'macos' | 'windows' | 'linux'>('');
   const [enableSameTzFailover, setEnableSameTzFailover] = useState<boolean>(false);
   const [standbyNodeIds, setStandbyNodeIds] = useState<string[]>([]);
+  const [domainOverrides, setDomainOverrides] = useState<DraftDomainExitOverride[]>([]);
 
   // Fingerprint preview & overrides
   const [fpPreview, setFpPreview] = useState<FingerprintIdentity | null>(null);
@@ -358,6 +371,16 @@ export function ProfileFormModal({
           ),
         ).slice(0, 4),
       );
+      setDomainOverrides(
+        (editingProfile.proxy.domainExitOverrides ?? []).map((rule) => ({
+          id: rule.id,
+          label: rule.label,
+          domainsInput: rule.domainSuffixes.join(', '),
+          targetMode: rule.targetMode,
+          targetId: rule.targetId,
+          enabled: rule.enabled,
+        })),
+      );
       const rawPersona = editingProfile.fingerprint.osPersona as string | undefined;
       setOsPersonaInput(
         rawPersona === 'macos' || rawPersona === 'windows' || rawPersona === 'linux'
@@ -412,6 +435,7 @@ export function ProfileFormModal({
       setOsPersonaInput('');
       setEnableSameTzFailover(false);
       setStandbyNodeIds([]);
+      setDomainOverrides([]);
       setWebglPolicy('native');
       setCanvasPolicy('block-readback');
       setGraphicsBackend('auto');
@@ -501,6 +525,72 @@ export function ProfileFormModal({
   const handleRemoveMount = (index: number) => {
     setMounts((prev) => prev.filter((_, idx) => idx !== index));
     setMountError(null);
+  };
+
+  const resolveDefaultDomainOverrideTarget = (): {
+    targetMode: 'node' | 'chain';
+    targetId: string;
+  } => {
+    const secondaryNode = proxyNodes.find((n) => n.id !== proxyTargetId);
+    if (secondaryNode) {
+      return { targetMode: 'node', targetId: secondaryNode.id };
+    }
+    if (proxyNodes.length > 0) {
+      return { targetMode: 'node', targetId: proxyNodes[0]!.id };
+    }
+    if (proxyChains.length > 0) {
+      return { targetMode: 'chain', targetId: proxyChains[0]!.id };
+    }
+    return { targetMode: 'node', targetId: '' };
+  };
+
+  const hasStripeOverridePreset = domainOverrides.some((r) => r.id === 'stripe-checkout');
+  const hasAnyOverrideTarget = proxyNodes.length > 0 || proxyChains.length > 0;
+
+  const handleAddStripeOverride = () => {
+    if (isEditingRunning || hasStripeOverridePreset || domainOverrides.length >= 8) return;
+    const defTarget = resolveDefaultDomainOverrideTarget();
+    setDomainOverrides((prev) => [
+      ...prev,
+      {
+        id: 'stripe-checkout',
+        label: t('Stripe 支付专用出口', 'Stripe Checkout Exit'),
+        domainsInput: 'stripe.com, stripe.network, stripecdn.com',
+        targetMode: defTarget.targetMode,
+        targetId: defTarget.targetId,
+        enabled: true,
+      },
+    ]);
+  };
+
+  const handleAddCustomOverride = () => {
+    if (isEditingRunning || domainOverrides.length >= 8) return;
+    const defTarget = resolveDefaultDomainOverrideTarget();
+    const id = `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    setDomainOverrides((prev) => [
+      ...prev,
+      {
+        id,
+        label: t('自定义分流', 'Custom Split'),
+        domainsInput: '',
+        targetMode: defTarget.targetMode,
+        targetId: defTarget.targetId,
+        enabled: true,
+      },
+    ]);
+  };
+
+  const handleUpdateDomainOverride = (
+    idx: number,
+    patch: Partial<DraftDomainExitOverride>,
+  ) => {
+    setDomainOverrides((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+    );
+  };
+
+  const handleRemoveDomainOverride = (idx: number) => {
+    setDomainOverrides((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleRandomizeFingerprint = async () => {
@@ -818,6 +908,53 @@ export function ProfileFormModal({
       ];
     }
 
+    const validNodeIds = new Set(proxyNodes.map((n) => n.id));
+    const validChainIds = new Set(proxyChains.map((c) => c.id));
+    const cleanedDomainOverrides: DomainExitOverride[] = [];
+    if (!isEditingRunning) {
+      for (const draft of domainOverrides) {
+        const suffixes = Array.from(
+          new Set(
+            draft.domainsInput
+              .split(/[,;\s]+/)
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        );
+        const targetExists =
+          draft.targetMode === 'node'
+            ? validNodeIds.has(draft.targetId)
+            : validChainIds.has(draft.targetId);
+        if (!targetExists) {
+          setSubmitError(
+            t(
+              `域名分流规则「${draft.label || draft.id}」未绑定有效的目标代理节点或代理链。`,
+              `Domain exit override "${draft.label || draft.id}" requires a valid target node or chain.`,
+            ),
+          );
+          return;
+        }
+        const parsedRule = DomainExitOverrideSchema.safeParse({
+          id: draft.id.trim(),
+          label: draft.label.trim() || suffixes[0] || 'Domain Rule',
+          domainSuffixes: suffixes,
+          targetMode: draft.targetMode,
+          targetId: draft.targetId,
+          enabled: draft.enabled,
+        });
+        if (!parsedRule.success) {
+          setSubmitError(
+            t(
+              `域名分流规则「${draft.label || draft.id}」包含无效域名后缀（请使用逗号分隔公网域名，如 stripe.com）。`,
+              `Domain exit override "${draft.label || draft.id}" has invalid domain suffixes (use comma-separated public domains, e.g. stripe.com).`,
+            ),
+          );
+          return;
+        }
+        cleanedDomainOverrides.push(parsedRule.data);
+      }
+    }
+
     savingRef.current = true;
     setSaving(true);
     setSubmitError(null);
@@ -828,7 +965,6 @@ export function ProfileFormModal({
         .map((tag) => tag.trim())
         .filter(Boolean);
 
-      const validNodeIds = new Set(proxyNodes.map((n) => n.id));
       const effectiveFailoverEnabled =
         proxyMode === 'node' && Boolean(proxyTargetId) ? enableSameTzFailover : false;
       const effectiveStandbyNodeIds = effectiveFailoverEnabled
@@ -865,6 +1001,7 @@ export function ProfileFormModal({
           egressLockMode,
           enableSameTzFailover: effectiveFailoverEnabled,
           standbyNodeIds: effectiveStandbyNodeIds,
+          ...(isEditingRunning ? {} : { domainExitOverrides: cleanedDomainOverrides }),
           osPersona: osPersonaInput ? osPersonaInput : null,
           ...(shouldSendDisplayUpdate && resolvedDisplayOverride
             ? { display: resolvedDisplayOverride }
@@ -979,6 +1116,7 @@ export function ProfileFormModal({
           egressLockMode,
           enableSameTzFailover: effectiveFailoverEnabled,
           standbyNodeIds: effectiveStandbyNodeIds,
+          domainExitOverrides: cleanedDomainOverrides,
           fingerprintOverrides: {
             hostname: fpPreview?.hostname,
             ...(osPersonaInput ? { osPersona: osPersonaInput } : {}),
@@ -2046,6 +2184,154 @@ export function ProfileFormModal({
             })()}
           </div>
         ) : null}
+
+        {/* Compact Domain Exit Overrides (collapsed until added) */}
+        <div className="domain-overrides-box" data-testid="domain-exit-overrides-section">
+          <div className="domain-overrides-box__header">
+            <div className="badge-row">
+              <span className="field__label" style={{ margin: 0 }}>
+                {t('域名分流出口', 'Domain Exit Overrides')}
+              </span>
+              {domainOverrides.length > 0 ? (
+                <span className="badge badge--cyan mono">{domainOverrides.length}/8</span>
+              ) : null}
+            </div>
+            <div className="toolbar-group">
+              <button
+                type="button"
+                className="btn btn--sm"
+                data-testid="add-stripe-override-btn"
+                disabled={
+                  isEditingRunning ||
+                  hasStripeOverridePreset ||
+                  domainOverrides.length >= 8 ||
+                  !hasAnyOverrideTarget
+                }
+                onClick={handleAddStripeOverride}
+              >
+                <Plus size={12} aria-hidden="true" />
+                {t('Stripe 支付专用出口', 'Stripe Checkout Exit')}
+              </button>
+              <button
+                type="button"
+                className="btn btn--sm"
+                data-testid="add-custom-override-btn"
+                disabled={
+                  isEditingRunning || domainOverrides.length >= 8 || !hasAnyOverrideTarget
+                }
+                onClick={handleAddCustomOverride}
+              >
+                <Plus size={12} aria-hidden="true" />
+                {t('自定义规则', 'Custom Rule')}
+              </button>
+            </div>
+          </div>
+
+          {domainOverrides.length > 0 ? (
+            <div className="domain-overrides-list">
+              {domainOverrides.map((rule, idx) => {
+                const targetExists = Boolean(
+                  rule.targetId &&
+                    (rule.targetMode === 'node'
+                      ? proxyNodes.some((n) => n.id === rule.targetId)
+                      : proxyChains.some((c) => c.id === rule.targetId)),
+                );
+                return (
+                  <div
+                    key={rule.id}
+                    className="domain-override-row"
+                    data-testid={`domain-override-row-${rule.id}`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="deck-checkbox"
+                      checked={rule.enabled}
+                      disabled={isEditingRunning}
+                      aria-label={t(`启用规则 ${rule.label}`, `Enable rule ${rule.label}`)}
+                      onChange={(e) =>
+                        handleUpdateDomainOverride(idx, { enabled: e.target.checked })
+                      }
+                    />
+                    <input
+                      type="text"
+                      className="input input--compact domain-override-row__label"
+                      aria-label={t('分流规则名称', 'Override rule label')}
+                      placeholder={t('规则名称', 'Rule label')}
+                      value={rule.label}
+                      disabled={isEditingRunning}
+                      onChange={(e) =>
+                        handleUpdateDomainOverride(idx, { label: e.target.value })
+                      }
+                    />
+                    <input
+                      type="text"
+                      className="input input--compact input--mono domain-override-row__domains"
+                      data-testid={`domain-override-domains-${rule.id}`}
+                      aria-label={t('域名后缀列表', 'Domain suffixes')}
+                      placeholder="stripe.com, stripe.network, stripecdn.com"
+                      value={rule.domainsInput}
+                      disabled={isEditingRunning}
+                      onChange={(e) =>
+                        handleUpdateDomainOverride(idx, { domainsInput: e.target.value })
+                      }
+                    />
+                    <select
+                      className="select select--compact domain-override-row__target"
+                      data-testid={`domain-override-target-${rule.id}`}
+                      aria-label={t('目标分流出口', 'Override target exit')}
+                      value={targetExists ? `${rule.targetMode}:${rule.targetId}` : ''}
+                      disabled={isEditingRunning}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const sepIdx = val.indexOf(':');
+                        if (sepIdx === -1) return;
+                        const mode = val.slice(0, sepIdx) === 'chain' ? 'chain' : 'node';
+                        const targetId = val.slice(sepIdx + 1);
+                        handleUpdateDomainOverride(idx, { targetMode: mode, targetId });
+                      }}
+                    >
+                      {!targetExists ? (
+                        <option value="" disabled>
+                          {rule.targetId
+                            ? t('目标已删除 — 请重新绑定出口', 'Target removed — select a new exit')
+                            : t('请选择目标分流出口…', 'Select target exit…')}
+                        </option>
+                      ) : null}
+                      {proxyNodes.length > 0 ? (
+                        <optgroup label={t('代理节点', 'Proxy Nodes')}>
+                          {proxyNodes.map((n) => (
+                            <option key={n.id} value={`node:${n.id}`}>
+                              [{n.protocol.toUpperCase()}] {n.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+                      {proxyChains.length > 0 ? (
+                        <optgroup label={t('多跳代理链', 'Proxy Chains')}>
+                          {proxyChains.map((c) => (
+                            <option key={c.id} value={`chain:${c.id}`}>
+                              [CHAIN] {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+                    </select>
+                    <button
+                      type="button"
+                      className="domain-override-row__remove"
+                      data-testid={`domain-override-remove-${rule.id}`}
+                      disabled={isEditingRunning}
+                      aria-label={t(`移除规则 ${rule.label}`, `Remove rule ${rule.label}`)}
+                      onClick={() => handleRemoveDomainOverride(idx)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
 
         <div className="grid-2">
           <div className="kv-item">

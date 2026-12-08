@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -6,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent,
   type CompositionEvent,
   type DragEvent,
@@ -40,6 +42,7 @@ import {
   resolveEffectiveDisplayScale,
   type ClaudeDeckBridgeApi,
   type DroppedHostFileItem,
+  type HostClipboardImageResult,
   type RuntimeMode,
   type TranslationStateSnapshot,
   type VncTranslatorControlCommand,
@@ -79,6 +82,8 @@ export interface VncCanvasViewerProps {
   /** Optional bridge API override (falls back to window.claudedeck / getBridgeApi). */
   api?: Partial<ClaudeDeckBridgeApi>;
   isRunning: boolean;
+  /** Whether this viewer pane is currently visible (default true). When false, RFB framebuffer polling pauses while keeping WebSocket & clipboard alive. */
+  isVisible?: boolean;
   /** Automatically connect on mount when wsEndpoint is ready (used by dedicated pop-out window). */
   autoConnect?: boolean;
   /** Monotonic counter triggering clean reconnect when profile status transitions back to running. */
@@ -423,6 +428,117 @@ function hasHostClipboardReadSupport(bridgeApi?: Partial<ClaudeDeckBridgeApi> | 
   return typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function';
 }
 
+function resolveHostClipboardImageApi(bridgeApi?: Partial<ClaudeDeckBridgeApi> | null): {
+  readHostClipboardImagePng: NonNullable<ClaudeDeckBridgeApi['readHostClipboardImagePng']>;
+  pasteImageToVnc: NonNullable<ClaudeDeckBridgeApi['pasteImageToVnc']>;
+} | null {
+  const readFn =
+    typeof bridgeApi?.readHostClipboardImagePng === 'function'
+      ? bridgeApi.readHostClipboardImagePng.bind(bridgeApi)
+      : typeof window !== 'undefined' &&
+          typeof window.claudedeck?.readHostClipboardImagePng === 'function'
+        ? window.claudedeck.readHostClipboardImagePng.bind(window.claudedeck)
+        : null;
+  const pasteFn =
+    typeof bridgeApi?.pasteImageToVnc === 'function'
+      ? bridgeApi.pasteImageToVnc.bind(bridgeApi)
+      : typeof window !== 'undefined' && typeof window.claudedeck?.pasteImageToVnc === 'function'
+        ? window.claudedeck.pasteImageToVnc.bind(window.claudedeck)
+        : null;
+  if (readFn && pasteFn) {
+    return {
+      readHostClipboardImagePng: readFn,
+      pasteImageToVnc: pasteFn,
+    };
+  }
+  return null;
+}
+
+interface VncTelemetrySnapshot {
+  frameCount: number;
+  rectCount: number;
+}
+
+interface VncTelemetryStore {
+  getSnapshot: () => VncTelemetrySnapshot;
+  subscribe: (listener: () => void) => () => void;
+  publish: (frameCount: number, rectCount: number) => void;
+}
+
+function createVncTelemetryStore(): VncTelemetryStore {
+  let snapshot: VncTelemetrySnapshot = { frameCount: 0, rectCount: 0 };
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish: (frameCount, rectCount) => {
+      if (snapshot.frameCount === frameCount && snapshot.rectCount === rectCount) {
+        return;
+      }
+      snapshot = { frameCount, rectCount };
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+  };
+}
+
+interface VncTelemetryBadgeProps {
+  store: VncTelemetryStore;
+  rfbReady: boolean;
+  connected: boolean;
+  activeWidth: number;
+  activeHeight: number;
+  desktopName: string | null;
+  isEn: boolean;
+  wrapInBadgeRow?: boolean;
+}
+
+const VncTelemetryBadge = memo(function VncTelemetryBadge({
+  store,
+  rfbReady,
+  connected,
+  activeWidth,
+  activeHeight,
+  desktopName,
+  isEn,
+  wrapInBadgeRow = false,
+}: VncTelemetryBadgeProps) {
+  const { frameCount, rectCount } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  );
+
+  if (rfbReady) {
+    const badge = (
+      <span
+        className="badge badge--ok mono"
+        data-testid="vnc-rfb-telemetry"
+        title={desktopName ?? undefined}
+      >
+        RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
+      </span>
+    );
+    return wrapInBadgeRow ? <div className="badge-row">{badge}</div> : badge;
+  }
+
+  if (connected && !wrapInBadgeRow) {
+    return (
+      <span className="badge badge--ok mono">
+        {isEn ? `Frames: ${frameCount}` : `帧数: ${frameCount}`}
+      </span>
+    );
+  }
+
+  return null;
+});
+
 function createImageDataSafe(
   ctx: CanvasRenderingContext2D,
   rgba: Uint8ClampedArray<ArrayBuffer>,
@@ -471,6 +587,7 @@ export function VncCanvasViewer({
   pixelRatio,
   api: apiProp,
   isRunning,
+  isVisible = true,
   autoConnect = false,
   reconnectSignal,
   popoutMode = false,
@@ -482,6 +599,8 @@ export function VncCanvasViewer({
   onOpenPopout,
 }: VncCanvasViewerProps) {
   const { isEn, t } = useUiLanguage();
+  const isEnRef = useRef(isEn);
+  isEnRef.current = isEn;
   const effectiveEndpoint = wsEndpoint ?? endpoint ?? 'ws://127.0.0.1:6080/websockify';
   const hasRuntimeEndpoint = Boolean(wsEndpoint || endpoint);
 
@@ -511,8 +630,19 @@ export function VncCanvasViewer({
           en: 'Runtime standby. Start this isolated profile or enter a local ws://127.0.0.1:<port> or remote wss:// RFB endpoint to connect.',
         },
   );
-  const [frameCount, setFrameCount] = useState(0);
-  const [rectCount, setRectCount] = useState(0);
+  const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined'
+      ? Boolean(document.hidden || document.visibilityState === 'hidden')
+      : false,
+  );
+  const effectivelyVisible = isVisible !== false && !isDocumentHidden;
+  const effectivelyVisibleRef = useRef(effectivelyVisible);
+  effectivelyVisibleRef.current = effectivelyVisible;
+  const telemetryStoreRef = useRef<VncTelemetryStore | null>(null);
+  if (telemetryStoreRef.current === null) {
+    telemetryStoreRef.current = createVncTelemetryStore();
+  }
+  const telemetryStore = telemetryStoreRef.current;
   const [rfbReady, setRfbReady] = useState(false);
   const [fbSize, setFbSize] = useState<{ width: number; height: number } | null>(null);
   const [desktopName, setDesktopName] = useState<string | null>(null);
@@ -540,6 +670,7 @@ export function VncCanvasViewer({
   const [vncInputTranslateEnabled, setVncInputTranslateEnabled] = useState(true);
   const [stagedVncEnglishPreview, setStagedVncEnglishPreview] = useState<string | null>(null);
   const [vncTranslatingInput, setVncTranslatingInput] = useState(false);
+  const [imeCanvasTranslating, setImeCanvasTranslating] = useState(false);
   const [showTranslationDrawer, setShowTranslationDrawer] = useState(false);
   const [autoTranslateGuestCopy, setAutoTranslateGuestCopy] = useState(true);
   const [translationState, setTranslationState] = useState<TranslationStateSnapshot | null>(null);
@@ -581,6 +712,9 @@ export function VncCanvasViewer({
   const lastTranslatedGuestCutAtRef = useRef(0);
   const dragDepthRef = useRef(0);
   const fileDropNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showTransientDropNoticeRef = useRef<
+    (tone: 'busy' | 'ok' | 'err', text: string, ttlMs?: number) => void
+  >(() => {});
   const unmountedRef = useRef(false);
   const handshakeWatchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -696,55 +830,62 @@ export function VncCanvasViewer({
     rectCountRef.current = 0;
     flushedRectCountRef.current = 0;
     lastRectFlushRef.current = 0;
-    setFrameCount(0);
-    setRectCount(0);
-  }, [clearTelemetryTimers]);
+    telemetryStore.publish(0, 0);
+  }, [clearTelemetryTimers, telemetryStore]);
 
-  const flushTelemetryThrottled = useCallback((activeWs: WebSocket) => {
-    const now = Date.now();
+  const flushTelemetryThrottled = useCallback(
+    (activeWs: WebSocket) => {
+      if (!effectivelyVisibleRef.current) {
+        return;
+      }
+      const now = Date.now();
 
-    if (rectCountRef.current !== flushedRectCountRef.current) {
-      const elapsedRect = now - lastRectFlushRef.current;
-      if (lastRectFlushRef.current === 0 || elapsedRect >= TELEMETRY_THROTTLE_MS) {
-        if (rectFlushTimerRef.current !== null) {
-          globalThis.clearTimeout(rectFlushTimerRef.current);
-          rectFlushTimerRef.current = null;
-        }
-        lastRectFlushRef.current = now;
-        flushedRectCountRef.current = rectCountRef.current;
-        setRectCount(rectCountRef.current);
-      } else if (rectFlushTimerRef.current === null) {
-        rectFlushTimerRef.current = globalThis.setTimeout(() => {
-          rectFlushTimerRef.current = null;
-          if (wsRef.current !== activeWs) return;
-          lastRectFlushRef.current = Date.now();
+      if (rectCountRef.current !== flushedRectCountRef.current) {
+        const elapsedRect = now - lastRectFlushRef.current;
+        if (lastRectFlushRef.current === 0 || elapsedRect >= TELEMETRY_THROTTLE_MS) {
+          if (rectFlushTimerRef.current !== null) {
+            globalThis.clearTimeout(rectFlushTimerRef.current);
+            rectFlushTimerRef.current = null;
+          }
+          lastRectFlushRef.current = now;
           flushedRectCountRef.current = rectCountRef.current;
-          setRectCount(rectCountRef.current);
-        }, TELEMETRY_THROTTLE_MS - elapsedRect);
-      }
-    }
-
-    if (!rfbReadyRef.current && frameCountRef.current !== flushedFrameCountRef.current) {
-      const elapsedFrame = now - lastFrameFlushRef.current;
-      if (lastFrameFlushRef.current === 0 || elapsedFrame >= TELEMETRY_THROTTLE_MS) {
-        if (frameFlushTimerRef.current !== null) {
-          globalThis.clearTimeout(frameFlushTimerRef.current);
-          frameFlushTimerRef.current = null;
+          telemetryStore.publish(flushedFrameCountRef.current, flushedRectCountRef.current);
+        } else if (rectFlushTimerRef.current === null) {
+          rectFlushTimerRef.current = globalThis.setTimeout(() => {
+            rectFlushTimerRef.current = null;
+            if (wsRef.current !== activeWs || !effectivelyVisibleRef.current) return;
+            lastRectFlushRef.current = Date.now();
+            flushedRectCountRef.current = rectCountRef.current;
+            telemetryStore.publish(flushedFrameCountRef.current, flushedRectCountRef.current);
+          }, TELEMETRY_THROTTLE_MS - elapsedRect);
         }
-        lastFrameFlushRef.current = now;
-        flushedFrameCountRef.current = frameCountRef.current;
-        setFrameCount(frameCountRef.current);
-      } else if (frameFlushTimerRef.current === null) {
-        frameFlushTimerRef.current = globalThis.setTimeout(() => {
-          frameFlushTimerRef.current = null;
-          if (wsRef.current !== activeWs || rfbReadyRef.current) return;
-          lastFrameFlushRef.current = Date.now();
-          flushedFrameCountRef.current = frameCountRef.current;
-          setFrameCount(frameCountRef.current);
-        }, TELEMETRY_THROTTLE_MS - elapsedFrame);
       }
-    }
-  }, []);
+
+      if (!rfbReadyRef.current && frameCountRef.current !== flushedFrameCountRef.current) {
+        const elapsedFrame = now - lastFrameFlushRef.current;
+        if (lastFrameFlushRef.current === 0 || elapsedFrame >= TELEMETRY_THROTTLE_MS) {
+          if (frameFlushTimerRef.current !== null) {
+            globalThis.clearTimeout(frameFlushTimerRef.current);
+            frameFlushTimerRef.current = null;
+          }
+          lastFrameFlushRef.current = now;
+          flushedFrameCountRef.current = frameCountRef.current;
+          telemetryStore.publish(flushedFrameCountRef.current, flushedRectCountRef.current);
+        } else if (frameFlushTimerRef.current === null) {
+          frameFlushTimerRef.current = globalThis.setTimeout(() => {
+            frameFlushTimerRef.current = null;
+            if (wsRef.current !== activeWs || rfbReadyRef.current || !effectivelyVisibleRef.current) {
+              return;
+            }
+            lastFrameFlushRef.current = Date.now();
+            flushedFrameCountRef.current = frameCountRef.current;
+            telemetryStore.publish(flushedFrameCountRef.current, flushedRectCountRef.current);
+          }, TELEMETRY_THROTTLE_MS - elapsedFrame);
+        }
+      }
+    },
+    [telemetryStore],
+  );
 
   const releaseAllHeldKeys = useCallback((sendKeyUp: boolean) => {
     if (pressedKeysRef.current.size === 0) return;
@@ -1008,6 +1149,7 @@ export function VncCanvasViewer({
     setOutgoingClipboard('');
     setStagedVncEnglishPreview(null);
     setVncTranslatingInput(false);
+    setImeCanvasTranslating(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -1060,6 +1202,17 @@ export function VncCanvasViewer({
     };
   }, [closeActiveSocket]);
 
+  // Track document visibility so hidden windows/tabs pause RFB framebuffer polling cleanly
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncDocumentVisibility = () => {
+      setIsDocumentHidden(Boolean(document.hidden || document.visibilityState === 'hidden'));
+    };
+    syncDocumentVisibility();
+    document.addEventListener('visibilitychange', syncDocumentVisibility);
+    return () => document.removeEventListener('visibilitychange', syncDocumentVisibility);
+  }, []);
+
   // Track native Fullscreen API transitions cleanly
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -1097,6 +1250,7 @@ export function VncCanvasViewer({
 
   const syncStageDesktopSizeNow = useCallback((): boolean => {
     if (
+      !effectivelyVisibleRef.current ||
       statusRef.current !== 'Connected' ||
       !rfbReadyRef.current ||
       scaleModeRef.current !== 'fit' ||
@@ -1155,6 +1309,32 @@ export function VncCanvasViewer({
       syncStageDesktopSizeNow();
     }, VNC_AUTO_RESIZE_DEBOUNCE_MS);
   }, [syncStageDesktopSizeNow]);
+
+  const prevEffectivelyVisibleRef = useRef(effectivelyVisible);
+
+  // Pause/resume RFB framebuffer update polling, telemetry, and auto-resize sync when visibility changes
+  useEffect(() => {
+    const wasVisible = prevEffectivelyVisibleRef.current;
+    prevEffectivelyVisibleRef.current = effectivelyVisible;
+    rfbRef.current?.setPaused(!effectivelyVisible);
+    if (!effectivelyVisible) {
+      clearTelemetryTimers();
+      return;
+    }
+    if (wsRef.current && rfbRef.current) {
+      flushedFrameCountRef.current = frameCountRef.current;
+      flushedRectCountRef.current = rectCountRef.current;
+      telemetryStore.publish(flushedFrameCountRef.current, flushedRectCountRef.current);
+    }
+    if (!wasVisible && rfbReadyRef.current) {
+      scheduleDebouncedStageDesktopSizeSync();
+    }
+  }, [
+    clearTelemetryTimers,
+    effectivelyVisible,
+    scheduleDebouncedStageDesktopSizeSync,
+    telemetryStore,
+  ]);
 
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') {
@@ -1429,6 +1609,7 @@ export function VncCanvasViewer({
     setOutgoingClipboard('');
     setStagedVncEnglishPreview(null);
     setVncTranslatingInput(false);
+    setImeCanvasTranslating(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -1493,6 +1674,7 @@ export function VncCanvasViewer({
         onFramebufferInit: ({ width, height, desktopName: name }) => {
           if (wsRef.current !== ws) return;
           clearHandshakeWatchdogTimer();
+          rfb.setPaused(!effectivelyVisibleRef.current);
           const canvas = canvasRef.current;
           if (canvas) {
             if (canvas.width !== width) {
@@ -1737,6 +1919,7 @@ export function VncCanvasViewer({
           closeActiveSocket();
         },
       });
+      rfb.setPaused(!effectivelyVisibleRef.current);
       rfbRef.current = rfb;
 
       ws.onopen = () => {
@@ -1836,6 +2019,7 @@ export function VncCanvasViewer({
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
         clearHandshakeWatchdogTimer();
+        clearAutoResizeTimers();
         releaseAllHeldKeys(true);
         clearTelemetryTimers();
         clearClipboardTimers();
@@ -1857,6 +2041,7 @@ export function VncCanvasViewer({
         }
         rfbReadyRef.current = false;
         setRfbReady(false);
+        setImeCanvasTranslating(false);
         setExtClipboardReady(false);
         setStatus((prev) => (prev === 'Connected' || prev === 'Connecting' ? 'Disconnected' : prev));
 
@@ -1960,6 +2145,7 @@ export function VncCanvasViewer({
     setOutgoingClipboard('');
     setStagedVncEnglishPreview(null);
     setVncTranslatingInput(false);
+    setImeCanvasTranslating(false);
     setClipboardFeedback('');
     setCopiedGuestClipboard(false);
     setExtClipboardReady(false);
@@ -2342,27 +2528,121 @@ export function VncCanvasViewer({
     };
 
     if (nextItem.readFromHost) {
-      void readHostClipboardText(
-        profileIdRef.current
-          ? { userInitiated: true, profileId: profileIdRef.current }
-          : { userInitiated: true },
-        resolveLiveApi(),
-      ).then((hostText) => {
-        if (!rfbReadyRef.current || rfbRef.current !== rfb) {
-          pasteDrainingRef.current = false;
-          activePasteProvidedHandlerRef.current = null;
-          inputQueueRef.current = [];
-          savedBeforeImeClipboardRef.current = null;
-          return;
-        }
-        if (hostText && hostText.length > 0) {
-          runPastePayload(normalizeClipboardLineEndings(hostText), false);
-        } else {
-          sendCtrlComboImmediate('v');
-          pasteDrainingRef.current = false;
-          drainInputQueue();
-        }
-      });
+      const liveApi = resolveLiveApi();
+      const activeProfileId = profileIdRef.current;
+      const imageApi = activeProfileId ? resolveHostClipboardImageApi(liveApi) : null;
+
+      const continueTextPaste = () => {
+        void readHostClipboardText(
+          activeProfileId
+            ? { userInitiated: true, profileId: activeProfileId }
+            : { userInitiated: true },
+          liveApi,
+        ).then((hostText) => {
+          if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+            pasteDrainingRef.current = false;
+            activePasteProvidedHandlerRef.current = null;
+            inputQueueRef.current = [];
+            savedBeforeImeClipboardRef.current = null;
+            return;
+          }
+          if (hostText && hostText.length > 0) {
+            runPastePayload(normalizeClipboardLineEndings(hostText), false);
+          } else {
+            sendCtrlComboImmediate('v');
+            pasteDrainingRef.current = false;
+            drainInputQueue();
+          }
+        });
+      };
+
+      if (imageApi && activeProfileId) {
+        void (async () => {
+          let imgResult: HostClipboardImageResult | null = null;
+          try {
+            imgResult = await imageApi.readHostClipboardImagePng();
+          } catch {
+            imgResult = null;
+          }
+
+          if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+            pasteDrainingRef.current = false;
+            activePasteProvidedHandlerRef.current = null;
+            inputQueueRef.current = [];
+            savedBeforeImeClipboardRef.current = null;
+            return;
+          }
+
+          if (imgResult && imgResult.hasImage && imgResult.pngBase64) {
+            try {
+              const res = await imageApi.pasteImageToVnc({
+                profileId: activeProfileId,
+                pngBase64: imgResult.pngBase64,
+                width: imgResult.width,
+                height: imgResult.height,
+              });
+              if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+                pasteDrainingRef.current = false;
+                activePasteProvidedHandlerRef.current = null;
+                inputQueueRef.current = [];
+                savedBeforeImeClipboardRef.current = null;
+                return;
+              }
+              if (res.ok && res.method === 'xclip-image') {
+                sendCtrlComboImmediate('v');
+                const w = res.width || imgResult.width;
+                const h = res.height || imgResult.height;
+                showTransientDropNoticeRef.current(
+                  'ok',
+                  isEnRef.current
+                    ? `Screenshot pasted ${w}×${h}`
+                    : `已粘贴截图 ${w}×${h}`,
+                  1500,
+                );
+              } else if (res.ok && res.method === 'staged-fallback') {
+                showTransientDropNoticeRef.current(
+                  'ok',
+                  isEnRef.current
+                    ? 'Screenshot saved to VM Downloads'
+                    : '截图已存入虚拟机 Downloads',
+                  1500,
+                );
+              } else {
+                const detailMsg = res.detail?.trim();
+                showTransientDropNoticeRef.current(
+                  'err',
+                  detailMsg ||
+                    (isEnRef.current
+                      ? 'Failed to paste screenshot to VM'
+                      : '截图粘贴到虚拟机失败'),
+                  2500,
+                );
+              }
+            } catch (err) {
+              if (!rfbReadyRef.current || rfbRef.current !== rfb) {
+                pasteDrainingRef.current = false;
+                activePasteProvidedHandlerRef.current = null;
+                inputQueueRef.current = [];
+                savedBeforeImeClipboardRef.current = null;
+                return;
+              }
+              const cleanMsg = formatBridgeErrorMessage(
+                err,
+                isEnRef.current ? 'Failed to paste screenshot' : '截图粘贴失败',
+              );
+              showTransientDropNoticeRef.current('err', cleanMsg, 2500);
+            }
+            pasteDrainingRef.current = false;
+            drainInputQueue();
+            return;
+          }
+
+          continueTextPaste();
+        })();
+        return;
+      }
+
+      continueTextPaste();
       return;
     }
 
@@ -2788,6 +3068,7 @@ export function VncCanvasViewer({
       }, ttlMs);
     }
   };
+  showTransientDropNoticeRef.current = showTransientDropNotice;
 
   const hasDraggedFiles = (dt: DataTransfer | null | undefined): boolean => {
     if (!dt) return false;
@@ -3101,13 +3382,16 @@ export function VncCanvasViewer({
       }
 
       imeTranslateInFlightRef.current += 1;
+      if (!unmountedRef.current) {
+        setImeCanvasTranslating(true);
+      }
       imeTranslateChainRef.current = imeTranslateChainRef.current
         .catch(() => undefined)
         .then(async () => {
-          if (!rfbReadyRef.current || !rfbRef.current) {
-            return;
-          }
           try {
+            if (!rfbReadyRef.current || !rfbRef.current) {
+              return;
+            }
             const res = await liveApi.translateText!({
               profileId: activeProfileId,
               text: committedText.slice(0, MAX_TRANSLATE_TEXT_CHARS),
@@ -3150,6 +3434,9 @@ export function VncCanvasViewer({
             );
           } finally {
             imeTranslateInFlightRef.current = Math.max(0, imeTranslateInFlightRef.current - 1);
+            if (imeTranslateInFlightRef.current === 0 && !unmountedRef.current) {
+              setImeCanvasTranslating(false);
+            }
           }
         });
       return true;
@@ -3215,8 +3502,11 @@ export function VncCanvasViewer({
   const handleImePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!rfbReady) return;
     e.preventDefault();
+    const hasClipboardImage = Array.from(e.clipboardData?.items ?? []).some((item) =>
+      item.type.startsWith('image/'),
+    );
     const pasted = e.clipboardData?.getData('text/plain') ?? '';
-    if (pasted.length > 0) {
+    if (!hasClipboardImage && pasted.length > 0) {
       pasteTextIntoGuest(pasted, false);
     } else {
       handlePasteFromHostToGuest();
@@ -3225,6 +3515,17 @@ export function VncCanvasViewer({
 
   const handleSurfaceKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (!rfbReady) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl &&
+      targetEl !== imeInputRef.current &&
+      targetEl !== canvasRef.current &&
+      (targetEl.tagName === 'INPUT' ||
+        targetEl.tagName === 'TEXTAREA' ||
+        targetEl.isContentEditable)
+    ) {
+      return;
+    }
     // Let macOS / OS native IME compose without leaking raw Latin keystrokes to X11
     if (
       isComposingRef.current ||
@@ -3251,7 +3552,8 @@ export function VncCanvasViewer({
       }
     }
 
-    // Direct Ctrl+V when auto-sync + host clipboard reader is available: sync host clipboard first
+    // Direct Ctrl+V when auto-sync + host clipboard reader (text or image) is available: sync host clipboard first
+    const liveApiForPaste = resolveLiveApi();
     if (
       e.ctrlKey &&
       !e.metaKey &&
@@ -3259,7 +3561,8 @@ export function VncCanvasViewer({
       !e.shiftKey &&
       e.key.toLowerCase() === 'v' &&
       autoClipboardSyncRef.current &&
-      hasHostClipboardReadSupport(resolveLiveApi())
+      (hasHostClipboardReadSupport(liveApiForPaste) ||
+        Boolean(profileIdRef.current && resolveHostClipboardImageApi(liveApiForPaste)))
     ) {
       e.preventDefault();
       releaseHeldKeysOrdered();
@@ -3488,6 +3791,38 @@ export function VncCanvasViewer({
     handleConnectRef.current(cleanUrl);
   }, [reconnectSignal, isRunning, wsEndpoint]);
 
+  const handleToggleVncInputTranslate = useCallback(() => {
+    const stateSnap = translationStateRef.current;
+    if (stateSnap && stateSnap.settings.enabled && !stateSnap.settings.inputEnabled) {
+      setVncInputTranslateEnabled(true);
+      setStagedVncEnglishPreview(null);
+      const liveApi = resolveLiveApi();
+      if (typeof liveApi?.updateTranslationSettings === 'function') {
+        void liveApi
+          .updateTranslationSettings({ inputEnabled: true })
+          .then((updated) => {
+            if (!unmountedRef.current) {
+              setTranslationState(updated);
+            }
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+    setVncInputTranslateEnabled((prev) => !prev);
+    setStagedVncEnglishPreview(null);
+  }, [resolveLiveApi]);
+
+  const globalTranslationEnabled = Boolean(
+    canUseTranslation && translationState?.settings.enabled,
+  );
+  const effectiveInputTranslateActive = Boolean(
+    globalTranslationEnabled &&
+      (translationState?.settings.inputEnabled ?? true) &&
+      vncInputTranslateEnabled,
+  );
+  const isTranslatingInput = vncTranslatingInput || imeCanvasTranslating;
+
   const isActiveSocket = status === 'Connected' || status === 'Connecting';
   const displayTargetUrl = sanitizeVncDisplayUrl(targetUrl);
   const isRemoteWssWithOverrideToken = (() => {
@@ -3562,21 +3897,53 @@ export function VncCanvasViewer({
           <span className="badge mono">
             {activeWidth}×{activeHeight}
           </span>
+          {globalTranslationEnabled ? (
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="vnc-ime-translate-pill"
+              aria-pressed={effectiveInputTranslateActive}
+              onClick={handleToggleVncInputTranslate}
+              style={{
+                minBlockSize: '20px',
+                padding: '1px 7px',
+                fontSize: '11px',
+                lineHeight: 1.25,
+                flexShrink: 0,
+                opacity: effectiveInputTranslateActive || isTranslatingInput ? 1 : 0.65,
+              }}
+              title={
+                effectiveInputTranslateActive
+                  ? t(
+                      '中文输入自动译英已开启（点击暂停直通译英）',
+                      'Chinese-to-English IME auto-translation active (click to pause)',
+                    )
+                  : t(
+                      '中文输入自动译英已暂停（点击开启）',
+                      'Chinese-to-English IME auto-translation paused (click to enable)',
+                    )
+              }
+            >
+              {isTranslatingInput
+                ? t('译中...', 'Translating...')
+                : effectiveInputTranslateActive
+                  ? t('中→英', 'zh→en')
+                  : t('中→英 关', 'zh→en Off')}
+            </button>
+          ) : null}
           {!popoutMode && !streamlinedWorkbenchMode ? (
             <span className="badge">{runtimeMode}</span>
           ) : null}
-          {!streamlinedWorkbenchMode && rfbReady ? (
-            <span
-              className="badge badge--ok mono"
-              data-testid="vnc-rfb-telemetry"
-              title={desktopName ?? undefined}
-            >
-              RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
-            </span>
-          ) : !streamlinedWorkbenchMode && status === 'Connected' ? (
-            <span className="badge badge--ok mono">
-              {t(`帧数: ${frameCount}`, `Frames: ${frameCount}`)}
-            </span>
+          {!streamlinedWorkbenchMode ? (
+            <VncTelemetryBadge
+              store={telemetryStore}
+              rfbReady={rfbReady}
+              connected={status === 'Connected'}
+              activeWidth={activeWidth}
+              activeHeight={activeHeight}
+              desktopName={desktopName}
+              isEn={isEn}
+            />
           ) : null}
           {((popoutMode && !showPopoutTools) ||
             (streamlinedWorkbenchMode && !showStreamlinedTools)) &&
@@ -3812,17 +4179,16 @@ export function VncCanvasViewer({
                 )}
               </summary>
               <div className="vnc-advanced-details__panel">
-                {rfbReady ? (
-                  <div className="badge-row">
-                    <span
-                      className="badge badge--ok mono"
-                      data-testid="vnc-rfb-telemetry"
-                      title={desktopName ?? undefined}
-                    >
-                      RFB 3.8 · {activeWidth}x{activeHeight} · {rectCount} rects
-                    </span>
-                  </div>
-                ) : null}
+                <VncTelemetryBadge
+                  store={telemetryStore}
+                  rfbReady={rfbReady}
+                  connected={status === 'Connected'}
+                  activeWidth={activeWidth}
+                  activeHeight={activeHeight}
+                  desktopName={desktopName}
+                  isEn={isEn}
+                  wrapInBadgeRow={true}
+                />
                 <div className="field">
                   <label htmlFor={endpointInputId} className="field__label">
                     {t('RFB / WebSocket 端点', 'RFB / WebSocket Endpoint')}
@@ -4150,10 +4516,7 @@ export function VncCanvasViewer({
                   className="pill-btn"
                   aria-pressed={vncInputTranslateEnabled}
                   data-testid="vnc-zh-en-toggle"
-                  onClick={() => {
-                    setVncInputTranslateEnabled((prev) => !prev);
-                    setStagedVncEnglishPreview(null);
-                  }}
+                  onClick={handleToggleVncInputTranslate}
                   title={t(
                     '开启后输入中文按 Enter 生成英文预览，再按 Enter 自动粘贴到虚拟机',
                     'Translate Chinese input to English preview on first Enter, then paste into guest on second Enter',

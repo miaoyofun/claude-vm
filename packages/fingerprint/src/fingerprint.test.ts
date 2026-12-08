@@ -15,22 +15,33 @@ import * as randomMod from './random.js';
 import {
   AUDIO_MODELS_CATALOG,
   COMMON_OPTIONAL_FONTS_POOL,
+  DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
   DISPLAY_PRESETS,
+  EDGE_SAFE_CANVAS_PERTURB_SNIPPET,
   HARDWARE_CATALOG,
   HARDWARE_GPU_TUPLES,
+  OS_PLATFORM_VERSIONS_BY_PERSONA,
   OS_STANDARD_FONTS_BY_PERSONA,
   RESERVED_GUEST_USERS,
+  SAFE_DEVICE_MEMORY_BUCKETS,
   UPPER_ALPHANUM,
   buildChromiumFingerprintArgs,
   buildDeepHardwareParityScript,
+  buildDeepParityRealmBody,
+  buildDeepParityRealmPatchSource,
   buildGuestChromiumMv3Bundle,
+  clampW3cDeviceMemory,
   cloneFingerprintIdentity,
   generateFingerprint,
   generateFingerprintIdentity,
   generateHostname,
   generateLocallyAdministeredMac,
+  perturbEdgeSafeCanvasBuffer,
   randomIntUniform,
   randomStringFromAlphabet,
+  resolvePersonaArchitecture,
+  resolvePersonaPlatformVersion,
+  resolveSafeDeviceMemory,
   rotateFingerprintIdentity,
   selectCoherentHardwareForExplicitHostname,
   selectDeterministicFontAllowlist,
@@ -1715,6 +1726,1315 @@ describe('@claudedeck/fingerprint', () => {
       expect(resB.mem).toBe(4);
       expect(resB.tz).toBe('America/New_York');
       expect(resB.winterOffsetMin).toBe(300);
+    });
+
+    it('covers all 4 AnalyserNode methods, preserves solid-fill canvases, and shares one toString WeakMap across injectMainJs', () => {
+      const fpA = generateFingerprintIdentity({ osPersona: 'linux' });
+      const fpB = generateFingerprintIdentity({ osPersona: 'linux' }, [fpA]);
+
+      const bundleA = buildGuestChromiumMv3Bundle({
+        identity: fpA,
+        timezone: 'Europe/London',
+        locale: 'en-GB',
+        acceptLanguage: 'en-GB,en;q=0.9',
+      });
+      const bundleB = buildGuestChromiumMv3Bundle({
+        identity: fpB,
+        timezone: 'Europe/London',
+        locale: 'en-GB',
+        acceptLanguage: 'en-GB,en;q=0.9',
+      });
+
+      function runMv3AudioAndCanvasChecks(injectMainJs: string) {
+        const guestCtx = vm.createContext({ Intl, Date });
+        vm.runInContext(
+          `
+          globalThis.window = globalThis;
+          class Navigator {}
+          globalThis.Navigator = Navigator;
+          globalThis.navigator = Object.create(Navigator.prototype);
+
+          class Element {
+            getBoundingClientRect() { return { x: 1, y: 2, width: 100, height: 20, left: 1, top: 2, right: 101, bottom: 22 }; }
+            getClientRects() { return [this.getBoundingClientRect()]; }
+          }
+          globalThis.Element = Element;
+
+          class CanvasRenderingContext2D {
+            constructor(pixels) { this._pixels = pixels; }
+            getImageData(x, y, w, h) {
+              return { width: w, height: h, data: new Uint8ClampedArray(this._pixels) };
+            }
+          }
+          globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+
+          class AnalyserNode {
+            getFloatFrequencyData(arr) {
+              for (let i = 0; i < arr.length; i += 1) {
+                arr[i] = i === 0 ? -Infinity : i === 1 ? 0 : -45.5 - i * 0.5;
+              }
+            }
+            getFloatTimeDomainData(arr) {
+              for (let i = 0; i < arr.length; i += 1) {
+                arr[i] = i === 0 ? 0 : Math.sin((i + 1) * 0.2) * 0.75;
+              }
+            }
+            getByteFrequencyData(arr) {
+              for (let i = 0; i < arr.length; i += 1) {
+                arr[i] = i === 0 ? 0 : ((i * 19) % 250) + 2;
+              }
+            }
+            getByteTimeDomainData(arr) {
+              for (let i = 0; i < arr.length; i += 1) {
+                arr[i] = i === 0 ? 128 : ((i * 13) % 100) + 140;
+              }
+            }
+          }
+          globalThis.AnalyserNode = AnalyserNode;
+        `,
+          guestCtx,
+        );
+
+        vm.runInContext(injectMainJs, guestCtx);
+
+        return vm.runInContext(
+          `(() => {
+            const analyser = new AnalyserNode();
+
+            const rawFloatFreq = new Float32Array(32);
+            for (let i = 0; i < 32; i += 1) rawFloatFreq[i] = i === 0 ? -Infinity : i === 1 ? 0 : -45.5 - i * 0.5;
+            const ff1 = new Float32Array(32);
+            const ff2 = new Float32Array(32);
+            analyser.getFloatFrequencyData(ff1);
+            analyser.getFloatFrequencyData(ff2);
+
+            const rawFloatTime = new Float32Array(32);
+            for (let i = 0; i < 32; i += 1) rawFloatTime[i] = i === 0 ? 0 : Math.sin((i + 1) * 0.2) * 0.75;
+            const ft1 = new Float32Array(32);
+            const ft2 = new Float32Array(32);
+            analyser.getFloatTimeDomainData(ft1);
+            analyser.getFloatTimeDomainData(ft2);
+
+            const rawByteFreq = new Uint8Array(32);
+            for (let i = 0; i < 32; i += 1) rawByteFreq[i] = i === 0 ? 0 : ((i * 19) % 250) + 2;
+            const bf1 = new Uint8Array(32);
+            const bf2 = new Uint8Array(32);
+            analyser.getByteFrequencyData(bf1);
+            analyser.getByteFrequencyData(bf2);
+
+            const rawByteTime = new Uint8Array(32);
+            for (let i = 0; i < 32; i += 1) rawByteTime[i] = i === 0 ? 128 : ((i * 13) % 100) + 140;
+            const bt1 = new Uint8Array(32);
+            const bt2 = new Uint8Array(32);
+            analyser.getByteTimeDomainData(bt1);
+            analyser.getByteTimeDomainData(bt2);
+
+            // Solid-fill opaque canvas must remain 100% untouched (defeating solid-fill lie detectors)
+            const solid = new Uint8ClampedArray(16 * 16 * 4);
+            for (let i = 0; i < 16 * 16; i += 1) {
+              solid[i * 4] = 210;
+              solid[i * 4 + 1] = 64;
+              solid[i * 4 + 2] = 128;
+              solid[i * 4 + 3] = 255;
+            }
+            const solidRead = Array.from(new CanvasRenderingContext2D(solid).getImageData(0, 0, 16, 16).data);
+
+            const brandErrors = [];
+            for (const methodName of [
+              'getFloatFrequencyData',
+              'getFloatTimeDomainData',
+              'getByteFrequencyData',
+              'getByteTimeDomainData',
+            ]) {
+              try {
+                AnalyserNode.prototype[methodName].call({}, new Uint8Array(8));
+                brandErrors.push(methodName + ':NO_THROW');
+              } catch (err) {
+                brandErrors.push(err instanceof TypeError ? err.message : String(err));
+              }
+            }
+
+            return {
+              rawFloatFreq: Array.from(rawFloatFreq),
+              ff1: Array.from(ff1),
+              ff2: Array.from(ff2),
+              rawFloatTime: Array.from(rawFloatTime),
+              ft1: Array.from(ft1),
+              ft2: Array.from(ft2),
+              rawByteFreq: Array.from(rawByteFreq),
+              bf1: Array.from(bf1),
+              bf2: Array.from(bf2),
+              rawByteTime: Array.from(rawByteTime),
+              bt1: Array.from(bt1),
+              bt2: Array.from(bt2),
+              solidOrig: Array.from(solid),
+              solidRead,
+              brandErrors,
+              mem: navigator.deviceMemory,
+              toStringChecks: {
+                rect: Element.prototype.getBoundingClientRect.toString(),
+                dtf: Intl.DateTimeFormat.toString(),
+                ff: AnalyserNode.prototype.getFloatFrequencyData.toString(),
+                ft: AnalyserNode.prototype.getFloatTimeDomainData.toString(),
+                bf: AnalyserNode.prototype.getByteFrequencyData.toString(),
+                bt: AnalyserNode.prototype.getByteTimeDomainData.toString(),
+              },
+            };
+          })()`,
+          guestCtx,
+        );
+      }
+
+      const resA = runMv3AudioAndCanvasChecks(bundleA.injectMainJs);
+      const resB = runMv3AudioAndCanvasChecks(bundleB.injectMainJs);
+
+      // Default deviceMemory strictly respects W3C [4, 8] cap
+      expect([4, 8]).toContain(resA.mem);
+      expect([4, 8]).toContain(resB.mem);
+
+      // All 4 AnalyserNode methods: deterministic, perturbed vs raw, silent samples preserved
+      expect(resA.ff1).toEqual(resA.ff2);
+      expect(resA.ff1).not.toEqual(resA.rawFloatFreq);
+      expect(resA.ff1[0]).toBe(-Infinity);
+      expect(resA.ff1[1]).toBe(0);
+      expect(resA.ff1).not.toEqual(resB.ff1);
+
+      expect(resA.ft1).toEqual(resA.ft2);
+      expect(resA.ft1).not.toEqual(resA.rawFloatTime);
+      expect(resA.ft1[0]).toBe(0);
+      expect(resA.ft1).not.toEqual(resB.ft1);
+
+      expect(resA.bf1).toEqual(resA.bf2);
+      expect(resA.bf1).not.toEqual(resA.rawByteFreq);
+      expect(resA.bf1[0]).toBe(0);
+
+      expect(resA.bt1).toEqual(resA.bt2);
+      expect(resA.bt1).not.toEqual(resA.rawByteTime);
+      expect(resA.bt1[0]).toBe(128);
+
+      // WebIDL brand checks throw TypeError: Illegal invocation on invalid receivers
+      expect(resA.brandErrors).toEqual([
+        'Illegal invocation',
+        'Illegal invocation',
+        'Illegal invocation',
+        'Illegal invocation',
+      ]);
+
+      // Solid-fill canvas is 100% untouched
+      expect(resA.solidRead).toEqual(resA.solidOrig);
+
+      // Single unified Function.prototype.toString WeakMap across deepHardwareScript + guestCompanionScript
+      expect(resA.toStringChecks).toEqual({
+        rect: 'function getBoundingClientRect() { [native code] }',
+        dtf: 'function DateTimeFormat() { [native code] }',
+        ff: 'function getFloatFrequencyData() { [native code] }',
+        ft: 'function getFloatTimeDomainData() { [native code] }',
+        bf: 'function getByteFrequencyData() { [native code] }',
+        bt: 'function getByteTimeDomainData() { [native code] }',
+      });
+    });
+  });
+
+  describe('v0.3.0 2026 Client-Hints helpers, deviceMemory cap, and Lie-Detector defenses', () => {
+    it('resolves deterministic 2026 platformVersion values for macOS, Windows, and Linux without Math.random', () => {
+      const spy = vi.spyOn(Math, 'random');
+      try {
+        const expectedByPersona: Record<OsPersona, readonly string[]> = {
+          macos: ['15.2.0', '15.3.1', '15.4.0', '15.4.1', '15.5.0'],
+          windows: ['15.0.0', '19.0.0'],
+          linux: ['6.8.0', '6.11.0', '6.12.0'],
+        };
+
+        expect(OS_PLATFORM_VERSIONS_BY_PERSONA).toEqual(expectedByPersona);
+
+        for (const persona of ['macos', 'windows', 'linux'] as const) {
+          const observed = new Set<string>();
+          for (let i = 0; i < 128; i += 1) {
+            const seed = `profile-seed-${i}`;
+            const v1 = resolvePersonaPlatformVersion(persona, seed);
+            const v2 = resolvePersonaPlatformVersion(persona, seed);
+            expect(v1).toBe(v2);
+            expect(expectedByPersona[persona]).toContain(v1);
+            observed.add(v1);
+          }
+          expect(observed.size).toBe(expectedByPersona[persona].length);
+        }
+
+        expect(() =>
+          resolvePersonaPlatformVersion('solaris' as unknown as OsPersona, 'seed-1'),
+        ).toThrow();
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('derives persona architecture strictly from osPersona & HardwareGpuTuple without leaking host process.arch', () => {
+      // Every catalog tuple maps to its expected architecture regardless of host CPU arch
+      for (const tuple of HARDWARE_GPU_TUPLES) {
+        const info = resolvePersonaArchitecture(tuple.osPersona, tuple);
+        expect(info.bitness).toBe('64');
+        expect(info.model).toBe('');
+        if (tuple.osPersona === 'macos') {
+          expect(info.architecture).toBe('arm');
+        } else {
+          expect(info.architecture).toBe('x86');
+        }
+      }
+
+      // Defaults when hardwareGpuTuple is omitted
+      expect(resolvePersonaArchitecture('macos')).toEqual({
+        architecture: 'arm',
+        bitness: '64',
+        model: '',
+      });
+      expect(resolvePersonaArchitecture('windows')).toEqual({
+        architecture: 'x86',
+        bitness: '64',
+        model: '',
+      });
+      expect(resolvePersonaArchitecture('linux')).toEqual({
+        architecture: 'x86',
+        bitness: '64',
+        model: '',
+      });
+
+      // Hypothetical Intel GPU tuple on macOS resolves to x86, not host arch
+      const intelTuple = HARDWARE_GPU_TUPLES.find((t) => t.id === 'windows-intel-iris-xe')!;
+      expect(
+        resolvePersonaArchitecture('macos', {
+          ...intelTuple,
+          osPersona: 'macos',
+        }),
+      ).toEqual({
+        architecture: 'x86',
+        bitness: '64',
+        model: '',
+      });
+    });
+
+    it('enforces W3C Device Memory cap (<= 8, default [4, 8], never 16)', () => {
+      expect(SAFE_DEVICE_MEMORY_BUCKETS).toEqual([4, 8]);
+      expect(clampW3cDeviceMemory(0.1)).toBe(0.25);
+      expect(clampW3cDeviceMemory(0.5)).toBe(0.5);
+      expect(clampW3cDeviceMemory(1)).toBe(1);
+      expect(clampW3cDeviceMemory(2)).toBe(2);
+      expect(clampW3cDeviceMemory(4)).toBe(4);
+      expect(clampW3cDeviceMemory(8)).toBe(8);
+      expect(clampW3cDeviceMemory(16)).toBe(8);
+      expect(clampW3cDeviceMemory(32)).toBe(8);
+      expect(clampW3cDeviceMemory(64)).toBe(8);
+      expect(() => clampW3cDeviceMemory(0)).toThrow(RangeError);
+      expect(() => clampW3cDeviceMemory(-4)).toThrow(RangeError);
+      expect(() => clampW3cDeviceMemory(Number.NaN)).toThrow(RangeError);
+
+      const seenDefaults = new Set<number>();
+      for (let i = 0; i < 64; i += 1) {
+        const mem = resolveSafeDeviceMemory(`mem-seed-${i}`);
+        expect(mem).toBeLessThanOrEqual(8);
+        expect([4, 8]).toContain(mem);
+        seenDefaults.add(mem);
+      }
+      expect(seenDefaults).toEqual(new Set([4, 8]));
+      expect(resolveSafeDeviceMemory('mem-seed-1', 16)).toBe(8);
+      expect(resolveSafeDeviceMemory('mem-seed-1', 4)).toBe(4);
+    });
+
+    it('enforces WebGPU GPUAdapterInfo prototype accessors (0 own props, adapter.info === device.adapterInfo, zero host GPU leak) and WebIDL Illegal invocation brand checks', () => {
+      const m4MachineId = (() => {
+        for (let i = 0; i < 512; i += 1) {
+          const id = `gpu-m4-${i}`;
+          if (selectDeterministicHardwareGpuTuple(id, 'macos').id === 'macos-apple-m4') {
+            return id;
+          }
+        }
+        throw new Error('Could not find macos-apple-m4 seed');
+      })();
+
+      const ctx = vm.createContext({ DOMException });
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+
+        class WebGLRenderingContext {
+          getParameter(pname) {
+            if (!(this instanceof WebGLRenderingContext)) throw new TypeError('Illegal invocation');
+            return pname === 0x1f02 ? 'WebGL 1.0' : null;
+          }
+          getSupportedExtensions() {
+            if (!(this instanceof WebGLRenderingContext)) throw new TypeError('Illegal invocation');
+            return ['WEBGL_debug_renderer_info', 'WEBGL_compressed_texture_astc'];
+          }
+          getExtension() {
+            if (!(this instanceof WebGLRenderingContext)) throw new TypeError('Illegal invocation');
+            return null;
+          }
+        }
+
+        class WebGL2RenderingContext {
+          getParameter(pname) {
+            if (!(this instanceof WebGL2RenderingContext)) throw new TypeError('Illegal invocation');
+            return pname === 0x1f02 ? 'WebGL 2.0' : null;
+          }
+          getSupportedExtensions() {
+            if (!(this instanceof WebGL2RenderingContext)) throw new TypeError('Illegal invocation');
+            return ['WEBGL_debug_renderer_info', 'WEBGL_compressed_texture_astc'];
+          }
+          getExtension() {
+            if (!(this instanceof WebGL2RenderingContext)) throw new TypeError('Illegal invocation');
+            return null;
+          }
+        }
+
+        class GPUSupportedFeatures {}
+        class GPUSupportedLimits {}
+        class GPUAdapterInfo {
+          get vendor() {
+            if (!(this instanceof GPUAdapterInfo)) throw new TypeError('Illegal invocation');
+            return 'HOST_NVIDIA_LEAK';
+          }
+          get architecture() {
+            if (!(this instanceof GPUAdapterInfo)) throw new TypeError('Illegal invocation');
+            return 'HOST_ADA_LEAK';
+          }
+          get device() {
+            if (!(this instanceof GPUAdapterInfo)) throw new TypeError('Illegal invocation');
+            return 'RTX 4090 SUPER HOST LEAK';
+          }
+          get description() {
+            if (!(this instanceof GPUAdapterInfo)) throw new TypeError('Illegal invocation');
+            return 'Host Physical GPU 0x2684';
+          }
+        }
+
+        class GPUAdapter {
+          get features() {
+            if (!(this instanceof GPUAdapter)) throw new TypeError('Illegal invocation');
+            return new Set();
+          }
+          get limits() {
+            if (!(this instanceof GPUAdapter)) throw new TypeError('Illegal invocation');
+            return { maxBindGroups: 4 };
+          }
+          get info() {
+            if (!(this instanceof GPUAdapter)) throw new TypeError('Illegal invocation');
+            return {
+              vendor: 'HOST_NVIDIA_LEAK',
+              architecture: 'HOST_ADA_LEAK',
+              device: 'RTX 4090 SUPER HOST LEAK',
+              description: 'Host Physical GPU 0x2684',
+              subgroupMinSize: 32,
+              subgroupMaxSize: 32,
+            };
+          }
+        }
+
+        class GPUDevice {
+          get features() {
+            if (!(this instanceof GPUDevice)) throw new TypeError('Illegal invocation');
+            return new Set();
+          }
+          get limits() {
+            if (!(this instanceof GPUDevice)) throw new TypeError('Illegal invocation');
+            return { maxBindGroups: 4 };
+          }
+          get adapterInfo() {
+            if (!(this instanceof GPUDevice)) throw new TypeError('Illegal invocation');
+            return {
+              vendor: 'HOST_NVIDIA_LEAK',
+              architecture: 'HOST_ADA_LEAK',
+              device: 'RTX 4090 SUPER HOST LEAK',
+              description: 'Host Physical GPU 0x2684',
+              subgroupMinSize: 32,
+              subgroupMaxSize: 32,
+            };
+          }
+        }
+
+        globalThis.WebGLRenderingContext = WebGLRenderingContext;
+        globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+        globalThis.GPUSupportedFeatures = GPUSupportedFeatures;
+        globalThis.GPUSupportedLimits = GPUSupportedLimits;
+        globalThis.GPUAdapterInfo = GPUAdapterInfo;
+        globalThis.GPUAdapter = GPUAdapter;
+        globalThis.GPUDevice = GPUDevice;
+      `,
+        ctx,
+      );
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: m4MachineId,
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctx,
+      );
+
+      const res = vm.runInContext(
+        `(() => {
+          const adapter = new GPUAdapter();
+          const device = new GPUDevice();
+          const gl1 = new WebGLRenderingContext();
+          const gl2 = new WebGL2RenderingContext();
+
+          const aInfo = adapter.info;
+          const dInfo = device.adapterInfo;
+
+          const captureIllegal = (fn) => {
+            try {
+              fn();
+              return 'NO_THROW';
+            } catch (err) {
+              return (err instanceof TypeError ? 'TypeError:' : 'Other:') + err.message;
+            }
+          };
+
+          return {
+            sameInfoRef: aInfo === dInfo,
+            infoInstanceof: aInfo instanceof GPUAdapterInfo,
+            ownPropNamesAdapterInfo: Object.getOwnPropertyNames(aInfo),
+            ownPropNamesDeviceInfo: Object.getOwnPropertyNames(dInfo),
+            ownSymbolsAdapterInfo: Object.getOwnPropertySymbols(aInfo).length,
+            fields: {
+              vendor: aInfo.vendor,
+              architecture: aInfo.architecture,
+              device: aInfo.device,
+              description: aInfo.description,
+              subgroupMinSize: aInfo.subgroupMinSize,
+              subgroupMaxSize: aInfo.subgroupMaxSize,
+              isFallbackAdapter: aInfo.isFallbackAdapter,
+            },
+            protoGetterToStrings: {
+              vendor: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'vendor').get.toString(),
+              architecture: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'architecture').get.toString(),
+              device: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'device').get.toString(),
+              description: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'description').get.toString(),
+              subgroupMinSize: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'subgroupMinSize').get.toString(),
+              subgroupMaxSize: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'subgroupMaxSize').get.toString(),
+              isFallbackAdapter: Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'isFallbackAdapter').get.toString(),
+              adapterInfoGetter: Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'info').get.toString(),
+              deviceAdapterInfoGetter: Object.getOwnPropertyDescriptor(GPUDevice.prototype, 'adapterInfo').get.toString(),
+            },
+            brandChecks: {
+              gl1BadObj: captureIllegal(() => WebGLRenderingContext.prototype.getParameter.call({}, 0x9245)),
+              gl1Proto: captureIllegal(() => WebGLRenderingContext.prototype.getParameter.call(WebGLRenderingContext.prototype, 0x9245)),
+              gl1WithGl2: captureIllegal(() => WebGLRenderingContext.prototype.getParameter.call(gl2, 0x9245)),
+              gl2BadObj: captureIllegal(() => WebGL2RenderingContext.prototype.getParameter.call({}, 0x9246)),
+              gl2WithGl1: captureIllegal(() => WebGL2RenderingContext.prototype.getParameter.call(gl1, 0x9246)),
+              adapterInfoBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'info').get.call({})),
+              adapterFeaturesBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'features').get.call(GPUAdapter.prototype)),
+              adapterLimitsBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'limits').get.call(device)),
+              deviceAdapterInfoBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUDevice.prototype, 'adapterInfo').get.call({})),
+              deviceFeaturesBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUDevice.prototype, 'features').get.call(adapter)),
+              deviceLimitsBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUDevice.prototype, 'limits').get.call(null)),
+              adapterInfoProtoVendorBad: captureIllegal(() => Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'vendor').get.call({})),
+            },
+            validGl1Vendor: gl1.getParameter(0x9245),
+            validGl2Renderer: gl2.getParameter(0x9246),
+          };
+        })()`,
+        ctx,
+      );
+
+      expect(res.sameInfoRef).toBe(true);
+      expect(res.infoInstanceof).toBe(true);
+      expect(res.ownPropNamesAdapterInfo).toEqual([]);
+      expect(res.ownPropNamesDeviceInfo).toEqual([]);
+      expect(res.ownSymbolsAdapterInfo).toBe(0);
+      expect(res.fields).toEqual({
+        vendor: 'apple',
+        architecture: 'metal-3',
+        device: '',
+        description: '',
+        subgroupMinSize: 4,
+        subgroupMaxSize: 64,
+        isFallbackAdapter: false,
+      });
+
+      expect(res.protoGetterToStrings).toEqual({
+        vendor: 'function get vendor() { [native code] }',
+        architecture: 'function get architecture() { [native code] }',
+        device: 'function get device() { [native code] }',
+        description: 'function get description() { [native code] }',
+        subgroupMinSize: 'function get subgroupMinSize() { [native code] }',
+        subgroupMaxSize: 'function get subgroupMaxSize() { [native code] }',
+        isFallbackAdapter: 'function get isFallbackAdapter() { [native code] }',
+        adapterInfoGetter: 'function get info() { [native code] }',
+        deviceAdapterInfoGetter: 'function get adapterInfo() { [native code] }',
+      });
+
+      for (const outcome of Object.values(res.brandChecks)) {
+        expect(outcome).toBe('TypeError:Illegal invocation');
+      }
+
+      expect(res.validGl1Vendor).toBe('Google Inc. (Apple)');
+      expect(res.validGl2Renderer).toContain('Apple M4');
+    });
+
+    it('derives Element.getBoundingClientRect() as exact bounding union of perturbed getClientRects() boxes', () => {
+      const ctx = vm.createContext({});
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+        class DOMRect {
+          constructor(x = 0, y = 0, width = 0, height = 0) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+          }
+          get left() { return Math.min(this.x, this.x + this.width); }
+          get top() { return Math.min(this.y, this.y + this.height); }
+          get right() { return Math.max(this.x, this.x + this.width); }
+          get bottom() { return Math.max(this.y, this.y + this.height); }
+        }
+        class DOMRectList {}
+        class Element {
+          constructor(tagName, boxes) {
+            this.tagName = tagName;
+            this.className = 'card-title';
+            this.childNodes = [1];
+            this._boxes = boxes;
+          }
+          getBoundingClientRect() {
+            const minL = Math.min(...this._boxes.map((b) => b.left));
+            const minT = Math.min(...this._boxes.map((b) => b.top));
+            const maxR = Math.max(...this._boxes.map((b) => b.right));
+            const maxB = Math.max(...this._boxes.map((b) => b.bottom));
+            return new DOMRect(minL, minT, maxR - minL, maxB - minT);
+          }
+          getClientRects() {
+            const list = Object.create(DOMRectList.prototype);
+            this._boxes.forEach((b, i) => { list[i] = b; });
+            list.length = this._boxes.length;
+            list.item = (i) => this._boxes[i] || null;
+            return list;
+          }
+        }
+        globalThis.DOMRect = DOMRect;
+        globalThis.DOMRectList = DOMRectList;
+        globalThis.Element = Element;
+      `,
+        ctx,
+      );
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: 'abcdef0123456789abcdef0123456789',
+          osPersona: 'windows',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctx,
+      );
+
+      const res = vm.runInContext(
+        `(() => {
+          const singleEl = new Element('DIV', [new DOMRect(15.5, 42.25, 248.75, 36.5)]);
+          const singleBounding = singleEl.getBoundingClientRect();
+          const singleFirst = singleEl.getClientRects()[0];
+
+          const multiEl = new Element('SPAN', [
+            new DOMRect(20, 100, 140, 18),
+            new DOMRect(10, 120, 260, 18),
+            new DOMRect(10, 140, 95, 18),
+          ]);
+          const multiRects = Array.from(multiEl.getClientRects());
+          const multiBounding = multiEl.getBoundingClientRect();
+
+          const expectedMinLeft = Math.min(...multiRects.map((r) => r.left));
+          const expectedMinTop = Math.min(...multiRects.map((r) => r.top));
+          const expectedMaxRight = Math.max(...multiRects.map((r) => r.right));
+          const expectedMaxBottom = Math.max(...multiRects.map((r) => r.bottom));
+
+          return {
+            singleWidthExact: singleBounding.width === singleFirst.width,
+            singleHeightExact: singleBounding.height === singleFirst.height,
+            singleLeftExact: singleBounding.left === singleFirst.left,
+            singleTopExact: singleBounding.top === singleFirst.top,
+            singleRightExact: singleBounding.right === singleFirst.right,
+            singleBottomExact: singleBounding.bottom === singleFirst.bottom,
+            singleDistinctObj: singleBounding !== singleFirst,
+            singlePerturbed: Math.abs(singleBounding.width - 248.75) >= 1e-4,
+            multiLeftExact: multiBounding.left === expectedMinLeft,
+            multiTopExact: multiBounding.top === expectedMinTop,
+            multiWidthExact: multiBounding.width === expectedMaxRight - expectedMinLeft,
+            multiHeightExact: multiBounding.height === expectedMaxBottom - expectedMinTop,
+            multiRightExact: multiBounding.right === multiBounding.x + multiBounding.width,
+            multiBottomExact: multiBounding.bottom === multiBounding.y + multiBounding.height,
+          };
+        })()`,
+        ctx,
+      );
+
+      expect(res.singleWidthExact).toBe(true);
+      expect(res.singleHeightExact).toBe(true);
+      expect(res.singleLeftExact).toBe(true);
+      expect(res.singleTopExact).toBe(true);
+      expect(res.singleRightExact).toBe(true);
+      expect(res.singleBottomExact).toBe(true);
+      expect(res.singleDistinctObj).toBe(true);
+      expect(res.singlePerturbed).toBe(true);
+
+      expect(res.multiLeftExact).toBe(true);
+      expect(res.multiTopExact).toBe(true);
+      expect(res.multiWidthExact).toBe(true);
+      expect(res.multiHeightExact).toBe(true);
+      expect(res.multiRightExact).toBe(true);
+      expect(res.multiBottomExact).toBe(true);
+    });
+
+    it('shares Function.prototype.toString WeakMap across top window and child iframe via buildDeepParityRealmPatchSource, buildDeepParityRealmBody, and standalone covert rendezvous', () => {
+      const parityOptions = {
+        machineId: '00112233445566778899aabbccddeeff',
+        osPersona: 'macos' as const,
+        webglPolicy: 'native' as const,
+        canvasPolicy: 'native' as const,
+      };
+
+      function makeMinimalDomRealm() {
+        const c = vm.createContext({ DOMException });
+        const win = vm.runInContext(
+          `
+          globalThis.window = globalThis;
+          class DOMRect {
+            constructor(x = 0, y = 0, w = 0, h = 0) { this.x = x; this.y = y; this.width = w; this.height = h; }
+            get left() { return this.x; }
+            get top() { return this.y; }
+            get right() { return this.x + this.width; }
+            get bottom() { return this.y + this.height; }
+          }
+          class DOMRectList {}
+          class Element {
+            constructor() { this.tagName = 'DIV'; this.className = 'box'; this.childNodes = []; }
+            getBoundingClientRect() { return new DOMRect(10, 10, 100, 40); }
+            getClientRects() {
+              const list = Object.create(DOMRectList.prototype);
+              list[0] = new DOMRect(10, 10, 100, 40);
+              list.length = 1;
+              list.item = (i) => (i === 0 ? list[0] : null);
+              return list;
+            }
+          }
+          class GPUAdapterInfo {}
+          class GPUAdapter {
+            get features() { return new Set(); }
+            get limits() { return {}; }
+            get info() { return { vendor: 'LEAK', device: 'HOST_LEAK', description: 'HOST_LEAK' }; }
+          }
+          class GPUDevice {
+            get features() { return new Set(); }
+            get limits() { return {}; }
+            get adapterInfo() { return { vendor: 'LEAK', device: 'HOST_LEAK', description: 'HOST_LEAK' }; }
+          }
+          globalThis.DOMRect = DOMRect;
+          globalThis.DOMRectList = DOMRectList;
+          globalThis.Element = Element;
+          globalThis.GPUAdapterInfo = GPUAdapterInfo;
+          globalThis.GPUAdapter = GPUAdapter;
+          globalThis.GPUDevice = GPUDevice;
+          globalThis;
+        `,
+          c,
+        );
+        return { ctx: c, win };
+      }
+
+      // 1. patchDeepParityForRealm via buildDeepParityRealmPatchSource inside simulated patchRealm(G)
+      const topRealm = makeMinimalDomRealm();
+      const iframeRealm = makeMinimalDomRealm();
+      topRealm.win.__iframeWin = iframeRealm.win;
+      iframeRealm.win.top = topRealm.win;
+      iframeRealm.win.parent = topRealm.win;
+
+      const patchSource = buildDeepParityRealmPatchSource(parityOptions);
+      const patchRealmResult = vm.runInContext(
+        `(() => {
+          const maskedNativeFns = new WeakMap();
+          const patchDeepParityForRealm = ${patchSource};
+
+          function patchRealm(G) {
+            const RObject = G.Object;
+            const RFunction = G.Function;
+            const origToString = RFunction.prototype.toString;
+            const markAsNative = (fn, name, expectedLength) => {
+              if (RObject.getPrototypeOf(fn) !== RFunction.prototype) {
+                RObject.setPrototypeOf(fn, RFunction.prototype);
+              }
+              RObject.defineProperty(fn, 'name', { value: name, writable: false, enumerable: false, configurable: true });
+              if (typeof expectedLength === 'number') {
+                RObject.defineProperty(fn, 'length', { value: expectedLength, writable: false, enumerable: false, configurable: true });
+              }
+              maskedNativeFns.set(fn, 'function ' + name + '() { [native code] }');
+              return fn;
+            };
+            const patchedToString = {
+              toString() {
+                if (typeof this === 'function' && maskedNativeFns.has(this)) {
+                  return maskedNativeFns.get(this);
+                }
+                return Reflect.apply(origToString, this, arguments);
+              },
+            }.toString;
+            markAsNative(patchedToString, 'toString', 0);
+            RObject.defineProperty(RFunction.prototype, 'toString', {
+              value: patchedToString,
+              writable: true,
+              enumerable: false,
+              configurable: true,
+            });
+            patchDeepParityForRealm(G, markAsNative, maskedNativeFns);
+            // Calling twice must be idempotent (no double perturbation)
+            patchDeepParityForRealm(G, markAsNative, maskedNativeFns);
+          }
+
+          patchRealm(globalThis);
+          patchRealm(globalThis.__iframeWin);
+
+          const iw = globalThis.__iframeWin;
+          const topEl = new Element();
+          const iframeEl = new iw.Element();
+          const iframeAdapter = new iw.GPUAdapter();
+          const iframeDevice = new iw.GPUDevice();
+
+          return {
+            iframeToStringOnTopRect: iw.Function.prototype.toString.call(Element.prototype.getBoundingClientRect),
+            topToStringOnIframeRect: Function.prototype.toString.call(iw.Element.prototype.getBoundingClientRect),
+            iframeRectInstanceofIframeFn: iw.Element.prototype.getBoundingClientRect instanceof iw.Function,
+            iframeSingleBoxConsistent: iframeEl.getBoundingClientRect().width === iframeEl.getClientRects()[0].width,
+            topAndIframeWidthsMatch: topEl.getBoundingClientRect().width === iframeEl.getBoundingClientRect().width,
+            iframeAdapterEqualsDeviceInfo: iframeAdapter.info === iframeDevice.adapterInfo,
+            iframeAdapterInfoZeroOwnProps: iw.Object.getOwnPropertyNames(iframeAdapter.info).length,
+            iframeAdapterDeviceEmpty: iframeAdapter.info.device,
+          };
+        })()`,
+        topRealm.ctx,
+      );
+
+      expect(patchRealmResult.iframeToStringOnTopRect).toBe(
+        'function getBoundingClientRect() { [native code] }',
+      );
+      expect(patchRealmResult.topToStringOnIframeRect).toBe(
+        'function getBoundingClientRect() { [native code] }',
+      );
+      expect(patchRealmResult.iframeRectInstanceofIframeFn).toBe(true);
+      expect(patchRealmResult.iframeSingleBoxConsistent).toBe(true);
+      expect(patchRealmResult.topAndIframeWidthsMatch).toBe(true);
+      expect(patchRealmResult.iframeAdapterEqualsDeviceInfo).toBe(true);
+      expect(patchRealmResult.iframeAdapterInfoZeroOwnProps).toBe(0);
+      expect(patchRealmResult.iframeAdapterDeviceEmpty).toBe('');
+
+      // 2. buildDeepParityRealmBody inlined directly into a patchRealm(G) with colliding local identifiers
+      const inlineTop = makeMinimalDomRealm();
+      const inlineBody = buildDeepParityRealmBody(parityOptions);
+      const inlineRes = vm.runInContext(
+        `(() => {
+          const maskedNativeFns = new WeakMap();
+          function patchRealm(G) {
+            const RObject = G.Object;
+            const RFunction = G.Function;
+            const RTypeError = G.TypeError;
+            const markAsNative = (fn, name, len) => {
+              RObject.defineProperty(fn, 'name', { value: name, configurable: true });
+              if (typeof len === 'number') RObject.defineProperty(fn, 'length', { value: len, configurable: true });
+              maskedNativeFns.set(fn, 'function ' + name + '() { [native code] }');
+              return fn;
+            };
+            ${inlineBody}
+            return typeof RTypeError === 'function';
+          }
+          const ok = patchRealm(globalThis);
+          return {
+            ok,
+            rectMasked: maskedNativeFns.get(Element.prototype.getBoundingClientRect),
+          };
+        })()`,
+        inlineTop.ctx,
+      );
+      expect(inlineRes.ok).toBe(true);
+      expect(inlineRes.rectMasked).toBe('function getBoundingClientRect() { [native code] }');
+
+      // 3. Standalone buildDeepHardwareParityScript on top + iframe automatically joins shared WeakMap with 0 symbol properties on window
+      const standaloneTop = makeMinimalDomRealm();
+      const standaloneIframe = makeMinimalDomRealm();
+      standaloneIframe.win.top = standaloneTop.win;
+      standaloneIframe.win.parent = standaloneTop.win;
+      standaloneTop.win.__iframeWin = standaloneIframe.win;
+
+      const standaloneScript = buildDeepHardwareParityScript(parityOptions);
+      vm.runInContext(standaloneScript, standaloneTop.ctx);
+      vm.runInContext(standaloneScript, standaloneIframe.ctx);
+
+      const standaloneRes = vm.runInContext(
+        `(() => {
+          const iw = globalThis.__iframeWin;
+          return {
+            topSymbolsCount: Object.getOwnPropertySymbols(globalThis).length,
+            iframeSymbolsCount: iw.Object.getOwnPropertySymbols(iw).length,
+            iframeToStringOnTopRect: iw.Function.prototype.toString.call(Element.prototype.getBoundingClientRect),
+            topToStringOnIframeRect: Function.prototype.toString.call(iw.Element.prototype.getBoundingClientRect),
+          };
+        })()`,
+        standaloneTop.ctx,
+      );
+      expect(standaloneRes.topSymbolsCount).toBe(0);
+      expect(standaloneRes.iframeSymbolsCount).toBe(0);
+      expect(standaloneRes.iframeToStringOnTopRect).toBe(
+        'function getBoundingClientRect() { [native code] }',
+      );
+      expect(standaloneRes.topToStringOnIframeRect).toBe(
+        'function getBoundingClientRect() { [native code] }',
+      );
+
+      // 4. Pre-existing globalThis[Symbol.for('__claudedeck_native_fn_map__')] WeakMap is joined cleanly
+      const preMapRealm = makeMinimalDomRealm();
+      const preSharedMap = new WeakMap<object, string>();
+      preMapRealm.win[Symbol.for(DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL)] = preSharedMap;
+      vm.runInContext(standaloneScript, preMapRealm.ctx);
+      const hookedRectFn = vm.runInContext('Element.prototype.getBoundingClientRect', preMapRealm.ctx);
+      expect(preSharedMap.get(hookedRectFn)).toBe(
+        'function getBoundingClientRect() { [native code] }',
+      );
+    });
+
+    it('EDGE_SAFE_CANVAS_PERTURB_SNIPPET and perturbEdgeSafeCanvasBuffer only perturb edge pixels and leave blank & solid-fill canvases 100% untouched', () => {
+      // 1. Blank transparent 16x16 canvas -> 0 pixels changed
+      const blank = new Uint8ClampedArray(16 * 16 * 4);
+      expect(perturbEdgeSafeCanvasBuffer(blank, 16, 16, 'seed-alpha')).toBe(0);
+      expect(blank.every((b) => b === 0)).toBe(true);
+
+      // 2. Solid-fill opaque 32x32 canvas -> 0 pixels changed (defeats solid-fill lie detectors)
+      const solid = new Uint8ClampedArray(32 * 32 * 4);
+      for (let i = 0; i < 32 * 32; i += 1) {
+        solid[i * 4] = 180;
+        solid[i * 4 + 1] = 42;
+        solid[i * 4 + 2] = 99;
+        solid[i * 4 + 3] = 255;
+      }
+      const solidSnapshot = new Uint8ClampedArray(solid);
+      expect(perturbEdgeSafeCanvasBuffer(solid, 32, 32, 'seed-alpha')).toBe(0);
+      expect(solid).toEqual(solidSnapshot);
+
+      // 3. 32x32 white canvas with a 16x16 solid blue square at (8..23, 8..23):
+      //    interior of square (9..22, 9..22) & outer flat white must be 100% untouched;
+      //    only 1px boundary pixels may change by ±1 on one RGB channel (never alpha).
+      const framed = new Uint8ClampedArray(32 * 32 * 4);
+      for (let y = 0; y < 32; y += 1) {
+        for (let x = 0; x < 32; x += 1) {
+          const base = (y * 32 + x) * 4;
+          const inside = x >= 8 && x < 24 && y >= 8 && y < 24;
+          framed[base] = inside ? 20 : 255;
+          framed[base + 1] = inside ? 80 : 255;
+          framed[base + 2] = inside ? 220 : 255;
+          framed[base + 3] = 255;
+        }
+      }
+      const framedOrig = new Uint8ClampedArray(framed);
+      const framedForSnippet = new Uint8ClampedArray(framed);
+      const changedCount = perturbEdgeSafeCanvasBuffer(framed, 32, 32, 'seed-alpha');
+      expect(changedCount).toBeGreaterThan(0);
+
+      for (let y = 0; y < 32; y += 1) {
+        for (let x = 0; x < 32; x += 1) {
+          const base = (y * 32 + x) * 4;
+          // Alpha channel is never touched
+          expect(framed[base + 3]).toBe(255);
+
+          const isStrictInterior = x >= 9 && x <= 22 && y >= 9 && y <= 22;
+          const isFarBackground = x <= 6 || x >= 25 || y <= 6 || y >= 25;
+          if (isStrictInterior || isFarBackground) {
+            expect(framed[base]).toBe(framedOrig[base]);
+            expect(framed[base + 1]).toBe(framedOrig[base + 1]);
+            expect(framed[base + 2]).toBe(framedOrig[base + 2]);
+          } else {
+            // Even on edge pixels, delta per RGB channel is at most 1
+            expect(Math.abs(framed[base]! - framedOrig[base]!)).toBeLessThanOrEqual(1);
+            expect(Math.abs(framed[base + 1]! - framedOrig[base + 1]!)).toBeLessThanOrEqual(1);
+            expect(Math.abs(framed[base + 2]! - framedOrig[base + 2]!)).toBeLessThanOrEqual(1);
+          }
+        }
+      }
+
+      // Verify JS snippet produces byte-for-byte identical output to TS helper
+      const snippetCtx = vm.createContext({ buf: framedForSnippet });
+      const snippetChanged = vm.runInContext(
+        `${EDGE_SAFE_CANVAS_PERTURB_SNIPPET}\nperturbEdgeSafeImageData(buf, 32, 32, 0, 0, 'seed-alpha', false);`,
+        snippetCtx,
+      );
+      expect(snippetChanged).toBe(changedCount);
+      expect(framedForSnippet).toEqual(framed);
+    });
+
+    it('enforces genuine WebIDL brand checks against Object.create(Proto) forgery and keeps 0 own properties on adapter.features & adapter.limits', async () => {
+      const m4MachineId = (() => {
+        for (let i = 0; i < 512; i += 1) {
+          const id = `brand-m4-${i}`;
+          if (selectDeterministicHardwareGpuTuple(id, 'macos').id === 'macos-apple-m4') {
+            return id;
+          }
+        }
+        throw new Error('Could not find macos-apple-m4 seed');
+      })();
+
+      // 1. Realm with full WebGPU prototypes & Blink-like internal slot checks on WebGL/WebGPU
+      const ctx = vm.createContext({ DOMException });
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+        const genuineGl1 = new WeakSet();
+        const genuineGl2 = new WeakSet();
+        const genuineLimits = new WeakMap();
+        const genuineAdapters = new WeakSet();
+        const genuineDevices = new WeakSet();
+
+        class WebGLRenderingContext {
+          constructor() { genuineGl1.add(this); }
+          getParameter(pname) {
+            if (!genuineGl1.has(this)) throw new TypeError('Illegal invocation');
+            return pname === 0x1f02 ? 'WebGL 1.0' : null;
+          }
+          getSupportedExtensions() {
+            if (!genuineGl1.has(this)) throw new TypeError('Illegal invocation');
+            return ['WEBGL_debug_renderer_info', 'WEBGL_compressed_texture_astc'];
+          }
+          getExtension() {
+            if (!genuineGl1.has(this)) throw new TypeError('Illegal invocation');
+            return null;
+          }
+        }
+
+        class WebGL2RenderingContext {
+          constructor() { genuineGl2.add(this); }
+          getParameter(pname) {
+            if (!genuineGl2.has(this)) throw new TypeError('Illegal invocation');
+            return pname === 0x1f02 ? 'WebGL 2.0' : null;
+          }
+          getSupportedExtensions() {
+            if (!genuineGl2.has(this)) throw new TypeError('Illegal invocation');
+            return ['WEBGL_debug_renderer_info', 'WEBGL_compressed_texture_astc'];
+          }
+          getExtension() {
+            if (!genuineGl2.has(this)) throw new TypeError('Illegal invocation');
+            return null;
+          }
+        }
+
+        class GPUSupportedFeatures {}
+        class GPUSupportedLimits {
+          constructor(vals) { genuineLimits.set(this, vals); }
+          get maxBindGroups() {
+            if (!genuineLimits.has(this)) throw new TypeError('Illegal invocation');
+            return genuineLimits.get(this).maxBindGroups;
+          }
+          get maxBufferSize() {
+            if (!genuineLimits.has(this)) throw new TypeError('Illegal invocation');
+            return genuineLimits.get(this).maxBufferSize;
+          }
+        }
+        class GPUAdapterInfo {
+          get vendor() { return 'HOST_LEAK'; }
+          get architecture() { return 'HOST_LEAK'; }
+        }
+        class GPUDevice {
+          constructor() { genuineDevices.add(this); }
+          get features() {
+            if (!genuineDevices.has(this)) throw new TypeError('Illegal invocation');
+            return new Set();
+          }
+          get limits() {
+            if (!genuineDevices.has(this)) throw new TypeError('Illegal invocation');
+            return new GPUSupportedLimits({ maxBindGroups: 4, maxBufferSize: 123456 });
+          }
+          get adapterInfo() {
+            if (!genuineDevices.has(this)) throw new TypeError('Illegal invocation');
+            return Object.create(GPUAdapterInfo.prototype);
+          }
+        }
+        class GPUAdapter {
+          constructor() { genuineAdapters.add(this); }
+          get features() {
+            if (!genuineAdapters.has(this)) throw new TypeError('Illegal invocation');
+            return new Set();
+          }
+          get limits() {
+            if (!genuineAdapters.has(this)) throw new TypeError('Illegal invocation');
+            return new GPUSupportedLimits({ maxBindGroups: 4, maxBufferSize: 123456 });
+          }
+          get info() {
+            if (!genuineAdapters.has(this)) throw new TypeError('Illegal invocation');
+            return Object.create(GPUAdapterInfo.prototype);
+          }
+          async requestDevice() {
+            if (!genuineAdapters.has(this)) throw new TypeError('Illegal invocation');
+            return new GPUDevice();
+          }
+        }
+        class GPU {
+          async requestAdapter() {
+            return new GPUAdapter();
+          }
+        }
+
+        globalThis.WebGLRenderingContext = WebGLRenderingContext;
+        globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+        globalThis.GPUSupportedFeatures = GPUSupportedFeatures;
+        globalThis.GPUSupportedLimits = GPUSupportedLimits;
+        globalThis.GPUAdapterInfo = GPUAdapterInfo;
+        globalThis.GPUAdapter = GPUAdapter;
+        globalThis.GPUDevice = GPUDevice;
+        globalThis.GPU = GPU;
+        globalThis.navigator = { gpu: new GPU() };
+      `,
+        ctx,
+      );
+
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: m4MachineId,
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        ctx,
+      );
+
+      const res = await vm.runInContext(
+        `(async () => {
+          const adapter = await navigator.gpu.requestAdapter();
+          const device = await adapter.requestDevice();
+          const gl1 = new WebGLRenderingContext();
+          const gl2 = new WebGL2RenderingContext();
+
+          const captureErr = (fn) => {
+            try {
+              fn();
+              return 'NO_THROW';
+            } catch (err) {
+              return (err instanceof TypeError ? 'TypeError:' : 'Other:') + err.message;
+            }
+          };
+
+          const forgedInfo = Object.create(GPUAdapterInfo.prototype);
+          const forgedFeatures = Object.create(GPUSupportedFeatures.prototype);
+          const forgedLimits = Object.create(GPUSupportedLimits.prototype);
+          const forgedAdapter = Object.create(GPUAdapter.prototype);
+          const forgedDevice = Object.create(GPUDevice.prototype);
+          const forgedGl1 = Object.create(WebGLRenderingContext.prototype);
+          const forgedGl2 = Object.create(WebGL2RenderingContext.prototype);
+
+          return {
+            adapterInfoOwnProps: Object.getOwnPropertyNames(adapter.info),
+            adapterLimitsOwnProps: Object.getOwnPropertyNames(adapter.limits),
+            adapterLimitsOwnSymbols: Object.getOwnPropertySymbols(adapter.limits).length,
+            adapterFeaturesOwnProps: Object.getOwnPropertyNames(adapter.features),
+            adapterFeaturesOwnSymbols: Object.getOwnPropertySymbols(adapter.features).length,
+            deviceLimitsOwnProps: Object.getOwnPropertyNames(device.limits),
+            deviceFeaturesOwnProps: Object.getOwnPropertyNames(device.features),
+            limitsInstanceof: adapter.limits instanceof GPUSupportedLimits,
+            featuresInstanceof: adapter.features instanceof GPUSupportedFeatures,
+            preservedMaxBindGroups: adapter.limits.maxBindGroups,
+            spoofedMaxBufferSize: adapter.limits.maxBufferSize,
+            hasAstc: adapter.features.has('texture-compression-astc'),
+            featureCount: adapter.features.size,
+            iteratedFeaturesCount: Array.from(adapter.features).length,
+            validGl1Vendor: gl1.getParameter(0x9245),
+            validGl2Renderer: gl2.getParameter(0x9246),
+            forgedChecks: {
+              infoVendor: captureErr(() => Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'vendor').get.call(forgedInfo)),
+              infoArch: captureErr(() => Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype, 'architecture').get.call(forgedInfo)),
+              featuresSize: captureErr(() => Object.getOwnPropertyDescriptor(GPUSupportedFeatures.prototype, 'size').get.call(forgedFeatures)),
+              featuresHas: captureErr(() => GPUSupportedFeatures.prototype.has.call(forgedFeatures, 'texture-compression-astc')),
+              featuresValues: captureErr(() => GPUSupportedFeatures.prototype.values.call({})),
+              limitsMaxBuffer: captureErr(() => Object.getOwnPropertyDescriptor(GPUSupportedLimits.prototype, 'maxBufferSize').get.call(forgedLimits)),
+              limitsMaxBindGroups: captureErr(() => Object.getOwnPropertyDescriptor(GPUSupportedLimits.prototype, 'maxBindGroups').get.call(forgedLimits)),
+              adapterInfoForged: captureErr(() => Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'info').get.call(forgedAdapter)),
+              adapterLimitsForged: captureErr(() => Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'limits').get.call(forgedAdapter)),
+              deviceAdapterInfoForged: captureErr(() => Object.getOwnPropertyDescriptor(GPUDevice.prototype, 'adapterInfo').get.call(forgedDevice)),
+              gl1GetParamForged: captureErr(() => WebGLRenderingContext.prototype.getParameter.call(forgedGl1, 0x9245)),
+              gl1GetExtForged: captureErr(() => WebGLRenderingContext.prototype.getExtension.call(forgedGl1, 'UNALLOWED_EXT')),
+              gl2GetParamForged: captureErr(() => WebGL2RenderingContext.prototype.getParameter.call(forgedGl2, 0x9246)),
+            },
+          };
+        })()`,
+        ctx,
+      );
+
+      expect(res.adapterInfoOwnProps).toEqual([]);
+      expect(res.adapterLimitsOwnProps).toEqual([]);
+      expect(res.adapterLimitsOwnSymbols).toBe(0);
+      expect(res.adapterFeaturesOwnProps).toEqual([]);
+      expect(res.adapterFeaturesOwnSymbols).toBe(0);
+      expect(res.deviceLimitsOwnProps).toEqual([]);
+      expect(res.deviceFeaturesOwnProps).toEqual([]);
+      expect(res.limitsInstanceof).toBe(true);
+      expect(res.featuresInstanceof).toBe(true);
+      expect(res.preservedMaxBindGroups).toBe(4);
+      expect(res.spoofedMaxBufferSize).toBeGreaterThan(123456);
+      expect(res.hasAstc).toBe(true);
+      expect(res.featureCount).toBe(res.iteratedFeaturesCount);
+      expect(res.validGl1Vendor).toBe('Google Inc. (Apple)');
+      expect(res.validGl2Renderer).toContain('Apple M4');
+
+      for (const outcome of Object.values(res.forgedChecks)) {
+        expect(outcome).toBe('TypeError:Illegal invocation');
+      }
+
+      // 2. Safe fallback when GPUSupportedFeatures / GPUSupportedLimits constructors do not exist in a minimal mock
+      const minimalCtx = vm.createContext({});
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+        class GPUAdapter {
+          get features() { return new Set(); }
+          get limits() { return { maxBindGroups: 4 }; }
+          get info() { return {}; }
+        }
+        globalThis.GPUAdapter = GPUAdapter;
+      `,
+        minimalCtx,
+      );
+      vm.runInContext(
+        buildDeepHardwareParityScript({
+          machineId: m4MachineId,
+          osPersona: 'macos',
+          webglPolicy: 'native',
+          canvasPolicy: 'native',
+        }),
+        minimalCtx,
+      );
+      const minimalRes = vm.runInContext(
+        `(() => {
+          const adapter = new GPUAdapter();
+          return {
+            hasAstc: adapter.features.has('texture-compression-astc'),
+            maxBindGroups: adapter.limits.maxBindGroups,
+            vendor: adapter.info.vendor,
+          };
+        })()`,
+        minimalCtx,
+      );
+      expect(minimalRes.hasAstc).toBe(true);
+      expect(minimalRes.maxBindGroups).toBe(4);
+      expect(minimalRes.vendor).toBe('apple');
+    });
+
+    it('enforces WebIDL receiver brand checks on Navigator.prototype.webdriver and companion getters in Guest Chromium MV3 bundle', () => {
+      const fp = generateFingerprintIdentity({ osPersona: 'linux' });
+      const bundle = buildGuestChromiumMv3Bundle({
+        identity: fp,
+        timezone: 'America/New_York',
+        locale: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+        cpuCores: 8,
+        memoryGb: 8,
+      });
+
+      // Scenario A: Native Navigator.prototype getters present with Blink-style internal brand slot
+      const ctxWithOrig = vm.createContext({ Intl, Date });
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+        const genuineNavs = new WeakSet();
+        class Navigator {
+          constructor() { genuineNavs.add(this); }
+          get webdriver() {
+            if (!genuineNavs.has(this)) throw new TypeError('Illegal invocation');
+            return true;
+          }
+          get hardwareConcurrency() {
+            if (!genuineNavs.has(this)) throw new TypeError('Illegal invocation');
+            return 32;
+          }
+          get language() {
+            if (!genuineNavs.has(this)) throw new TypeError('Illegal invocation');
+            return 'C';
+          }
+        }
+        class WorkerNavigator {}
+        globalThis.Navigator = Navigator;
+        globalThis.WorkerNavigator = WorkerNavigator;
+        globalThis.navigator = new Navigator();
+      `,
+        ctxWithOrig,
+      );
+      vm.runInContext(bundle.injectMainJs, ctxWithOrig);
+
+      const resA = vm.runInContext(
+        `(() => {
+          const captureErr = (fn) => {
+            try {
+              fn();
+              return 'NO_THROW';
+            } catch (err) {
+              return (err instanceof TypeError ? 'TypeError:' : 'Other:') + err.message;
+            }
+          };
+          const wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+          const hcDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'hardwareConcurrency');
+          const forgedNav = Object.create(Navigator.prototype);
+          return {
+            navWebdriver: navigator.webdriver,
+            navCores: navigator.hardwareConcurrency,
+            wdGetterStr: wdDesc.get.toString(),
+            workerHasWebdriver: 'webdriver' in WorkerNavigator.prototype,
+            wdOnPlainObj: captureErr(() => wdDesc.get.call({})),
+            wdOnProto: captureErr(() => wdDesc.get.call(Navigator.prototype)),
+            wdOnForged: captureErr(() => wdDesc.get.call(forgedNav)),
+            hcOnPlainObj: captureErr(() => hcDesc.get.call({})),
+            hcOnForged: captureErr(() => hcDesc.get.call(forgedNav)),
+          };
+        })()`,
+        ctxWithOrig,
+      );
+
+      expect(resA.navWebdriver).toBe(false);
+      expect(resA.navCores).toBe(8);
+      expect(resA.wdGetterStr).toBe('function get webdriver() { [native code] }');
+      expect(resA.workerHasWebdriver).toBe(false);
+      expect(resA.wdOnPlainObj).toBe('TypeError:Illegal invocation');
+      expect(resA.wdOnProto).toBe('TypeError:Illegal invocation');
+      expect(resA.wdOnForged).toBe('TypeError:Illegal invocation');
+      expect(resA.hcOnPlainObj).toBe('TypeError:Illegal invocation');
+      expect(resA.hcOnForged).toBe('TypeError:Illegal invocation');
+
+      // Scenario B: Minimal Navigator mock without pre-existing origDesc.get still rejects {} and forged receivers
+      const ctxMinimal = vm.createContext({ Intl, Date });
+      vm.runInContext(
+        `
+        globalThis.window = globalThis;
+        class Navigator {}
+        globalThis.Navigator = Navigator;
+        globalThis.navigator = Object.create(Navigator.prototype);
+      `,
+        ctxMinimal,
+      );
+      vm.runInContext(bundle.injectMainJs, ctxMinimal);
+
+      const resB = vm.runInContext(
+        `(() => {
+          const captureErr = (fn) => {
+            try {
+              fn();
+              return 'NO_THROW';
+            } catch (err) {
+              return (err instanceof TypeError ? 'TypeError:' : 'Other:') + err.message;
+            }
+          };
+          const wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+          return {
+            navWebdriver: navigator.webdriver,
+            wdOnPlainObj: captureErr(() => wdDesc.get.call({})),
+            wdOnForged: captureErr(() => wdDesc.get.call(Object.create(Navigator.prototype))),
+          };
+        })()`,
+        ctxMinimal,
+      );
+
+      expect(resB.navWebdriver).toBe(false);
+      expect(resB.wdOnPlainObj).toBe('TypeError:Illegal invocation');
+      expect(resB.wdOnForged).toBe('TypeError:Illegal invocation');
     });
   });
 });

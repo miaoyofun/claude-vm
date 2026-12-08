@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -9,7 +10,16 @@ vi.mock('electron', () => ({
   WebContentsView: class {},
   Menu: { buildFromTemplate: () => ({}), setApplicationMenu: () => undefined },
   app: undefined,
-  clipboard: { readText: async () => '', writeText: async () => undefined },
+  clipboard: {
+    read: async () => [],
+    readText: async () => '',
+    writeText: async () => undefined,
+    readImage: () => ({
+      isEmpty: () => true,
+      toPNG: () => Buffer.alloc(0),
+      getSize: () => ({ width: 0, height: 0 }),
+    }),
+  },
   dialog: {
     showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
     showSaveDialog: async () => ({ canceled: true, filePath: undefined }),
@@ -51,7 +61,14 @@ import {
   registerIsolatedTranslatorIpcHandlers,
   type IpcMainHandleLike,
 } from './translator-ipc.js';
-import { computeVncSplitWorkspaceBounds } from './index.js';
+import {
+  computeVncSplitWorkspaceBounds,
+  sweepPendingProfilePartitionsBeforeSessionInit,
+} from './index.js';
+import {
+  enqueuePendingPartitionDeleteSync,
+  resolveProfilePartitionDirName,
+} from './isolated-window-manager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -194,8 +211,8 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     );
   });
 
-  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 71 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
-    expect(Object.keys(IPC_CHANNELS)).toHaveLength(71);
+  it('wires buildMainConsoleCsp, live onBeforeRequest filtering, 73 IPC channels, and remote-VPS-compatible static wss: in index.html', () => {
+    expect(Object.keys(IPC_CHANNELS)).toHaveLength(73);
 
     const indexSource = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
     expect(indexSource).toContain("app.setName('Claude-VM')");
@@ -234,6 +251,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('STORAGE_PRUNE_CACHES');
     expect(indexSource).toContain('RUNTIME_OPEN_HOST_TERMINAL');
     expect(indexSource).toContain('RUNTIME_DROP_VNC_FILES');
+    expect(indexSource).toContain('RUNTIME_PASTE_VNC_IMAGE');
+    expect(indexSource).toContain('CLIPBOARD_READ_IMAGE_PNG');
+    expect(indexSource).toContain('sweepPendingPartitionDeletesSync');
+    expect(indexSource).toContain('sweepPendingProfilePartitionsBeforeSessionInit');
+    expect(indexSource).toContain('pushHostFileToVm');
     expect(indexSource).toContain('RUNTIME_LIMA_INSTALL_INFO');
     expect(indexSource).toContain('RUNTIME_INSTALL_LIMA');
     expect(indexSource).toContain('RUNTIME_PREPARE_BASE_VM');
@@ -301,6 +323,12 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
       /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.BROWSER_EMBEDDED_MANAGE\b/,
     );
     expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.RUNTIME_PASTE_VNC_IMAGE\b/,
+    );
+    expect(indexSource).toMatch(
+      /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.CLIPBOARD_READ_IMAGE_PNG\b/,
+    );
+    expect(indexSource).toMatch(
       /\bipcMain\.handle\s*\(\s*IPC_CHANNELS\.TERMINAL_GUEST_MANAGE\b/,
     );
     expect(indexSource).toContain('EmbeddedBrowserManager');
@@ -312,11 +340,11 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(indexSource).toContain('fullscreenable: false');
     expect(indexSource).not.toContain('clipboard-sanitized-write');
 
-    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 71)
+    // Count exact registered IPC invoke handlers in registerIpcHandlers (must stay at 73)
     const directHandleMatches = indexSource.match(/\bipcMain\.handle\s*\(/g) ?? [];
     const trustedHandleMatches = indexSource.match(/\bhandleTrustedIpc\s*\(/g) ?? [];
     // Subtract 1 from directHandleMatches for the definition inside handleTrustedIpc() itself
-    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(71);
+    expect(directHandleMatches.length - 1 + trustedHandleMatches.length).toBe(73);
 
     const preloadSource = fs.readFileSync(path.resolve(__dirname, '../preload/index.ts'), 'utf8');
     expect(preloadSource).toContain('claudedeck:event:state-changed');
@@ -336,6 +364,8 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(preloadSource).toContain('pruneCaches');
     expect(preloadSource).toContain('openHostTerminal');
     expect(preloadSource).toContain('dropFilesToVnc');
+    expect(preloadSource).toContain('pasteImageToVnc');
+    expect(preloadSource).toContain('readHostClipboardImagePng');
     expect(preloadSource).toContain('getLimaInstallInfo');
     expect(preloadSource).toContain('installLimaRuntime');
     expect(preloadSource).toContain('prepareLimaBaseVm');
@@ -990,5 +1020,50 @@ describe('Dynamic Main-Console CSP Builder (buildMainConsoleCsp)', () => {
     expect(maxSplit.companionBounds.x + maxSplit.companionBounds.width).toBe(
       maxWorkArea.x + maxWorkArea.width,
     );
+  });
+
+  it('sweeps pending superseded/deleted partition deletes before session init while preserving live profile epochs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-vm-csp-sweep-'));
+    try {
+      const userDataDir = path.join(tmpRoot, 'userData');
+      const dataDir = path.join(userDataDir, 'claude-vm-data');
+      const partitionsDir = path.join(userDataDir, 'Partitions');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(partitionsDir, { recursive: true });
+
+      const liveProfileId = crypto.randomUUID();
+      const deletedProfileId = crypto.randomUUID();
+
+      const oldEpochDir = resolveProfilePartitionDirName(liveProfileId, 0);
+      const liveEpochDir = resolveProfilePartitionDirName(liveProfileId, 2);
+      const deletedDir = resolveProfilePartitionDirName(deletedProfileId, 0);
+
+      for (const dirName of [oldEpochDir, liveEpochDir, deletedDir]) {
+        fs.mkdirSync(path.join(partitionsDir, dirName), { recursive: true });
+        fs.writeFileSync(path.join(partitionsDir, dirName, 'Cookies'), 'DATA', 'utf8');
+      }
+
+      fs.writeFileSync(
+        path.join(dataDir, 'state.json'),
+        JSON.stringify({
+          version: 1,
+          profiles: [{ id: liveProfileId, partitionEpoch: 2 }],
+        }),
+        'utf8',
+      );
+
+      enqueuePendingPartitionDeleteSync(userDataDir, oldEpochDir);
+      enqueuePendingPartitionDeleteSync(userDataDir, liveEpochDir);
+      enqueuePendingPartitionDeleteSync(userDataDir, deletedDir);
+
+      const res = sweepPendingProfilePartitionsBeforeSessionInit(userDataDir, dataDir);
+      expect(res.removed).toEqual([oldEpochDir, deletedDir]);
+      expect(res.remaining).toEqual([liveEpochDir]);
+      expect(fs.existsSync(path.join(partitionsDir, oldEpochDir))).toBe(false);
+      expect(fs.existsSync(path.join(partitionsDir, deletedDir))).toBe(false);
+      expect(fs.existsSync(path.join(partitionsDir, liveEpochDir))).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

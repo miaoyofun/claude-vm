@@ -18,16 +18,16 @@
 
 ---
 
-## 下载安装（`v0.2.0`）
+## 下载安装（`v0.2.2`）
 
 | 平台 | 安装包 |
 | --- | --- |
-| **macOS（Apple Silicon）** | [Claude-VM-0.2.0-macOS-arm64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-macOS-arm64.dmg) |
-| **macOS（Intel）** | [Claude-VM-0.2.0-macOS-x64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-macOS-x64.dmg) |
-| **Windows（x64）** | [安装版 Setup.exe](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-Windows-x64-Setup.exe) · [便携版 Portable.zip](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-Windows-x64-Portable.zip) |
-| **Linux（x64）** | [Debian/Ubuntu .deb](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-Linux-x64.deb) · [便携版 .tar.gz](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/Claude-VM-0.2.0-Linux-x64.tar.gz) |
+| **macOS（Apple Silicon）** | [Claude-VM-0.2.2-macOS-arm64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-macOS-arm64.dmg) |
+| **macOS（Intel）** | [Claude-VM-0.2.2-macOS-x64.dmg](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-macOS-x64.dmg) |
+| **Windows（x64）** | [安装版 Setup.exe](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-Windows-x64-Setup.exe) · [便携版 Portable.zip](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-Windows-x64-Portable.zip) |
+| **Linux（x64）** | [Debian/Ubuntu .deb](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-Linux-x64.deb) · [便携版 .tar.gz](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/Claude-VM-0.2.2-Linux-x64.tar.gz) |
 
-校验文件：[SHA256SUMS.txt](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.0/SHA256SUMS.txt)（应用内置自动校验更新）。
+校验文件：[SHA256SUMS.txt](https://github.com/miaoyofun/claude-vm/releases/download/v0.2.2/SHA256SUMS.txt)（应用内置自动校验更新）。
 
 > **首次打开**：macOS 如提示未公证，执行 `xattr -cr /Applications/Claude-VM.app` 或在「隐私与安全性」点击「仍要打开」；Windows SmartScreen 点击「更多信息 → 仍要运行」。
 

@@ -13,6 +13,7 @@ import {
   GuestTerminalSessionSnapshotSchema,
   HandoffAccountSessionInputSchema,
   HandoffAccountSessionResultSchema,
+  HostClipboardImageResultSchema,
   InstallAppUpdateInputSchema,
   InstallAppUpdateResultSchema,
   LimaInstallInfoSchema,
@@ -25,6 +26,8 @@ import {
   ManageProfileSnapshotsInputSchema,
   ManageProfileSnapshotsResultSchema,
   OpenHostTerminalResultSchema,
+  PasteVncImageInputSchema,
+  PasteVncImageResultSchema,
   PrepareBaseVmInputSchema,
   PrepareBaseVmResultSchema,
   ProfileTranslationStreamSnapshotSchema,
@@ -64,9 +67,12 @@ import {
   type DropVncFilesInput,
   type DropVncFilesResult,
   type EgressCheckResult,
+  type EgressServiceReachabilityMatrix,
   type EgressWatchdogAlert,
   type EgressWatchdogState,
   type EmbeddedBrowserBounds,
+  type EmbeddedBrowserDownloadItem,
+  type EmbeddedBrowserFindState,
   type EmbeddedBrowserRedirectSource,
   type EmbeddedBrowserStateSnapshot,
   type EmbeddedBrowserTab,
@@ -84,6 +90,7 @@ import {
   type GuestTerminalSessionSnapshot,
   type HandoffAccountSessionInput,
   type HandoffAccountSessionResult,
+  type HostClipboardImageResult,
   type HostRuntimeCapabilities,
   type ImportProfilesBackupInput,
   type ImportProxyContentInput,
@@ -91,6 +98,8 @@ import {
   type InstallAppUpdateResult,
   type InstallLimaInput,
   type InstallMihomoInput,
+  type IpReputationClass,
+  type IpReputationRisk,
   type IsolatedWindowInfo,
   type IsolatedWindowTarget,
   type JailedMountDirEntry,
@@ -110,6 +119,8 @@ import {
   type MihomoInstallResult,
   type OpenHostTerminalResult,
   type OpenIsolatedWindowInput,
+  type PasteVncImageInput,
+  type PasteVncImageResult,
   type PrepareBaseVmInput,
   type PrepareBaseVmResult,
   type Profile,
@@ -298,6 +309,8 @@ function clearStaleGeoVerification(geo: Profile['geo']): Profile['geo'] {
     resolvedLocale: defaultLocale.posixLocale,
     resolvedBrowserLang: defaultLocale.browserLang,
     lastVerifiedAt: null,
+    ispOrg: null,
+    serviceMatrix: null,
   };
 }
 
@@ -388,6 +401,50 @@ function inferMockGeoFromServer(server: string): {
     tz: 'America/Los_Angeles',
     asn: 'AS7922 Comcast Cable Communications',
   };
+}
+
+function inferMockIpReputation(
+  server: string,
+  asn: string,
+): { ispOrg: string; ipClass: IpReputationClass; reputationRisk: IpReputationRisk } {
+  const combined = `${server} ${asn}`.toLowerCase();
+  const ispOrg = asn.replace(/^AS\d+\s+/i, '').trim() || asn;
+  if (
+    /(?:datacenter|hosting|digitalocean|aws|amazon|vultr|hetzner|ovh|linode|akamai|cloud|vps|dc-|\bdc\b)/i.test(
+      combined,
+    )
+  ) {
+    return { ispOrg, ipClass: 'datacenter-hosting', reputationRisk: 'medium' };
+  }
+  if (/(?:vpn|wireguard|mullvad|nord|surfshark)/i.test(combined)) {
+    return { ispOrg, ipClass: 'proxy-vpn', reputationRisk: 'medium' };
+  }
+  if (/(?:mobile|cellular|4g|5g|lte)/i.test(combined)) {
+    return { ispOrg, ipClass: 'mobile', reputationRisk: 'low' };
+  }
+  if (
+    /(?:business|enterprise|office)/i.test(combined) &&
+    !/(?:residential|cable|comcast|virgin media|rogers|telstra|spark|softbank)/i.test(combined)
+  ) {
+    return { ispOrg, ipClass: 'business', reputationRisk: 'low' };
+  }
+  return { ispOrg, ipClass: 'residential-isp', reputationRisk: 'low' };
+}
+
+const MOCK_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
+
+function stepMockZoomFactor(current: number, delta: 'in' | 'out' | 'reset'): number {
+  if (delta === 'reset') return 1;
+  if (delta === 'in') {
+    const next = MOCK_ZOOM_STEPS.find((v) => v > current + 0.005);
+    return next ?? 2;
+  }
+  for (let i = MOCK_ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
+    if (MOCK_ZOOM_STEPS[i]! < current - 0.005) {
+      return MOCK_ZOOM_STEPS[i]!;
+    }
+  }
+  return 0.5;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -961,8 +1018,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let mockClaudeDesktopVersion = '0.9.2';
   let mockClaudeCodeVersion = '1.0.24';
   const mockClaudeCodeLatestVersion = '1.0.27';
-  let mockCurrentAppVersion = '0.2.0';
-  const mockLatestAppVersion = '0.2.1';
+  let mockCurrentAppVersion = '0.2.2';
+  const mockLatestAppVersion = '0.2.3';
   let mockWatchdogTotalSweeps = 0;
   let mockWatchdogLastSweepAt: string | null = null;
   let mockWatchdogTotalSeveredCount = 0;
@@ -984,6 +1041,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
     bounds: EmbeddedBrowserBounds;
     tabs: MockEmbeddedTabInternal[];
     lastOAuthEvent: EmbeddedOAuthRelayEvent | null;
+    downloads: EmbeddedBrowserDownloadItem[];
+    findState: EmbeddedBrowserFindState | null;
   }
 
   interface MockGuestTerminalSession {
@@ -1039,6 +1098,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         bounds: { x: 0, y: 0, width: 0, height: 0 },
         tabs: [],
         lastOAuthEvent: null,
+        downloads: [],
+        findState: null,
       };
       mockEmbeddedBrowsers.set(profileId, session);
     }
@@ -1065,6 +1126,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       canGoForward: tab.historyIndex < tab.history.length - 1,
       unreadRedirect: tab.unreadRedirect,
       redirectSource: tab.redirectSource,
+      loadError: tab.loadError ? { ...tab.loadError } : null,
+      zoomFactor: tab.zoomFactor ?? 1,
       createdAt: tab.createdAt,
     }));
     const unreadRedirectCount = tabs.filter((t) => t.unreadRedirect).length;
@@ -1081,6 +1144,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       viewportVisible: session.viewportVisible,
       tabs,
       lastOAuthEvent: session.lastOAuthEvent,
+      downloads: structuredClone(session.downloads),
+      findState: session.findState ? { ...session.findState } : null,
     });
   };
 
@@ -1404,6 +1469,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         notes: input.notes ?? '',
         accentColor: input.accentColor ?? '#0ea5e9',
         runtimeMode: input.runtimeMode ?? 'local-container',
+        partitionEpoch: 0,
         fingerprint: synthesizeMockFingerprint(input.fingerprintOverrides),
         geo: {
           timezoneMode: 'auto-from-proxy',
@@ -1424,6 +1490,9 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           egressLockMode: input.egressLockMode ?? 'strict-asn-tz',
           enableSameTzFailover: input.enableSameTzFailover ?? false,
           standbyNodeIds: input.standbyNodeIds ? [...input.standbyNodeIds] : [],
+          domainExitOverrides: input.domainExitOverrides
+            ? structuredClone(input.domainExitOverrides)
+            : [],
           dedicatedMixedPort: mixedPort,
           dedicatedDnsPort: dnsPort,
         },
@@ -1500,6 +1569,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             ? input.osPersona
             : existing.fingerprint.osPersona;
       const osPersonaChanging = nextOsPersona !== existing.fingerprint.osPersona;
+      const domainOverridesChanging =
+        input.domainExitOverrides !== undefined &&
+        JSON.stringify(input.domainExitOverrides) !==
+          JSON.stringify(existing.proxy.domainExitOverrides ?? []);
       const securityFieldChanging =
         nextProxyMode !== existing.proxy.mode ||
         nextProxyTargetId !== existing.proxy.targetId ||
@@ -1508,7 +1581,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         nextRuntimeMode !== existing.runtimeMode ||
         osPersonaChanging ||
         displayChanging ||
-        remoteVpsChanging;
+        remoteVpsChanging ||
+        domainOverridesChanging;
 
       if ((isRunning || hasOpenIsolatedWindow) && securityFieldChanging) {
         throw new Error(
@@ -1620,6 +1694,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           standbyNodeIds: input.standbyNodeIds
             ? [...input.standbyNodeIds]
             : existing.proxy.standbyNodeIds,
+          domainExitOverrides:
+            input.domainExitOverrides !== undefined
+              ? structuredClone(input.domainExitOverrides)
+              : structuredClone(existing.proxy.domainExitOverrides ?? []),
         },
         remoteVps:
           input.remoteVps === null
@@ -1670,6 +1748,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         ...structuredClone(src),
         id: globalThis.crypto.randomUUID(),
         name: newName?.trim() || `${src.name} (Clone)`,
+        partitionEpoch: 0,
         fingerprint: synthesizeMockFingerprint({
           webgl: src.fingerprint.browserPolicy.webgl,
           canvas: src.fingerprint.browserPolicy.canvas,
@@ -1680,6 +1759,7 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         geo: clearStaleGeoVerification(src.geo),
         proxy: {
           ...src.proxy,
+          domainExitOverrides: structuredClone(src.proxy.domainExitOverrides ?? []),
           dedicatedMixedPort: mixedPort,
           dedicatedDnsPort: 34100 + (mixedPort - 24100),
         },
@@ -2373,6 +2453,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       );
       const alignedLocale = aligned.posixLocale;
       const alignedBrowserLang = aligned.browserLang;
+      const reputation = inferMockIpReputation(exitServer, geoInfo.asn);
+      const serviceMatrix: EgressServiceReachabilityMatrix = {
+        checkedAt,
+        claudeWeb: { status: 'ok', httpStatus: 200, latencyMs: 118, detail: null },
+        anthropicApi: { status: 'ok', httpStatus: 200, latencyMs: 84, detail: null },
+        googleOauth: { status: 'ok', httpStatus: 200, latencyMs: 92, detail: null },
+        stripeCheckout: { status: 'ok', httpStatus: 200, latencyMs: 105, detail: null },
+        cloudflareTurnstile: { status: 'ok', httpStatus: 200, latencyMs: 76, detail: null },
+      };
 
       const okRes: EgressCheckResult = {
         ok: true,
@@ -2387,6 +2476,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         latencyMs: 46,
         checkedAt,
         error: null,
+        ispOrg: reputation.ispOrg,
+        ipClass: reputation.ipClass,
+        reputationRisk: reputation.reputationRisk,
+        serviceMatrix,
       };
       if (verifiedNodeId) {
         nodes = nodes.map((n) =>
@@ -2396,6 +2489,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
                 verifiedExitIp: geoInfo.ip,
                 verifiedCountryCode: geoInfo.cc,
                 verifiedTimezone: geoInfo.tz,
+                ispOrg: reputation.ispOrg,
+                ipClass: reputation.ipClass,
+                reputationRisk: reputation.reputationRisk,
+                serviceMatrix,
               }
             : n,
         );
@@ -2413,6 +2510,10 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           resolvedLocale: alignedLocale,
           resolvedBrowserLang: alignedBrowserLang,
           lastVerifiedAt: checkedAt,
+          ispOrg: reputation.ispOrg,
+          ipClass: reputation.ipClass,
+          reputationRisk: reputation.reputationRisk,
+          serviceMatrix,
         },
         lastError: null,
         updatedAt: checkedAt,
@@ -3107,6 +3208,16 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       }
     },
 
+    async readHostClipboardImagePng(): Promise<HostClipboardImageResult> {
+      return HostClipboardImageResultSchema.parse({
+        hasImage: false,
+        pngBase64: null,
+        width: 0,
+        height: 0,
+        byteLength: 0,
+      });
+    },
+
     async getHostRuntimeCapabilities(): Promise<HostRuntimeCapabilities> {
       return {
         platform: 'darwin',
@@ -3787,11 +3898,15 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         const nextProfile: Profile = {
           ...structuredClone(raw),
           id: nextId,
+          partitionEpoch: typeof raw.partitionEpoch === 'number' ? raw.partitionEpoch : 0,
           fingerprint: nextFp,
           geo: clearStaleGeoVerification(raw.geo),
           proxy: {
             ...raw.proxy,
             targetId: targetExists ? raw.proxy.targetId : null,
+            domainExitOverrides: Array.isArray(raw.proxy.domainExitOverrides)
+              ? structuredClone(raw.proxy.domainExitOverrides)
+              : [],
             dedicatedMixedPort: mixedPort,
             dedicatedDnsPort: 34100 + (mixedPort - 24100),
           },
@@ -4588,6 +4703,17 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
       });
     },
 
+    async pasteImageToVnc(rawInput: PasteVncImageInput): Promise<PasteVncImageResult> {
+      const parsed = PasteVncImageInputSchema.parse(rawInput);
+      return PasteVncImageResultSchema.parse({
+        ok: true,
+        method: 'xclip-image',
+        width: parsed.width ?? 0,
+        height: parsed.height ?? 0,
+        detail: 'Preview sandbox clipboard PNG staged',
+      });
+    },
+
     async handoffAccountSession(
       rawInput: HandoffAccountSessionInput,
     ): Promise<HandoffAccountSessionResult> {
@@ -5314,7 +5440,104 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         }
         if (session.tabs.length === 0) {
           session.viewportVisible = false;
+          session.findState = null;
         }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'find-in-page') {
+        const query = (parsed.findQuery ?? '').trim();
+        if (!query) {
+          session.findState = {
+            active: true,
+            query: '',
+            activeMatchOrdinal: 0,
+            matches: 0,
+          };
+        } else if (
+          parsed.findNext &&
+          session.findState &&
+          session.findState.query === query &&
+          session.findState.matches > 0
+        ) {
+          const dir = parsed.findForward === false ? -1 : 1;
+          const prevOrd = session.findState.activeMatchOrdinal || 1;
+          const nextOrd =
+            ((prevOrd - 1 + dir + session.findState.matches) % session.findState.matches) + 1;
+          session.findState = {
+            active: true,
+            query,
+            activeMatchOrdinal: nextOrd,
+            matches: session.findState.matches,
+          };
+        } else {
+          session.findState = {
+            active: true,
+            query,
+            activeMatchOrdinal: 1,
+            matches: 3,
+          };
+        }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'stop-find-in-page') {
+        session.findState = null;
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'set-zoom') {
+        const targetTabId = parsed.tabId ?? session.activeTabId;
+        const tab = targetTabId
+          ? session.tabs.find((t) => t.tabId === targetTabId)
+          : session.tabs[0];
+        if (tab) {
+          if (parsed.zoomDelta) {
+            tab.zoomFactor = stepMockZoomFactor(tab.zoomFactor ?? 1, parsed.zoomDelta);
+          } else if (typeof parsed.zoomFactor === 'number') {
+            tab.zoomFactor = Math.max(0.5, Math.min(2.0, parsed.zoomFactor));
+          }
+        }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'reveal-download') {
+        return buildMockEmbeddedBrowserSnapshot(profile);
+      }
+
+      if (parsed.action === 'push-download-to-vm') {
+        const dl = parsed.downloadId
+          ? session.downloads.find((d) => d.id === parsed.downloadId)
+          : session.downloads.find((d) => d.state === 'completed');
+        if (dl) {
+          const prevDropped = mockDroppedGuestFilesByProfile.get(profile.id) ?? [];
+          const cleanName = dl.fileName.split(/[\\/]/).pop() || 'download.bin';
+          const filtered = prevDropped.filter((item) => item.name !== cleanName);
+          filtered.push({
+            name: cleanName,
+            relativePath: cleanName,
+            root: 'downloads',
+            kind: 'file',
+            sizeBytes: Math.max(0, dl.totalBytes || dl.receivedBytes),
+            modifiedAt: new Date().toISOString(),
+          });
+          mockDroppedGuestFilesByProfile.set(profile.id, filtered);
+        }
+        const snap = buildMockEmbeddedBrowserSnapshot(profile);
+        emitEmbeddedBrowserState(snap);
+        return snap;
+      }
+
+      if (parsed.action === 'clear-downloads') {
+        session.downloads = [];
         const snap = buildMockEmbeddedBrowserSnapshot(profile);
         emitEmbeddedBrowserState(snap);
         return snap;
@@ -5354,6 +5577,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
           canGoForward: false,
           unreadRedirect: Boolean(parsed.fromGuestRedirect),
           redirectSource,
+          loadError: null,
+          zoomFactor: 1,
           createdAt: nowIso,
           history: [resolvedUrl],
           historyIndex: 0,
@@ -5405,19 +5630,23 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
         tab.url = nextUrl;
         tab.title = deriveMockPageTitle(nextUrl);
         tab.isLoading = false;
+        tab.loadError = null;
         oauthNavEvent = detectAndRelayMockOAuthCallback(profile, session, tab, nextUrl);
       } else if (parsed.navAction === 'back' && tab.historyIndex > 0) {
         tab.historyIndex -= 1;
         tab.url = tab.history[tab.historyIndex]!;
         tab.title = deriveMockPageTitle(tab.url);
         tab.isLoading = false;
+        tab.loadError = null;
       } else if (parsed.navAction === 'forward' && tab.historyIndex < tab.history.length - 1) {
         tab.historyIndex += 1;
         tab.url = tab.history[tab.historyIndex]!;
         tab.title = deriveMockPageTitle(tab.url);
         tab.isLoading = false;
+        tab.loadError = null;
       } else if (parsed.navAction === 'reload') {
         tab.isLoading = false;
+        tab.loadError = null;
       } else if (parsed.navAction === 'stop') {
         tab.isLoading = false;
       }

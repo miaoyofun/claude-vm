@@ -595,6 +595,7 @@ describe('Isolated Window Helpers & Manager', () => {
       process.platform,
       process.arch,
       expectedWebgl.renderer,
+      { seed: profileA.fingerprint.machineId },
     );
     const expectedPixelRatio = resolveEffectiveDisplayScale(profileA.fingerprint.display);
     const decodedFpJson = Buffer.from(
@@ -1262,7 +1263,7 @@ describe('Isolated Window Helpers & Manager', () => {
       ],
       fullVersion: '156.0.8078.129',
       platform: 'macOS',
-      platformVersion: '15.0.0',
+      platformVersion: '15.2.0',
       architecture: 'arm',
       model: '',
       mobile: false,
@@ -1295,9 +1296,9 @@ describe('Isolated Window Helpers & Manager', () => {
 
     const linuxMeta = buildChromeUserAgentMetadata('Mozilla/5.0 Safari/537.36', 'linux', 'x64');
     expect(linuxMeta.platform).toBe('Linux');
-    expect(linuxMeta.platformVersion).toBe('6.8.0');
+    expect(linuxMeta.platformVersion).toBe('6.11.0');
     expect(linuxMeta.architecture).toBe('x86');
-    expect(linuxMeta.fullVersion).toBe('134.0.0.0');
+    expect(linuxMeta.fullVersion).toBe('156.0.7200.84');
     expect(linuxMeta.formFactors).toEqual(['Desktop']);
     expect(resolveIsolatedNavigatorPlatform('darwin')).toBe('MacIntel');
     expect(resolveIsolatedNavigatorPlatform('win32')).toBe('Win32');
@@ -1308,7 +1309,7 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(deriveProfileHardwareProfile(sampleId)).toEqual(deriveProfileHardwareProfile(sampleId));
 
     const validCores = new Set([4, 6, 8, 10, 12, 16]);
-    const validMemory = new Set([8, 16]);
+    const validMemory = new Set([4, 8]);
     const observedCores = new Set<number>();
     const observedMemory = new Set<number>();
     const observedSeeds = new Set<number>();
@@ -1519,7 +1520,13 @@ describe('Isolated Window Helpers & Manager', () => {
           return 'ok';
         }
         readPixels(_x: number, _y: number, w: number, h: number, _f: number, _t: number, dst: Uint8Array) {
-          dst.fill(200, 0, w * h * 4);
+          for (let i = 0; i < w * h; i += 1) {
+            const v = i % 2 === 0 ? 200 : 120;
+            dst[i * 4] = v;
+            dst[i * 4 + 1] = v;
+            dst[i * 4 + 2] = v;
+            dst[i * 4 + 3] = 255;
+          }
         }
       }
       class MockWebGL2 extends MockWebGL {}
@@ -1614,8 +1621,13 @@ describe('Isolated Window Helpers & Manager', () => {
     expect(wGl.getParameter(0x9245)).toBe('Google Inc. (Intel)');
     expect(wGl.getParameter(0x9246)).toBe('ANGLE (Intel, Intel(R) Iris(R) Xe Graphics, OpenGL 4.6.0)');
     const wPixels = new Uint8Array(4 * 4 * 4);
+    const expectedUnperturbed: number[] = [];
+    for (let i = 0; i < 16; i += 1) {
+      const v = i % 2 === 0 ? 200 : 120;
+      expectedUnperturbed.push(v, v, v, 255);
+    }
     wGl.readPixels(0, 0, 4, 4, 0x1908, 0x1401, wPixels);
-    expect(Array.from(wPixels)).not.toEqual(new Array(64).fill(200));
+    expect(Array.from(wPixels)).not.toEqual(expectedUnperturbed);
 
     // Verify onWindowClosed fires exactly once when window closes
     expect(closedEvents).toEqual([]);

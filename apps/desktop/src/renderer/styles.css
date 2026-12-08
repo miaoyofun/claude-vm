@@ -70,7 +70,7 @@
   --bg-surface-dark: #262629;
   --bg-elevated-dark: #2c2c2e;
   --bg-hover-dark: rgba(255, 255, 255, 0.065);
-  --bg-inset-dark: #161618;
+  --bg-inset-dark: #202023;
   --bg-control-dark: rgba(255, 255, 255, 0.08);
   --bg-control-hover-dark: rgba(255, 255, 255, 0.13);
   --bg-segment-track-dark: rgba(118, 118, 128, 0.24);
@@ -1702,10 +1702,10 @@ input[type='search']::-webkit-search-decoration {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
-  padding: 12px 14px;
+  padding: 11px 14px;
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: var(--bg-inset);
+  background: var(--bg-surface);
 }
 
 .code-pre {
@@ -3365,10 +3365,10 @@ input[type='search']::-webkit-search-decoration {
    Environment Setup Guide / Onboarding Wizard Modal
    ========================================================================= */
 .onboarding-stepper {
-  padding: 4px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  background: var(--bg-inset);
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
 }
 
 .onboarding-stepper__list {
@@ -3377,7 +3377,7 @@ input[type='search']::-webkit-search-decoration {
   padding: 0;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
 
 .onboarding-stepper__item {
@@ -3462,6 +3462,16 @@ input[type='search']::-webkit-search-decoration {
   justify-content: flex-start;
   align-items: center;
   gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.onboarding-check-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
 }
 
 .onboarding-check-label {
@@ -4583,6 +4593,355 @@ input[type='search']::-webkit-search-decoration {
   font-size: 12.5px;
   line-height: 1.5;
   color: #8b949e;
+}
+
+/* =========================================================================
+   v0.3.0 Embedded Browser Power UX (Error Card, Download Pill, Find Bar, Zoom)
+   ========================================================================= */
+.eb-error-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-inline-size: 460px;
+  padding: 26px 30px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  text-align: center;
+}
+
+.eb-error-card__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 40px;
+  block-size: 40px;
+  border-radius: 12px;
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.eb-error-card__title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.eb-error-card__meta {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.eb-error-card__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-block-start: 4px;
+}
+
+.eb-download-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-inline-size: 320px;
+  min-block-size: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.eb-download-pill__icon {
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.eb-download-pill__name {
+  max-inline-size: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.eb-download-pill__pct {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.eb-download-pill__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.eb-download-pill__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .eb-download-pill__btn:hover {
+    background: var(--bg-control-hover);
+    color: var(--text-primary);
+  }
+}
+
+.eb-download-pill__dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 18px;
+  block-size: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .eb-download-pill__dismiss:hover {
+    background: var(--bg-control-hover);
+    color: var(--text-primary);
+  }
+}
+
+.eb-zoom-pill {
+  min-block-size: 24px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.eb-find-bar {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 12px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.eb-find-bar__icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.eb-find-bar__input {
+  inline-size: 168px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.eb-find-bar__count {
+  padding-inline: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.eb-find-bar__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .eb-find-bar__btn:hover:not(:disabled) {
+    background: var(--bg-control-hover);
+    color: var(--text-primary);
+  }
+}
+
+.eb-find-bar__btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+/* =========================================================================
+   v0.3.0 Egress IP Class Pill, Service Reachability Strip & Domain Overrides
+   ========================================================================= */
+.ip-class-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.ip-class-pill--warn {
+  border-color: transparent;
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.service-matrix-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-block-start: 1px;
+}
+
+.service-matrix-item {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.service-matrix-item--ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+.service-matrix-item--warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.service-matrix-item--err {
+  background: var(--status-err-bg);
+  color: var(--status-err-text);
+}
+
+.domain-override-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.domain-overrides-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.domain-overrides-box__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.domain-overrides-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.domain-override-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+}
+
+.domain-override-row__label {
+  flex: 0 1 130px;
+  min-inline-size: 96px;
+}
+
+.domain-override-row__domains {
+  flex: 1 1 210px;
+  min-inline-size: 160px;
+}
+
+.domain-override-row__target {
+  flex: 0 1 190px;
+  min-inline-size: 140px;
+}
+
+.domain-override-row__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) {
+  .domain-override-row__remove:hover:not(:disabled) {
+    background: var(--status-err-bg);
+    color: var(--status-err-text);
+  }
+}
+
+.domain-override-row__remove:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Legacy Scrollbar Fallback for Engines Without Standard scrollbar-color */

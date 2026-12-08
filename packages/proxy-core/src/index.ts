@@ -46,6 +46,8 @@ export {
   allocateDedicatedPorts,
   validateProxyChainCompatibility,
   selectSafeSameTzStandbyNodes,
+  matchesDomainSuffix,
+  PRIVATE_IP_REJECT_GUARD_RULES,
   type CompileMihomoParams,
   type CompileMihomoConfigParams,
   type CompileMihomoResult,
@@ -65,11 +67,23 @@ export {
 
 export {
   verifyExitThroughProxy,
+  verifyProxyEgress,
   probeNodeTcpLatency,
   extractGeoPayload,
+  classifyIpReputation,
+  probeServiceReachabilityMatrix,
+  clearServiceReachabilityCache,
   type VerifyExitOptions,
   type VerifyEgressOptions,
   type ProbeNodeTcpLatencyOptions,
+  type ParsedGeoPayload,
+  type ClassifyIpReputationInput,
+  type ClassifyIpReputationResult,
+  type ServiceMatrixKey,
+  type ServiceProbeRequest,
+  type ServiceProbeRawOutcome,
+  type ServiceProbeFunction,
+  type ProbeServiceReachabilityMatrixOptions,
 } from './verifier.js';
 
 export {
@@ -122,6 +136,12 @@ export {
 } from './translator-bridge.js';
 
 export type {
+  DomainExitOverride,
+  EgressServiceProbeItem,
+  EgressServiceProbeStatus,
+  EgressServiceReachabilityMatrix,
+  IpReputationClass,
+  IpReputationRisk,
   LocalProxyClientDiscovery,
   MihomoInstallInfo,
   MihomoInstallResult,

@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
   DropVncFilesInputSchema,
+  PasteVncImageResultSchema,
   PrepareBaseVmInputSchema,
   PrepareBaseVmResultSchema,
   WorkbenchSurfaceSchema,
@@ -24,6 +25,7 @@ import {
   type DropVncFilesResult,
   type EgressCheckResult,
   type GuestTerminalSessionSnapshot,
+  type PasteVncImageResult,
   type PrepareBaseVmInput,
   type PrepareBaseVmResult,
   type Profile,
@@ -169,6 +171,7 @@ export type LimaExecCommandFn = (
   options: {
     env: Record<string, string>;
     timeoutMs: number;
+    stdin?: Buffer;
   },
 ) => Promise<{ stdout: string; stderr: string }>;
 
@@ -183,6 +186,7 @@ export interface StartRuntimeOptions {
 
 export interface StopAllRuntimeOptions {
   stopBaseVm?: boolean;
+  armIdleVmShutdownMinutes?: number;
 }
 
 export interface VmStorageFootprint {
@@ -508,6 +512,123 @@ const RESERVED_GUEST_VNC_PORT_MIN = 5900;
 const RESERVED_GUEST_VNC_PORT_MAX = 5999;
 const RESERVED_GUEST_X11_PORT_MIN = 6000;
 const RESERVED_GUEST_X11_PORT_MAX = 6063;
+const MAX_VNC_CLIPBOARD_PNG_BYTES = 12 * 1024 * 1024;
+const PNG_MAGIC_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MIN_IDLE_VM_SHUTDOWN_MINUTES = 1;
+const MAX_IDLE_VM_SHUTDOWN_MINUTES = 120;
+
+const CANCEL_BASE_VM_IDLE_POWEROFF_BODY_LINES = [
+  'if command -v systemctl >/dev/null 2>&1; then',
+  '  systemctl stop claudedeck-idle-poweroff.timer claudedeck-idle-poweroff.service 2>/dev/null || true',
+  '  systemctl reset-failed claudedeck-idle-poweroff.timer claudedeck-idle-poweroff.service 2>/dev/null || true',
+  'fi',
+  'if [ -f /run/claudedeck-idle-poweroff.pid ] && [ ! -L /run/claudedeck-idle-poweroff.pid ]; then',
+  '  OLD_PID="$(cat /run/claudedeck-idle-poweroff.pid 2>/dev/null || true)"',
+  '  case "${OLD_PID}" in',
+  "    ''|*[!0-9]*) ;;",
+  '    *)',
+  '      if [ "${OLD_PID}" -gt 1 ] && [ -r "/proc/${OLD_PID}/cmdline" ]; then',
+  '        if tr \'\\0\' \' \' < "/proc/${OLD_PID}/cmdline" 2>/dev/null | grep -Eq \'claudedeck|sleep\'; then',
+  '          kill -TERM -- "-${OLD_PID}" 2>/dev/null || kill -TERM "${OLD_PID}" 2>/dev/null || true',
+  '        fi',
+  '      fi',
+  '      ;;',
+  '  esac',
+  '  rm -f /run/claudedeck-idle-poweroff.pid',
+  'fi',
+] as const;
+
+const CANCEL_BASE_VM_IDLE_POWEROFF_SCRIPT = [
+  'set -eu',
+  ...CANCEL_BASE_VM_IDLE_POWEROFF_BODY_LINES,
+].join('\n');
+
+const ARM_BASE_VM_IDLE_POWEROFF_SCRIPT = [
+  'set -eu',
+  'MINUTES="$1"',
+  'SECONDS_DELAY="$2"',
+  ...CANCEL_BASE_VM_IDLE_POWEROFF_BODY_LINES,
+  'IDLE_CHECK_CMD=\'for pfile in /run/claudedeck/*/ns-inner.pid /run/claudedeck/*/namespace.pid; do [ -f "$pfile" ] || continue; pid="$(cat "$pfile" 2>/dev/null || true)"; case "$pid" in ""|*[!0-9]*) ;; *) if [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then exit 0; fi ;; esac; done; if command -v pgrep >/dev/null 2>&1 && (pgrep -x Xvnc >/dev/null 2>&1 || pgrep -x Xvfb >/dev/null 2>&1); then exit 0; fi; if command -v ip >/dev/null 2>&1 && ip netns list 2>/dev/null | grep -q "^cd_prof_"; then exit 0; fi; exec /sbin/poweroff\'',
+  'if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then',
+  '  systemd-run --unit=claudedeck-idle-poweroff --on-active="${MINUTES}m" --timer-property=AccuracySec=15s /bin/sh -c "${IDLE_CHECK_CMD}" </dev/null >/dev/null 2>&1',
+  '  echo "CLAUDEDECK_IDLE_SHUTDOWN=systemd-run"',
+  'else',
+  '  nohup setsid /bin/sh -c "sleep \\"\\$1\\"; ${IDLE_CHECK_CMD}" _ "${SECONDS_DELAY}" </dev/null >/dev/null 2>&1 &',
+  '  FALLBACK_PID=$!',
+  '  printf \'%s\\n\' "${FALLBACK_PID}" > /run/claudedeck-idle-poweroff.pid',
+  '  chmod 0600 /run/claudedeck-idle-poweroff.pid 2>/dev/null || true',
+  '  echo "CLAUDEDECK_IDLE_SHUTDOWN=fallback"',
+  'fi',
+].join('\n');
+
+function decodeAndValidatePngBase64(input: {
+  pngBase64: string;
+  width?: number;
+  height?: number;
+}): { buffer: Buffer; width: number; height: number } {
+  const raw = typeof input?.pngBase64 === 'string' ? input.pngBase64.trim() : '';
+  if (!raw) {
+    throw new Error('Invalid PNG clipboard payload: pngBase64 must be a non-empty base64 string.');
+  }
+  const compact = raw.replace(/\s+/g, '');
+  if (compact.length === 0) {
+    throw new Error('Invalid PNG clipboard payload: pngBase64 must be a non-empty base64 string.');
+  }
+  const estimatedBytes = Math.floor((compact.length * 3) / 4);
+  if (estimatedBytes > MAX_VNC_CLIPBOARD_PNG_BYTES + 2) {
+    throw new Error(
+      `Invalid PNG clipboard payload: image exceeds maximum allowed size (${MAX_VNC_CLIPBOARD_PNG_BYTES} bytes).`,
+    );
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new Error('Invalid PNG clipboard payload: malformed base64 encoding.');
+  }
+  const buffer = Buffer.from(compact, 'base64');
+  if (buffer.byteLength === 0) {
+    throw new Error('Invalid PNG clipboard payload: decoded image buffer is empty.');
+  }
+  if (buffer.byteLength > MAX_VNC_CLIPBOARD_PNG_BYTES) {
+    throw new Error(
+      `Invalid PNG clipboard payload: image exceeds maximum allowed size (${MAX_VNC_CLIPBOARD_PNG_BYTES} bytes).`,
+    );
+  }
+  if (
+    buffer.byteLength < PNG_MAGIC_SIGNATURE.byteLength ||
+    !buffer.subarray(0, PNG_MAGIC_SIGNATURE.byteLength).equals(PNG_MAGIC_SIGNATURE)
+  ) {
+    throw new Error(
+      'Invalid PNG clipboard payload: missing required 8-byte PNG signature (89 50 4E 47 0D 0A 1A 0A).',
+    );
+  }
+
+  let ihdrWidth = 0;
+  let ihdrHeight = 0;
+  if (buffer.byteLength >= 24 && buffer.subarray(12, 16).toString('ascii') === 'IHDR') {
+    const parsedW = buffer.readUInt32BE(16);
+    const parsedH = buffer.readUInt32BE(20);
+    if (Number.isSafeInteger(parsedW) && parsedW > 0 && parsedW <= 65535) {
+      ihdrWidth = parsedW;
+    }
+    if (Number.isSafeInteger(parsedH) && parsedH > 0 && parsedH <= 65535) {
+      ihdrHeight = parsedH;
+    }
+  }
+
+  const inputWidth =
+    typeof input.width === 'number' && Number.isInteger(input.width) && input.width > 0
+      ? input.width
+      : 0;
+  const inputHeight =
+    typeof input.height === 'number' && Number.isInteger(input.height) && input.height > 0
+      ? input.height
+      : 0;
+
+  return {
+    buffer,
+    width: inputWidth > 0 ? inputWidth : ihdrWidth,
+    height: inputHeight > 0 ? inputHeight : ihdrHeight,
+  };
+}
 
 function isReservedGuestLoopbackPort(port: number): boolean {
   return (
@@ -1379,6 +1500,10 @@ export class ProfileRuntimeManager {
     this.syncHealthMonitorTimer();
   }
 
+  private isLocalLimaRuntime(profile: Pick<Profile, 'runtimeMode'>): boolean {
+    return profile.runtimeMode === 'local-vm' || profile.runtimeMode === 'local-container';
+  }
+
   private resolveLimactlBinary(): string | null {
     if (this.limactlBinaryOverride !== undefined) {
       return this.limactlBinaryOverride;
@@ -1792,18 +1917,136 @@ export class ProfileRuntimeManager {
     return limaEnv;
   }
 
+  private async execLimaRawWithStdin(
+    binary: string,
+    args: readonly string[],
+    env: Record<string, string>,
+    timeoutMs: number,
+    stdin: Buffer,
+  ): Promise<{ stdout: string; stderr: string }> {
+    const maxBuffer = 16 * 1024 * 1024;
+    return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      let settled = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+
+      const child = spawn(binary, [...args], {
+        env,
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const finishErr = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(formatSanitizedLimaExecError(binary, args, err));
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore kill errors
+        }
+        const err = new Error(`Command timed out after ${timeoutMs}ms`) as NodeJS.ErrnoException & {
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+          stdout?: string;
+          stderr?: string;
+        };
+        err.killed = true;
+        err.signal = 'SIGKILL';
+        err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        err.stderr = Buffer.concat(stderrChunks).toString('utf8');
+        finishErr(err);
+      }, timeoutMs);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > maxBuffer) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finishErr(new Error('stdout maxBuffer length exceeded'));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrBytes += chunk.byteLength;
+        if (stderrBytes > maxBuffer) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finishErr(new Error('stderr maxBuffer length exceeded'));
+          return;
+        }
+        stderrChunks.push(chunk);
+      });
+
+      child.stdin.on('error', () => {
+        // Ignore EPIPE when child exits before consuming all stdin
+      });
+
+      child.once('error', (err) => finishErr(err));
+      child.once('close', (code, signal) => {
+        if (settled) return;
+        clearTimeout(timer);
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        if (code === 0 && !signal) {
+          settled = true;
+          resolve({ stdout, stderr });
+          return;
+        }
+        const err = new Error(
+          `Command failed with exit code ${String(code)}${signal ? ` (signal ${signal})` : ''}`,
+        ) as Omit<NodeJS.ErrnoException, 'code'> & {
+          code?: number | string;
+          signal?: NodeJS.Signals | null;
+          stdout?: string;
+          stderr?: string;
+        };
+        err.code = code ?? undefined;
+        err.signal = signal;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        finishErr(err);
+      });
+
+      child.stdin.end(stdin);
+    });
+  }
+
   private async execLimaRaw(
     binary: string,
     args: readonly string[],
     env: Record<string, string>,
     timeoutMs: number,
+    stdin?: Buffer,
   ): Promise<{ stdout: string; stderr: string }> {
     if (this.limaCommandRunner) {
       try {
-        return await this.limaCommandRunner(binary, args, { env, timeoutMs });
+        return await this.limaCommandRunner(binary, args, {
+          env,
+          timeoutMs,
+          ...(stdin !== undefined ? { stdin } : {}),
+        });
       } catch (err) {
         throw formatSanitizedLimaExecError(binary, args, err);
       }
+    }
+    if (stdin !== undefined) {
+      return await this.execLimaRawWithStdin(binary, args, env, timeoutMs, stdin);
     }
     try {
       const res = await execFileAsync(binary, [...args], {
@@ -2009,6 +2252,10 @@ export class ProfileRuntimeManager {
     const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 20_000);
     const statuses = parseLimaListStatuses(String(listRes.stdout));
     const existingStatus = statuses.get(vmName);
+
+    if (existingStatus && existingStatus.trim().toLowerCase() === 'running') {
+      await this.cancelBaseVmIdleShutdownLocked(limactlBin, limaEnv, vmName).catch(() => undefined);
+    }
 
     if (!existingStatus) {
       const useVz = process.platform === 'darwin' && process.arch === 'arm64';
@@ -2380,6 +2627,129 @@ export class ProfileRuntimeManager {
    * is currently `'Running'` (so `DeckService.installLimaRuntime()` can cleanly stop an idle
    * `limactl hostagent` daemon before replacing `<dataDir>/lima`).
    */
+  private async cancelBaseVmIdleShutdownLocked(
+    limactlBin: string,
+    limaEnv: Record<string, string>,
+    vmName: string,
+  ): Promise<void> {
+    await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        vmName,
+        '--',
+        'sudo',
+        '-n',
+        '/bin/sh',
+        '-c',
+        CANCEL_BASE_VM_IDLE_POWEROFF_SCRIPT,
+      ],
+      limaEnv,
+      15_000,
+    );
+  }
+
+  public async cancelBaseVmIdleShutdown(): Promise<void> {
+    if (!this.autoExecLima && !this.limaCommandRunner) {
+      return;
+    }
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return;
+    }
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    const vmInstanceDir = path.join(limaHome, this.limaVmName);
+    if (!fs.existsSync(vmInstanceDir) && !this.limaCommandRunner) {
+      return;
+    }
+
+    await this.runExclusiveLimaLifecycle(async () => {
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      const currentStatus = statuses.get(this.limaVmName);
+      if (!currentStatus || currentStatus.trim().toLowerCase() !== 'running') {
+        return;
+      }
+      try {
+        await this.cancelBaseVmIdleShutdownLocked(limactlBin, limaEnv, this.limaVmName);
+      } catch (err) {
+        if (!isLimaInstanceAlreadyStoppedError(err)) {
+          throw err;
+        }
+      }
+    });
+  }
+
+  public async armBaseVmIdleShutdown(minutes: number): Promise<void> {
+    if (
+      !Number.isInteger(minutes) ||
+      minutes < MIN_IDLE_VM_SHUTDOWN_MINUTES ||
+      minutes > MAX_IDLE_VM_SHUTDOWN_MINUTES
+    ) {
+      throw new Error(
+        `Invalid idle VM shutdown delay "${String(minutes)}": expected an integer between ${MIN_IDLE_VM_SHUTDOWN_MINUTES} and ${MAX_IDLE_VM_SHUTDOWN_MINUTES} minutes.`,
+      );
+    }
+    if (this.hasActiveProfileRuntimes()) {
+      return;
+    }
+    if (!this.autoExecLima && !this.limaCommandRunner) {
+      return;
+    }
+    const limactlBin = this.resolveLimactlBinary();
+    if (!limactlBin) {
+      return;
+    }
+    const { rootDir, limaHome } = this.peekLimaDirectories();
+    const vmInstanceDir = path.join(limaHome, this.limaVmName);
+    if (!fs.existsSync(vmInstanceDir) && !this.limaCommandRunner) {
+      return;
+    }
+
+    const delaySeconds = minutes * 60;
+    await this.runExclusiveLimaLifecycle(async () => {
+      if (this.hasActiveProfileRuntimes()) {
+        return;
+      }
+      const limaEnv = this.buildCleanLimaEnv(rootDir, limaHome, 'UTC', 'en_US.UTF-8');
+      const listRes = await this.execLimaRaw(limactlBin, ['list', '--json'], limaEnv, 15_000);
+      const statuses = parseLimaListStatuses(String(listRes.stdout));
+      const currentStatus = statuses.get(this.limaVmName);
+      if (!currentStatus || currentStatus.trim().toLowerCase() !== 'running') {
+        return;
+      }
+      try {
+        await this.execLimaRaw(
+          limactlBin,
+          [
+            'shell',
+            '--workdir',
+            '/',
+            this.limaVmName,
+            '--',
+            'sudo',
+            '-n',
+            '/bin/sh',
+            '-c',
+            ARM_BASE_VM_IDLE_POWEROFF_SCRIPT,
+            '_',
+            String(minutes),
+            String(delaySeconds),
+          ],
+          limaEnv,
+          20_000,
+        );
+      } catch (err) {
+        if (!isLimaInstanceAlreadyStoppedError(err)) {
+          throw err;
+        }
+      }
+    });
+  }
+
   public async stopBaseVmIfIdle(): Promise<boolean> {
     if (this.hasActiveProfileRuntimes()) {
       return false;
@@ -2677,10 +3047,9 @@ export class ProfileRuntimeManager {
     };
 
     // 2. Materialize isolation artifacts (nftables.conf, lima-base.yaml, guest-env.json, chromium-flags.json, launch-manifest.json, mounts.manifest)
-    const limactlBin = this.resolveLimactlBinary();
+    const limactlBin = this.isLocalLimaRuntime(profile) ? this.resolveLimactlBinary() : null;
     const useLimaHypervisor =
-      (profile.runtimeMode === 'local-container' || profile.runtimeMode === 'local-vm') &&
-      Boolean(limactlBin && this.autoExecLima);
+      this.isLocalLimaRuntime(profile) && Boolean(limactlBin && this.autoExecLima);
 
     const bundle = await materializeProfileBundle(
       this.workRootDir,
@@ -2771,10 +3140,7 @@ export class ProfileRuntimeManager {
         await client.ping();
         tunnelConnected = true;
         defaultSurface = 'claude-code';
-      } else if (
-        profile.runtimeMode === 'local-container' ||
-        profile.runtimeMode === 'local-vm'
-      ) {
+      } else if (this.isLocalLimaRuntime(profile)) {
         if (this.autoExecLima && !limactlBin && !this.vncTargetPortOverride) {
           throw new Error(
             `Fail-closed: Cannot start ${profile.runtimeMode} profile "${profile.name}" because Lima (limactl) is not installed on this host. Install Lima or select Preview Sandbox / Remote VPS runtime mode.`,
@@ -3011,7 +3377,7 @@ export class ProfileRuntimeManager {
       }
     }
 
-    if (existing?.limaVmName) {
+    if (existing?.limaVmName && this.isLocalLimaRuntime(existing.info)) {
       const limactlBin = this.resolveLimactlBinary();
       if (limactlBin) {
         try {
@@ -3151,6 +3517,12 @@ export class ProfileRuntimeManager {
 
     if (options?.stopBaseVm === true) {
       await this.stopLimaBaseVmBestEffort();
+    } else if (
+      errors.length === 0 &&
+      options?.armIdleVmShutdownMinutes !== undefined &&
+      options.armIdleVmShutdownMinutes !== 0
+    ) {
+      await this.armBaseVmIdleShutdown(options.armIdleVmShutdownMinutes);
     }
 
     if (errors.length === 1) {
@@ -3559,6 +3931,11 @@ export class ProfileRuntimeManager {
     },
   ): Promise<LaunchHostTerminalForProfileResult> {
     const active = this.runtimes.get(profileId);
+    if (active?.info.runtimeMode === 'remote-vps') {
+      throw new Error(
+        `Fail-closed: Cannot launch local host terminal for remote-vps profile "${profileId}".`,
+      );
+    }
     if (!active || active.info.status !== 'running' || !active.info.claudeCodeLaunchCmd) {
       throw new Error(
         `Cannot launch host terminal: profile "${profileId}" does not have a running local Claude Code command.`,
@@ -4525,6 +4902,12 @@ export class ProfileRuntimeManager {
               guestDetail =
                 'Shared Lima VM is stopped; skipped guest compaction without cold-booting VM.';
             } else {
+              await this.cancelBaseVmIdleShutdownLocked(
+                limactlBin,
+                limaEnv,
+                this.limaVmName,
+              ).catch(() => undefined);
+
               const beforeProbe = await this.probeRunningGuestStorage(
                 limactlBin,
                 limaEnv,
@@ -4750,7 +5133,47 @@ export class ProfileRuntimeManager {
     });
   }
 
-  public async removeProfileArtifacts(profileId: string): Promise<void> {
+  private readPersistedProfileRuntimeMode(profileId: string): Profile['runtimeMode'] | undefined {
+    const runtimesRoot = path.resolve(this.workRootDir, 'runtimes');
+    const profileDir = path.resolve(runtimesRoot, profileId);
+    if (path.dirname(profileDir) !== runtimesRoot) {
+      return undefined;
+    }
+    const manifestPath = path.join(profileDir, 'launch-manifest.json');
+    try {
+      const dirStat = fs.lstatSync(profileDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        return undefined;
+      }
+      const manifestStat = fs.lstatSync(manifestPath);
+      if (
+        manifestStat.isSymbolicLink() ||
+        !manifestStat.isFile() ||
+        manifestStat.size > 256 * 1024
+      ) {
+        return undefined;
+      }
+      const raw = fs.readFileSync(manifestPath, 'utf8');
+      const parsed = JSON.parse(raw) as { runtimeMode?: unknown };
+      const mode = parsed?.runtimeMode;
+      if (
+        mode === 'local-vm' ||
+        mode === 'local-container' ||
+        mode === 'remote-vps' ||
+        mode === 'preview-sandbox'
+      ) {
+        return mode;
+      }
+    } catch {
+      // Best-effort lookup when launch-manifest.json is absent or unreadable
+    }
+    return undefined;
+  }
+
+  public async removeProfileArtifacts(
+    profileId: string,
+    options?: { runtimeMode?: Profile['runtimeMode'] },
+  ): Promise<void> {
     if (!profileId || !/^[a-zA-Z0-9_-]{1,128}$/.test(profileId)) {
       throw new Error(`Invalid profileId "${profileId}" for runtime artifact cleanup.`);
     }
@@ -4764,7 +5187,15 @@ export class ProfileRuntimeManager {
 
       this.teardownGuestOpenUrlWatcherForProfile(profileId);
 
-      if (this.shouldPurgeLimaGuestState()) {
+      const effectiveRuntimeMode =
+        options?.runtimeMode ??
+        existing?.info.runtimeMode ??
+        this.readPersistedProfileRuntimeMode(profileId);
+
+      const skipLimaGuestPurge =
+        effectiveRuntimeMode === 'remote-vps' || effectiveRuntimeMode === 'preview-sandbox';
+
+      if (this.shouldPurgeLimaGuestState() && !skipLimaGuestPurge) {
         await this.purgeProfileGuestState(profileId);
       }
 
@@ -4796,6 +5227,11 @@ export class ProfileRuntimeManager {
     profile: Profile,
     rawInput: DropVncFilesInput,
   ): Promise<DropVncFilesResult> {
+    if (profile.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: dropFilesToGuestVnc requires a local VM profile and is not supported for remote-vps profiles.',
+      );
+    }
     const parsed = DropVncFilesInputSchema.parse(rawInput);
     if (parsed.profileId !== profile.id) {
       throw new Error('Profile ID mismatch in dropFilesToGuestVnc request.');
@@ -4940,32 +5376,39 @@ export class ProfileRuntimeManager {
         'set -euo pipefail',
         'PROFILE_ID="$1"; NETNS_NAME="$2"; WS_USER="$3"; RAW_DROP_X="$4"; RAW_DROP_Y="$5"; FALLBACK_W="$6"; FALLBACK_H="$7"; STAGE_DIR="$8"',
         'shift 8',
-        'cleanup() { rm -rf -- "${STAGE_DIR}" 2>/dev/null || true; }',
+        'ROOT_STAGE_PARENT="/run/claudedeck-staging"',
+        'if [[ -L "${ROOT_STAGE_PARENT}" ]]; then',
+        '  echo "Error: refusing symlinked staging parent directory." >&2',
+        '  exit 1',
+        'fi',
+        'install -d -m 0700 -o root -g root "${ROOT_STAGE_PARENT}"',
+        'ROOT_STAGE_DIR="${ROOT_STAGE_PARENT}/drop-${PROFILE_ID}-$$"',
+        'cleanup() { rm -rf -- "${STAGE_DIR}" "${ROOT_STAGE_DIR}" 2>/dev/null || true; }',
         'trap cleanup EXIT',
-        'WS_ROOT="/var/lib/claudedeck/${PROFILE_ID}/homes/ws"',
-        'if [[ ! -d "${WS_ROOT}" || -L "${WS_ROOT}" ]]; then',
-        '  echo "Error: guest workspace home not found for profile." >&2',
+        'if [[ ! -d "${STAGE_DIR}" || -L "${STAGE_DIR}" ]]; then',
+        '  echo "Error: staged drop directory missing or symlinked." >&2',
         '  exit 1',
         'fi',
-        'WS_UID="$(stat -c "%u" "${WS_ROOT}")"',
-        'WS_GID="$(stat -c "%g" "${WS_ROOT}")"',
-        'DL_DIR="${WS_ROOT}/Downloads"',
-        'if [[ -L "${DL_DIR}" ]]; then',
-        '  echo "Error: refusing symlinked Downloads directory." >&2',
-        '  exit 1',
+        'if [[ -L "${ROOT_STAGE_DIR}" || -e "${ROOT_STAGE_DIR}" ]]; then',
+        '  rm -rf -- "${ROOT_STAGE_DIR}"',
         'fi',
-        'install -d -m 0755 -o "${WS_UID}" -g "${WS_GID}" "${DL_DIR}"',
-        'GUEST_FILES=()',
+        'install -d -m 0700 -o root -g root "${ROOT_STAGE_DIR}"',
+        'STAGED_NAMES=()',
         'for fname in "$@"; do',
+        '  if [[ -z "${fname}" || "${fname}" == "." || "${fname}" == ".." || "${fname}" == */* ]]; then',
+        '    continue',
+        '  fi',
         '  src="${STAGE_DIR}/${fname}"',
-        '  dst="${DL_DIR}/${fname}"',
-        '  if [[ -f "${src}" && ! -L "${src}" && ! -L "${dst}" ]]; then',
-        '    cp -f -- "${src}" "${dst}"',
-        '    chown "${WS_UID}:${WS_GID}" "${dst}"',
-        '    chmod 0644 "${dst}"',
-        '    GUEST_FILES+=("/home/${WS_USER}/Downloads/${fname}")',
+        '  if [[ -f "${src}" && ! -L "${src}" ]]; then',
+        '    install -m 0600 -o root -g root -- "${src}" "${ROOT_STAGE_DIR}/${fname}"',
+        '    STAGED_NAMES+=("${fname}")',
         '  fi',
         'done',
+        'rm -rf -- "${STAGE_DIR}" 2>/dev/null || true',
+        'if [[ "${#STAGED_NAMES[@]}" -eq 0 ]]; then',
+        '  echo "Error: no regular staged drop files found." >&2',
+        '  exit 1',
+        'fi',
         'NPID=""',
         'if [[ -f "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" ]]; then',
         '  CAND_PID="$(cat "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || true)"',
@@ -4983,12 +5426,45 @@ export class ProfileRuntimeManager {
         '  fi',
         'fi',
         'if [[ -z "${NPID}" ]]; then',
-        '  NPID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | tail -n 1 || true)"',
+        '  CAND_PID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | tail -n 1 || true)"',
+        '  if [[ "${CAND_PID}" =~ ^[0-9]+$ && "${CAND_PID}" -gt 1 ]] && kill -0 "${CAND_PID}" 2>/dev/null; then',
+        '    NPID="${CAND_PID}"',
+        '  fi',
         'fi',
         'if [[ -z "${NPID}" ]]; then',
-        '  echo "CLAUDEDECK_DROP_METHOD=staged-only"',
-        '  exit 0',
+        '  echo "Error: active guest namespace not found for profile." >&2',
+        '  exit 1',
         'fi',
+        'INNER_DROP_STAGE_SCRIPT="$(cat <<\'INNER_DROP_EOF\'',
+        'set -euo pipefail',
+        'umask 077',
+        'FNAME="$1"',
+        'DL_DIR="${HOME}/Downloads"',
+        'if [[ -L "${DL_DIR}" ]]; then',
+        '  echo "Error: refusing symlinked Downloads directory." >&2',
+        '  exit 1',
+        'fi',
+        'mkdir -p "${DL_DIR}"',
+        'DST="${DL_DIR}/${FNAME}"',
+        'if [[ -L "${DST}" || -d "${DST}" ]]; then',
+        '  echo "Error: refusing symlinked or directory drop destination." >&2',
+        '  exit 1',
+        'fi',
+        'TMP_DST="${DL_DIR}/.${FNAME}.$$.part"',
+        'inner_drop_cleanup() { rm -f -- "${TMP_DST}" 2>/dev/null || true; }',
+        'trap inner_drop_cleanup EXIT',
+        'rm -f -- "${TMP_DST}"',
+        '(set -C; cat > "${TMP_DST}")',
+        'chmod 0600 "${TMP_DST}"',
+        'mv -f -- "${TMP_DST}" "${DST}"',
+        'INNER_DROP_EOF',
+        ')"',
+        'GUEST_FILES=()',
+        'for fname in "${STAGED_NAMES[@]}"; do',
+        '  src="${ROOT_STAGE_DIR}/${fname}"',
+        '  nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" PATH="/usr/bin:/bin" /bin/bash -c "${INNER_DROP_STAGE_SCRIPT}" -- "${fname}" < "${src}"',
+        '  GUEST_FILES+=("/home/${WS_USER}/Downloads/${fname}")',
+        'done',
         'WS_DISPLAY=":2"',
         'BOOT_ENV_FILE="/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env"',
         'if [[ -f "${BOOT_ENV_FILE}" && ! -L "${BOOT_ENV_FILE}" ]]; then',
@@ -5019,7 +5495,7 @@ export class ProfileRuntimeManager {
         'echo "CLAUDEDECK_DROP_GEOMETRY=${LIVE_W}x${LIVE_H}"',
         'echo "CLAUDEDECK_DROP_COORDS=${DROP_X},${DROP_Y}"',
         'nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY="${WS_DISPLAY}" XAUTHORITY="/run/desktop-session/ws/Xauthority" XDG_RUNTIME_DIR="/tmp/xdg-${WS_USER}" PATH="/usr/bin:/bin" python3 - "${DROP_X}" "${DROP_Y}" "${GUEST_FILES[@]}" <<\'PYEOF\'',
-        'import ctypes, ctypes.util, os, select, subprocess, sys, time, urllib.parse',
+        'import ctypes, ctypes.util, os, select, subprocess, sys, tempfile, time, urllib.parse',
         'drop_x, drop_y = int(sys.argv[1]), int(sys.argv[2])',
         'files = [os.path.abspath(p) for p in sys.argv[3:]]',
         'uri_str = "".join("file://" + urllib.parse.quote(p) + "\\r\\n" for p in files)',
@@ -5128,11 +5604,22 @@ export class ProfileRuntimeManager {
         'if accepted_xdnd:',
         '    print("CLAUDEDECK_DROP_METHOD=xdnd")',
         'else:',
+        '    tmp_uri = None',
         '    try:',
-        '        subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "text/uri-list"], stdin=subprocess.PIPE).communicate(uri_payload, timeout=1.5)',
+        '        fd_u, tmp_uri = tempfile.mkstemp(prefix=".claudedeck-drop-uri-")',
+        '        try:',
+        '            os.fchmod(fd_u, 0o600)',
+        '            os.write(fd_u, uri_payload)',
+        '        finally:',
+        '            os.close(fd_u)',
+        '        subprocess.run(["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-i", tmp_uri], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, timeout=1.5, check=True)',
         '        print("CLAUDEDECK_DROP_METHOD=clipboard")',
         '    except Exception:',
         '        print("CLAUDEDECK_DROP_METHOD=staged-only")',
+        '    finally:',
+        '        if tmp_uri:',
+        '            try: os.unlink(tmp_uri)',
+        '            except OSError: pass',
         'PYEOF',
       ].join('\n');
 
@@ -5182,6 +5669,245 @@ export class ProfileRuntimeManager {
     } finally {
       await fs.promises.rm(hostStageDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  public async pasteImageToGuestVnc(
+    profile: Profile,
+    input: { profileId?: string; pngBase64: string; width?: number; height?: number },
+  ): Promise<PasteVncImageResult> {
+    const safeProfileId = assertStrictProfileUuid(profile.id);
+    if (input?.profileId !== undefined && input.profileId !== profile.id) {
+      throw new Error('Profile ID mismatch in pasteImageToGuestVnc request.');
+    }
+
+    const { buffer: pngBuffer, width, height } = decodeAndValidatePngBase64(input);
+
+    if (profile.runtimeMode === 'preview-sandbox') {
+      return PasteVncImageResultSchema.parse({
+        ok: true,
+        method: 'xclip-image',
+        width,
+        height,
+        detail: 'Preview sandbox clipboard PNG staged',
+      });
+    }
+
+    if (!this.isLocalLimaRuntime(profile)) {
+      throw new Error(
+        `Fail-closed: VNC PNG clipboard paste requires a local VM profile (received runtimeMode "${profile.runtimeMode}").`,
+      );
+    }
+
+    const active = this.runtimes.get(safeProfileId);
+    if (!active || active.info.status !== 'running') {
+      throw new Error(
+        `Fail-closed: Cannot paste PNG into guest VNC clipboard because profile "${safeProfileId}" runtime is not running.`,
+      );
+    }
+
+    const workspaceUser = profile.fingerprint.guestUsers.workspaceUser;
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(workspaceUser)) {
+      throw new Error('Invalid guest workspaceUser identifier.');
+    }
+
+    const vmName = active.limaVmName;
+    const limactlBin = this.resolveLimactlBinary();
+    if (!vmName || !limactlBin) {
+      throw new Error(
+        `Fail-closed: Cannot paste PNG into guest VNC clipboard because no active Lima VM is attached to profile "${safeProfileId}".`,
+      );
+    }
+
+    const { rootDir, limaHome } = this.limaCommandRunner
+      ? this.peekLimaDirectories()
+      : await this.resolveLimaDirectories();
+    const limaEnv = this.buildCleanLimaEnv(
+      rootDir,
+      limaHome,
+      profile.geo.resolvedTimezone ?? 'UTC',
+      profile.geo.resolvedLocale,
+    );
+
+    const shortId = safeProfileId.replace(/-/g, '').slice(0, 8);
+    const netnsName = `cd_prof_${shortId}`;
+    const clipNonce = crypto.randomBytes(6).toString('hex');
+    const tsSlug = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+
+    const guestPasteScript = [
+      'set -euo pipefail',
+      'PROFILE_ID="$1"; NETNS_NAME="$2"; WS_USER="$3"; CLIP_NONCE="$4"; TS_SLUG="$5"',
+      'ROOT_STAGE_DIR="/run/claudedeck-staging"',
+      'if [[ -L "${ROOT_STAGE_DIR}" ]]; then',
+      '  echo "Error: refusing symlinked staging directory." >&2',
+      '  exit 1',
+      'fi',
+      'install -d -m 0700 -o root -g root "${ROOT_STAGE_DIR}"',
+      'ROOT_TMP_PNG="${ROOT_STAGE_DIR}/clip-${PROFILE_ID}-${CLIP_NONCE}-$$.png"',
+      'cleanup() { rm -f -- "${ROOT_TMP_PNG}" 2>/dev/null || true; }',
+      'trap cleanup EXIT',
+      'if [[ -L "${ROOT_TMP_PNG}" || -e "${ROOT_TMP_PNG}" ]]; then',
+      '  rm -f -- "${ROOT_TMP_PNG}"',
+      'fi',
+      '(umask 077; set -C; cat > "${ROOT_TMP_PNG}")',
+      'if [[ ! -s "${ROOT_TMP_PNG}" ]]; then',
+      '  echo "Error: empty PNG stdin payload." >&2',
+      '  exit 1',
+      'fi',
+      'INNER_PID=""',
+      'if [[ -f "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" ]]; then',
+      '  CAND_PID="$(cat "/run/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || true)"',
+      '  if [[ "${CAND_PID}" =~ ^[0-9]+$ && "${CAND_PID}" -gt 1 ]] && kill -0 "${CAND_PID}" 2>/dev/null; then',
+      '    INNER_PID="${CAND_PID}"',
+      '  fi',
+      'fi',
+      'if [[ -z "${INNER_PID}" && -f "/run/claudedeck/${PROFILE_ID}/namespace.pid" ]]; then',
+      '  PARENT_NS_PID="$(cat "/run/claudedeck/${PROFILE_ID}/namespace.pid" 2>/dev/null || true)"',
+      '  if [[ "${PARENT_NS_PID}" =~ ^[0-9]+$ ]]; then',
+      '    CHILD_NS_PID="$(pgrep -P "${PARENT_NS_PID}" 2>/dev/null | head -n 1 || ps -o pid= --ppid "${PARENT_NS_PID}" 2>/dev/null | awk \'NR==1{print $1}\' || true)"',
+      '    if [[ "${CHILD_NS_PID}" =~ ^[0-9]+$ && "${CHILD_NS_PID}" -gt 1 ]] && kill -0 "${CHILD_NS_PID}" 2>/dev/null; then',
+      '      INNER_PID="${CHILD_NS_PID}"',
+      '    fi',
+      '  fi',
+      'fi',
+      'if [[ -z "${INNER_PID}" ]]; then',
+      '  CAND_PID="$(cat "/var/lib/claudedeck/${PROFILE_ID}/ns-inner.pid" 2>/dev/null || ip netns pids "${NETNS_NAME}" 2>/dev/null | tail -n 1 || true)"',
+      '  if [[ "${CAND_PID}" =~ ^[0-9]+$ && "${CAND_PID}" -gt 1 ]] && kill -0 "${CAND_PID}" 2>/dev/null; then',
+      '    INNER_PID="${CAND_PID}"',
+      '  fi',
+      'fi',
+      'if [[ -z "${INNER_PID}" ]]; then',
+      '  echo "Error: active guest namespace not found for profile." >&2',
+      '  exit 1',
+      'fi',
+      'WS_DISPLAY=":2"',
+      'BOOT_ENV_FILE="/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env"',
+      'if [[ -f "${BOOT_ENV_FILE}" && ! -L "${BOOT_ENV_FILE}" ]]; then',
+      '  while IFS=\'=\' read -r bk bv || [[ -n "${bk}" ]]; do',
+      '    if [[ "${bk}" == "VNC_DISPLAY" && "${bv}" =~ ^:[0-9]{1,4}$ ]]; then WS_DISPLAY="${bv}"; fi',
+      '  done < "${BOOT_ENV_FILE}"',
+      'fi',
+      'WS_HOME="/home/${WS_USER}"',
+      'WS_XAUTH="/run/desktop-session/ws/Xauthority"',
+      'INNER_PASTE_SCRIPT="$(cat <<\'INNER_PASTE_EOF\'',
+      'set -euo pipefail',
+      'umask 077',
+      'CLIP_NONCE="$1"; TS_SLUG="$2"',
+      'CACHE_DIR="${HOME}/.cache"',
+      'if [[ -L "${CACHE_DIR}" ]]; then',
+      '  echo "Error: refusing symlinked .cache directory." >&2',
+      '  exit 1',
+      'fi',
+      'mkdir -p "${CACHE_DIR}"',
+      'chmod 0700 "${CACHE_DIR}" 2>/dev/null || true',
+      'INNER_TMP_PNG="${CACHE_DIR}/.claudedeck-clip-${CLIP_NONCE}.png"',
+      'TMP_DST_PNG=""',
+      'inner_cleanup() {',
+      '  rm -f -- "${INNER_TMP_PNG}" 2>/dev/null || true',
+      '  if [[ -n "${TMP_DST_PNG}" ]]; then',
+      '    rm -f -- "${TMP_DST_PNG}" 2>/dev/null || true',
+      '  fi',
+      '}',
+      'trap inner_cleanup EXIT',
+      'if [[ -L "${INNER_TMP_PNG}" || -d "${INNER_TMP_PNG}" ]]; then',
+      '  echo "Error: refusing symlinked or directory clipboard temp file." >&2',
+      '  exit 1',
+      'fi',
+      'rm -f -- "${INNER_TMP_PNG}"',
+      '(set -C; cat > "${INNER_TMP_PNG}")',
+      'chmod 0600 "${INNER_TMP_PNG}"',
+      'if [[ ! -s "${INNER_TMP_PNG}" ]]; then',
+      '  echo "Error: empty PNG stdin payload." >&2',
+      '  exit 1',
+      'fi',
+      'XCLIP_OK=0',
+      'if command -v xclip >/dev/null 2>&1; then',
+      '  pkill -u "${USER}" -f \'[x]clip -selection clipboard -t image/png\' >/dev/null 2>&1 || true',
+      '  if xclip -selection clipboard -t image/png -i "${INNER_TMP_PNG}" </dev/null >/dev/null 2>&1; then',
+      '    for _attempt in 1 2 3 4 5 6; do',
+      '      TARGETS_OUT="$(timeout 2 xclip -o -selection clipboard -t TARGETS </dev/null 2>/dev/null || true)"',
+      '      if printf \'%s\\n\' "${TARGETS_OUT}" | grep -Fxq \'image/png\'; then',
+      '        XCLIP_OK=1',
+      '        break',
+      '      fi',
+      '      if [[ "${_attempt}" -lt 6 ]]; then',
+      '        sleep 0.05',
+      '      fi',
+      '    done',
+      '  fi',
+      'fi',
+      'if [[ "${XCLIP_OK}" -eq 1 ]]; then',
+      '  echo "CLAUDEDECK_CLIP_METHOD=xclip-image"',
+      'else',
+      '  DL_DIR="${HOME}/Downloads"',
+      '  if [[ -L "${DL_DIR}" ]]; then',
+      '    echo "Error: refusing symlinked Downloads directory." >&2',
+      '    exit 1',
+      '  fi',
+      '  mkdir -p "${DL_DIR}"',
+      '  DST_PNG="${DL_DIR}/clipboard-${TS_SLUG}.png"',
+      '  if [[ -L "${DST_PNG}" || -d "${DST_PNG}" ]]; then',
+      '    echo "Error: refusing symlinked or directory clipboard destination." >&2',
+      '    exit 1',
+      '  fi',
+      '  TMP_DST_PNG="${DL_DIR}/.clipboard-${TS_SLUG}-${CLIP_NONCE}.part"',
+      '  rm -f -- "${TMP_DST_PNG}"',
+      '  (set -C; cat "${INNER_TMP_PNG}" > "${TMP_DST_PNG}")',
+      '  chmod 0600 "${TMP_DST_PNG}"',
+      '  mv -f -- "${TMP_DST_PNG}" "${DST_PNG}"',
+      '  TMP_DST_PNG=""',
+      '  echo "CLAUDEDECK_CLIP_METHOD=staged-fallback"',
+      '  echo "CLAUDEDECK_CLIP_STAGED_PATH=${HOME}/Downloads/clipboard-${TS_SLUG}.png"',
+      'fi',
+      'INNER_PASTE_EOF',
+      ')"',
+      'nsenter -t "${INNER_PID}" --mount --uts --ipc --net --pid -- runuser -u "${WS_USER}" -- env -i HOME="${WS_HOME}" USER="${WS_USER}" LOGNAME="${WS_USER}" DISPLAY="${WS_DISPLAY}" XAUTHORITY="${WS_XAUTH}" PATH="/usr/bin:/bin" /bin/bash -c "${INNER_PASTE_SCRIPT}" -- "${CLIP_NONCE}" "${TS_SLUG}" < "${ROOT_TMP_PNG}"',
+    ].join('\n');
+
+    const { stdout } = await this.execLimaRaw(
+      limactlBin,
+      [
+        'shell',
+        '--workdir',
+        '/',
+        vmName,
+        '--',
+        'sudo',
+        '-n',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        '/bin/bash',
+        '-c',
+        guestPasteScript,
+        '--',
+        safeProfileId,
+        netnsName,
+        workspaceUser,
+        clipNonce,
+        tsSlug,
+      ],
+      limaEnv,
+      20_000,
+      pngBuffer,
+    );
+
+    const method: PasteVncImageResult['method'] = stdout.includes(
+      'CLAUDEDECK_CLIP_METHOD=xclip-image',
+    )
+      ? 'xclip-image'
+      : 'staged-fallback';
+    const detail =
+      method === 'xclip-image'
+        ? 'PNG placed into guest X11 clipboard'
+        : 'Staged PNG into guest Downloads';
+
+    return PasteVncImageResultSchema.parse({
+      ok: true,
+      method,
+      width,
+      height,
+      detail,
+    });
   }
 
   public inspectDiagnostics(
@@ -5529,10 +6255,13 @@ export class ProfileRuntimeManager {
       return { events, nextByteOffset };
     };
 
-    const limaCtx =
-      profile.runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
-        : null;
+    if (profile.runtimeMode === 'remote-vps') {
+      return { events: [], nextByteOffset: safeOffset };
+    }
+
+    const limaCtx = this.isLocalLimaRuntime(profile)
+      ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
+      : null;
 
     if (limaCtx && limaCtx.vmStatus === 'running') {
       const pyPollScript = [
@@ -5647,10 +6376,12 @@ export class ProfileRuntimeManager {
     profile: Profile,
   ): Promise<GuestClaudeAuthTelemetry | null> {
     const safeProfileId = assertStrictProfileUuid(profile.id);
-    const limaCtx =
-      profile.runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext()
-        : null;
+    if (profile.runtimeMode === 'remote-vps') {
+      return null;
+    }
+    const limaCtx = this.isLocalLimaRuntime(profile)
+      ? await this.resolveRunningLimaExecutionContext()
+      : null;
 
     if (limaCtx && limaCtx.vmStatus === 'running') {
       const pyAuthProbe = [
@@ -6251,6 +6982,11 @@ export class ProfileRuntimeManager {
     input?: ListGuestFilesInput,
   ): Promise<ListGuestFilesResult> {
     const safeProfileId = assertStrictProfileUuid(profile.id);
+    if (profile.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: listGuestFiles requires a local VM or preview-sandbox profile and is not supported for remote-vps profiles.',
+      );
+    }
     const root: GuestFileExchangeRoot = input?.root === 'workspace' ? 'workspace' : 'downloads';
     if (input?.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
       throw new Error(`Invalid guest file root "${String(input.root)}".`);
@@ -6319,10 +7055,9 @@ export class ProfileRuntimeManager {
       'print(json.dumps({"jailRoot": jail_root, "entries": items}))',
     ].join('\n');
 
-    const limaCtx =
-      profile.runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext()
-        : null;
+    const limaCtx = this.isLocalLimaRuntime(profile)
+      ? await this.resolveRunningLimaExecutionContext()
+      : null;
 
     if (!limaCtx) {
       return await this.listLocalFallbackGuestFiles(safeProfileId, root, leafDirName, subpath);
@@ -6372,6 +7107,11 @@ export class ProfileRuntimeManager {
     input: PullGuestFileToHostInput,
   ): Promise<PullGuestFileToHostResult> {
     const safeProfileId = assertStrictProfileUuid(profile.id);
+    if (profile.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: pullGuestFileToHost requires a local VM or preview-sandbox profile and is not supported for remote-vps profiles.',
+      );
+    }
     const root: GuestFileExchangeRoot = input.root === 'workspace' ? 'workspace' : 'downloads';
     if (input.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
       throw new Error(`Invalid guest file root "${String(input.root)}".`);
@@ -6566,10 +7306,9 @@ export class ProfileRuntimeManager {
       };
     };
 
-    const limaCtx =
-      profile.runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext()
-        : null;
+    const limaCtx = this.isLocalLimaRuntime(profile)
+      ? await this.resolveRunningLimaExecutionContext()
+      : null;
 
     try {
       if (limaCtx) {
@@ -6636,6 +7375,11 @@ export class ProfileRuntimeManager {
     input: PushHostFileToGuestInput,
   ): Promise<PushHostFileToGuestResult> {
     const safeProfileId = assertStrictProfileUuid(profile.id);
+    if (profile.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: pushHostFileToGuest requires a local VM or preview-sandbox profile and is not supported for remote-vps profiles.',
+      );
+    }
     const root: GuestFileExchangeRoot = input.root === 'workspace' ? 'workspace' : 'downloads';
     if (input.root !== undefined && input.root !== 'downloads' && input.root !== 'workspace') {
       throw new Error(`Invalid guest file root "${String(input.root)}".`);
@@ -6681,57 +7425,151 @@ export class ProfileRuntimeManager {
     const guestPath = `${workspaceHome}/${leafDirName}/${candidateGuestName}`;
 
     const pyInstallPushedFile = [
-      'import os, shutil, stat, sys',
+      'import errno, os, secrets, stat, sys',
       `MAX_BYTES = ${MAX_GUEST_FILE_EXCHANGE_BYTES}`,
       'mode, pid, leaf_name, dest_name, src_stage, local_ws = sys.argv[1:7]',
-      'if mode == "vm":',
-      '    prof_jail_ws = f"/var/lib/claudedeck/profiles/{pid}/homes/ws"',
-      '    legacy_ws = f"/var/lib/claudedeck/{pid}/homes/ws"',
-      '    if os.path.exists(legacy_ws) and not os.path.exists(prof_jail_ws):',
-      '        ws_base = legacy_ws',
-      '    else:',
-      '        ws_base = prof_jail_ws',
-      'else:',
-      '    ws_base = local_ws',
+      'if leaf_name not in ("Downloads", "workspace"):',
+      '    raise RuntimeError("Security violation: invalid guest leaf root")',
+      'if not dest_name or "/" in dest_name or "\\\\" in dest_name or "\\x00" in dest_name or dest_name in (".", ".."):',
+      '    raise RuntimeError("Security violation: invalid guest destination filename")',
+      'DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW',
+      'def open_dir_nofollow(parent_fd, name):',
+      '    try:',
+      '        return os.open(name, DIR_FLAGS, dir_fd=parent_fd)',
+      '    except OSError as exc:',
+      '        if exc.errno in (errno.ELOOP, errno.ENOTDIR):',
+      '            raise RuntimeError(f"Security violation: symlink or non-directory at {name}")',
+      '        raise',
+      'def ensure_dir_nofollow(parent_fd, name, dir_mode, uid=None, gid=None):',
+      '    created = False',
+      '    try:',
+      '        os.mkdir(name, dir_mode, dir_fd=parent_fd)',
+      '        created = True',
+      '    except FileExistsError:',
+      '        pass',
+      '    fd = open_dir_nofollow(parent_fd, name)',
+      '    if created:',
+      '        try:',
+      '            st = os.fstat(fd)',
+      '            if uid is not None and gid is not None and os.geteuid() == 0 and st.st_uid == 0:',
+      '                os.fchown(fd, uid, gid)',
+      '            os.fchmod(fd, dir_mode)',
+      '        except Exception:',
+      '            os.close(fd)',
+      '            raise',
+      '    return fd',
+      'def walk_existing_nofollow(parent_fd, segments):',
+      '    cur_fd = os.dup(parent_fd)',
+      '    try:',
+      '        for seg in segments:',
+      '            nxt_fd = open_dir_nofollow(cur_fd, seg)',
+      '            os.close(cur_fd)',
+      '            cur_fd = nxt_fd',
+      '        return cur_fd',
+      '    except Exception:',
+      '        os.close(cur_fd)',
+      '        raise',
+      'src_fd = None',
+      'root_fd = None',
+      'homes_fd = None',
+      'ws_fd = None',
+      'target_dir_fd = None',
+      'part_fd = None',
+      'part_name = None',
+      'renamed = False',
       'try:',
-      '    if os.path.islink(src_stage) or not os.path.isfile(src_stage):',
-      '        raise RuntimeError("Security violation: staged push input is missing or symlinked")',
-      '    src_stat = os.lstat(src_stage)',
+      '    try:',
+      '        src_fd = os.open(src_stage, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))',
+      '    except OSError as exc:',
+      '        if exc.errno == errno.ELOOP:',
+      '            raise RuntimeError("Security violation: staged push input is symlinked")',
+      '        raise RuntimeError("Security violation: staged push input is missing or unreadable")',
+      '    src_stat = os.fstat(src_fd)',
       '    if not stat.S_ISREG(src_stat.st_mode) or src_stat.st_size > MAX_BYTES:',
-      '        raise RuntimeError("Security violation: staged push file exceeds 256 MiB")',
-      '    if os.path.exists(ws_base) and os.path.islink(ws_base):',
-      '        raise RuntimeError("Security violation: symlinked guest workspace home")',
-      '    os.makedirs(ws_base, mode=0o700, exist_ok=True)',
-      '    ws_stat = os.lstat(ws_base)',
-      '    jail_root = os.path.join(ws_base, leaf_name)',
-      '    if os.path.exists(jail_root) and os.path.islink(jail_root):',
-      '        raise RuntimeError("Security violation: symlinked guest jail root")',
-      '    os.makedirs(jail_root, mode=0o755, exist_ok=True)',
-      '    if mode == "vm" and os.geteuid() == 0:',
-      '        os.chown(jail_root, ws_stat.st_uid, ws_stat.st_gid)',
-      '    real_jail = os.path.realpath(jail_root)',
-      '    dest_target = os.path.join(jail_root, dest_name)',
-      '    if os.path.islink(dest_target) or os.path.isdir(dest_target):',
+      '        raise RuntimeError("Security violation: staged push file is non-regular or exceeds 256 MiB")',
+      '    root_fd = os.open("/", DIR_FLAGS)',
+      '    if mode == "vm":',
+      '        base_fd = os.dup(root_fd)',
+      '        try:',
+      '            for seg in ("var", "lib", "claudedeck"):',
+      '                nxt_fd = ensure_dir_nofollow(base_fd, seg, 0o755)',
+      '                os.close(base_fd)',
+      '                base_fd = nxt_fd',
+      '            try:',
+      '                homes_fd = walk_existing_nofollow(base_fd, (pid, "homes"))',
+      '            except FileNotFoundError:',
+      '                try:',
+      '                    homes_fd = walk_existing_nofollow(base_fd, ("profiles", pid, "homes"))',
+      '                except FileNotFoundError:',
+      '                    pid_fd = ensure_dir_nofollow(base_fd, pid, 0o700)',
+      '                    try:',
+      '                        homes_fd = ensure_dir_nofollow(pid_fd, "homes", 0o700)',
+      '                    finally:',
+      '                        os.close(pid_fd)',
+      '        finally:',
+      '            os.close(base_fd)',
+      '        ws_fd = ensure_dir_nofollow(homes_fd, "ws", 0o700)',
+      '    else:',
+      '        segs = [s for s in os.path.normpath(local_ws).split(os.sep) if s]',
+      '        cur_fd = os.dup(root_fd)',
+      '        try:',
+      '            for seg in segs:',
+      '                nxt_fd = ensure_dir_nofollow(cur_fd, seg, 0o700)',
+      '                os.close(cur_fd)',
+      '                cur_fd = nxt_fd',
+      '            ws_fd = cur_fd',
+      '        except Exception:',
+      '            os.close(cur_fd)',
+      '            raise',
+      '    ws_stat = os.fstat(ws_fd)',
+      '    ws_uid, ws_gid = ws_stat.st_uid, ws_stat.st_gid',
+      '    target_dir_fd = ensure_dir_nofollow(ws_fd, leaf_name, 0o755, uid=ws_uid, gid=ws_gid)',
+      '    try:',
+      '        dst_stat = os.lstat(dest_name, dir_fd=target_dir_fd)',
+      '    except FileNotFoundError:',
+      '        dst_stat = None',
+      '    if dst_stat is not None and (stat.S_ISLNK(dst_stat.st_mode) or stat.S_ISDIR(dst_stat.st_mode)):',
       '        raise RuntimeError("Security violation: refusing to overwrite symlink or directory in guest")',
-      '    real_parent = os.path.realpath(os.path.dirname(dest_target))',
-      '    if real_parent != real_jail:',
-      '        raise RuntimeError("Security violation: destination parent escapes jailRoot")',
-      '    part_target = os.path.join(jail_root, f".{dest_name}.{os.getpid()}.part")',
-      '    shutil.copyfile(src_stage, part_target, follow_symlinks=False)',
-      '    os.chmod(part_target, 0o644)',
+      '    part_name = f".{dest_name}.{os.getpid()}.{secrets.token_hex(6)}.part"',
+      '    part_fd = os.open(part_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_dir_fd)',
+      '    copied = 0',
+      '    while True:',
+      '        chunk = os.read(src_fd, 65536)',
+      '        if not chunk:',
+      '            break',
+      '        copied += len(chunk)',
+      '        if copied > MAX_BYTES:',
+      '            raise RuntimeError("Security violation: staged push file exceeds 256 MiB")',
+      '        view = memoryview(chunk)',
+      '        written = 0',
+      '        while written < len(view):',
+      '            written += os.write(part_fd, view[written:])',
       '    if mode == "vm" and os.geteuid() == 0:',
-      '        os.chown(part_target, ws_stat.st_uid, ws_stat.st_gid)',
-      '    os.replace(part_target, dest_target)',
+      '        os.fchown(part_fd, ws_uid, ws_gid)',
+      '    os.fchmod(part_fd, 0o600)',
+      '    os.close(part_fd)',
+      '    part_fd = None',
+      '    os.replace(part_name, dest_name, src_dir_fd=target_dir_fd, dst_dir_fd=target_dir_fd)',
+      '    renamed = True',
       'finally:',
+      '    if part_fd is not None:',
+      '        try: os.close(part_fd)',
+      '        except OSError: pass',
+      '    if not renamed and part_name is not None and target_dir_fd is not None:',
+      '        try: os.unlink(part_name, dir_fd=target_dir_fd)',
+      '        except OSError: pass',
+      '    for fd in (target_dir_fd, ws_fd, homes_fd, root_fd, src_fd):',
+      '        if fd is not None:',
+      '            try: os.close(fd)',
+      '            except OSError: pass',
       '    if mode == "vm" and src_stage.startswith("/tmp/claudedeck-push-"):',
       '        try: os.unlink(src_stage)',
       '        except OSError: pass',
     ].join('\n');
 
-    const limaCtx =
-      profile.runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext()
-        : null;
+    const limaCtx = this.isLocalLimaRuntime(profile)
+      ? await this.resolveRunningLimaExecutionContext()
+      : null;
 
     if (limaCtx) {
       if (limaCtx.vmStatus !== 'running') {
@@ -6933,6 +7771,10 @@ export class ProfileRuntimeManager {
         );
       }
 
+      await this.cancelBaseVmIdleShutdownLocked(limactlBin, limaEnv, this.limaVmName).catch(
+        () => undefined,
+      );
+
       await this.syncGuestScriptsIntoLimaVmLocked(limactlBin, limaEnv, this.limaVmName);
 
       const upgradeArgs = ['--upgrade-claude', '--proxy-url', validatedProxyUrl];
@@ -7017,6 +7859,11 @@ export class ProfileRuntimeManager {
     input: ManageProfileSnapshotsInput,
   ): Promise<ManageProfileSnapshotsResult> {
     const safeProfileId = assertStrictProfileUuid(profile.id);
+    if (profile.runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: manageProfileSnapshots requires a local VM or preview-sandbox profile and is not supported for remote-vps profiles.',
+      );
+    }
     const action = input.action;
     if (action !== 'list' && action !== 'create' && action !== 'restore' && action !== 'delete') {
       throw new Error(`Unsupported snapshot action "${String(action)}".`);
@@ -7066,10 +7913,9 @@ export class ProfileRuntimeManager {
         assertProfileNotActive();
       }
 
-      const limaCtx =
-        profile.runtimeMode !== 'preview-sandbox'
-          ? await this.resolveRunningLimaExecutionContext()
-          : null;
+      const limaCtx = this.isLocalLimaRuntime(profile)
+        ? await this.resolveRunningLimaExecutionContext()
+        : null;
 
       if (limaCtx && limaCtx.vmStatus === 'running') {
         const guestSnapshotScript = [
@@ -7476,10 +8322,13 @@ export class ProfileRuntimeManager {
       return { events, nextByteOffset };
     };
 
-    const limaCtx =
-      runtimeMode !== 'preview-sandbox'
-        ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
-        : null;
+    if (runtimeMode === 'remote-vps') {
+      return { events: [], nextByteOffset: safeOffset };
+    }
+
+    const limaCtx = this.isLocalLimaRuntime({ runtimeMode })
+      ? await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true })
+      : null;
 
     if (limaCtx && limaCtx.vmStatus === 'running') {
       const pyPollOpenUrlScript = [
@@ -7625,7 +8474,7 @@ export class ProfileRuntimeManager {
         ),
       );
     }
-    if (process.platform === 'linux' && runtimeMode !== 'preview-sandbox') {
+    if (process.platform === 'linux' && this.isLocalLimaRuntime({ runtimeMode })) {
       localCandidates.push(
         path.join(profileStateDir, 'homes', 'ws', '.cache', 'claudedeck-open-url.jsonl'),
       );
@@ -7704,7 +8553,7 @@ export class ProfileRuntimeManager {
       this.resolveTargetProfileContext(profileId);
     this.teardownGuestOpenUrlWatcherForProfile(safeProfileId);
 
-    if (runtimeMode === 'preview-sandbox' || !this.autoExecLima || this.limaCommandRunner) {
+    if (!this.isLocalLimaRuntime({ runtimeMode }) || !this.autoExecLima || this.limaCommandRunner) {
       return null;
     }
     const limactlBin = this.resolveLimactlBinary();
@@ -7971,7 +8820,13 @@ export class ProfileRuntimeManager {
   }): Promise<{ stdout: string; stderr: string; simulatedPreview: boolean }> {
     const { runtimeMode, profileStateDir, active, subcommand, targetUrl, timeoutMs } = params;
 
-    if (runtimeMode !== 'preview-sandbox') {
+    if (runtimeMode === 'remote-vps') {
+      throw new Error(
+        `Fail-closed: Guest OAuth delivery (${subcommand}) requires a local VM or preview-sandbox profile and is not supported for remote-vps profiles.`,
+      );
+    }
+
+    if (this.isLocalLimaRuntime({ runtimeMode })) {
       const limaCtx = await this.resolveRunningLimaExecutionContext({ assumeRunningIfActive: true });
       if (limaCtx) {
         if (limaCtx.vmStatus !== 'running') {
@@ -8580,6 +9435,11 @@ export class ProfileRuntimeManager {
   ): Promise<GuestTerminalSessionSnapshot> {
     const { safeProfileId, active, runtimeMode, profileStateDir, workspaceUser } =
       this.resolveTargetProfileContext(profileId);
+    if (runtimeMode === 'remote-vps') {
+      throw new Error(
+        'Fail-closed: Embedded local guest PTY bridge is only supported for local-vm, local-container, or preview-sandbox runtimes.',
+      );
+    }
     const cols = clampGuestPtyCols(options?.cols);
     const rows = clampGuestPtyRows(options?.rows);
 

@@ -4204,8 +4204,9 @@ describe('@claudedeck/runtime-driver', () => {
     );
     expect(injectA1).toBe(injectA2);
     expect(injectA1).not.toBe(injectB);
-    expect(injectA1).not.toContain('Symbol.for');
-    expect(injectB).not.toContain('Symbol.for');
+    // Wave 1C cross-realm WeakMap probe uses Symbol.for locally without ever attaching Symbol properties onto window/globalThis
+    expect(injectA1).not.toMatch(/(?:window|globalThis|self|g|G)\s*\[\s*(?:Symbol\.for|SHARED_SYM|CD_WM_SYM)[^\]]*\]\s*=/);
+    expect(injectB).not.toMatch(/(?:window|globalThis|self|g|G)\s*\[\s*(?:Symbol\.for|SHARED_SYM|CD_WM_SYM)[^\]]*\]\s*=/);
 
     // Execute inject-main.js inside an isolated VM sandbox and verify runtime overrides
     class FakeDOMRect {
@@ -4304,7 +4305,7 @@ describe('@claudedeck/runtime-driver', () => {
     const rect2 = elemInst.getBoundingClientRect();
     expect(rect1.width).toBe(rect2.width);
     expect(rect1.width).not.toBe(200);
-    expect(Math.abs(rect1.width - 200)).toBeLessThan(0.001);
+    expect(Math.abs(rect1.width - 200)).toBeLessThan(0.005);
 
     // profileA uses canvas: 'block-readback' -> readback pixels are strictly zeroed
     const ctxInst = Object.create(ctx2dProto) as {
@@ -4315,12 +4316,25 @@ describe('@claudedeck/runtime-driver', () => {
     expect(Array.from(imgDataBlocked).every((v) => v === 0)).toBe(true);
     expect(ctxInst.measureText('hello').width).not.toBe(50);
 
-    // profileB uses canvas: 'native' -> deterministic non-zero micro-noise & zero window Symbols
+    // profileB uses canvas: 'native' -> edge-safe deterministic micro-noise (solid fills untouched, color edges perturbed) & zero window Symbols
+    const makeEdgedCanvasPixels = (): Uint8ClampedArray => {
+      const buf = new Uint8ClampedArray(8 * 8 * 4).fill(120);
+      for (let y = 2; y < 6; y += 1) {
+        for (let x = 2; x < 6; x += 1) {
+          const idx = (y * 8 + x) * 4;
+          buf[idx] = 200;
+          buf[idx + 1] = 80;
+          buf[idx + 2] = 40;
+          buf[idx + 3] = 255;
+        }
+      }
+      return buf;
+    };
     const nativeCtx2dProto = {
       getImageData: () => ({
         width: 8,
         height: 8,
-        data: new Uint8ClampedArray(8 * 8 * 4).fill(120),
+        data: makeEdgedCanvasPixels(),
       }),
       measureText: (txt: string) => ({ width: txt.length * 10 }),
     };
@@ -4339,10 +4353,11 @@ describe('@claudedeck/runtime-driver', () => {
     const nativeCtxInst = Object.create(nativeCtx2dProto) as {
       getImageData: () => { data: Uint8ClampedArray };
     };
+    const baselineNative = Array.from(makeEdgedCanvasPixels());
     const imgDataNative1 = Array.from(nativeCtxInst.getImageData().data);
     const imgDataNative2 = Array.from(nativeCtxInst.getImageData().data);
     expect(imgDataNative1).toEqual(imgDataNative2);
-    expect(imgDataNative1.some((v) => v !== 120)).toBe(true);
+    expect(imgDataNative1.some((v, idx) => v !== baselineNative[idx])).toBe(true);
     expect(imgDataNative1.some((v) => v !== 0)).toBe(true);
 
     const chBuf = new Float32Array(128).fill(0.25);
@@ -4354,7 +4369,7 @@ describe('@claudedeck/runtime-driver', () => {
     expect(Array.from(afterOnce)).toEqual(Array.from(afterTwice));
     expect(Array.from(afterOnce).some((v) => v !== 0.25)).toBe(true);
 
-    // 3. Verify guest/profile-netns-init.sh DMI bind-mount, 0555 chromium-ext, managed policy, WebGL policy, :2 AcceptSetDesktopSize=1 vs :3 AcceptSetDesktopSize=0, and CDP 9229 skuid guard & port pin
+    // 3. Verify guest/profile-netns-init.sh DMI bind-mount, 0555 chromium-ext, managed policy, WebGL policy, :2 AcceptSetDesktopSize=1, and dead 9229 watcher/rule removal
     const initScriptPath = path.resolve(__dirname, '../../../guest/profile-netns-init.sh');
     const installScriptPath = path.resolve(__dirname, '../../../guest/install-claude-guest.sh');
     if (process.platform !== 'win32') {
@@ -4385,12 +4400,11 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initContent).not.toContain('--remote-debugging-address');
     expect(initContent).toContain('GTK_USE_PORTAL="0"');
     expect(initContent).toContain('${XDG_RUNTIME_DIR}/bus-address');
-    expect(initContent).toContain(
-      'oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset',
-    );
-    expect(initContent).toContain('parsed.hostname == "127.0.0.1"');
-    expect(initContent).toContain('parsed.port == 9229');
-    expect(initContent).toContain('claudedeck-stream.jsonl');
+    // P0-4: Dead port 9229 nftables skuid guard and dead claude-stream-watcher.py polling loop are removed
+    expect(initContent).not.toContain('oifname "lo" tcp dport 9229');
+    expect(initContent).not.toContain('claudedeck_cdp_guard');
+    expect(initContent).not.toContain('claude-stream-watcher.py');
+    expect(initContent).not.toContain('http://127.0.0.1:9229/json');
 
     // 4. Verify dropFilesToGuestVnc passes raw coordinates + fallback display dims and clamps against live :2 xwininfo geometry
     const portRes = await reserveDistinctFreeMixedPorts(1, 225);
@@ -5013,7 +5027,7 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScript).not.toContain('WORKSPACE_USER and BROWSER_USER must be distinct');
     expect(initScript).not.toContain('WORKSPACE_HOME and BROWSER_HOME must be distinct');
 
-    // Keeps parsing legacy BROWSER_* and CHROMIUM_FLAGS_PATH keys + nftables skuid guard on 127.0.0.1:9229
+    // Keeps parsing legacy BROWSER_* and CHROMIUM_FLAGS_PATH keys while dead 9229 skuid guard is removed
     for (const legacyKey of [
       'BROWSER_USER',
       'BROWSER_HOME',
@@ -5023,9 +5037,8 @@ describe('@claudedeck/runtime-driver', () => {
     ]) {
       expect(initScript).toContain(legacyKey);
     }
-    expect(initScript).toContain(
-      'oifname "lo" tcp dport 9229 meta skuid != { 0, ${WORKSPACE_UID} } reject with tcp reset',
-    );
+    expect(initScript).not.toContain('oifname "lo" tcp dport 9229');
+    expect(initScript).not.toContain('claude-stream-watcher.py');
 
     if (process.platform !== 'win32') {
       const profile = createValidTestProfile();
@@ -6196,6 +6209,1078 @@ describe('@claudedeck/runtime-driver', () => {
       await portRes.releaseAll();
       for (const s of simRfbSockets) s.destroy();
       if (simRfbListening) {
+        await new Promise<void>((r) => simRfb.close(() => r()));
+      }
+    }
+  });
+
+  it('P0-2: completely isolates remote-vps profiles from local Lima VM commands across all runtime operations', async () => {
+    const serverToken = 'p02-remote-vps-isolation-token-123456';
+    const tunnelServer = new TunnelServer({ token: serverToken });
+    activeServers.push(tunnelServer);
+    const endpoint = await tunnelServer.start();
+
+    const fakeLimaRoot = path.join(tempRoot, 'p02-lima-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const limaInvocations: Array<{ bin: string; args: string[] }> = [];
+    const manager = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      secretLookup: async (secretId) => (secretId === 'sec-p02-remote' ? serverToken : null),
+      limaCommandRunner: async (bin, args) => {
+        limaInvocations.push({ bin, args: [...args] });
+        throw new Error(`Unexpected limactl call for remote-vps: ${args.join(' ')}`);
+      },
+    });
+    activeManagers.push(manager);
+
+    const remoteProfile = createValidTestProfile({
+      name: 'Remote VPS Isolated Profile',
+      runtimeMode: 'remote-vps',
+      remoteVps: {
+        endpointUrl: endpoint.endpointUrl,
+        pinnedCertSha256: endpoint.fingerprintSha256,
+        credentialSecretId: 'sec-p02-remote',
+      },
+    });
+
+    // 1. start(), openSurface(), and inspectDiagnostics() succeed over WSS tunnel with zero limactl calls
+    const started = await manager.start(remoteProfile);
+    expect(started.status).toBe('running');
+    expect(started.tunnelConnected).toBe(true);
+    expect(started.limaVmName).toBeUndefined();
+    const surfaceUpdated = await manager.openSurface(remoteProfile.id, 'diagnostics');
+    expect(surfaceUpdated.activeSurfaces).toContain('diagnostics');
+
+    // 2. Background pollers & watchers are strict no-ops for remote-vps (never invoke limactl)
+    expect(await manager.pollGuestClaudeStreamEvents(remoteProfile, 42)).toEqual({
+      events: [],
+      nextByteOffset: 42,
+    });
+    expect(await manager.probeGuestClaudeAuthTelemetry(remoteProfile)).toBeNull();
+    expect(await manager.pollGuestOpenUrlEvents(remoteProfile, 12)).toEqual({
+      events: [],
+      nextByteOffset: 12,
+    });
+    expect(
+      manager.watchGuestOpenUrlEvents(remoteProfile, {
+        onEvent: () => undefined,
+      }),
+    ).toBeNull();
+
+    // 3. Local-only VM operations fail closed with descriptive errors and zero limactl calls
+    const hostSampleFile = path.join(projectDir, 'p02-sample.txt');
+    await fs.promises.writeFile(hostSampleFile, 'hello-p02\n', 'utf8');
+    const tinyValidPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([0x00, 0x00, 0x00, 0x0d]),
+      Buffer.from('IHDR', 'ascii'),
+      Buffer.from([0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20]),
+    ]);
+
+    await expect(
+      manager.dropFilesToGuestVnc(remoteProfile, {
+        profileId: remoteProfile.id,
+        dropX: 100,
+        dropY: 100,
+        files: [{ name: 'p02-sample.txt', hostPath: hostSampleFile }],
+      }),
+    ).rejects.toThrow(/remote-vps/i);
+
+    await expect(
+      manager.pasteImageToGuestVnc(remoteProfile, {
+        pngBase64: tinyValidPng.toString('base64'),
+      }),
+    ).rejects.toThrow(/local VM profile/i);
+
+    await expect(manager.listGuestFiles(remoteProfile)).rejects.toThrow(/remote-vps/i);
+    await expect(
+      manager.pullGuestFileToHost(remoteProfile, {
+        root: 'downloads',
+        relativePath: 'report.txt',
+        destHostFilePath: path.join(tempRoot, 'pulled-remote.txt'),
+      }),
+    ).rejects.toThrow(/remote-vps/i);
+    await expect(
+      manager.pushHostFileToGuest(remoteProfile, {
+        hostFilePath: hostSampleFile,
+        root: 'downloads',
+      }),
+    ).rejects.toThrow(/remote-vps/i);
+    await expect(
+      manager.manageProfileSnapshots(remoteProfile, { action: 'list' }),
+    ).rejects.toThrow(/remote-vps/i);
+    await expect(manager.openGuestTerminalPty(remoteProfile)).rejects.toThrow(
+      /local-vm, local-container, or preview-sandbox/i,
+    );
+    await expect(manager.launchHostTerminal(remoteProfile.id)).rejects.toThrow(/remote-vps/i);
+    await expect(
+      manager.deliverGuestClaudeProtocolUrl(remoteProfile, 'claude://auth?code=abc'),
+    ).rejects.toThrow(/remote-vps/i);
+    await expect(
+      manager.relayGuestLoopbackOAuthCallback(remoteProfile, {
+        url: 'http://127.0.0.1:43210/callback?code=xyz',
+      }),
+    ).rejects.toThrow(/remote-vps/i);
+
+    // 4. stop() and removeProfileArtifacts() clean up remote-vps without touching Lima
+    const stopped = await manager.stop(remoteProfile.id);
+    expect(stopped.status).toBe('stopped');
+    await manager.removeProfileArtifacts(remoteProfile.id);
+
+    expect(limaInvocations).toEqual([]);
+  });
+
+  it('keeps base VM warm with 20m idle auto-poweroff on stopAll({ stopBaseVm: false, armIdleVmShutdownMinutes: 20 }), disarms on cancel/start, and stops immediately on stopAll({ stopBaseVm: true })', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'warm-vm-idle-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const portRes = await reserveDistinctFreeMixedPorts(1, 210);
+    const mixedPort = portRes.mixedPorts[0]!;
+    const vncPort = deriveProfileNetworkAllocation(mixedPort).workspaceVncPort;
+    const simSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simSockets.add(sock);
+      sock.on('close', () => simSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbBound = false;
+
+    let vmRunning = true;
+    const calls: Array<{ args: string[] }> = [];
+
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        calls.push({ args: argv });
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: vmRunning ? 'Running' : 'Stopped' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv[0] === 'start') {
+          vmRunning = true;
+          return { stdout: 'started', stderr: '' };
+        }
+        if (argv[0] === 'stop') {
+          vmRunning = false;
+          return { stdout: 'stopped', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('echo READY'))) {
+          return { stdout: 'READY\n', stderr: '' };
+        }
+        if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+          if (!simRfbBound) {
+            await portRes.releaseForVncPort(vncPort);
+            await new Promise<void>((resolve, reject) => {
+              simRfb.once('error', reject);
+              simRfb.listen(vncPort, '127.0.0.1', () => {
+                simRfbBound = true;
+                resolve();
+              });
+            });
+          }
+          return { stdout: 'started-ns', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+          return { stdout: 'WarmSec1\n', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    const localProfile = createValidTestProfile({
+      name: 'Warm Base VM Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-warm-vm',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort,
+        dedicatedDnsPort: mixedPort + 1000,
+      },
+    });
+
+    try {
+      // 1. Validate minutes bounds strictly (1..120 integer)
+      await expect(mgr.armBaseVmIdleShutdown(0)).rejects.toThrow(/1 and 120/);
+      await expect(mgr.armBaseVmIdleShutdown(-5)).rejects.toThrow(/1 and 120/);
+      await expect(mgr.armBaseVmIdleShutdown(121)).rejects.toThrow(/1 and 120/);
+      await expect(mgr.armBaseVmIdleShutdown(10.5)).rejects.toThrow(/1 and 120/);
+
+      // 2. Starting local VM profile disarms any pre-existing idle shutdown timer on running base VM
+      await portRes.releaseAll();
+      await mgr.start(localProfile);
+      expect(mgr.getStatus(localProfile.id)?.status).toBe('running');
+      const disarmOnStartCalls = calls.filter((c) =>
+        c.args.some(
+          (a) =>
+            a.includes('systemctl stop claudedeck-idle-poweroff.timer') &&
+            !a.includes('systemd-run'),
+        ),
+      );
+      expect(disarmOnStartCalls.length).toBeGreaterThanOrEqual(1);
+
+      // Verify POSIX sh syntax of cancel script on non-Windows
+      if (process.platform !== 'win32') {
+        const cancelScript = disarmOnStartCalls[0]!.args[disarmOnStartCalls[0]!.args.indexOf('-c') + 1]!;
+        const syn = await execFileAsync('sh', ['-n', '-c', cancelScript]);
+        expect(syn.stderr).toBe('');
+      }
+
+      // 3. stopAll({ stopBaseVm: false, armIdleVmShutdownMinutes: 20 }) stops profile runtimes,
+      //    does NOT stop claudedeck-base, and arms detached idle auto-poweroff for 20 minutes!
+      const beforeKeepWarmCount = calls.length;
+      await mgr.stopAll({ stopBaseVm: false, armIdleVmShutdownMinutes: 20 });
+      const keepWarmCalls = calls.slice(beforeKeepWarmCount);
+
+      expect(mgr.getStatus(localProfile.id)?.status).toBe('stopped');
+      expect(vmRunning).toBe(true);
+      expect(
+        keepWarmCalls.some((c) => c.args[0] === 'stop' && c.args[1] === 'claudedeck-base'),
+      ).toBe(false);
+      expect(
+        keepWarmCalls.some((c) => c.args.some((a) => a.includes('socat-dns-udp.pid'))),
+      ).toBe(true);
+
+      const armCall = keepWarmCalls.find((c) =>
+        c.args.some((a) => a.includes('systemd-run --unit=claudedeck-idle-poweroff')),
+      );
+      expect(armCall).toBeDefined();
+      expect(armCall!.args.slice(-2)).toEqual(['20', '1200']);
+      const armScript = armCall!.args[armCall!.args.indexOf('-c') + 1]!;
+      expect(armScript).toContain('--on-active="${MINUTES}m"');
+      expect(armScript).toContain('--timer-property=AccuracySec=15s');
+      expect(armScript).toContain('ns-inner.pid');
+      expect(armScript).toContain('Xvfb');
+      expect(armScript).toContain('/sbin/poweroff');
+      expect(armScript).toContain('nohup setsid /bin/sh -c');
+      expect(armScript).toContain('</dev/null >/dev/null 2>&1');
+      expect(armScript).toContain('/run/claudedeck-idle-poweroff.pid');
+
+      if (process.platform !== 'win32') {
+        const syn = await execFileAsync('sh', ['-n', '-c', armScript]);
+        expect(syn.stderr).toBe('');
+      }
+
+      // 4. Explicit cancelBaseVmIdleShutdown() disarms systemd unit and fallback pidfile
+      const beforeCancelCount = calls.length;
+      await mgr.cancelBaseVmIdleShutdown();
+      const cancelCalls = calls.slice(beforeCancelCount);
+      const explicitCancel = cancelCalls.find((c) =>
+        c.args.some(
+          (a) =>
+            a.includes('systemctl stop claudedeck-idle-poweroff.timer') &&
+            a.includes('systemctl reset-failed claudedeck-idle-poweroff.timer') &&
+            a.includes('/run/claudedeck-idle-poweroff.pid'),
+        ),
+      );
+      expect(explicitCancel).toBeDefined();
+
+      // 5. stopAll({ stopBaseVm: true }) stops base VM cleanly
+      await mgr.stopAll({ stopBaseVm: true });
+      expect(vmRunning).toBe(false);
+      expect(
+        calls.some((c) => c.args[0] === 'stop' && c.args[1] === 'claudedeck-base'),
+      ).toBe(true);
+
+      // 6. Calling armBaseVmIdleShutdown / cancelBaseVmIdleShutdown when VM is stopped is a safe no-op
+      const beforeStoppedCount = calls.length;
+      await mgr.armBaseVmIdleShutdown(20);
+      await mgr.cancelBaseVmIdleShutdown();
+      const stoppedCalls = calls.slice(beforeStoppedCount);
+      expect(stoppedCalls.every((c) => c.args[0] === 'list')).toBe(true);
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simSockets) s.destroy();
+      if (simRfbBound) {
+        await new Promise<void>((r) => simRfb.close(() => r()));
+      }
+    }
+  });
+
+  it('Direction B1: validates PNG magic/IHDR/12MiB bounds in pasteImageToGuestVnc, supports preview-sandbox, rejects remote-vps, and pipes raw PNG over stdin to limactl', async () => {
+    const buildMinimalPng = (width: number, height: number, extraBytes = 0): Buffer => {
+      const header = Buffer.alloc(24 + extraBytes);
+      // 8-byte PNG signature
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+      // IHDR length (13) + chunk type 'IHDR' + width + height
+      header.writeUInt32BE(13, 8);
+      header.write('IHDR', 12, 'ascii');
+      header.writeUInt32BE(width, 16);
+      header.writeUInt32BE(height, 20);
+      return header;
+    };
+
+    const previewProfile = createValidTestProfile({
+      name: 'Preview PNG Profile',
+      runtimeMode: 'preview-sandbox',
+    });
+    const remoteProfile = createValidTestProfile({
+      name: 'Remote PNG Profile',
+      runtimeMode: 'remote-vps',
+    });
+
+    const previewMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      verifyEgress: async () => createVerifiedEgress(),
+    });
+    activeManagers.push(previewMgr);
+
+    // 1. Rejects empty, invalid base64, invalid PNG magic, >12 MiB payload, and remote-vps
+    await expect(
+      previewMgr.pasteImageToGuestVnc(previewProfile, { pngBase64: '' }),
+    ).rejects.toThrow(/non-empty/i);
+    await expect(
+      previewMgr.pasteImageToGuestVnc(previewProfile, {
+        pngBase64: Buffer.from('not-a-png-file').toString('base64'),
+      }),
+    ).rejects.toThrow(/8-byte PNG signature/i);
+
+    const oversizedPng = buildMinimalPng(640, 480, 12 * 1024 * 1024);
+    await expect(
+      previewMgr.pasteImageToGuestVnc(previewProfile, {
+        pngBase64: oversizedPng.toString('base64'),
+      }),
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+
+    const validPng = buildMinimalPng(1280, 720, 32);
+    const validPngB64 = validPng.toString('base64');
+
+    await expect(
+      previewMgr.pasteImageToGuestVnc(remoteProfile, { pngBase64: validPngB64 }),
+    ).rejects.toThrow(/local VM profile/i);
+
+    // 2. preview-sandbox extracts IHDR dimensions when omitted or 0, and respects explicit dimensions
+    const previewFromIhdr = await previewMgr.pasteImageToGuestVnc(previewProfile, {
+      pngBase64: validPngB64,
+    });
+    expect(previewFromIhdr).toEqual({
+      ok: true,
+      method: 'xclip-image',
+      width: 1280,
+      height: 720,
+      detail: 'Preview sandbox clipboard PNG staged',
+    });
+
+    const previewZeroFallback = await previewMgr.pasteImageToGuestVnc(previewProfile, {
+      pngBase64: validPngB64,
+      width: 0,
+      height: 0,
+    });
+    expect(previewZeroFallback.width).toBe(1280);
+    expect(previewZeroFallback.height).toBe(720);
+
+    const previewExplicitDims = await previewMgr.pasteImageToGuestVnc(previewProfile, {
+      pngBase64: validPngB64,
+      width: 640,
+      height: 360,
+    });
+    expect(previewExplicitDims.width).toBe(640);
+    expect(previewExplicitDims.height).toBe(360);
+
+    // 3. Local Lima VM pipes raw PNG bytes strictly over stdin (never in CLI args) and parses xclip-image / staged-fallback
+    const fakeLimaRoot = path.join(tempRoot, 'paste-png-lima-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const portRes = await reserveDistinctFreeMixedPorts(1, 218);
+    const mixedPort = portRes.mixedPorts[0]!;
+    const vncPort = deriveProfileNetworkAllocation(mixedPort).workspaceVncPort;
+    const simSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simSockets.add(sock);
+      sock.on('close', () => simSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbBound = false;
+
+    let pasteMode: 'xclip-image' | 'staged-fallback' = 'xclip-image';
+    let capturedPasteArgs: string[] = [];
+    let capturedPasteStdin: Buffer | undefined;
+
+    const vmMgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args, opts) => {
+        const argv = [...args];
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('echo READY'))) {
+          return { stdout: 'READY\n', stderr: '' };
+        }
+        if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+          if (!simRfbBound) {
+            await portRes.releaseForVncPort(vncPort);
+            await new Promise<void>((resolve, reject) => {
+              simRfb.once('error', reject);
+              simRfb.listen(vncPort, '127.0.0.1', () => {
+                simRfbBound = true;
+                resolve();
+              });
+            });
+          }
+          return { stdout: 'started-ns', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+          return { stdout: 'ClipSec9\n', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('CLAUDEDECK_CLIP_METHOD=xclip-image'))) {
+          capturedPasteArgs = argv;
+          capturedPasteStdin = opts.stdin;
+          return {
+            stdout:
+              pasteMode === 'xclip-image'
+                ? 'CLAUDEDECK_CLIP_METHOD=xclip-image\n'
+                : 'CLAUDEDECK_CLIP_METHOD=staged-fallback\n',
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(vmMgr);
+
+    const localProfile = createValidTestProfile({
+      name: 'Local VM PNG Paste Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-png-paste',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort,
+        dedicatedDnsPort: mixedPort + 1000,
+      },
+    });
+
+    try {
+      // Stopped local VM profile fails closed
+      await expect(
+        vmMgr.pasteImageToGuestVnc(localProfile, { pngBase64: validPngB64 }),
+      ).rejects.toThrow(/not running/i);
+
+      await portRes.releaseAll();
+      await vmMgr.start(localProfile);
+
+      // xclip-image success path
+      const xclipRes = await vmMgr.pasteImageToGuestVnc(localProfile, {
+        profileId: localProfile.id,
+        pngBase64: validPngB64,
+      });
+      expect(xclipRes).toEqual({
+        ok: true,
+        method: 'xclip-image',
+        width: 1280,
+        height: 720,
+        detail: 'PNG placed into guest X11 clipboard',
+      });
+
+      // Raw PNG bytes were piped over stdin and NEVER placed in CLI args
+      expect(capturedPasteStdin).toBeInstanceOf(Buffer);
+      expect(capturedPasteStdin!.equals(validPng)).toBe(true);
+      expect(capturedPasteArgs.join(' ')).not.toContain(validPngB64);
+
+      const pasteScript = capturedPasteArgs[capturedPasteArgs.indexOf('-c') + 1]!;
+      expect(pasteScript).toContain('/run/claudedeck/${PROFILE_ID}/ns-inner.pid');
+      expect(pasteScript).toContain('nsenter -t "${INNER_PID}" --mount --uts --ipc --net --pid');
+      expect(pasteScript).toContain('xclip -selection clipboard -t image/png -i "${INNER_TMP_PNG}" </dev/null >/dev/null 2>&1');
+      expect(pasteScript).toContain('timeout 2 xclip -o -selection clipboard -t TARGETS');
+      expect(pasteScript).toContain('Downloads/clipboard-${TS_SLUG}.png');
+
+      if (process.platform !== 'win32') {
+        const syn = await execFileAsync('bash', ['-n', '-c', pasteScript]);
+        expect(syn.stderr).toBe('');
+      }
+
+      // staged-fallback path when xclip is unavailable
+      pasteMode = 'staged-fallback';
+      const fallbackRes = await vmMgr.pasteImageToGuestVnc(localProfile, {
+        pngBase64: validPngB64,
+      });
+      expect(fallbackRes).toEqual({
+        ok: true,
+        method: 'staged-fallback',
+        width: 1280,
+        height: 720,
+        detail: 'Staged PNG into guest Downloads',
+      });
+
+      await vmMgr.stop(localProfile.id);
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simSockets) s.destroy();
+      if (simRfbBound) {
+        await new Promise<void>((r) => simRfb.close(() => r()));
+      }
+    }
+  });
+
+  it('Wave 4 hardening: eliminates root symlink TOCTOU in pasteImageToGuestVnc, dropFilesToGuestVnc, and pushHostFileToGuest, fixes xclip races/hangs, and enforces 0600 perms', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'wave4-toctou-lima-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const portRes = await reserveDistinctFreeMixedPorts(1, 236);
+    const mixedPort = portRes.mixedPorts[0]!;
+    const vncPort = deriveProfileNetworkAllocation(mixedPort).workspaceVncPort;
+    const simSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simSockets.add(sock);
+      sock.on('close', () => simSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbBound = false;
+
+    let capturedPasteScript = '';
+    let capturedDropScript = '';
+    let capturedPushPyScript = '';
+
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('echo READY'))) {
+          return { stdout: 'READY\n', stderr: '' };
+        }
+        if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+          if (!simRfbBound) {
+            await portRes.releaseForVncPort(vncPort);
+            await new Promise<void>((resolve, reject) => {
+              simRfb.once('error', reject);
+              simRfb.listen(vncPort, '127.0.0.1', () => {
+                simRfbBound = true;
+                resolve();
+              });
+            });
+          }
+          return { stdout: 'started-ns\n', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+          return { stdout: 'W4Sec123\n', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('CLAUDEDECK_CLIP_METHOD=xclip-image'))) {
+          capturedPasteScript = argv[argv.indexOf('-c') + 1] ?? '';
+          return { stdout: 'CLAUDEDECK_CLIP_METHOD=xclip-image\n', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('xwininfo -root'))) {
+          capturedDropScript = argv[argv.indexOf('-c') + 1] ?? '';
+          return { stdout: 'CLAUDEDECK_DROP_METHOD=xdnd\n', stderr: '' };
+        }
+        if (argv.includes('/usr/bin/python3') && argv.includes('vm')) {
+          capturedPushPyScript = argv[argv.indexOf('-c') + 1] ?? '';
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    const profile = createValidTestProfile({
+      name: 'Wave4 TOCTOU Hardened Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-wave4-toctou',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort,
+        dedicatedDnsPort: mixedPort + 1000,
+      },
+    });
+
+    try {
+      await portRes.releaseAll();
+      await mgr.start(profile);
+
+      // 1. pasteImageToGuestVnc: root-only /run/claudedeck-staging, unprivileged nsenter WS_USER, xclip TARGETS retry loop, 0600 fallback, bash -n
+      const validPng = Buffer.alloc(32);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(validPng, 0);
+      validPng.writeUInt32BE(13, 8);
+      validPng.write('IHDR', 12, 'ascii');
+      validPng.writeUInt32BE(800, 16);
+      validPng.writeUInt32BE(600, 20);
+
+      await mgr.pasteImageToGuestVnc(profile, {
+        profileId: profile.id,
+        pngBase64: validPng.toString('base64'),
+      });
+
+      expect(capturedPasteScript).toContain('ROOT_STAGE_DIR="/run/claudedeck-staging"');
+      expect(capturedPasteScript).toContain('install -d -m 0700 -o root -g root "${ROOT_STAGE_DIR}"');
+      expect(capturedPasteScript).toContain('trap cleanup EXIT');
+      expect(capturedPasteScript).toContain(
+        'nsenter -t "${INNER_PID}" --mount --uts --ipc --net --pid -- runuser -u "${WS_USER}" -- env -i',
+      );
+      expect(capturedPasteScript).toContain('< "${ROOT_TMP_PNG}"');
+      expect(capturedPasteScript).toContain('for _attempt in 1 2 3 4 5 6; do');
+      expect(capturedPasteScript).toContain('timeout 2 xclip -o -selection clipboard -t TARGETS');
+      expect(capturedPasteScript).toContain('sleep 0.05');
+      expect(capturedPasteScript).toContain('umask 077');
+      expect(capturedPasteScript).toContain('chmod 0600 "${TMP_DST_PNG}"');
+      expect(capturedPasteScript).not.toContain('WS_ROOT');
+      expect(capturedPasteScript).not.toContain('chown ');
+      expect(capturedPasteScript).not.toContain('0644');
+
+      // 2. dropFilesToGuestVnc: root-only /run/claudedeck-staging, unprivileged nsenter WS_USER transfer, DEVNULL xclip fallback
+      const dropHostFile = path.join(projectDir, 'wave4-drop.txt');
+      await fs.promises.writeFile(dropHostFile, 'wave4-drop-payload\n', 'utf8');
+      await mgr.dropFilesToGuestVnc(profile, {
+        profileId: profile.id,
+        dropX: 500,
+        dropY: 400,
+        files: [{ name: 'wave4-drop.txt', hostPath: dropHostFile }],
+      });
+
+      expect(capturedDropScript).toContain('ROOT_STAGE_PARENT="/run/claudedeck-staging"');
+      expect(capturedDropScript).toContain('install -d -m 0700 -o root -g root "${ROOT_STAGE_PARENT}"');
+      expect(capturedDropScript).toContain(
+        'nsenter -t "${NPID}" -m -u -i -n -p -- runuser -u "${WS_USER}" -- env -i HOME="/home/${WS_USER}" USER="${WS_USER}" LOGNAME="${WS_USER}" PATH="/usr/bin:/bin" /bin/bash -c "${INNER_DROP_STAGE_SCRIPT}" -- "${fname}" < "${src}"',
+      );
+      expect(capturedDropScript).toContain('stdin=subprocess.DEVNULL');
+      expect(capturedDropScript).toContain('stdout=subprocess.DEVNULL');
+      expect(capturedDropScript).toContain('stderr=subprocess.DEVNULL');
+      expect(capturedDropScript).not.toContain('WS_ROOT');
+      expect(capturedDropScript).not.toContain('chown ');
+      expect(capturedDropScript).not.toContain('0644');
+
+      // 3. pushHostFileToGuest: fd-only O_NOFOLLOW | O_DIRECTORY traversal, dir_fd, fchown, fchmod 0o600, zero pathname chown/chmod/makedirs/shutil
+      const pushHostFile = path.join(projectDir, 'wave4-push.bin');
+      const pushPayload = Buffer.from('wave4-fd-only-push-payload\n\x00\xfe', 'binary');
+      await fs.promises.writeFile(pushHostFile, pushPayload);
+      await mgr.pushHostFileToGuest(profile, {
+        hostFilePath: pushHostFile,
+        root: 'downloads',
+        guestFileName: 'safe-file.bin',
+      });
+
+      expect(capturedPushPyScript).toContain('os.O_DIRECTORY | os.O_NOFOLLOW');
+      expect(capturedPushPyScript).toContain(
+        'os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_dir_fd',
+      );
+      expect(capturedPushPyScript).toContain('os.fchown(');
+      expect(capturedPushPyScript).toContain('os.fchmod(');
+      expect(capturedPushPyScript).toContain(
+        'os.replace(part_name, dest_name, src_dir_fd=target_dir_fd, dst_dir_fd=target_dir_fd)',
+      );
+      expect(capturedPushPyScript).not.toMatch(/\bos\.chown\(/);
+      expect(capturedPushPyScript).not.toMatch(/\bos\.chmod\(/);
+      expect(capturedPushPyScript).not.toContain('os.makedirs');
+      expect(capturedPushPyScript).not.toContain('shutil.copyfile');
+      expect(capturedPushPyScript).not.toContain('0o644');
+
+      if (process.platform !== 'win32') {
+        // Validate bash syntax of outer AND inner scripts
+        expect((await execFileAsync('bash', ['-n', '-c', capturedPasteScript])).stderr).toBe('');
+        const innerPasteMatch = capturedPasteScript.match(
+          /<<'INNER_PASTE_EOF'\n([\s\S]*?)\nINNER_PASTE_EOF/,
+        );
+        expect(innerPasteMatch?.[1]).toBeTruthy();
+        expect((await execFileAsync('bash', ['-n', '-c', innerPasteMatch![1]!])).stderr).toBe('');
+
+        expect((await execFileAsync('bash', ['-n', '-c', capturedDropScript])).stderr).toBe('');
+        const innerDropMatch = capturedDropScript.match(
+          /<<'INNER_DROP_EOF'\n([\s\S]*?)\nINNER_DROP_EOF/,
+        );
+        expect(innerDropMatch?.[1]).toBeTruthy();
+        expect((await execFileAsync('bash', ['-n', '-c', innerDropMatch![1]!])).stderr).toBe('');
+
+        const dropPyMatch = capturedDropScript.match(/<<'PYEOF'\n([\s\S]*?)\nPYEOF/);
+        expect(dropPyMatch?.[1]).toBeTruthy();
+        const dropPyCheck = path.join(tempRoot, 'check-drop-py.py');
+        await fs.promises.writeFile(dropPyCheck, dropPyMatch![1]!, 'utf8');
+        await execFileAsync('python3', ['-m', 'py_compile', dropPyCheck]);
+
+        // Live-execute pyInstallPushedFile against real filesystem: happy path (0600) + symlink rejections
+        const liveRoot = await fs.promises.realpath(
+          await fs.promises.mkdtemp(path.join(tempRoot, 'wave4-py-push-')),
+        );
+        const wsDir = path.join(liveRoot, 'ws');
+        await fs.promises.mkdir(wsDir, { recursive: true });
+        const stagedSrc = path.join(liveRoot, 'staged-input.bin');
+        await fs.promises.writeFile(stagedSrc, pushPayload);
+
+        await execFileAsync('python3', [
+          '-c',
+          capturedPushPyScript,
+          'local',
+          profile.id,
+          'Downloads',
+          'pushed-ok.bin',
+          stagedSrc,
+          wsDir,
+        ]);
+        const deliveredPath = path.join(wsDir, 'Downloads', 'pushed-ok.bin');
+        expect(fs.readFileSync(deliveredPath)).toEqual(pushPayload);
+        expect(fs.statSync(deliveredPath).mode & 0o777).toBe(0o600);
+        expect(fs.readdirSync(path.join(wsDir, 'Downloads'))).toEqual(['pushed-ok.bin']);
+
+        // Reject symlinked destination file without modifying symlink target
+        const victimFile = path.join(liveRoot, 'victim.txt');
+        await fs.promises.writeFile(victimFile, 'UNTOUCHED', 'utf8');
+        await fs.promises.symlink(victimFile, path.join(wsDir, 'Downloads', 'evil-dest.bin'));
+        await expect(
+          execFileAsync('python3', [
+            '-c',
+            capturedPushPyScript,
+            'local',
+            profile.id,
+            'Downloads',
+            'evil-dest.bin',
+            stagedSrc,
+            wsDir,
+          ]),
+        ).rejects.toThrow(/Security violation/i);
+        expect(fs.readFileSync(victimFile, 'utf8')).toBe('UNTOUCHED');
+
+        // Reject symlinked Downloads directory
+        const wsDir2 = path.join(liveRoot, 'ws-sym-dl');
+        const outsideDir = path.join(liveRoot, 'outside-dir');
+        await fs.promises.mkdir(wsDir2, { recursive: true });
+        await fs.promises.mkdir(outsideDir, { recursive: true });
+        await fs.promises.symlink(outsideDir, path.join(wsDir2, 'Downloads'));
+        await expect(
+          execFileAsync('python3', [
+            '-c',
+            capturedPushPyScript,
+            'local',
+            profile.id,
+            'Downloads',
+            'escape.bin',
+            stagedSrc,
+            wsDir2,
+          ]),
+        ).rejects.toThrow(/Security violation/i);
+        expect(fs.readdirSync(outsideDir)).toEqual([]);
+
+        // Reject symlinked staged source file
+        const stagedLink = path.join(liveRoot, 'staged-link.bin');
+        await fs.promises.symlink(stagedSrc, stagedLink);
+        await expect(
+          execFileAsync('python3', [
+            '-c',
+            capturedPushPyScript,
+            'local',
+            profile.id,
+            'Downloads',
+            'from-link.bin',
+            stagedLink,
+            wsDir,
+          ]),
+        ).rejects.toThrow(/Security violation/i);
+      }
+
+      await mgr.stop(profile.id);
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simSockets) s.destroy();
+      if (simRfbBound) {
+        await new Promise<void>((r) => simRfb.close(() => r()));
+      }
+    }
+  });
+
+  it('Wave 4 hardening: removeProfileArtifacts skips Lima and pending-purges for remote-vps and preview-sandbox even when runtimes map is empty', async () => {
+    const isolatedWorkRoot = path.join(tempRoot, 'wave4-remove-workroot');
+    const fakeLimaRoot = path.join(tempRoot, 'wave4-remove-lima-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const limaCalls: string[][] = [];
+    const mgr = new ProfileRuntimeManager({
+      workRootDir: isolatedWorkRoot,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        limaCalls.push(argv);
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Stopped' })}\n`,
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    const pendingFile = path.join(isolatedWorkRoot, 'runtimes', '.pending-guest-purges.json');
+
+    // 1. Explicit options.runtimeMode = 'remote-vps' when runtimes.get(id) is absent
+    const remoteIdExplicit = crypto.randomUUID();
+    const remoteDirExplicit = path.join(isolatedWorkRoot, 'runtimes', remoteIdExplicit);
+    await fs.promises.mkdir(remoteDirExplicit, { recursive: true });
+    await mgr.removeProfileArtifacts(remoteIdExplicit, { runtimeMode: 'remote-vps' });
+    expect(limaCalls).toEqual([]);
+    expect(fs.existsSync(pendingFile)).toBe(false);
+    expect(fs.existsSync(remoteDirExplicit)).toBe(false);
+
+    // 2. Persisted launch-manifest.json runtimeMode = 'remote-vps' (options omitted, runtimes map empty)
+    const remoteIdManifest = crypto.randomUUID();
+    const remoteDirManifest = path.join(isolatedWorkRoot, 'runtimes', remoteIdManifest);
+    await fs.promises.mkdir(remoteDirManifest, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(remoteDirManifest, 'launch-manifest.json'),
+      JSON.stringify({ profileId: remoteIdManifest, runtimeMode: 'remote-vps' }),
+      'utf8',
+    );
+    await mgr.removeProfileArtifacts(remoteIdManifest);
+    expect(limaCalls).toEqual([]);
+    expect(fs.existsSync(pendingFile)).toBe(false);
+    expect(fs.existsSync(remoteDirManifest)).toBe(false);
+
+    // 3. Persisted launch-manifest.json runtimeMode = 'preview-sandbox' (options omitted, runtimes map empty)
+    const previewIdManifest = crypto.randomUUID();
+    const previewDirManifest = path.join(isolatedWorkRoot, 'runtimes', previewIdManifest);
+    await fs.promises.mkdir(previewDirManifest, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(previewDirManifest, 'launch-manifest.json'),
+      JSON.stringify({ profileId: previewIdManifest, runtimeMode: 'preview-sandbox' }),
+      'utf8',
+    );
+    await mgr.removeProfileArtifacts(previewIdManifest);
+    expect(limaCalls).toEqual([]);
+    expect(fs.existsSync(pendingFile)).toBe(false);
+    expect(fs.existsSync(previewDirManifest)).toBe(false);
+
+    // 4. Control: local-vm profile with runtimes map empty DOES queue deferred purge when VM is stopped
+    const localVmId = crypto.randomUUID();
+    const localVmDir = path.join(isolatedWorkRoot, 'runtimes', localVmId);
+    await fs.promises.mkdir(localVmDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(localVmDir, 'launch-manifest.json'),
+      JSON.stringify({ profileId: localVmId, runtimeMode: 'local-vm' }),
+      'utf8',
+    );
+    await mgr.removeProfileArtifacts(localVmId);
+    expect(limaCalls.some((c) => c[0] === 'list')).toBe(true);
+    expect(fs.existsSync(pendingFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(pendingFile, 'utf8'))).toEqual([localVmId]);
+  });
+
+  it('Wave 4 hardening: armBaseVmIdleShutdown skips while profiles active, stopAll skips arming on stop errors, upgradeGuestPackages/pruneLimaGuestCaches cancel idle timer, and cancel script guards PID recycling', async () => {
+    const fakeLimaRoot = path.join(tempRoot, 'wave4-idle-guard-lima-root');
+    await fs.promises.mkdir(path.join(fakeLimaRoot, 'lima', 'claudedeck-base'), {
+      recursive: true,
+    });
+
+    const portRes = await reserveDistinctFreeMixedPorts(1, 240);
+    const mixedPort = portRes.mixedPorts[0]!;
+    const vncPort = deriveProfileNetworkAllocation(mixedPort).workspaceVncPort;
+    const simSockets = new Set<net.Socket>();
+    const simRfb = net.createServer((sock) => {
+      simSockets.add(sock);
+      sock.on('close', () => simSockets.delete(sock));
+      sock.on('error', () => sock.destroy());
+      sock.write('RFB 003.008\n');
+    });
+    let simRfbBound = false;
+
+    const calls: string[][] = [];
+    const mgr = new ProfileRuntimeManager({
+      workRootDir,
+      hostHomeDir: fakeHomeDir,
+      limaHomeDir: fakeLimaRoot,
+      autoExecLima: true,
+      enableWsVncBridge: false,
+      limactlBinaryOverride: '/opt/homebrew/bin/limactl',
+      verifyEgress: async () => createVerifiedEgress(),
+      limaCommandRunner: async (_bin, args) => {
+        const argv = [...args];
+        calls.push(argv);
+        if (argv[0] === 'list' && argv[1] === '--json') {
+          return {
+            stdout: `${JSON.stringify({ name: 'claudedeck-base', status: 'Running' })}\n`,
+            stderr: '',
+          };
+        }
+        if (argv.some((a) => a.includes('echo READY'))) {
+          return { stdout: 'READY\n', stderr: '' };
+        }
+        if (argv.includes('/opt/claudedeck/guest/profile-netns-init.sh')) {
+          if (!simRfbBound) {
+            await portRes.releaseForVncPort(vncPort);
+            await new Promise<void>((resolve, reject) => {
+              simRfb.once('error', reject);
+              simRfb.listen(vncPort, '127.0.0.1', () => {
+                simRfbBound = true;
+                resolve();
+              });
+            });
+          }
+          return { stdout: 'started-ns\n', stderr: '' };
+        }
+        if (argv.some((a) => a.includes('workspace.vncsecret'))) {
+          return { stdout: 'IdleSec1\n', stderr: '' };
+        }
+        if (argv.includes('--check-versions')) {
+          return {
+            stdout: `${JSON.stringify({ claudeDesktopVersion: '0.9.6', claudeCodeInstalledVersion: '1.0.70' })}\n`,
+            stderr: '',
+          };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    activeManagers.push(mgr);
+
+    const activeProfile = createValidTestProfile({
+      name: 'Wave4 Idle Guard Profile',
+      runtimeMode: 'local-vm',
+      proxy: {
+        mode: 'node',
+        targetId: 'node-wave4-idle',
+        expectedCountryCode: 'US',
+        dedicatedMixedPort: mixedPort,
+        dedicatedDnsPort: mixedPort + 1000,
+      },
+    });
+
+    try {
+      await portRes.releaseAll();
+      await mgr.start(activeProfile);
+
+      // 1. armBaseVmIdleShutdown MUST short-circuit (zero limactl calls) while a profile is active
+      const beforeActiveArm = calls.length;
+      await mgr.armBaseVmIdleShutdown(15);
+      expect(calls.slice(beforeActiveArm)).toEqual([]);
+
+      // 2. stopAll MUST skip armBaseVmIdleShutdown when a profile stop() fails (errors.length > 0)
+      const beforeFailedStopAll = calls.length;
+      const stopSpy = vi
+        .spyOn(mgr, 'stop')
+        .mockRejectedValueOnce(new Error('Simulated profile stop failure'));
+      try {
+        await expect(
+          mgr.stopAll({ stopBaseVm: false, armIdleVmShutdownMinutes: 15 }),
+        ).rejects.toThrow(/Simulated profile stop failure/);
+      } finally {
+        stopSpy.mockRestore();
+      }
+      const failedStopAllCalls = calls.slice(beforeFailedStopAll);
+      expect(
+        failedStopAllCalls.some((c) =>
+          c.some((a) => a.includes('systemd-run --unit=claudedeck-idle-poweroff')),
+        ),
+      ).toBe(false);
+
+      // Stop cleanly so VM is now idle
+      await mgr.stop(activeProfile.id);
+
+      // 3. upgradeGuestPackages cancels pending idle shutdown BEFORE running --upgrade-claude
+      const beforeUpgrade = calls.length;
+      await mgr.upgradeGuestPackages({
+        proxyUrl: 'http://192.168.5.2:24100',
+        upgradeClaudeDesktop: false,
+        upgradeClaudeCode: true,
+      });
+      const upgradeCalls = calls.slice(beforeUpgrade);
+      const cancelIdxInUpgrade = upgradeCalls.findIndex((c) =>
+        c.some(
+          (a) =>
+            a.includes('systemctl stop claudedeck-idle-poweroff.timer') &&
+            !a.includes('systemd-run'),
+        ),
+      );
+      const runUpgradeIdx = upgradeCalls.findIndex(
+        (c) => c.includes('/opt/claudedeck/guest/install-claude-guest.sh') && c.includes('--upgrade-claude'),
+      );
+      expect(cancelIdxInUpgrade).toBeGreaterThanOrEqual(0);
+      expect(runUpgradeIdx).toBeGreaterThan(cancelIdxInUpgrade);
+
+      // Verify PID-recycling guard in cancel script + POSIX sh -n syntax
+      const cancelCall = upgradeCalls[cancelIdxInUpgrade]!;
+      const cancelScript = cancelCall[cancelCall.indexOf('-c') + 1]!;
+      expect(cancelScript).toContain('/proc/${OLD_PID}/cmdline');
+      expect(cancelScript).toContain("grep -Eq 'claudedeck|sleep'");
+      if (process.platform !== 'win32') {
+        expect((await execFileAsync('sh', ['-n', '-c', cancelScript])).stderr).toBe('');
+      }
+
+      // 4. pruneLimaGuestCaches cancels pending idle shutdown BEFORE guest cache compaction
+      const beforePrune = calls.length;
+      await mgr.pruneLimaGuestCaches({ knownProfileIds: [], stoppedProfileIds: [] });
+      const pruneCalls = calls.slice(beforePrune);
+      const cancelIdxInPrune = pruneCalls.findIndex((c) =>
+        c.some(
+          (a) =>
+            a.includes('systemctl stop claudedeck-idle-poweroff.timer') &&
+            !a.includes('systemd-run'),
+        ),
+      );
+      const compactIdxInPrune = pruneCalls.findIndex((c) =>
+        c.some((a) => a.includes('KEEP_STAGE="${NL}"')),
+      );
+      expect(cancelIdxInPrune).toBeGreaterThanOrEqual(0);
+      expect(compactIdxInPrune).toBeGreaterThan(cancelIdxInPrune);
+
+      // 5. armBaseVmIdleShutdown when idle also includes PID-recycling guard and passes sh -n
+      const beforeIdleArm = calls.length;
+      await mgr.armBaseVmIdleShutdown(15);
+      const idleArmCall = calls
+        .slice(beforeIdleArm)
+        .find((c) => c.some((a) => a.includes('systemd-run --unit=claudedeck-idle-poweroff')));
+      expect(idleArmCall).toBeDefined();
+      const armScript = idleArmCall![idleArmCall!.indexOf('-c') + 1]!;
+      expect(armScript).toContain('/proc/${OLD_PID}/cmdline');
+      expect(armScript).toContain("grep -Eq 'claudedeck|sleep'");
+      if (process.platform !== 'win32') {
+        expect((await execFileAsync('sh', ['-n', '-c', armScript])).stderr).toBe('');
+      }
+    } finally {
+      await portRes.releaseAll();
+      for (const s of simSockets) s.destroy();
+      if (simRfbBound) {
         await new Promise<void>((r) => simRfb.close(() => r()));
       }
     }

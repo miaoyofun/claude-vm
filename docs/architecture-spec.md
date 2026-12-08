@@ -1,4 +1,4 @@
-# Claude-VM Architecture & Security Specification (`v0.2.0`)
+# Claude-VM Architecture & Security Specification (`v0.2.2`)
 
 ## 1. Overview & Goals
 

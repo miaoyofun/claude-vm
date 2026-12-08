@@ -9,8 +9,17 @@ import type {
   Session as ElectronSession,
 } from 'electron';
 import {
-  buildDeepHardwareParityScript,
+  DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
+  EDGE_SAFE_CANVAS_PERTURB_SNIPPET,
+  SAFE_DEVICE_MEMORY_BUCKETS,
+  buildDeepParityRealmPatchSource,
+  clampW3cDeviceMemory,
+  resolvePersonaArchitecture,
+  resolvePersonaPlatformVersion,
+  resolveSafeDeviceMemory,
   selectDeterministicHardwareGpuTuple,
+  type HardwareGpuTuple,
+  type SafeDesktopDeviceMemoryGb,
 } from '@claudedeck/fingerprint';
 import {
   IsolatedWindowInfoSchema,
@@ -34,6 +43,276 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SIDE_BY_SIDE_GUTTER_PX = 8;
 const DEFAULT_COMPANION_WIDTH_PX = 380;
 const AUDIO_SINK_NAME_REGEX = /^[a-z0-9_-]{4,64}$/i;
+
+export const PARTITION_DIR_NAME_REGEX = /^claudedeck-p-[a-zA-Z0-9_-]+$/;
+export const PENDING_PARTITION_DELETES_FILENAME = 'pending-partition-deletes.json';
+
+function normalizePartitionEpoch(partitionEpoch?: number): number {
+  if (
+    typeof partitionEpoch !== 'number' ||
+    !Number.isInteger(partitionEpoch) ||
+    partitionEpoch < 0
+  ) {
+    return 0;
+  }
+  return partitionEpoch;
+}
+
+export function resolveProfilePartitionDirName(profileId: string, partitionEpoch = 0): string {
+  const epoch = normalizePartitionEpoch(partitionEpoch);
+  return epoch > 0 ? `claudedeck-p-${profileId}-e${epoch}` : `claudedeck-p-${profileId}`;
+}
+
+export function resolveProfilePartition(profileId: string, partitionEpoch = 0): string {
+  return `persist:${resolveProfilePartitionDirName(profileId, partitionEpoch)}`;
+}
+
+function readPendingPartitionDeletesFileSync(queuePath: string): string[] {
+  const queueStat = fs.lstatSync(queuePath, { throwIfNoEntry: false });
+  if (!queueStat || queueStat.isSymbolicLink() || !queueStat.isFile()) {
+    return [];
+  }
+  try {
+    const realParent = fs.realpathSync(path.dirname(queuePath));
+    const realQueue = fs.realpathSync(queuePath);
+    if (path.dirname(realQueue) !== realParent || path.basename(realQueue) !== path.basename(queuePath)) {
+      return [];
+    }
+    const raw = fs.readFileSync(realQueue, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === 'string');
+    }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as { pending?: unknown }).pending)
+    ) {
+      return ((parsed as { pending: unknown[] }).pending).filter(
+        (item): item is string => typeof item === 'string',
+      );
+    }
+  } catch {
+    // Ignore malformed pending-delete queue file
+  }
+  return [];
+}
+
+function writePendingPartitionDeletesAtomicSync(queuePath: string, entries: readonly string[]): void {
+  const dir = path.dirname(queuePath);
+  const preDirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (preDirStat) {
+    if (preDirStat.isSymbolicLink() || !preDirStat.isDirectory()) {
+      throw new Error('Refusing to write pending partition delete queue into a symlinked directory.');
+    }
+  } else {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const postDirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!postDirStat || postDirStat.isSymbolicLink() || !postDirStat.isDirectory()) {
+    throw new Error('Refusing to write pending partition delete queue into a non-directory path.');
+  }
+  const existingQueueStat = fs.lstatSync(queuePath, { throwIfNoEntry: false });
+  if (existingQueueStat && (existingQueueStat.isSymbolicLink() || !existingQueueStat.isFile())) {
+    throw new Error('Refusing to overwrite symlinked or non-file pending partition delete queue.');
+  }
+
+  const tmpPath = `${queuePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(entries, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+    });
+    fs.renameSync(tmpPath, queuePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
+export function enqueuePendingPartitionDeleteSync(
+  userDataDir: string,
+  partitionDirName: string,
+): boolean {
+  const rawUserDataDir = typeof userDataDir === 'string' ? userDataDir.trim() : '';
+  const candidate =
+    typeof partitionDirName === 'string'
+      ? partitionDirName.trim().replace(/^persist:/, '')
+      : '';
+  if (!rawUserDataDir || !PARTITION_DIR_NAME_REGEX.test(candidate)) {
+    return false;
+  }
+  const resolvedUserDataDir = path.resolve(rawUserDataDir);
+  const userDataStat = fs.lstatSync(resolvedUserDataDir, { throwIfNoEntry: false });
+  if (userDataStat && (userDataStat.isSymbolicLink() || !userDataStat.isDirectory())) {
+    return false;
+  }
+  const queuePath = path.join(resolvedUserDataDir, PENDING_PARTITION_DELETES_FILENAME);
+  const queueStat = fs.lstatSync(queuePath, { throwIfNoEntry: false });
+  if (queueStat && (queueStat.isSymbolicLink() || !queueStat.isFile())) {
+    return false;
+  }
+  const existing = readPendingPartitionDeletesFileSync(queuePath).filter((item) =>
+    PARTITION_DIR_NAME_REGEX.test(item),
+  );
+  if (!existing.includes(candidate)) {
+    existing.push(candidate);
+  }
+  writePendingPartitionDeletesAtomicSync(queuePath, existing);
+  return true;
+}
+
+export function sweepPendingPartitionDeletesSync(
+  userDataDir: string,
+  livePartitionNames?: Iterable<string>,
+): { removed: string[]; remaining: string[] } {
+  const resolvedUserDataDir =
+    typeof userDataDir === 'string' && userDataDir.trim().length > 0
+      ? path.resolve(userDataDir)
+      : '';
+  if (!resolvedUserDataDir) {
+    return { removed: [], remaining: [] };
+  }
+  const userDataStat = fs.lstatSync(resolvedUserDataDir, { throwIfNoEntry: false });
+  if (!userDataStat || userDataStat.isSymbolicLink() || !userDataStat.isDirectory()) {
+    return { removed: [], remaining: [] };
+  }
+  let realUserDataDir: string;
+  try {
+    realUserDataDir = fs.realpathSync(resolvedUserDataDir);
+  } catch {
+    return { removed: [], remaining: [] };
+  }
+
+  const queuePath = path.join(resolvedUserDataDir, PENDING_PARTITION_DELETES_FILENAME);
+  const queueStat = fs.lstatSync(queuePath, { throwIfNoEntry: false });
+  if (!queueStat || queueStat.isSymbolicLink() || !queueStat.isFile()) {
+    return { removed: [], remaining: [] };
+  }
+  try {
+    const realQueuePath = fs.realpathSync(queuePath);
+    if (
+      path.dirname(realQueuePath) !== realUserDataDir ||
+      path.basename(realQueuePath) !== PENDING_PARTITION_DELETES_FILENAME
+    ) {
+      return { removed: [], remaining: [] };
+    }
+  } catch {
+    return { removed: [], remaining: [] };
+  }
+
+  const liveSet = new Set<string>();
+  if (livePartitionNames) {
+    for (const rawName of livePartitionNames) {
+      if (typeof rawName !== 'string') continue;
+      const normalized = rawName.trim().replace(/^persist:/, '');
+      if (normalized) {
+        liveSet.add(normalized);
+      }
+    }
+  }
+
+  const rawEntries = readPendingPartitionDeletesFileSync(queuePath);
+  const seen = new Set<string>();
+  const validEntries: string[] = [];
+  for (const rawEntry of rawEntries) {
+    if (typeof rawEntry !== 'string') {
+      continue;
+    }
+    const name = rawEntry.trim();
+    if (!PARTITION_DIR_NAME_REGEX.test(name) || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    validEntries.push(name);
+  }
+
+  const partitionsDir = path.join(resolvedUserDataDir, 'Partitions');
+  const partitionsStat = fs.lstatSync(partitionsDir, { throwIfNoEntry: false });
+  let realPartitionsDir: string | null = null;
+  if (partitionsStat) {
+    if (partitionsStat.isSymbolicLink() || !partitionsStat.isDirectory()) {
+      return { removed: [], remaining: validEntries };
+    }
+    try {
+      realPartitionsDir = fs.realpathSync(partitionsDir);
+    } catch {
+      return { removed: [], remaining: validEntries };
+    }
+    if (
+      path.dirname(realPartitionsDir) !== realUserDataDir ||
+      path.basename(realPartitionsDir) !== 'Partitions'
+    ) {
+      return { removed: [], remaining: validEntries };
+    }
+  }
+
+  const removed: string[] = [];
+  const remaining: string[] = [];
+
+  for (const name of validEntries) {
+    if (liveSet.has(name)) {
+      remaining.push(name);
+      continue;
+    }
+
+    if (!partitionsStat || !realPartitionsDir) {
+      removed.push(name);
+      continue;
+    }
+
+    const targetDir = path.resolve(partitionsDir, name);
+    if (path.dirname(targetDir) !== partitionsDir || path.basename(targetDir) !== name) {
+      continue;
+    }
+
+    const leafStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+    if (!leafStat) {
+      removed.push(name);
+      continue;
+    }
+    if (leafStat.isSymbolicLink() || !leafStat.isDirectory()) {
+      remaining.push(name);
+      continue;
+    }
+
+    try {
+      const realTargetDir = fs.realpathSync(targetDir);
+      if (
+        path.dirname(realTargetDir) !== realPartitionsDir ||
+        path.basename(realTargetDir) !== name
+      ) {
+        remaining.push(name);
+        continue;
+      }
+      fs.rmSync(realTargetDir, { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      remaining.push(name);
+    }
+  }
+
+  try {
+    const liveQueueStat = fs.lstatSync(queuePath, { throwIfNoEntry: false });
+    if (liveQueueStat && !liveQueueStat.isSymbolicLink() && liveQueueStat.isFile()) {
+      if (remaining.length === 0) {
+        fs.rmSync(queuePath, { force: true });
+      } else {
+        writePendingPartitionDeletesAtomicSync(queuePath, remaining);
+      }
+    }
+  } catch {
+    // Non-fatal queue persistence error during early startup sweep
+  }
+
+  return { removed, remaining };
+}
 
 export const ISOLATED_TRANSLATOR_CHANNELS = {
   GET_CONFIG: 'claudedeck:isolated-i18n:get-config',
@@ -74,8 +353,14 @@ export interface SelfTestHtmlParams {
   screenWidth: number;
   screenHeight: number;
   expectedHardwareConcurrency?: number;
-  expectedDeviceMemory?: 4 | 8 | 16;
+  expectedDeviceMemory?: SafeDesktopDeviceMemoryGb | 16;
 }
+
+export type PartitionDownloadListener = (
+  event: Electron.Event,
+  item: Electron.DownloadItem,
+  webContents: Electron.WebContents,
+) => void;
 
 export interface IsolatedWindowSessionLike {
   setProxy(config: ProxyConfig): Promise<void>;
@@ -89,6 +374,8 @@ export interface IsolatedWindowSessionLike {
   setPermissionCheckHandler?(handler: (() => boolean) | null): void;
   getUserAgent?(): string;
   setUserAgent?(userAgent: string, acceptLanguages?: string): void;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   webRequest?: {
     onBeforeRequest(
       listener:
@@ -105,6 +392,7 @@ export interface IsolatedWindowSessionLike {
   clearHostResolverCache?(): Promise<void>;
   closeAllConnections?(): Promise<void>;
   clearCodeCaches?(options: Record<string, unknown>): Promise<void>;
+  flushStorageData?(): void | Promise<void>;
 }
 
 export interface IsolatedWindowDebuggerLike {
@@ -144,7 +432,7 @@ export interface IsolatedWindowWebContentsLike {
 
 export interface IsolatedWindowSmokeInspection {
   expectedHardwareConcurrency: number;
-  expectedDeviceMemory: 4 | 8 | 16;
+  expectedDeviceMemory: SafeDesktopDeviceMemoryGb;
   observedTimeZone: string;
   observedTimezoneOffset: number;
   observedLanguage: string;
@@ -218,6 +506,13 @@ export interface IsolatedWindowManagerOptions {
   onWindowClosed?: (profileId: string) => void;
   /** Optional passive telemetry callback receiving sanitized quota/rate-limit signals from claude.ai/api/* responses. */
   onAccountTelemetrySignal?: (signal: PassiveAccountTelemetrySignal) => void;
+  /** Optional global download hook notified whenever any managed partition emits `will-download`. */
+  onPartitionDownload?: (
+    partition: string,
+    event: Electron.Event,
+    item: Electron.DownloadItem,
+    webContents: Electron.WebContents,
+  ) => void;
 }
 
 function validateStrictHttpsUrl(rawUrl: string): string {
@@ -261,12 +556,13 @@ export function isAllowedIsolatedNavigationUrl(rawUrl: string): boolean {
   return isAllowedIsolatedHttpsUrl(rawUrl);
 }
 
-const DEFAULT_CLEAN_CHROME_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
-const DEFAULT_CHROME_FULL_VERSION = '134.0.0.0';
+const DEFAULT_CHROME_MAJOR = '156';
+const DEFAULT_CHROME_REDUCED_VERSION = `${DEFAULT_CHROME_MAJOR}.0.0.0`;
+const DEFAULT_CHROME_FULL_VERSION = `${DEFAULT_CHROME_MAJOR}.0.7200.84`;
+const DEFAULT_CLEAN_CHROME_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_REDUCED_VERSION} Safari/537.36`;
 
 const HARDWARE_CONCURRENCY_BUCKETS = [4, 6, 8, 10, 12, 16] as const;
-const DEVICE_MEMORY_BUCKETS: readonly (4 | 8 | 16)[] = [8, 16];
+export const DEVICE_MEMORY_BUCKETS: readonly SafeDesktopDeviceMemoryGb[] = SAFE_DEVICE_MEMORY_BUCKETS;
 
 export interface ChromeUserAgentBrandVersion {
   brand: string;
@@ -287,9 +583,18 @@ export interface ChromeUserAgentMetadata {
   formFactors: string[];
 }
 
+export interface BuildChromeUserAgentMetadataOptions {
+  /** Real unreduced Chromium full version (e.g. '156.0.7200.84') extracted BEFORE UA zeroing. */
+  fullVersion?: string | null;
+  /** Deterministic per-profile seed (e.g. machineId) for 2026 platformVersion selection. */
+  seed?: string | null;
+  /** Selected HardwareGpuTuple for coherent persona architecture resolution (never host process.arch). */
+  hardwareGpuTuple?: HardwareGpuTuple | null;
+}
+
 export interface ProfileHardwareProfile {
   hardwareConcurrency: number;
-  deviceMemory: 4 | 8 | 16;
+  deviceMemory: SafeDesktopDeviceMemoryGb;
   noiseSeed: number;
 }
 
@@ -483,23 +788,73 @@ export function resolveIsolatedNavigatorPlatform(
   return 'Linux x86_64';
 }
 
-export function buildChromeUserAgentMetadata(
-  cleanUa: string,
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-  webglRenderer?: string | null,
-): ChromeUserAgentMetadata {
-  const versionMatch = /Chrome\/(\d+\.\d+\.\d+\.\d+)/i.exec(cleanUa);
-  const fullVersion = versionMatch?.[1] ?? DEFAULT_CHROME_FULL_VERSION;
-  const major = fullVersion.split('.')[0] ?? '134';
-  const seed = Math.max(0, Number.parseInt(major, 10) || 134);
+export function extractChromeFullVersion(
+  rawUa: string,
+  fallbackChromeVersion?: string,
+): string {
+  const versionMatch = /Chrome\/(\d+\.\d+\.\d+\.\d+)/i.exec(rawUa);
+  const matchedVersion = versionMatch?.[1] ?? '';
+  if (matchedVersion && !matchedVersion.endsWith('.0.0.0')) {
+    return matchedVersion;
+  }
 
-  const greaseChar1 = GREASEY_BRAND_CHARS[seed % GREASEY_BRAND_CHARS.length]!;
-  const greaseChar2 = GREASEY_BRAND_CHARS[(seed + 1) % GREASEY_BRAND_CHARS.length]!;
+  const fallback =
+    typeof fallbackChromeVersion === 'string' && fallbackChromeVersion.trim().length > 0
+      ? fallbackChromeVersion.trim()
+      : typeof process !== 'undefined' && typeof process.versions?.chrome === 'string'
+        ? process.versions.chrome.trim()
+        : '';
+  const parsedMajor = matchedVersion ? matchedVersion.split('.')[0] ?? null : null;
+
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(fallback) && !fallback.endsWith('.0.0.0')) {
+    if (!parsedMajor || fallback.split('.')[0] === parsedMajor) {
+      return fallback;
+    }
+  }
+
+  if (parsedMajor) {
+    return parsedMajor === DEFAULT_CHROME_MAJOR
+      ? DEFAULT_CHROME_FULL_VERSION
+      : `${parsedMajor}.0.7200.84`;
+  }
+
+  return DEFAULT_CHROME_FULL_VERSION;
+}
+
+export function formatSecChUaFullVersionList(
+  fullVersionList: readonly ChromeUserAgentBrandVersion[],
+): string {
+  return fullVersionList
+    .map((entry) => `"${entry.brand.replace(/"/g, '\\"')}";v="${entry.version.replace(/"/g, '\\"')}"`)
+    .join(', ');
+}
+
+export function buildChromeUserAgentMetadata(
+  rawOrCleanUa: string,
+  platformOrPersona: NodeJS.Platform | OsPersona = process.platform,
+  archOrOptions?: string | BuildChromeUserAgentMetadataOptions,
+  webglRenderer?: string | null,
+  explicitOptions?: BuildChromeUserAgentMetadataOptions,
+): ChromeUserAgentMetadata {
+  const options: BuildChromeUserAgentMetadataOptions | undefined =
+    typeof archOrOptions === 'object' && archOrOptions !== null ? archOrOptions : explicitOptions;
+
+  const explicitFullVersion =
+    typeof options?.fullVersion === 'string' &&
+    /^\d+\.\d+\.\d+\.\d+$/.test(options.fullVersion.trim()) &&
+    !options.fullVersion.trim().endsWith('.0.0.0')
+      ? options.fullVersion.trim()
+      : null;
+  const fullVersion = explicitFullVersion ?? extractChromeFullVersion(rawOrCleanUa);
+  const major = fullVersion.split('.')[0] ?? DEFAULT_CHROME_MAJOR;
+  const brandSeed = Math.max(0, Number.parseInt(major, 10) || Number.parseInt(DEFAULT_CHROME_MAJOR, 10));
+
+  const greaseChar1 = GREASEY_BRAND_CHARS[brandSeed % GREASEY_BRAND_CHARS.length]!;
+  const greaseChar2 = GREASEY_BRAND_CHARS[(brandSeed + 1) % GREASEY_BRAND_CHARS.length]!;
   const greaseBrand = `Not${greaseChar1}A${greaseChar2}Brand`;
-  const greaseMajor = GREASEY_BRAND_VERSIONS[seed % GREASEY_BRAND_VERSIONS.length]!;
+  const greaseMajor = GREASEY_BRAND_VERSIONS[brandSeed % GREASEY_BRAND_VERSIONS.length]!;
   const greaseFullVersion = `${greaseMajor}.0.0.0`;
-  const order = BRAND_ORDER_PERMUTATIONS[seed % BRAND_ORDER_PERMUTATIONS.length]!;
+  const order = BRAND_ORDER_PERMUTATIONS[brandSeed % BRAND_ORDER_PERMUTATIONS.length]!;
 
   const baseBrands: [
     ChromeUserAgentBrandVersion,
@@ -520,28 +875,32 @@ export function buildChromeUserAgentMetadata(
     { brand: 'Google Chrome', version: fullVersion },
   ];
 
-  let metadataPlatform: 'macOS' | 'Windows' | 'Linux';
-  let platformVersion: string;
-  if (platform === 'darwin') {
-    metadataPlatform = 'macOS';
-    platformVersion = '15.0.0';
-  } else if (platform === 'win32') {
-    metadataPlatform = 'Windows';
-    platformVersion = '15.0.0';
-  } else {
-    metadataPlatform = 'Linux';
-    platformVersion = '6.8.0';
-  }
+  const osPersona: OsPersona =
+    platformOrPersona === 'macos' ||
+    platformOrPersona === 'windows' ||
+    platformOrPersona === 'linux'
+      ? platformOrPersona
+      : resolveIsolatedOsPersona(undefined, platformOrPersona);
 
-  const normalizedArch = arch.trim().toLowerCase();
-  const hasAppleSiliconWebgl =
-    platform === 'darwin' &&
-    typeof webglRenderer === 'string' &&
-    /\bApple M\d/i.test(webglRenderer);
-  const architecture: 'arm' | 'x86' =
-    hasAppleSiliconWebgl || normalizedArch === 'arm64' || normalizedArch === 'arm'
-      ? 'arm'
-      : 'x86';
+  const metadataPlatform: 'macOS' | 'Windows' | 'Linux' =
+    osPersona === 'macos' ? 'macOS' : osPersona === 'windows' ? 'Windows' : 'Linux';
+
+  const platformSeed =
+    typeof options?.seed === 'string' && options.seed.trim().length > 0
+      ? options.seed.trim()
+      : `${osPersona}:${fullVersion}`;
+  const platformVersion = resolvePersonaPlatformVersion(osPersona, platformSeed);
+
+  const resolvedTuple: HardwareGpuTuple | undefined = options?.hardwareGpuTuple ?? undefined;
+  const archInfo = resolvePersonaArchitecture(osPersona, resolvedTuple);
+  let architecture: 'arm' | 'x86' = archInfo.architecture;
+  if (!resolvedTuple && osPersona === 'macos' && typeof webglRenderer === 'string') {
+    if (/\bApple M\d/i.test(webglRenderer)) {
+      architecture = 'arm';
+    } else if (/\b(?:Intel|AMD|Radeon|NVIDIA)\b/i.test(webglRenderer)) {
+      architecture = 'x86';
+    }
+  }
 
   return {
     brands: order.map((idx) => baseBrands[idx]!),
@@ -550,9 +909,9 @@ export function buildChromeUserAgentMetadata(
     platform: metadataPlatform,
     platformVersion,
     architecture,
-    model: '',
+    model: archInfo.model,
     mobile: false,
-    bitness: '64',
+    bitness: archInfo.bitness,
     wow64: false,
     formFactors: ['Desktop'],
   };
@@ -562,8 +921,8 @@ export function deriveProfileHardwareProfile(machineId: string): ProfileHardware
   const digest = crypto.createHash('sha256').update(machineId, 'utf8').digest();
   const hardwareConcurrency =
     HARDWARE_CONCURRENCY_BUCKETS[digest.readUInt32BE(0) % HARDWARE_CONCURRENCY_BUCKETS.length]!;
-  const deviceMemory =
-    DEVICE_MEMORY_BUCKETS[digest.readUInt32BE(4) % DEVICE_MEMORY_BUCKETS.length]!;
+  const safeMem = resolveSafeDeviceMemory(machineId);
+  const deviceMemory: SafeDesktopDeviceMemoryGb = safeMem === 4 ? 4 : 8;
   const rawSeed = digest.readUInt32BE(8);
   const noiseSeed = rawSeed === 0 ? 1 : rawSeed;
 
@@ -610,7 +969,7 @@ export function alignUserAgentForOsPersona(cleanUa: string, osPersona: OsPersona
   if (/^Mozilla\/5\.0\s*\([^)]+\)/i.test(cleanUa)) {
     return cleanUa.replace(/^Mozilla\/5\.0\s*\([^)]+\)/i, `Mozilla/5.0 (${osToken})`);
   }
-  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_FULL_VERSION} Safari/537.36`;
+  return `Mozilla/5.0 (${osToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_REDUCED_VERSION} Safari/537.36`;
 }
 
 export function deriveProfileWebglIdentity(
@@ -819,6 +1178,12 @@ export interface IsolatedWorldScriptParams {
   realmGuardToken?: string;
   audioSinkName?: string;
   audioMaxChannels?: 2 | 4;
+  /** Optional OS persona used when generating unified deep parity inside patchRealm(G). */
+  osPersona?: OsPersona;
+  /** Optional profile machineId used to seed unified deep parity (blinded via SHA-256, never embedded raw). */
+  machineId?: string;
+  /** Optional pre-built `(G, markAsNative?, sharedNativeMap?) => void` patcher expression from `buildDeepParityRealmPatchSource`. */
+  deepParityRealmPatchSource?: string;
 }
 
 export function resolveAudioMaxChannels(sinkName?: string | null): 2 | 4 {
@@ -850,12 +1215,13 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
     params.hardwareConcurrency <= 32
       ? params.hardwareConcurrency
       : 8;
-  const deviceMemory: 4 | 8 | 16 | 32 =
-    params.deviceMemory === 4 ||
-    params.deviceMemory === 8 ||
-    params.deviceMemory === 16 ||
-    params.deviceMemory === 32
-      ? params.deviceMemory
+  const deviceMemory: SafeDesktopDeviceMemoryGb =
+    typeof params.deviceMemory === 'number' &&
+    Number.isFinite(params.deviceMemory) &&
+    params.deviceMemory > 0
+      ? clampW3cDeviceMemory(params.deviceMemory) === 4
+        ? 4
+        : 8
       : 8;
   const noiseSeed =
     typeof params.noiseSeed === 'number' &&
@@ -886,6 +1252,94 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
       ? 4
       : 2;
 
+  const effectiveMachineId =
+    typeof params.machineId === 'string' && params.machineId.trim().length > 0
+      ? params.machineId.trim()
+      : `isolated-fallback-${noiseSeed || 1}-${realmGuardToken}`;
+  const effectivePersona: OsPersona = params.osPersona ?? 'macos';
+  const fallbackGpuTuple = selectDeterministicHardwareGpuTuple(effectiveMachineId, effectivePersona);
+
+  const webgpuMeta = (() => {
+    const v = (webglVendor ?? '').toLowerCase();
+    const r = (webglRenderer ?? '').toLowerCase();
+    if (v.includes('(google)') || r.includes('swiftshader')) {
+      return {
+        vendor: 'google',
+        architecture: 'swiftshader',
+        isFallbackAdapter: true,
+        subgroupMinSize: 4,
+        subgroupMaxSize: 128,
+      };
+    }
+    if (v.includes('(nvidia)') || r.includes('nvidia')) {
+      return {
+        vendor: 'nvidia',
+        architecture: r.includes('rtx 40') ? 'lovelace' : 'ampere',
+        isFallbackAdapter: false,
+        subgroupMinSize: 32,
+        subgroupMaxSize: 32,
+      };
+    }
+    if (v.includes('(amd)') || r.includes('radeon') || r.includes('amd')) {
+      return {
+        vendor: 'amd',
+        architecture: r.includes('rx 7') ? 'rdna-3' : 'rdna-2',
+        isFallbackAdapter: false,
+        subgroupMinSize: 32,
+        subgroupMaxSize: 64,
+      };
+    }
+    if (v.includes('(intel)') || r.includes('intel')) {
+      return {
+        vendor: 'intel',
+        architecture: 'gen-12lp',
+        isFallbackAdapter: false,
+        subgroupMinSize: 8,
+        subgroupMaxSize: 32,
+      };
+    }
+    if (v.includes('(mesa)') || r.includes('llvmpipe')) {
+      return {
+        vendor: 'mesa',
+        architecture: 'llvmpipe',
+        isFallbackAdapter: false,
+        subgroupMinSize: 8,
+        subgroupMaxSize: 8,
+      };
+    }
+    if (v.includes('(apple)') || r.includes('apple')) {
+      return {
+        vendor: 'apple',
+        architecture: 'metal-3',
+        isFallbackAdapter: false,
+        subgroupMinSize: 4,
+        subgroupMaxSize: 64,
+      };
+    }
+    return {
+      vendor: fallbackGpuTuple.webgpuVendor,
+      architecture: fallbackGpuTuple.webgpuArchitecture,
+      isFallbackAdapter: false,
+      subgroupMinSize: fallbackGpuTuple.webgpuSubgroupMinSize,
+      subgroupMaxSize: fallbackGpuTuple.webgpuSubgroupMaxSize,
+    };
+  })();
+
+  const deepParityPatchExpr =
+    typeof params.deepParityRealmPatchSource === 'string' &&
+    params.deepParityRealmPatchSource.trim().length > 0
+      ? params.deepParityRealmPatchSource.trim()
+      : buildDeepParityRealmPatchSource({
+          machineId: effectiveMachineId,
+          osPersona: effectivePersona,
+          webglPolicy: params.webgl,
+          canvasPolicy: params.canvas,
+          webglVendorOverride: webglVendor,
+          webglRendererOverride: webglRenderer,
+          sharedNativeMapSymbol: DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
+          realmGuardToken,
+        });
+
   const safeConfigLiteral = JSON.stringify({
     screenWidth,
     screenHeight,
@@ -898,6 +1352,7 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
     noiseSeed,
     webglVendor,
     webglRenderer,
+    webgpuMeta,
     realmGuardToken,
     audioSinkName,
     audioMaxChannels,
@@ -908,10 +1363,24 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
     const cfg = Object.freeze(${safeConfigLiteral});
     const REALM_GUARD_SYM = Symbol.for(cfg.realmGuardToken);
     const SHARED_WM_SYM = Symbol.for('__cd_wm_' + cfg.realmGuardToken);
+    const SHARED_NATIVE_MAP_SYM = Symbol.for(${JSON.stringify(DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL)});
+    const patchDeepParityForRealm = ${deepParityPatchExpr};
 
-    const tryAcquireSharedWeakMap = (winCandidate) => {
+    const isWeakMapLike = (candidate) =>
+      Boolean(
+        candidate instanceof WeakMap ||
+          (candidate &&
+            typeof candidate === 'object' &&
+            typeof candidate.get === 'function' &&
+            typeof candidate.set === 'function' &&
+            typeof candidate.has === 'function'),
+      );
+
+    const tryAcquireSharedWeakMap = (winCandidate, allowSelf = false) => {
       try {
-        if (!winCandidate || (typeof window !== 'undefined' && winCandidate === window)) return null;
+        if (!winCandidate || (!allowSelf && typeof window !== 'undefined' && winCandidate === window)) {
+          return null;
+        }
         const candidateToString =
           winCandidate.Function &&
           winCandidate.Function.prototype &&
@@ -920,15 +1389,14 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         const probe = function () {};
         probe[SHARED_WM_SYM] = cfg.realmGuardToken;
         const shared = candidateToString.call(probe);
-        if (
-          shared instanceof WeakMap ||
-          (shared &&
-            typeof shared === 'object' &&
-            typeof shared.get === 'function' &&
-            typeof shared.set === 'function' &&
-            typeof shared.has === 'function')
-        ) {
+        if (isWeakMapLike(shared)) {
           return shared;
+        }
+        const symProbe = function () {};
+        symProbe[SHARED_NATIVE_MAP_SYM] = cfg.realmGuardToken;
+        const sharedBySym = candidateToString.call(symProbe);
+        if (isWeakMapLike(sharedBySym)) {
+          return sharedBySym;
         }
       } catch {}
       return null;
@@ -949,41 +1417,8 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
     const primaryLang = frozenLangs[0] || 'en-US';
     const primaryBaseLang = primaryLang.split('-')[0].toLowerCase();
 
-    const hashPixelCoord = (gx, gy, seed) => {
-      let h = ((seed >>> 0) ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
-      h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
-      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
-      return (h ^ (h >>> 16)) >>> 0;
-    };
-
-    const perturbImageDataAtOrigin = (data, width, height, originX, originY, seed, flipY = false) => {
-      if (!data || typeof data.length !== 'number' || data.length < 4 || !seed) {
-        return;
-      }
-      const pixelCount = data.length >>> 2;
-      const w = (width | 0) > 0 ? (width | 0) : pixelCount;
-      const h = (height | 0) > 0 ? (height | 0) : Math.max(1, Math.floor(pixelCount / w));
-      const ox = originX | 0;
-      const oy = originY | 0;
-      let idx = 0;
-      for (let y = 0; y < h && idx < pixelCount; y += 1) {
-        const gy = flipY ? ((oy + (h - 1 - y)) | 0) : ((oy + y) | 0);
-        for (let x = 0; x < w && idx < pixelCount; x += 1, idx += 1) {
-          const base = idx << 2;
-          if (data[base + 3] === 0) {
-            continue;
-          }
-          const hv = hashPixelCoord((ox + x) | 0, gy, seed);
-          if ((hv & 3) !== 0) {
-            continue;
-          }
-          const mask = ((hv >>> 2) % 7) + 1;
-          if (mask & 1) data[base] = data[base] ^ 1;
-          if (mask & 2) data[base + 1] = data[base + 1] ^ 1;
-          if (mask & 4) data[base + 2] = data[base + 2] ^ 1;
-        }
-      }
-    };
+    ${EDGE_SAFE_CANVAS_PERTURB_SNIPPET}
+    const perturbImageDataAtOrigin = perturbEdgeSafeImageData;
 
     const normalizeCanvasContextType = (rawType) => {
       if (typeof rawType !== 'string') return null;
@@ -1074,9 +1509,6 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         }
       } catch {}
       patchedRealms.add(G);
-      if (realmAlreadyPatched) {
-        return;
-      }
 
       const RError = G.Error || Error;
       const RTypeError = G.TypeError || TypeError;
@@ -1118,35 +1550,404 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         return scrubStack(err, wrapperFn);
       };
 
-      const markAsNative = (fn, name, expectedLength) => {
-        if (typeof fn !== 'function') return fn;
-        if (RFunction && RFunction.prototype && RObject.getPrototypeOf(fn) !== RFunction.prototype) {
+      const createMarkAsNativeForMap = (targetMap) => {
+        const targetSet =
+          targetMap === maskedNativeFns
+            ? (fn, str) => wmSet(maskedNativeFns, fn, str)
+            : (fn, str) => {
+                try {
+                  if (targetMap && typeof targetMap.set === 'function') {
+                    targetMap.set(fn, str);
+                  }
+                } catch {}
+              };
+        return (fn, name, expectedLength) => {
+          if (typeof fn !== 'function') return fn;
+          if (RFunction && RFunction.prototype && RObject.getPrototypeOf(fn) !== RFunction.prototype) {
+            try {
+              RObject.setPrototypeOf(fn, RFunction.prototype);
+            } catch {}
+          }
+          const safeName = typeof name === 'string' ? name : '';
           try {
-            RObject.setPrototypeOf(fn, RFunction.prototype);
-          } catch {}
-        }
-        const safeName = typeof name === 'string' ? name : '';
-        try {
-          RObject.defineProperty(fn, 'name', {
-            value: safeName,
-            writable: false,
-            enumerable: false,
-            configurable: true,
-          });
-        } catch {}
-        if (typeof expectedLength === 'number') {
-          try {
-            RObject.defineProperty(fn, 'length', {
-              value: expectedLength,
+            RObject.defineProperty(fn, 'name', {
+              value: safeName,
               writable: false,
               enumerable: false,
               configurable: true,
             });
           } catch {}
-        }
-        wmSet(maskedNativeFns, fn, 'function ' + safeName + '() { [native code] }');
-        return fn;
+          if (typeof expectedLength === 'number') {
+            try {
+              RObject.defineProperty(fn, 'length', {
+                value: expectedLength,
+                writable: false,
+                enumerable: false,
+                configurable: true,
+              });
+            } catch {}
+          }
+          targetSet(fn, 'function ' + safeName + '() { [native code] }');
+          return fn;
+        };
       };
+
+      const protoIsPrototypeOf = Function.prototype.call.bind(RObject.prototype.isPrototypeOf);
+      const createSafeDefineWithMarker = (markerFn) => (target, prop, getter, brandCheckCtor) => {
+        if (!target) return;
+        try {
+          const enforceReceiverCheck =
+            typeof brandCheckCtor === 'function' ||
+            (Boolean(brandCheckCtor) && (!win || target !== win) && typeof target === 'object');
+          const nativeGetter = {
+            [prop]() {
+              if (enforceReceiverCheck) {
+                if (
+                  typeof this !== 'object' ||
+                  this === null ||
+                  this === target ||
+                  !protoIsPrototypeOf(target, this) ||
+                  (typeof brandCheckCtor === 'function' && !(this instanceof brandCheckCtor))
+                ) {
+                  throw makeIllegalInvocation(nativeGetter);
+                }
+              }
+              return getter.call(this);
+            },
+          }[prop];
+          markerFn(nativeGetter, 'get ' + prop, 0);
+          RObject.defineProperty(target, prop, {
+            get: nativeGetter,
+            set: undefined,
+            configurable: true,
+            enumerable: true,
+          });
+        } catch {}
+      };
+
+      const attachFrameRealmHooks = (markerFn, defineFn) => {
+        const captureFrameGetters = (FrameCtor) => {
+          if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) {
+            return { cwGet: null, cdGet: null };
+          }
+          const proto = FrameCtor.prototype;
+          const cwDesc = RObject.getOwnPropertyDescriptor(proto, 'contentWindow');
+          const cdDesc = RObject.getOwnPropertyDescriptor(proto, 'contentDocument');
+          return {
+            cwGet: cwDesc && typeof cwDesc.get === 'function' ? cwDesc.get : null,
+            cdGet: cdDesc && typeof cdDesc.get === 'function' ? cdDesc.get : null,
+          };
+        };
+
+        const iframeNativeGetters = captureFrameGetters(G.HTMLIFrameElement);
+        const frameNativeGetters = captureFrameGetters(G.HTMLFrameElement);
+        const objectNativeGetters = captureFrameGetters(G.HTMLObjectElement);
+
+        const patchFrameOwnerProto = (FrameCtor, nativeGetters) => {
+          if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) return;
+          const proto = FrameCtor.prototype;
+          if (nativeGetters.cwGet) {
+            const origCwGet = nativeGetters.cwGet;
+            defineFn(
+              proto,
+              'contentWindow',
+              function () {
+                const childWin = origCwGet.call(this);
+                if (childWin) {
+                  try {
+                    patchRealm(childWin);
+                  } catch {}
+                }
+                return childWin;
+              },
+              FrameCtor,
+            );
+          }
+          if (nativeGetters.cdGet) {
+            const origCdGet = nativeGetters.cdGet;
+            defineFn(
+              proto,
+              'contentDocument',
+              function () {
+                const childDoc = origCdGet.call(this);
+                if (childDoc) {
+                  try {
+                    const childWin = childDoc.defaultView;
+                    if (childWin) {
+                      patchRealm(childWin);
+                    }
+                  } catch {}
+                }
+                return childDoc;
+              },
+              FrameCtor,
+            );
+          }
+        };
+        patchFrameOwnerProto(G.HTMLIFrameElement, iframeNativeGetters);
+        patchFrameOwnerProto(G.HTMLFrameElement, frameNativeGetters);
+        patchFrameOwnerProto(G.HTMLObjectElement, objectNativeGetters);
+
+        const isFrameLikeElement = (el) => {
+          if (!el || typeof el !== 'object') return false;
+          if (typeof G.HTMLIFrameElement === 'function' && el instanceof G.HTMLIFrameElement) {
+            return true;
+          }
+          if (typeof G.HTMLFrameElement === 'function' && el instanceof G.HTMLFrameElement) {
+            return true;
+          }
+          if (typeof G.HTMLObjectElement === 'function' && el instanceof G.HTMLObjectElement) {
+            return true;
+          }
+          try {
+            const rawName =
+              typeof el.tagName === 'string'
+                ? el.tagName
+                : typeof el.nodeName === 'string'
+                  ? el.nodeName
+                  : '';
+            const upper = rawName.toUpperCase();
+            return upper === 'IFRAME' || upper === 'FRAME' || upper === 'OBJECT';
+          } catch {
+            return false;
+          }
+        };
+
+        const patchSingleFrameElement = (el) => {
+          if (!isFrameLikeElement(el)) return;
+          let childWin = null;
+          try {
+            if (
+              iframeNativeGetters.cwGet &&
+              typeof G.HTMLIFrameElement === 'function' &&
+              el instanceof G.HTMLIFrameElement
+            ) {
+              childWin = iframeNativeGetters.cwGet.call(el);
+            } else if (
+              frameNativeGetters.cwGet &&
+              typeof G.HTMLFrameElement === 'function' &&
+              el instanceof G.HTMLFrameElement
+            ) {
+              childWin = frameNativeGetters.cwGet.call(el);
+            } else if (
+              objectNativeGetters.cwGet &&
+              typeof G.HTMLObjectElement === 'function' &&
+              el instanceof G.HTMLObjectElement
+            ) {
+              childWin = objectNativeGetters.cwGet.call(el);
+            } else if ('contentWindow' in el) {
+              childWin = el.contentWindow;
+            }
+          } catch {}
+          if (childWin) {
+            try {
+              patchRealm(childWin);
+            } catch {}
+          }
+          try {
+            let childDoc = null;
+            if (
+              iframeNativeGetters.cdGet &&
+              typeof G.HTMLIFrameElement === 'function' &&
+              el instanceof G.HTMLIFrameElement
+            ) {
+              childDoc = iframeNativeGetters.cdGet.call(el);
+            } else if (
+              frameNativeGetters.cdGet &&
+              typeof G.HTMLFrameElement === 'function' &&
+              el instanceof G.HTMLFrameElement
+            ) {
+              childDoc = frameNativeGetters.cdGet.call(el);
+            } else if (
+              objectNativeGetters.cdGet &&
+              typeof G.HTMLObjectElement === 'function' &&
+              el instanceof G.HTMLObjectElement
+            ) {
+              childDoc = objectNativeGetters.cdGet.call(el);
+            } else if ('contentDocument' in el) {
+              childDoc = el.contentDocument;
+            }
+            if (childDoc && childDoc.defaultView) {
+              patchRealm(childDoc.defaultView);
+            }
+          } catch {}
+        };
+
+        const collectFrameElementsFromNode = (root, out) => {
+          if (!root || typeof root !== 'object') return;
+          const nt = root.nodeType;
+          if (typeof nt === 'number' && nt !== 1 && nt !== 9 && nt !== 11) {
+            return;
+          }
+          if (isFrameLikeElement(root)) {
+            out.push(root);
+          }
+          if (typeof root.childElementCount === 'number' && root.childElementCount === 0) {
+            return;
+          }
+          try {
+            if (typeof root.querySelectorAll === 'function') {
+              const list = root.querySelectorAll('iframe, frame, object');
+              if (list && typeof list.length === 'number') {
+                for (let i = 0; i < list.length; i += 1) {
+                  if (list[i]) out.push(list[i]);
+                }
+                return;
+              }
+            }
+          } catch {}
+          try {
+            const children = root.childNodes || root.children;
+            if (children && typeof children.length === 'number') {
+              for (let i = 0; i < children.length; i += 1) {
+                collectFrameElementsFromNode(children[i], out);
+              }
+            }
+          } catch {}
+        };
+
+        const wrapDomNodeMutator = (proto, methodName, expectedLength) => {
+          if (!proto || typeof proto[methodName] !== 'function') return;
+          const origFn = proto[methodName];
+          const wrapped = {
+            [methodName](...args) {
+              const candidates = [];
+              for (let i = 0; i < args.length; i += 1) {
+                collectFrameElementsFromNode(args[i], candidates);
+              }
+              let ret;
+              try {
+                ret = Reflect.apply(origFn, this, args);
+              } catch (err) {
+                throw scrubStack(err, wrapped);
+              }
+              for (let i = 0; i < candidates.length; i += 1) {
+                patchSingleFrameElement(candidates[i]);
+              }
+              if (ret && typeof ret === 'object') {
+                patchSingleFrameElement(ret);
+              }
+              return ret;
+            },
+          }[methodName];
+          markerFn(wrapped, methodName, expectedLength);
+          try {
+            RObject.defineProperty(proto, methodName, {
+              value: wrapped,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {}
+        };
+
+        const RNode = G.Node;
+        const RElement = G.Element;
+        if (typeof RNode === 'function' && RNode.prototype) {
+          wrapDomNodeMutator(RNode.prototype, 'appendChild', 1);
+          wrapDomNodeMutator(RNode.prototype, 'insertBefore', 2);
+          wrapDomNodeMutator(RNode.prototype, 'replaceChild', 2);
+        }
+        if (typeof RElement === 'function' && RElement.prototype) {
+          wrapDomNodeMutator(RElement.prototype, 'append', 0);
+          wrapDomNodeMutator(RElement.prototype, 'prepend', 0);
+          wrapDomNodeMutator(RElement.prototype, 'before', 0);
+          wrapDomNodeMutator(RElement.prototype, 'after', 0);
+          wrapDomNodeMutator(RElement.prototype, 'replaceWith', 0);
+          wrapDomNodeMutator(RElement.prototype, 'insertAdjacentElement', 2);
+
+          if (typeof RElement.prototype.insertAdjacentHTML === 'function') {
+            const origInsertAdjHtml = RElement.prototype.insertAdjacentHTML;
+            const patchedInsertAdjHtml = {
+              insertAdjacentHTML(...args) {
+                let parentRef = null;
+                try {
+                  parentRef = this && typeof this === 'object' ? this.parentNode : null;
+                } catch {}
+                let ret;
+                try {
+                  ret = Reflect.apply(origInsertAdjHtml, this, args);
+                } catch (err) {
+                  throw scrubStack(err, patchedInsertAdjHtml);
+                }
+                const scanTarget = parentRef || this;
+                const found = [];
+                collectFrameElementsFromNode(scanTarget, found);
+                for (let i = 0; i < found.length; i += 1) {
+                  patchSingleFrameElement(found[i]);
+                }
+                return ret;
+              },
+            }.insertAdjacentHTML;
+            markerFn(patchedInsertAdjHtml, 'insertAdjacentHTML', 2);
+            try {
+              RObject.defineProperty(RElement.prototype, 'insertAdjacentHTML', {
+                value: patchedInsertAdjHtml,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            } catch {}
+          }
+
+          const innerHtmlOwner = RObject.getOwnPropertyDescriptor(RElement.prototype, 'innerHTML')
+            ? RElement.prototype
+            : typeof G.HTMLElement === 'function' &&
+                G.HTMLElement.prototype &&
+                RObject.getOwnPropertyDescriptor(G.HTMLElement.prototype, 'innerHTML')
+              ? G.HTMLElement.prototype
+              : null;
+          if (innerHtmlOwner) {
+            const innerHtmlDesc = RObject.getOwnPropertyDescriptor(innerHtmlOwner, 'innerHTML');
+            if (innerHtmlDesc && typeof innerHtmlDesc.set === 'function') {
+              const origInnerHtmlSet = innerHtmlDesc.set;
+              const patchedInnerHtmlSet = {
+                innerHTML(val) {
+                  let ret;
+                  try {
+                    ret = Reflect.apply(origInnerHtmlSet, this, [val]);
+                  } catch (err) {
+                    throw scrubStack(err, patchedInnerHtmlSet);
+                  }
+                  const found = [];
+                  collectFrameElementsFromNode(this, found);
+                  for (let i = 0; i < found.length; i += 1) {
+                    patchSingleFrameElement(found[i]);
+                  }
+                  return ret;
+                },
+              }.innerHTML;
+              markerFn(patchedInnerHtmlSet, 'set innerHTML', 1);
+              try {
+                RObject.defineProperty(innerHtmlOwner, 'innerHTML', {
+                  get: innerHtmlDesc.get,
+                  set: patchedInnerHtmlSet,
+                  enumerable: innerHtmlDesc.enumerable !== false,
+                  configurable: true,
+                });
+              } catch {}
+            }
+          }
+        }
+      };
+
+      if (realmAlreadyPatched) {
+        try {
+          const activeMap = tryAcquireSharedWeakMap(G, true) || maskedNativeFns;
+          const activeMarkAsNative = createMarkAsNativeForMap(activeMap);
+          const activeSafeDefine = createSafeDefineWithMarker(activeMarkAsNative);
+          if (activeMap && typeof activeMap.has === 'function' && !activeMap.has(RObject.prototype)) {
+            activeMap.set(RObject.prototype, 1);
+            patchDeepParityForRealm(G, activeMarkAsNative, activeMap);
+          }
+          // Preload ran before CDP pageWorldScript: still attach CDP iframe hooks so dynamically
+          // created child iframes inherit patchDeepParityForRealm with shared [native code] masking!
+          attachFrameRealmHooks(activeMarkAsNative, activeSafeDefine);
+        } catch {}
+        return;
+      }
+
+      const markAsNative = createMarkAsNativeForMap(maskedNativeFns);
 
       const origFnToString = RFunction.prototype.toString;
       const patchedFnToString = {
@@ -1171,6 +1972,10 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
             if (wmDesc && wmDesc.value === cfg.realmGuardToken) {
               return maskedNativeFns;
             }
+            const symWmDesc = Reflect.getOwnPropertyDescriptor(this, SHARED_NATIVE_MAP_SYM);
+            if (symWmDesc && symWmDesc.value === cfg.realmGuardToken) {
+              return maskedNativeFns;
+            }
           }
           return nativeSource;
         },
@@ -1185,335 +1990,8 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         });
       } catch {}
 
-      const protoIsPrototypeOf = Function.prototype.call.bind(RObject.prototype.isPrototypeOf);
-      const safeDefine = (target, prop, getter, brandCheckCtor) => {
-        if (!target) return;
-        try {
-          const enforceReceiverCheck =
-            typeof brandCheckCtor === 'function' ||
-            (Boolean(brandCheckCtor) && (!win || target !== win) && typeof target === 'object');
-          const nativeGetter = {
-            [prop]() {
-              if (enforceReceiverCheck) {
-                if (
-                  typeof this !== 'object' ||
-                  this === null ||
-                  this === target ||
-                  !protoIsPrototypeOf(target, this) ||
-                  (typeof brandCheckCtor === 'function' && !(this instanceof brandCheckCtor))
-                ) {
-                  throw makeIllegalInvocation(nativeGetter);
-                }
-              }
-              return getter.call(this);
-            },
-          }[prop];
-          markAsNative(nativeGetter, 'get ' + prop, 0);
-          RObject.defineProperty(target, prop, {
-            get: nativeGetter,
-            set: undefined,
-            configurable: true,
-            enumerable: true,
-          });
-        } catch {}
-      };
-
-      const captureFrameGetters = (FrameCtor) => {
-        if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) {
-          return { cwGet: null, cdGet: null };
-        }
-        const proto = FrameCtor.prototype;
-        const cwDesc = RObject.getOwnPropertyDescriptor(proto, 'contentWindow');
-        const cdDesc = RObject.getOwnPropertyDescriptor(proto, 'contentDocument');
-        return {
-          cwGet: cwDesc && typeof cwDesc.get === 'function' ? cwDesc.get : null,
-          cdGet: cdDesc && typeof cdDesc.get === 'function' ? cdDesc.get : null,
-        };
-      };
-
-      const iframeNativeGetters = captureFrameGetters(G.HTMLIFrameElement);
-      const frameNativeGetters = captureFrameGetters(G.HTMLFrameElement);
-      const objectNativeGetters = captureFrameGetters(G.HTMLObjectElement);
-
-      const patchFrameOwnerProto = (FrameCtor, nativeGetters) => {
-        if (typeof FrameCtor !== 'function' || !FrameCtor.prototype) return;
-        const proto = FrameCtor.prototype;
-        if (nativeGetters.cwGet) {
-          const origCwGet = nativeGetters.cwGet;
-          safeDefine(
-            proto,
-            'contentWindow',
-            function () {
-              const childWin = origCwGet.call(this);
-              if (childWin) {
-                try {
-                  patchRealm(childWin);
-                } catch {}
-              }
-              return childWin;
-            },
-            FrameCtor,
-          );
-        }
-        if (nativeGetters.cdGet) {
-          const origCdGet = nativeGetters.cdGet;
-          safeDefine(
-            proto,
-            'contentDocument',
-            function () {
-              const childDoc = origCdGet.call(this);
-              if (childDoc) {
-                try {
-                  const childWin = childDoc.defaultView;
-                  if (childWin) {
-                    patchRealm(childWin);
-                  }
-                } catch {}
-              }
-              return childDoc;
-            },
-            FrameCtor,
-          );
-        }
-      };
-      patchFrameOwnerProto(G.HTMLIFrameElement, iframeNativeGetters);
-      patchFrameOwnerProto(G.HTMLFrameElement, frameNativeGetters);
-      patchFrameOwnerProto(G.HTMLObjectElement, objectNativeGetters);
-
-      const isFrameLikeElement = (el) => {
-        if (!el || typeof el !== 'object') return false;
-        if (typeof G.HTMLIFrameElement === 'function' && el instanceof G.HTMLIFrameElement) {
-          return true;
-        }
-        if (typeof G.HTMLFrameElement === 'function' && el instanceof G.HTMLFrameElement) {
-          return true;
-        }
-        if (typeof G.HTMLObjectElement === 'function' && el instanceof G.HTMLObjectElement) {
-          return true;
-        }
-        try {
-          const rawName =
-            typeof el.tagName === 'string'
-              ? el.tagName
-              : typeof el.nodeName === 'string'
-                ? el.nodeName
-                : '';
-          const upper = rawName.toUpperCase();
-          return upper === 'IFRAME' || upper === 'FRAME' || upper === 'OBJECT';
-        } catch {
-          return false;
-        }
-      };
-
-      const patchSingleFrameElement = (el) => {
-        if (!isFrameLikeElement(el)) return;
-        let childWin = null;
-        try {
-          if (
-            iframeNativeGetters.cwGet &&
-            typeof G.HTMLIFrameElement === 'function' &&
-            el instanceof G.HTMLIFrameElement
-          ) {
-            childWin = iframeNativeGetters.cwGet.call(el);
-          } else if (
-            frameNativeGetters.cwGet &&
-            typeof G.HTMLFrameElement === 'function' &&
-            el instanceof G.HTMLFrameElement
-          ) {
-            childWin = frameNativeGetters.cwGet.call(el);
-          } else if (
-            objectNativeGetters.cwGet &&
-            typeof G.HTMLObjectElement === 'function' &&
-            el instanceof G.HTMLObjectElement
-          ) {
-            childWin = objectNativeGetters.cwGet.call(el);
-          } else if ('contentWindow' in el) {
-            childWin = el.contentWindow;
-          }
-        } catch {}
-        if (childWin) {
-          try {
-            patchRealm(childWin);
-          } catch {}
-        }
-        try {
-          let childDoc = null;
-          if (
-            iframeNativeGetters.cdGet &&
-            typeof G.HTMLIFrameElement === 'function' &&
-            el instanceof G.HTMLIFrameElement
-          ) {
-            childDoc = iframeNativeGetters.cdGet.call(el);
-          } else if (
-            frameNativeGetters.cdGet &&
-            typeof G.HTMLFrameElement === 'function' &&
-            el instanceof G.HTMLFrameElement
-          ) {
-            childDoc = frameNativeGetters.cdGet.call(el);
-          } else if (
-            objectNativeGetters.cdGet &&
-            typeof G.HTMLObjectElement === 'function' &&
-            el instanceof G.HTMLObjectElement
-          ) {
-            childDoc = objectNativeGetters.cdGet.call(el);
-          } else if ('contentDocument' in el) {
-            childDoc = el.contentDocument;
-          }
-          if (childDoc && childDoc.defaultView) {
-            patchRealm(childDoc.defaultView);
-          }
-        } catch {}
-      };
-
-      const collectFrameElementsFromNode = (root, out) => {
-        if (!root || typeof root !== 'object') return;
-        if (isFrameLikeElement(root)) {
-          out.push(root);
-        }
-        try {
-          if (typeof root.querySelectorAll === 'function') {
-            const list = root.querySelectorAll('iframe, frame, object');
-            if (list && typeof list.length === 'number') {
-              for (let i = 0; i < list.length; i += 1) {
-                if (list[i]) out.push(list[i]);
-              }
-              return;
-            }
-          }
-        } catch {}
-        try {
-          const children = root.childNodes || root.children;
-          if (children && typeof children.length === 'number') {
-            for (let i = 0; i < children.length; i += 1) {
-              collectFrameElementsFromNode(children[i], out);
-            }
-          }
-        } catch {}
-      };
-
-      const wrapDomNodeMutator = (proto, methodName, expectedLength) => {
-        if (!proto || typeof proto[methodName] !== 'function') return;
-        const origFn = proto[methodName];
-        const wrapped = {
-          [methodName](...args) {
-            const candidates = [];
-            for (let i = 0; i < args.length; i += 1) {
-              collectFrameElementsFromNode(args[i], candidates);
-            }
-            let ret;
-            try {
-              ret = Reflect.apply(origFn, this, args);
-            } catch (err) {
-              throw scrubStack(err, wrapped);
-            }
-            for (let i = 0; i < candidates.length; i += 1) {
-              patchSingleFrameElement(candidates[i]);
-            }
-            if (ret && typeof ret === 'object') {
-              patchSingleFrameElement(ret);
-            }
-            return ret;
-          },
-        }[methodName];
-        markAsNative(wrapped, methodName, expectedLength);
-        try {
-          RObject.defineProperty(proto, methodName, {
-            value: wrapped,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {}
-      };
-
-      const RNode = G.Node;
-      const RElement = G.Element;
-      if (typeof RNode === 'function' && RNode.prototype) {
-        wrapDomNodeMutator(RNode.prototype, 'appendChild', 1);
-        wrapDomNodeMutator(RNode.prototype, 'insertBefore', 2);
-        wrapDomNodeMutator(RNode.prototype, 'replaceChild', 2);
-      }
-      if (typeof RElement === 'function' && RElement.prototype) {
-        wrapDomNodeMutator(RElement.prototype, 'append', 0);
-        wrapDomNodeMutator(RElement.prototype, 'prepend', 0);
-        wrapDomNodeMutator(RElement.prototype, 'before', 0);
-        wrapDomNodeMutator(RElement.prototype, 'after', 0);
-        wrapDomNodeMutator(RElement.prototype, 'replaceWith', 0);
-        wrapDomNodeMutator(RElement.prototype, 'insertAdjacentElement', 2);
-
-        if (typeof RElement.prototype.insertAdjacentHTML === 'function') {
-          const origInsertAdjHtml = RElement.prototype.insertAdjacentHTML;
-          const patchedInsertAdjHtml = {
-            insertAdjacentHTML(...args) {
-              let parentRef = null;
-              try {
-                parentRef = this && typeof this === 'object' ? this.parentNode : null;
-              } catch {}
-              let ret;
-              try {
-                ret = Reflect.apply(origInsertAdjHtml, this, args);
-              } catch (err) {
-                throw scrubStack(err, patchedInsertAdjHtml);
-              }
-              const scanTarget = parentRef || this;
-              const found = [];
-              collectFrameElementsFromNode(scanTarget, found);
-              for (let i = 0; i < found.length; i += 1) {
-                patchSingleFrameElement(found[i]);
-              }
-              return ret;
-            },
-          }.insertAdjacentHTML;
-          markAsNative(patchedInsertAdjHtml, 'insertAdjacentHTML', 2);
-          try {
-            RObject.defineProperty(RElement.prototype, 'insertAdjacentHTML', {
-              value: patchedInsertAdjHtml,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          } catch {}
-        }
-
-        const innerHtmlOwner = RObject.getOwnPropertyDescriptor(RElement.prototype, 'innerHTML')
-          ? RElement.prototype
-          : typeof G.HTMLElement === 'function' &&
-              G.HTMLElement.prototype &&
-              RObject.getOwnPropertyDescriptor(G.HTMLElement.prototype, 'innerHTML')
-            ? G.HTMLElement.prototype
-            : null;
-        if (innerHtmlOwner) {
-          const innerHtmlDesc = RObject.getOwnPropertyDescriptor(innerHtmlOwner, 'innerHTML');
-          if (innerHtmlDesc && typeof innerHtmlDesc.set === 'function') {
-            const origInnerHtmlSet = innerHtmlDesc.set;
-            const patchedInnerHtmlSet = {
-              innerHTML(val) {
-                let ret;
-                try {
-                  ret = Reflect.apply(origInnerHtmlSet, this, [val]);
-                } catch (err) {
-                  throw scrubStack(err, patchedInnerHtmlSet);
-                }
-                const found = [];
-                collectFrameElementsFromNode(this, found);
-                for (let i = 0; i < found.length; i += 1) {
-                  patchSingleFrameElement(found[i]);
-                }
-                return ret;
-              },
-            }.innerHTML;
-            markAsNative(patchedInnerHtmlSet, 'set innerHTML', 1);
-            try {
-              RObject.defineProperty(innerHtmlOwner, 'innerHTML', {
-                get: innerHtmlDesc.get,
-                set: patchedInnerHtmlSet,
-                enumerable: innerHtmlDesc.enumerable !== false,
-                configurable: true,
-              });
-            } catch {}
-          }
-        }
-      }
+      const safeDefine = createSafeDefineWithMarker(markAsNative);
+      attachFrameRealmHooks(markAsNative, safeDefine);
 
       const detectOsKind = () => {
         try {
@@ -2480,219 +2958,99 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         } catch {}
       }
 
-      const RGPU = G.GPU;
-      const RGPUAdapter = G.GPUAdapter;
-      const RGPUAdapterInfo = G.GPUAdapterInfo;
-      const RGPUDevice = G.GPUDevice;
-
-      const deriveWebGpuAdapterInfo = () => {
-        const v = (cfg.webglVendor || '').toLowerCase();
-        const r = (cfg.webglRenderer || '').toLowerCase();
-        let vendor = 'apple';
-        let architecture = 'metal-3';
-        let isFallbackAdapter = false;
-        let subgroupMinSize = 4;
-        let subgroupMaxSize = 64;
-        if (v.includes('(google)') || r.includes('swiftshader')) {
-          vendor = 'google';
-          architecture = 'swiftshader';
-          isFallbackAdapter = true;
-          subgroupMinSize = 4;
-          subgroupMaxSize = 128;
-        } else if (v.includes('(nvidia)') || r.includes('nvidia')) {
-          vendor = 'nvidia';
-          architecture = r.includes('rtx 40') ? 'ada-lovelace' : 'ampere';
-          subgroupMinSize = 32;
-          subgroupMaxSize = 32;
-        } else if (v.includes('(amd)') || r.includes('radeon') || r.includes('amd')) {
-          vendor = 'amd';
-          architecture = r.includes('rx 7') ? 'rdna-3' : 'rdna-2';
-          subgroupMinSize = 32;
-          subgroupMaxSize = 64;
-        } else if (v.includes('(intel)') || r.includes('intel')) {
-          vendor = 'intel';
-          architecture = 'gen-12lp';
-          subgroupMinSize = 8;
-          subgroupMaxSize = 32;
-        } else if (v.includes('(apple)') || r.includes('apple')) {
-          vendor = 'apple';
-          architecture = 'metal-3';
-          subgroupMinSize = 4;
-          subgroupMaxSize = 64;
-        } else if (v) {
-          vendor = 'generic';
-          architecture = '';
-          subgroupMinSize = 32;
-          subgroupMaxSize = 32;
-        }
-        const hasGpuInfoProto =
-          typeof RGPUAdapterInfo !== 'undefined' && Boolean(RGPUAdapterInfo.prototype);
-        const infoProto = hasGpuInfoProto ? RGPUAdapterInfo.prototype : RObject.prototype;
-        const infoObj = RObject.create(infoProto);
-        const infoTarget = hasGpuInfoProto ? RGPUAdapterInfo.prototype : infoObj;
-        const infoBrand = hasGpuInfoProto ? RGPUAdapterInfo : false;
-        safeDefine(infoTarget, 'vendor', () => vendor, infoBrand);
-        safeDefine(infoTarget, 'architecture', () => architecture, infoBrand);
-        safeDefine(infoTarget, 'device', () => '', infoBrand);
-        safeDefine(infoTarget, 'description', () => '', infoBrand);
-        safeDefine(infoTarget, 'subgroupMinSize', () => subgroupMinSize, infoBrand);
-        safeDefine(infoTarget, 'subgroupMaxSize', () => subgroupMaxSize, infoBrand);
-        safeDefine(infoTarget, 'isFallbackAdapter', () => isFallbackAdapter, infoBrand);
-        return infoObj;
-      };
-
-      const spoofedGpuInfo = cfg.disableWebgl ? null : deriveWebGpuAdapterInfo();
-      const sanitizedAdapters = new WeakSet();
-      const sanitizeGpuAdapter = (adapter) => {
-        if (!adapter || typeof adapter !== 'object' || !spoofedGpuInfo) return adapter;
-        if (sanitizedAdapters.has(adapter)) return adapter;
-        sanitizedAdapters.add(adapter);
-        if (typeof RGPUAdapter !== 'undefined' && RGPUAdapter.prototype && adapter instanceof RGPUAdapter) {
-          if (RObject.prototype.hasOwnProperty.call(adapter, 'info')) {
-            try {
-              delete adapter.info;
-            } catch {}
-          }
-          if (RObject.prototype.hasOwnProperty.call(adapter, 'info')) {
-            safeDefine(adapter, 'info', () => spoofedGpuInfo);
-          }
-        } else {
-          safeDefine(adapter, 'info', () => spoofedGpuInfo);
-        }
-        if (
-          typeof adapter.requestAdapterInfo === 'function' &&
-          RObject.prototype.hasOwnProperty.call(adapter, 'requestAdapterInfo')
-        ) {
-          const patchedReqInfo = {
-            requestAdapterInfo() {
-              return RPromise.resolve(spoofedGpuInfo);
+      // WebGPU: When WebGL/GPU policy is disabled, force navigator.gpu.requestAdapter() to resolve null
+      // with strict WebIDL receiver brand check. When enabled, unified WebGPU adapterInfo + requestAdapter
+      // parity runs below right after patchDeepParityForRealm(G) so Main Window, iframes, and Workers all
+      // share identical 0-own-property GPUAdapterInfo metadata derived from webglVendor/webglRenderer.
+      if (cfg.disableWebgl) {
+        const RGPU = G.GPU;
+        let gpuPrototypePatched = false;
+        if (typeof RGPU !== 'undefined' && RGPU.prototype && typeof RGPU.prototype.requestAdapter === 'function') {
+          const patchedProtoRequestAdapter = {
+            requestAdapter() {
+              if (typeof RGPU === 'function' && !(this instanceof RGPU)) {
+                return RPromise.reject(makeIllegalInvocation(patchedProtoRequestAdapter));
+              }
+              return RPromise.resolve(null);
             },
-          }.requestAdapterInfo;
-          markAsNative(patchedReqInfo, 'requestAdapterInfo', 0);
+          }.requestAdapter;
+          markAsNative(patchedProtoRequestAdapter, 'requestAdapter', 0);
           try {
-            adapter.requestAdapterInfo = patchedReqInfo;
+            RGPU.prototype.requestAdapter = patchedProtoRequestAdapter;
+            gpuPrototypePatched = true;
           } catch {}
         }
-        return adapter;
-      };
 
-      if (!cfg.disableWebgl && spoofedGpuInfo && typeof RGPUAdapter !== 'undefined' && RGPUAdapter.prototype) {
-        safeDefine(RGPUAdapter.prototype, 'info', () => spoofedGpuInfo, RGPUAdapter);
-        if (typeof RGPUAdapter.prototype.requestAdapterInfo === 'function') {
-          const protoReqInfo = {
-            requestAdapterInfo() {
-              return RPromise.resolve(spoofedGpuInfo);
-            },
-          }.requestAdapterInfo;
-          markAsNative(protoReqInfo, 'requestAdapterInfo', 0);
-          try {
-            RGPUAdapter.prototype.requestAdapterInfo = protoReqInfo;
-          } catch {}
-        }
-      }
-
-      if (!cfg.disableWebgl && spoofedGpuInfo && typeof RGPUDevice !== 'undefined' && RGPUDevice.prototype) {
-        safeDefine(RGPUDevice.prototype, 'adapterInfo', () => spoofedGpuInfo, RGPUDevice);
-      }
-
-      let gpuPrototypePatched = false;
-      if (typeof RGPU !== 'undefined' && RGPU.prototype && typeof RGPU.prototype.requestAdapter === 'function') {
-        const origProtoRequestAdapter = RGPU.prototype.requestAdapter;
-        const patchedProtoRequestAdapter = cfg.disableWebgl
-          ? {
+        const patchedGpuObjects = new WeakSet();
+        const wrapGpuInstance = (gpuObj) => {
+          if (!gpuObj || typeof gpuObj !== 'object') return gpuObj;
+          if (patchedGpuObjects.has(gpuObj)) return gpuObj;
+          patchedGpuObjects.add(gpuObj);
+          if (
+            typeof gpuObj.requestAdapter === 'function' &&
+            (!gpuPrototypePatched || RObject.prototype.hasOwnProperty.call(gpuObj, 'requestAdapter'))
+          ) {
+            const patchedInstanceReq = {
               requestAdapter() {
+                if (typeof RGPU === 'function' && !(this instanceof RGPU) && this !== gpuObj) {
+                  return RPromise.reject(makeIllegalInvocation(patchedInstanceReq));
+                }
                 return RPromise.resolve(null);
               },
-            }.requestAdapter
-          : {
-              requestAdapter(...args) {
-                return RPromise.resolve(origProtoRequestAdapter.apply(this, args)).then((adapter) =>
-                  sanitizeGpuAdapter(adapter),
-                );
-              },
             }.requestAdapter;
-        markAsNative(patchedProtoRequestAdapter, 'requestAdapter', 0);
-        try {
-          RGPU.prototype.requestAdapter = patchedProtoRequestAdapter;
-          gpuPrototypePatched = true;
-        } catch {}
-      }
+            markAsNative(patchedInstanceReq, 'requestAdapter', 0);
+            try {
+              RObject.defineProperty(gpuObj, 'requestAdapter', {
+                value: patchedInstanceReq,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            } catch {}
+          }
+          return gpuObj;
+        };
 
-      const patchedGpuObjects = new WeakSet();
-      const wrapGpuInstance = (gpuObj) => {
-        if (!gpuObj || typeof gpuObj !== 'object') return gpuObj;
-        if (patchedGpuObjects.has(gpuObj)) return gpuObj;
-        patchedGpuObjects.add(gpuObj);
-        if (
-          typeof gpuObj.requestAdapter === 'function' &&
-          (!gpuPrototypePatched || RObject.prototype.hasOwnProperty.call(gpuObj, 'requestAdapter'))
-        ) {
-          const origInstanceReq = gpuObj.requestAdapter;
-          const patchedInstanceReq = cfg.disableWebgl
-            ? {
-                requestAdapter() {
-                  return RPromise.resolve(null);
-                },
-              }.requestAdapter
-            : {
-                requestAdapter(...args) {
-                  return RPromise.resolve(origInstanceReq.apply(this, args)).then((adapter) =>
-                    sanitizeGpuAdapter(adapter),
-                  );
-                },
-              }.requestAdapter;
-          markAsNative(patchedInstanceReq, 'requestAdapter', 0);
-          try {
-            RObject.defineProperty(gpuObj, 'requestAdapter', {
-              value: patchedInstanceReq,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          } catch {}
+        const wrapNavigatorGpuProperty = (targetObj, isProtoTarget = false) => {
+          if (!targetObj || !('gpu' in targetObj)) return;
+          const desc = RObject.getOwnPropertyDescriptor(targetObj, 'gpu');
+          if (!desc) return;
+          if (typeof desc.get === 'function') {
+            const origGpuGetter = desc.get;
+            safeDefine(
+              targetObj,
+              'gpu',
+              function () {
+                const rawGpu = origGpuGetter.call(this);
+                return wrapGpuInstance(rawGpu);
+              },
+              isProtoTarget,
+            );
+          } else if (desc.value && typeof desc.value === 'object') {
+            wrapGpuInstance(desc.value);
+          }
+        };
+
+        if (typeof RNavigator !== 'undefined' && RNavigator.prototype) {
+          wrapNavigatorGpuProperty(RNavigator.prototype, true);
         }
-        return gpuObj;
-      };
-
-      const wrapNavigatorGpuProperty = (targetObj, isProtoTarget = false) => {
-        if (!targetObj || !('gpu' in targetObj)) return;
-        const desc = RObject.getOwnPropertyDescriptor(targetObj, 'gpu');
-        if (!desc) return;
-        if (typeof desc.get === 'function') {
-          const origGpuGetter = desc.get;
-          safeDefine(
-            targetObj,
-            'gpu',
-            function () {
-              const rawGpu = origGpuGetter.call(this);
-              return wrapGpuInstance(rawGpu);
-            },
-            isProtoTarget,
-          );
-        } else if (desc.value && typeof desc.value === 'object') {
-          wrapGpuInstance(desc.value);
+        if (typeof RWorkerNavigator !== 'undefined' && RWorkerNavigator.prototype) {
+          wrapNavigatorGpuProperty(RWorkerNavigator.prototype, true);
         }
-      };
-
-      if (typeof RNavigator !== 'undefined' && RNavigator.prototype) {
-        wrapNavigatorGpuProperty(RNavigator.prototype, true);
-      }
-      if (typeof RWorkerNavigator !== 'undefined' && RWorkerNavigator.prototype) {
-        wrapNavigatorGpuProperty(RWorkerNavigator.prototype, true);
-      }
-      if (navInstance) {
-        if (RObject.prototype.hasOwnProperty.call(navInstance, 'gpu')) {
-          wrapNavigatorGpuProperty(navInstance, false);
-        } else {
-          const navProto = RObject.getPrototypeOf(navInstance);
-          if (
-            navProto &&
-            navProto !== RObject.prototype &&
-            RObject.getPrototypeOf(navProto) !== null &&
-            (typeof RNavigator === 'undefined' || navProto !== RNavigator.prototype) &&
-            (typeof RWorkerNavigator === 'undefined' || navProto !== RWorkerNavigator.prototype)
-          ) {
-            wrapNavigatorGpuProperty(navProto, true);
+        if (navInstance) {
+          if (RObject.prototype.hasOwnProperty.call(navInstance, 'gpu')) {
+            wrapNavigatorGpuProperty(navInstance, false);
+          } else {
+            const navProto = RObject.getPrototypeOf(navInstance);
+            if (
+              navProto &&
+              navProto !== RObject.prototype &&
+              RObject.getPrototypeOf(navProto) !== null &&
+              (typeof RNavigator === 'undefined' || navProto !== RNavigator.prototype) &&
+              (typeof RWorkerNavigator === 'undefined' || navProto !== RWorkerNavigator.prototype)
+            ) {
+              wrapNavigatorGpuProperty(navProto, true);
+            }
           }
         }
       }
@@ -2825,6 +3183,9 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
           const patchedHtmlGetContext = {
             getContext(type, ...rest) {
               if (cfg.disableWebgl && isBlockedGpuContextType(type)) {
+                if (typeof RHTMLCanvasElement === 'function' && !(this instanceof RHTMLCanvasElement)) {
+                  throw makeIllegalInvocation(patchedHtmlGetContext);
+                }
                 return null;
               }
               const ctx = origHtmlGetContext.call(this, type, ...rest);
@@ -2842,6 +3203,9 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
           const patchedOffscreenGetContext = {
             getContext(type, ...rest) {
               if (cfg.disableWebgl && isBlockedGpuContextType(type)) {
+                if (typeof ROffscreenCanvas === 'function' && !(this instanceof ROffscreenCanvas)) {
+                  throw makeIllegalInvocation(patchedOffscreenGetContext);
+                }
                 return null;
               }
               const ctx = origOffscreenGetContext.call(this, type, ...rest);
@@ -2880,95 +3244,6 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         RHTMLCanvasElement.prototype.transferControlToOffscreen = patchedTransferToOffscreen;
       }
 
-      if (!cfg.disableWebgl && cfg.webglVendor && cfg.webglRenderer) {
-        const isSwiftShaderWebgl = /swiftshader/i.test(cfg.webglRenderer);
-        const RInt32Array = G.Int32Array || Int32Array;
-        const wrapWebglGetParameter = (ctor) => {
-          if (!ctor || !ctor.prototype || typeof ctor.prototype.getParameter !== 'function') return;
-          const origGetParameter = ctor.prototype.getParameter;
-          const patchedGetParameter = {
-            getParameter(...args) {
-              const nativeVal = Reflect.apply(origGetParameter, this, args);
-              const pname = args[0];
-              if (pname === 0x9245 && nativeVal !== null && nativeVal !== undefined) {
-                return cfg.webglVendor;
-              }
-              if (pname === 0x9246 && nativeVal !== null && nativeVal !== undefined) {
-                return cfg.webglRenderer;
-              }
-              if (isSwiftShaderWebgl && nativeVal !== null && nativeVal !== undefined) {
-                if (
-                  (pname === 0x0d33 ||
-                    pname === 0x851c ||
-                    pname === 0x84e8 ||
-                    pname === 0x8073) &&
-                  typeof nativeVal === 'number'
-                ) {
-                  return Math.min(nativeVal, 8192);
-                }
-                if (pname === 0x0d3a) {
-                  if (RArrayBuffer.isView(nativeVal) && typeof nativeVal.length === 'number') {
-                    const clamped = new RInt32Array(nativeVal.length);
-                    for (let i = 0; i < nativeVal.length; i += 1) {
-                      clamped[i] = Math.min(nativeVal[i], 8192);
-                    }
-                    return clamped;
-                  }
-                  if (Array.isArray(nativeVal)) {
-                    return nativeVal.map((v) => (typeof v === 'number' ? Math.min(v, 8192) : v));
-                  }
-                  if (typeof nativeVal === 'number') {
-                    return Math.min(nativeVal, 8192);
-                  }
-                }
-              }
-              return nativeVal;
-            },
-          }.getParameter;
-          markAsNative(patchedGetParameter, 'getParameter', 1);
-          ctor.prototype.getParameter = patchedGetParameter;
-
-          if (isSwiftShaderWebgl) {
-            if (typeof ctor.prototype.getSupportedExtensions === 'function') {
-              const origGetSupportedExts = ctor.prototype.getSupportedExtensions;
-              const patchedGetSupportedExts = {
-                getSupportedExtensions(...args) {
-                  const exts = Reflect.apply(origGetSupportedExts, this, args);
-                  if (Array.isArray(exts)) {
-                    return exts.filter((ext) => ext !== 'WEBGL_provoking_vertex');
-                  }
-                  return exts;
-                },
-              }.getSupportedExtensions;
-              markAsNative(patchedGetSupportedExts, 'getSupportedExtensions', 0);
-              ctor.prototype.getSupportedExtensions = patchedGetSupportedExts;
-            }
-            if (typeof ctor.prototype.getExtension === 'function') {
-              const origGetExt = ctor.prototype.getExtension;
-              const patchedGetExt = {
-                getExtension(...args) {
-                  if (
-                    typeof args[0] === 'string' &&
-                    args[0].toLowerCase() === 'webgl_provoking_vertex'
-                  ) {
-                    return null;
-                  }
-                  return Reflect.apply(origGetExt, this, args);
-                },
-              }.getExtension;
-              markAsNative(patchedGetExt, 'getExtension', 1);
-              ctor.prototype.getExtension = patchedGetExt;
-            }
-          }
-        };
-        wrapWebglGetParameter(
-          typeof RWebGLRenderingContext !== 'undefined' ? RWebGLRenderingContext : null,
-        );
-        wrapWebglGetParameter(
-          typeof RWebGL2RenderingContext !== 'undefined' ? RWebGL2RenderingContext : null,
-        );
-      }
-
       const lastPboReadParams = new WeakMap();
       const viewTagOf = Function.prototype.call.bind(RObject.prototype.toString);
       const isDataViewObj = (v) =>
@@ -2979,7 +3254,8 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
           !RArrayBuffer.isView(pixels) ||
           isDataViewObj(pixels) ||
           typeof pixels.length !== 'number' ||
-          pixels.length === 0
+          pixels.length === 0 ||
+          !cfg.noiseSeed
         ) {
           return;
         }
@@ -3008,29 +3284,90 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
         const pTag = viewTagOf(pixels);
         const isFloat = pTag === '[object Float32Array]' || pTag === '[object Float64Array]';
         const maxPixels = Math.min(w * h, Math.floor(avail / channels));
-        let pIdx = 0;
-        for (let y = 0; y < h && pIdx < maxPixels; y += 1) {
+        const maxRows = w > 0 ? Math.min(h, Math.floor(maxPixels / w)) : 0;
+        if (w <= 0 || maxRows <= 0 || maxPixels < 2) return;
+
+        const seedInt = (cfg.noiseSeed >>> 0) || 0x9e3779b9;
+        const hashEdgeCoord = (gx, gy) => {
+          let hv = (seedInt ^ Math.imul(gx | 0, 0x27d4eb2d) ^ Math.imul(gy | 0, 0x165667b1)) >>> 0;
+          hv = Math.imul(hv ^ (hv >>> 15), 0x85ebca6b) >>> 0;
+          hv = Math.imul(hv ^ (hv >>> 13), 0xc2b2ae35) >>> 0;
+          return (hv ^ (hv >>> 16)) >>> 0;
+        };
+        const rowStride = w * channels;
+        const differsFrom = (baseA, baseB) => {
+          for (let c = 0; c < channels; c += 1) {
+            if (pixels[baseA + c] !== pixels[baseB + c]) return true;
+          }
+          return false;
+        };
+        const isEdgePixel = (x, y, base) => {
+          if (x + 1 < w && differsFrom(base, base + channels)) return true;
+          if (x > 0 && differsFrom(base, base - channels)) return true;
+          if (y + 1 < maxRows && differsFrom(base, base + rowStride)) return true;
+          if (y > 0 && differsFrom(base, base - rowStride)) return true;
+          return false;
+        };
+
+        const step = maxPixels > 262144 ? Math.max(1, Math.floor(maxPixels / 65536)) : 1;
+        const targetBases = [];
+        const targetHashes = [];
+        for (let y = 0; y < maxRows; y += 1) {
           const gy = (oy + y) | 0;
-          for (let x = 0; x < w && pIdx < maxPixels; x += 1, pIdx += 1) {
+          const rowBase = y * w;
+          for (let x = 0; x < w; x += step) {
+            const pIdx = rowBase + x;
+            if (pIdx >= maxPixels) break;
             const base = safeOffset + pIdx * channels;
-            if (channels === 4 && pixels[base + 3] === 0) {
-              continue;
+            if (channels === 4 && pixels[base + 3] === 0) continue;
+            const hv = hashEdgeCoord((ox + x) | 0, gy);
+            if ((hv & 7) !== 0) continue;
+            if (isEdgePixel(x, y, base)) {
+              targetBases.push(base);
+              targetHashes.push(hv);
             }
-            const hv = hashPixelCoord((ox + x) | 0, gy, cfg.noiseSeed);
-            if ((hv & 3) !== 0) {
-              continue;
+          }
+        }
+
+        if (targetBases.length === 0) {
+          const fallbackBases = [];
+          const fallbackHashes = [];
+          for (let y = 0; y < maxRows && fallbackBases.length < 16; y += 1) {
+            const gy = (oy + y) | 0;
+            const rowBase = y * w;
+            for (let x = 0; x < w && fallbackBases.length < 16; x += 1) {
+              const pIdx = rowBase + x;
+              if (pIdx >= maxPixels) break;
+              const base = safeOffset + pIdx * channels;
+              if (channels === 4 && pixels[base + 3] === 0) continue;
+              if (isEdgePixel(x, y, base)) {
+                fallbackBases.push(base);
+                fallbackHashes.push(hashEdgeCoord((ox + x) | 0, gy));
+              }
             }
-            const mask = ((hv >>> 2) % 7) + 1;
-            if (isFloat) {
-              const delta = ((hv & 4) === 0 ? 1 : -1) * 1e-6;
-              if (mask & 1) pixels[base] = pixels[base] + delta;
-              if (mask & 2) pixels[base + 1] = pixels[base + 1] + delta;
-              if (mask & 4) pixels[base + 2] = pixels[base + 2] + delta;
-            } else {
-              if (mask & 1) pixels[base] = pixels[base] ^ 1;
-              if (mask & 2) pixels[base + 1] = pixels[base + 1] ^ 1;
-              if (mask & 4) pixels[base + 2] = pixels[base + 2] ^ 1;
+          }
+          if (fallbackBases.length > 0) {
+            const pickCount = Math.min(4, fallbackBases.length);
+            const start = hashEdgeCoord(w, maxRows) % fallbackBases.length;
+            for (let i = 0; i < pickCount; i += 1) {
+              const k = (start + i) % fallbackBases.length;
+              targetBases.push(fallbackBases[k]);
+              targetHashes.push(fallbackHashes[k]);
             }
+          }
+        }
+
+        for (let i = 0; i < targetBases.length; i += 1) {
+          const base = targetBases[i];
+          const hv = targetHashes[i];
+          const ch = (hv >>> 3) % 3;
+          const sign = ((hv >>> 5) & 1) === 0 ? 1 : -1;
+          const idx = base + ch;
+          if (isFloat) {
+            pixels[idx] = pixels[idx] + sign * 1e-6;
+          } else {
+            const cur = pixels[idx];
+            pixels[idx] = cur >= 255 ? 254 : cur <= 0 ? 1 : cur + sign;
           }
         }
       };
@@ -3981,6 +4318,268 @@ export function buildIsolatedPageWorldScript(params: IsolatedWorldScriptParams):
           }
         }
       }
+
+      // Unified Deep Hardware Parity (FontFaceSet, TextMetrics/DOMRect, WebGL, WebGPU, WebCodecs/MediaCapabilities)
+      // Executed inside patchRealm(G) with shared markAsNative & maskedNativeFns so both top window AND every
+      // dynamically created same-origin <iframe> inherit full parity and cross-realm [native code] masking.
+      try {
+        wmSet(maskedNativeFns, RObject.prototype, 1);
+        patchDeepParityForRealm(G, markAsNative, maskedNativeFns);
+      } catch {}
+
+      // Unified Main Window & Worker WebGPU requestAdapter() + GPUAdapterInfo parity derived from webglVendor/webglRenderer
+      // (guarantees 0 own properties, device: '', description: '', prototype getters + WebIDL brand checks even in Workers
+      // where GPUAdapter/GPUAdapterInfo constructors may be absent or webglVendor overrides the base persona tuple).
+      if (!cfg.disableWebgl && cfg.webgpuMeta) {
+        try {
+          const RGPU = G.GPU;
+          const RGPUAdapter = G.GPUAdapter;
+          const RGPUAdapterInfo = G.GPUAdapterInfo;
+          const RGPUDevice = G.GPUDevice;
+          const gpuMeta = cfg.webgpuMeta;
+
+          const hasGpuInfoCtor =
+            typeof RGPUAdapterInfo === 'function' && Boolean(RGPUAdapterInfo.prototype);
+          const infoProto = hasGpuInfoCtor
+            ? RGPUAdapterInfo.prototype
+            : RObject.create(RObject.prototype);
+          const spoofedGpuInfo = RObject.create(infoProto);
+          const infoBrand = hasGpuInfoCtor ? RGPUAdapterInfo : true;
+
+          safeDefine(infoProto, 'vendor', () => gpuMeta.vendor, infoBrand);
+          safeDefine(infoProto, 'architecture', () => gpuMeta.architecture, infoBrand);
+          safeDefine(infoProto, 'device', () => '', infoBrand);
+          safeDefine(infoProto, 'description', () => '', infoBrand);
+          safeDefine(infoProto, 'subgroupMinSize', () => gpuMeta.subgroupMinSize, infoBrand);
+          safeDefine(infoProto, 'subgroupMaxSize', () => gpuMeta.subgroupMaxSize, infoBrand);
+          safeDefine(infoProto, 'isFallbackAdapter', () => gpuMeta.isFallbackAdapter, infoBrand);
+
+          const sanitizedAdapters = new WeakSet();
+          const sanitizeGpuAdapter = (adapter) => {
+            if (!adapter || typeof adapter !== 'object') return adapter;
+            if (sanitizedAdapters.has(adapter)) return adapter;
+            sanitizedAdapters.add(adapter);
+            if (typeof RGPUAdapter === 'function' && RGPUAdapter.prototype && adapter instanceof RGPUAdapter) {
+              if (RObject.prototype.hasOwnProperty.call(adapter, 'info')) {
+                try {
+                  delete adapter.info;
+                } catch {}
+              }
+              if (RObject.prototype.hasOwnProperty.call(adapter, 'info')) {
+                safeDefine(adapter, 'info', () => spoofedGpuInfo);
+              }
+            } else {
+              safeDefine(adapter, 'info', () => spoofedGpuInfo);
+            }
+            if (
+              typeof adapter.requestAdapterInfo === 'function' &&
+              RObject.prototype.hasOwnProperty.call(adapter, 'requestAdapterInfo')
+            ) {
+              const patchedOwnReqInfo = {
+                requestAdapterInfo() {
+                  return RPromise.resolve(spoofedGpuInfo);
+                },
+              }.requestAdapterInfo;
+              markAsNative(patchedOwnReqInfo, 'requestAdapterInfo', 0);
+              try {
+                adapter.requestAdapterInfo = patchedOwnReqInfo;
+              } catch {}
+            }
+            return adapter;
+          };
+
+          if (typeof RGPUAdapter === 'function' && RGPUAdapter.prototype) {
+            safeDefine(RGPUAdapter.prototype, 'info', () => spoofedGpuInfo, RGPUAdapter);
+            if (typeof RGPUAdapter.prototype.requestAdapterInfo === 'function') {
+              const protoReqInfo = {
+                requestAdapterInfo() {
+                  if (!(this instanceof RGPUAdapter)) {
+                    return RPromise.reject(makeIllegalInvocation(protoReqInfo));
+                  }
+                  return RPromise.resolve(spoofedGpuInfo);
+                },
+              }.requestAdapterInfo;
+              markAsNative(protoReqInfo, 'requestAdapterInfo', 0);
+              try {
+                RGPUAdapter.prototype.requestAdapterInfo = protoReqInfo;
+              } catch {}
+            }
+          }
+
+          if (typeof RGPUDevice === 'function' && RGPUDevice.prototype) {
+            safeDefine(RGPUDevice.prototype, 'adapterInfo', () => spoofedGpuInfo, RGPUDevice);
+          }
+
+          let gpuProtoPatched = false;
+          if (typeof RGPU === 'function' && RGPU.prototype && typeof RGPU.prototype.requestAdapter === 'function') {
+            const origProtoReqAdapter = RGPU.prototype.requestAdapter;
+            const patchedProtoReqAdapter = {
+              requestAdapter(...args) {
+                if (!(this instanceof RGPU)) {
+                  return RPromise.reject(makeIllegalInvocation(patchedProtoReqAdapter));
+                }
+                return RPromise.resolve(origProtoReqAdapter.apply(this, args)).then((adapter) =>
+                  sanitizeGpuAdapter(adapter),
+                );
+              },
+            }.requestAdapter;
+            markAsNative(patchedProtoReqAdapter, 'requestAdapter', 0);
+            try {
+              RGPU.prototype.requestAdapter = patchedProtoReqAdapter;
+              gpuProtoPatched = true;
+            } catch {}
+          }
+
+          const patchedEnabledGpuObjects = new WeakSet();
+          const wrapEnabledGpuInstance = (gpuObj) => {
+            if (!gpuObj || typeof gpuObj !== 'object') return gpuObj;
+            if (patchedEnabledGpuObjects.has(gpuObj)) return gpuObj;
+            patchedEnabledGpuObjects.add(gpuObj);
+            if (
+              typeof gpuObj.requestAdapter === 'function' &&
+              (!gpuProtoPatched || RObject.prototype.hasOwnProperty.call(gpuObj, 'requestAdapter'))
+            ) {
+              const origInstReq = gpuObj.requestAdapter;
+              const patchedInstReq = {
+                requestAdapter(...args) {
+                  if (typeof RGPU === 'function' && !(this instanceof RGPU) && this !== gpuObj) {
+                    return RPromise.reject(makeIllegalInvocation(patchedInstReq));
+                  }
+                  return RPromise.resolve(origInstReq.apply(this, args)).then((adapter) =>
+                    sanitizeGpuAdapter(adapter),
+                  );
+                },
+              }.requestAdapter;
+              markAsNative(patchedInstReq, 'requestAdapter', 0);
+              try {
+                RObject.defineProperty(gpuObj, 'requestAdapter', {
+                  value: patchedInstReq,
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
+              } catch {}
+            }
+            return gpuObj;
+          };
+
+          const wrapEnabledNavGpu = (targetObj, isProtoTarget = false) => {
+            if (!targetObj || !('gpu' in targetObj)) return;
+            const desc = RObject.getOwnPropertyDescriptor(targetObj, 'gpu');
+            if (!desc) return;
+            if (typeof desc.get === 'function') {
+              const origGpuGetter = desc.get;
+              safeDefine(
+                targetObj,
+                'gpu',
+                function () {
+                  const rawGpu = origGpuGetter.call(this);
+                  return wrapEnabledGpuInstance(rawGpu);
+                },
+                isProtoTarget,
+              );
+            } else if (desc.value && typeof desc.value === 'object') {
+              wrapEnabledGpuInstance(desc.value);
+            }
+          };
+
+          if (typeof RNavigator !== 'undefined' && RNavigator.prototype) {
+            wrapEnabledNavGpu(RNavigator.prototype, true);
+          }
+          if (typeof RWorkerNavigator !== 'undefined' && RWorkerNavigator.prototype) {
+            wrapEnabledNavGpu(RWorkerNavigator.prototype, true);
+          }
+          if (navInstance) {
+            if (RObject.prototype.hasOwnProperty.call(navInstance, 'gpu')) {
+              wrapEnabledNavGpu(navInstance, false);
+            } else {
+              const navProto = RObject.getPrototypeOf(navInstance);
+              if (
+                navProto &&
+                navProto !== RObject.prototype &&
+                RObject.getPrototypeOf(navProto) !== null &&
+                (typeof RNavigator === 'undefined' || navProto !== RNavigator.prototype) &&
+                (typeof RWorkerNavigator === 'undefined' || navProto !== RWorkerNavigator.prototype)
+              ) {
+                wrapEnabledNavGpu(navProto, true);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      // Apply SwiftShader-specific texture/viewport caps (8192) & strip WEBGL_provoking_vertex when graphicsBackend=swiftshader.
+      if (!cfg.disableWebgl && cfg.webglRenderer && /swiftshader/i.test(cfg.webglRenderer)) {
+        const RInt32Array = G.Int32Array || Int32Array;
+        const applySwiftShaderCaps = (ctor) => {
+          if (!ctor || !ctor.prototype) return;
+          if (typeof ctor.prototype.getParameter === 'function') {
+            const origGetParam = ctor.prototype.getParameter;
+            const cappedGetParam = {
+              getParameter(...args) {
+                const val = Reflect.apply(origGetParam, this, args);
+                const pname = args[0];
+                if (val !== null && val !== undefined) {
+                  if (
+                    (pname === 0x0d33 || pname === 0x851c || pname === 0x84e8 || pname === 0x8073) &&
+                    typeof val === 'number'
+                  ) {
+                    return Math.min(val, 8192);
+                  }
+                  if (pname === 0x0d3a) {
+                    if (RArrayBuffer.isView(val) && typeof val.length === 'number') {
+                      const clamped = new RInt32Array(val.length);
+                      for (let i = 0; i < val.length; i += 1) {
+                        clamped[i] = Math.min(val[i], 8192);
+                      }
+                      return clamped;
+                    }
+                    if (Array.isArray(val)) {
+                      return val.map((v) => (typeof v === 'number' ? Math.min(v, 8192) : v));
+                    }
+                    if (typeof val === 'number') {
+                      return Math.min(val, 8192);
+                    }
+                  }
+                }
+                return val;
+              },
+            }.getParameter;
+            markAsNative(cappedGetParam, 'getParameter', 1);
+            ctor.prototype.getParameter = cappedGetParam;
+          }
+          if (typeof ctor.prototype.getSupportedExtensions === 'function') {
+            const origSupported = ctor.prototype.getSupportedExtensions;
+            const filteredSupported = {
+              getSupportedExtensions(...args) {
+                const exts = Reflect.apply(origSupported, this, args);
+                return Array.isArray(exts) ? exts.filter((e) => e !== 'WEBGL_provoking_vertex') : exts;
+              },
+            }.getSupportedExtensions;
+            markAsNative(filteredSupported, 'getSupportedExtensions', 0);
+            ctor.prototype.getSupportedExtensions = filteredSupported;
+          }
+          if (typeof ctor.prototype.getExtension === 'function') {
+            const origExt = ctor.prototype.getExtension;
+            const filteredExt = {
+              getExtension(...args) {
+                if (typeof args[0] === 'string' && args[0].toLowerCase() === 'webgl_provoking_vertex') {
+                  return null;
+                }
+                return Reflect.apply(origExt, this, args);
+              },
+            }.getExtension;
+            markAsNative(filteredExt, 'getExtension', 1);
+            ctor.prototype.getExtension = filteredExt;
+          }
+        };
+        applySwiftShaderCaps(
+          typeof RWebGLRenderingContext !== 'undefined' ? RWebGLRenderingContext : null,
+        );
+        applySwiftShaderCaps(
+          typeof RWebGL2RenderingContext !== 'undefined' ? RWebGL2RenderingContext : null,
+        );
+      }
     };
 
     patchRealm(globalThis);
@@ -4254,6 +4853,36 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
           <td><code>charging=true, level=1</code> (zero laptop battery leak)</td>
           <td><code id="obs-battery">Running...</code></td>
           <td id="status-battery"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>Device Memory (W3C Cap)</td>
+          <td><code>navigator.deviceMemory &lt;= 8</code> (valid W3C bucket)</td>
+          <td><code id="obs-device-memory">Running...</code></td>
+          <td id="status-device-memory"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>Client-Hints uaFullVersion</td>
+          <td>Non-reduced build version (never <code>*.0.0.0</code>)</td>
+          <td><code id="obs-ua-full-version">Running...</code></td>
+          <td id="status-ua-full-version"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>WebGPU AdapterInfo Parity</td>
+          <td>0 own properties &amp; <code>device === ''</code></td>
+          <td><code id="obs-webgpu">Running...</code></td>
+          <td id="status-webgpu"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>ClientRects Bounding Union</td>
+          <td><code>getBoundingClientRect()</code> === union of <code>getClientRects()</code></td>
+          <td><code id="obs-client-rects">Running...</code></td>
+          <td id="status-client-rects"><span class="badge badge-info">PENDING</span></td>
+        </tr>
+        <tr>
+          <td>Cross-Realm Native toString</td>
+          <td><code>iframe</code> <code>Function.prototype.toString</code> returns <code>[native code]</code></td>
+          <td><code id="obs-iframe-native-tostring">Running...</code></td>
+          <td id="status-iframe-native-tostring"><span class="badge badge-info">PENDING</span></td>
         </tr>
       </tbody>
     </table>
@@ -4621,6 +5250,267 @@ export function buildSelfTestHtml(params: SelfTestHtmlParams): string {
             setRow('battery', 'Battery API restricted (0 battery leak)', 'PASS');
           });
       })();
+
+      // 11. W3C Device Memory cap (<= 8 GB)
+      (() => {
+        const dm = navigator.deviceMemory;
+        if (typeof dm !== 'number') {
+          setRow('device-memory', 'deviceMemory unavailable', 'PASS');
+          return;
+        }
+        const validW3c = dm === 0.25 || dm === 0.5 || dm === 1 || dm === 2 || dm === 4 || dm === 8;
+        const ok = dm > 0 && dm <= 8 && validW3c;
+        setRow('device-memory', 'navigator.deviceMemory=' + String(dm) + ' GB', ok ? 'PASS' : 'FAIL');
+      })();
+
+      // 12. Client-Hints uaFullVersion & fullVersionList non-zeroed check
+      (() => {
+        const uaData = navigator.userAgentData;
+        if (!uaData || typeof uaData.getHighEntropyValues !== 'function') {
+          setRow('ua-full-version', 'userAgentData unavailable on opaque origin', 'PASS');
+          return;
+        }
+        Promise.resolve(uaData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']))
+          .then((he) => {
+            const fv = he && typeof he.uaFullVersion === 'string' ? he.uaFullVersion : '';
+            const fvl = he && Array.isArray(he.fullVersionList) ? he.fullVersionList : [];
+            const chromeEntries = fvl.filter(
+              (b) => b && (b.brand === 'Chromium' || b.brand === 'Google Chrome'),
+            );
+            const fvValid = fv.length > 0 && !/\\.0\\.0\\.0$/.test(fv);
+            const listValid =
+              chromeEntries.length === 0 ||
+              chromeEntries.every(
+                (b) =>
+                  typeof b.version === 'string' &&
+                  b.version.length > 0 &&
+                  !/\\.0\\.0\\.0$/.test(b.version),
+              );
+            const ok = fvValid && listValid;
+            setRow(
+              'ua-full-version',
+              'uaFullVersion=' +
+                (fv || 'empty') +
+                (chromeEntries.length > 0
+                  ? ' | list=[' +
+                    chromeEntries.map((b) => b.brand + '/' + b.version).join(', ') +
+                    ']'
+                  : ''),
+              ok ? 'PASS' : 'FAIL',
+            );
+          })
+          .catch(() => {
+            setRow('ua-full-version', 'getHighEntropyValues unavailable', 'PASS');
+          });
+      })();
+
+      // 13. WebGPU AdapterInfo prototype-only (0 own props) & empty device/description check
+      (() => {
+        if (!navigator.gpu || typeof navigator.gpu.requestAdapter !== 'function') {
+          setRow('webgpu', 'WebGPU unavailable (0 GPU leak)', 'PASS');
+          return;
+        }
+        Promise.resolve(navigator.gpu.requestAdapter())
+          .then((adapter) => {
+            if (!adapter) {
+              setRow(
+                'webgpu',
+                'WebGPU adapter unavailable (null)',
+                CFG.webglPolicy === 'disabled' ? 'PASS' : 'INFO',
+              );
+              return;
+            }
+            if (CFG.webglPolicy === 'disabled') {
+              setRow('webgpu', 'WebGPU adapter leaked while webgl=disabled', 'FAIL');
+              return;
+            }
+            const info = adapter.info;
+            if (!info || typeof info !== 'object') {
+              setRow('webgpu', 'adapter.info unavailable', 'FAIL');
+              return;
+            }
+            const ownKeys = Object.getOwnPropertyNames(info);
+            const deviceClean = info.device === '';
+            const descClean = info.description === '';
+            const ok = ownKeys.length === 0 && deviceClean && descClean;
+            setRow(
+              'webgpu',
+              'ownProps=' +
+                ownKeys.length +
+                ' | vendor=' +
+                String(info.vendor) +
+                ' | device=' +
+                JSON.stringify(info.device),
+              ok ? 'PASS' : 'FAIL',
+            );
+          })
+          .catch(() => {
+            setRow('webgpu', 'WebGPU adapter restricted (0 GPU leak)', 'PASS');
+          });
+      })();
+
+      // 14. Element.prototype.getBoundingClientRect === bounding union of getClientRects()
+      (() => {
+        try {
+          const target =
+            document && typeof document.querySelector === 'function' && document.querySelector('h1')
+              ? document.querySelector('h1')
+              : document && document.body
+                ? document.body
+                : null;
+          if (
+            !target ||
+            typeof target.getBoundingClientRect !== 'function' ||
+            typeof target.getClientRects !== 'function'
+          ) {
+            setRow('client-rects', 'DOMRect APIs unavailable', 'PASS');
+            return;
+          }
+          const br = target.getBoundingClientRect();
+          const list = target.getClientRects();
+          if (!br || !list || !list.length) {
+            setRow('client-rects', 'Empty client rects (invariant)', 'PASS');
+            return;
+          }
+          let minL = Infinity;
+          let minT = Infinity;
+          let maxR = -Infinity;
+          let maxB = -Infinity;
+          for (let i = 0; i < list.length; i += 1) {
+            const r = typeof list.item === 'function' ? list.item(i) : list[i];
+            if (!r) continue;
+            if (r.width === 0 && r.height === 0) continue;
+            if (r.left < minL) minL = r.left;
+            if (r.top < minT) minT = r.top;
+            if (r.right > maxR) maxR = r.right;
+            if (r.bottom > maxB) maxB = r.bottom;
+          }
+          if (!Number.isFinite(minL)) {
+            setRow('client-rects', 'Zero-area rects (invariant)', 'PASS');
+            return;
+          }
+          const eps = 1e-6;
+          const ok =
+            Math.abs(br.left - minL) <= eps &&
+            Math.abs(br.top - minT) <= eps &&
+            Math.abs(br.right - maxR) <= eps &&
+            Math.abs(br.bottom - maxB) <= eps;
+          setRow(
+            'client-rects',
+            ok
+              ? 'Matches union of ' + list.length + ' client rect(s)'
+              : 'Mismatch: br=(' +
+                br.left +
+                ',' +
+                br.top +
+                ',' +
+                br.right +
+                ',' +
+                br.bottom +
+                ') vs union=(' +
+                minL +
+                ',' +
+                minT +
+                ',' +
+                maxR +
+                ',' +
+                maxB +
+                ')',
+            ok ? 'PASS' : 'FAIL',
+          );
+        } catch (err) {
+          setRow(
+            'client-rects',
+            'Error (' + (err && err.message ? err.message : 'unknown') + ')',
+            'FAIL',
+          );
+        }
+      })();
+
+      // 15. Cross-realm iframe Function.prototype.toString returns [native code] for patched top-window APIs
+      (() => {
+        let frame = null;
+        try {
+          if (
+            !document ||
+            !document.body ||
+            typeof document.createElement !== 'function' ||
+            typeof document.body.appendChild !== 'function'
+          ) {
+            setRow('iframe-native-tostring', 'Iframe probe unavailable in minimal DOM', 'PASS');
+            return;
+          }
+          frame = document.createElement('iframe');
+          if (frame && frame.style) {
+            frame.style.display = 'none';
+          }
+          document.body.appendChild(frame);
+          const childWin = frame ? frame.contentWindow : null;
+          const iframeToString =
+            childWin &&
+            childWin.Function &&
+            childWin.Function.prototype &&
+            childWin.Function.prototype.toString;
+          if (typeof iframeToString !== 'function') {
+            setRow('iframe-native-tostring', 'Iframe realm unavailable', 'PASS');
+            return;
+          }
+          const targets = [];
+          if (
+            typeof Element === 'function' &&
+            Element.prototype &&
+            typeof Element.prototype.getBoundingClientRect === 'function'
+          ) {
+            targets.push(['Element.getBoundingClientRect', Element.prototype.getBoundingClientRect]);
+          }
+          if (
+            typeof WebGLRenderingContext === 'function' &&
+            WebGLRenderingContext.prototype &&
+            typeof WebGLRenderingContext.prototype.getParameter === 'function'
+          ) {
+            targets.push(['WebGL.getParameter', WebGLRenderingContext.prototype.getParameter]);
+          }
+          if (
+            typeof HTMLCanvasElement === 'function' &&
+            HTMLCanvasElement.prototype &&
+            typeof HTMLCanvasElement.prototype.toDataURL === 'function'
+          ) {
+            targets.push(['Canvas.toDataURL', HTMLCanvasElement.prototype.toDataURL]);
+          }
+          targets.push(['Function.toString', Function.prototype.toString]);
+          const leaked = [];
+          for (let i = 0; i < targets.length; i += 1) {
+            const label = targets[i][0];
+            const fn = targets[i][1];
+            const str = String(iframeToString.call(fn));
+            if (!str.includes('[native code]')) {
+              leaked.push(label);
+            }
+          }
+          const ok = leaked.length === 0;
+          setRow(
+            'iframe-native-tostring',
+            ok
+              ? 'All ' + targets.length + ' patched API(s) report [native code]'
+              : 'Leaked non-native source: ' + leaked.join(', '),
+            ok ? 'PASS' : 'FAIL',
+          );
+        } catch (err) {
+          setRow(
+            'iframe-native-tostring',
+            'Error (' + (err && err.message ? err.message : 'unknown') + ')',
+            'FAIL',
+          );
+        } finally {
+          try {
+            if (frame && frame.parentNode && typeof frame.parentNode.removeChild === 'function') {
+              frame.parentNode.removeChild(frame);
+            } else if (frame && typeof frame.remove === 'function') {
+              frame.remove();
+            }
+          } catch {}
+        }
+      })();
     })();
   </script>
 </body>
@@ -4765,7 +5655,7 @@ interface TrackedIsolatedWindow {
   info: IsolatedWindowInfo;
   pixelRatio: 1 | 2;
   expectedHardwareConcurrency: number;
-  expectedDeviceMemory: 4 | 8 | 16;
+  expectedDeviceMemory: SafeDesktopDeviceMemoryGb;
   lastKnownBounds: Bounds;
   companion: CompanionWindowLike | null;
   companionEpoch: number;
@@ -5113,8 +6003,9 @@ export interface PreparedIsolatedProfileSession {
   fpPayloadBase64: string;
   pageWorldScript: string;
   workerWorldScript: string;
-  allowGeneratedDataUrl(dataUrl: string): void;
-  revokeGeneratedDataUrl(dataUrl: string): void;
+  allowGeneratedDataUrl(dataUrl: string, ownerId?: string): void;
+  revokeGeneratedDataUrl(dataUrl: string, ownerId?: string): void;
+  clearOwnerDataUrls(ownerId?: string): void;
 }
 
 export interface AttachIsolatedAntiDetectOptions {
@@ -5843,10 +6734,23 @@ export class IsolatedWindowManager {
   private readonly showWindows: boolean;
   private readonly onWindowClosed?: (profileId: string) => void;
   private onAccountTelemetrySignal?: (signal: PassiveAccountTelemetrySignal) => void;
+  private readonly onPartitionDownload?: (
+    partition: string,
+    event: Electron.Event,
+    item: Electron.DownloadItem,
+    webContents: Electron.WebContents,
+  ) => void;
   private readonly windows = new Map<string, TrackedIsolatedWindow>();
   private readonly profileLocks = new Map<string, Promise<void>>();
   private readonly instantiatedPartitions = new Set<string>();
-  private readonly allowedDataUrlsByPartition = new Map<string, Set<string>>();
+  private readonly sessionsByPartition = new Map<string, IsolatedWindowSessionLike>();
+  private readonly lastPartitionEpochByProfile = new Map<string, number>();
+  private readonly allowedDataUrlsByPartition = new Map<string, Map<string, Set<string>>>();
+  private readonly downloadListenersByPartition = new Map<string, Set<PartitionDownloadListener>>();
+  private readonly attachedDownloadSessionDisposers = new Map<
+    string,
+    { session: IsolatedWindowSessionLike; handler: (...args: unknown[]) => void }
+  >();
   private readonly externalSenderFrameResolvers = new Set<
     (senderFrame: unknown) => { profileId: string; currentUrl: string } | null
   >();
@@ -5872,6 +6776,241 @@ export class IsolatedWindowManager {
     this.showWindows = options.show ?? true;
     this.onWindowClosed = options.onWindowClosed;
     this.onAccountTelemetrySignal = options.onAccountTelemetrySignal;
+    this.onPartitionDownload = options.onPartitionDownload;
+  }
+
+  public setAllowedDataUrls(
+    partition: string,
+    urls: Iterable<string>,
+    ownerId = 'default',
+  ): void {
+    const normalizedOwner = ownerId.trim() || 'default';
+    const nextSet = new Set<string>();
+    for (const rawUrl of urls) {
+      const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+      if (!trimmed) continue;
+      if (!nextSet.has(trimmed) && nextSet.size >= MAX_ALLOWED_GENERATED_DATA_URLS_PER_PARTITION) {
+        const oldest = nextSet.keys().next().value;
+        if (oldest !== undefined) {
+          nextSet.delete(oldest);
+        }
+      }
+      nextSet.add(trimmed);
+    }
+
+    if (nextSet.size === 0) {
+      this.clearAllowedDataUrls(partition, normalizedOwner);
+      return;
+    }
+
+    let ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap) {
+      ownersMap = new Map<string, Set<string>>();
+      this.allowedDataUrlsByPartition.set(partition, ownersMap);
+    }
+    ownersMap.set(normalizedOwner, nextSet);
+  }
+
+  public addAllowedDataUrl(partition: string, url: string, ownerId = 'default'): void {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed) {
+      return;
+    }
+    const normalizedOwner = ownerId.trim() || 'default';
+    let ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap) {
+      ownersMap = new Map<string, Set<string>>();
+      this.allowedDataUrlsByPartition.set(partition, ownersMap);
+    }
+    let ownerSet = ownersMap.get(normalizedOwner);
+    if (!ownerSet) {
+      ownerSet = new Set<string>();
+      ownersMap.set(normalizedOwner, ownerSet);
+    }
+    if (
+      !ownerSet.has(trimmed) &&
+      ownerSet.size >= MAX_ALLOWED_GENERATED_DATA_URLS_PER_PARTITION
+    ) {
+      const oldest = ownerSet.keys().next().value;
+      if (oldest !== undefined) {
+        ownerSet.delete(oldest);
+      }
+    }
+    ownerSet.add(trimmed);
+  }
+
+  public removeAllowedDataUrl(partition: string, url: string, ownerId = 'default'): void {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed) {
+      return;
+    }
+    const normalizedOwner = ownerId.trim() || 'default';
+    const ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap) {
+      return;
+    }
+    const ownerSet = ownersMap.get(normalizedOwner);
+    if (!ownerSet) {
+      return;
+    }
+    ownerSet.delete(trimmed);
+    if (ownerSet.size === 0) {
+      ownersMap.delete(normalizedOwner);
+      if (ownersMap.size === 0) {
+        this.allowedDataUrlsByPartition.delete(partition);
+      }
+    }
+  }
+
+  public clearAllowedDataUrls(partition: string, ownerId?: string): void {
+    if (ownerId === undefined) {
+      this.allowedDataUrlsByPartition.delete(partition);
+      return;
+    }
+    const normalizedOwner = ownerId.trim() || 'default';
+    const ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap) {
+      return;
+    }
+    ownersMap.delete(normalizedOwner);
+    if (ownersMap.size === 0) {
+      this.allowedDataUrlsByPartition.delete(partition);
+    }
+  }
+
+  public isDataUrlAllowed(partition: string, url: string): boolean {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed) {
+      return false;
+    }
+    const ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap || ownersMap.size === 0) {
+      return false;
+    }
+    for (const ownerSet of ownersMap.values()) {
+      if (ownerSet.has(trimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getAllowedDataUrlsSnapshot(partition: string): ReadonlySet<string> | null {
+    const ownersMap = this.allowedDataUrlsByPartition.get(partition);
+    if (!ownersMap || ownersMap.size === 0) {
+      return null;
+    }
+    if (ownersMap.size === 1) {
+      return ownersMap.values().next().value ?? null;
+    }
+    const union = new Set<string>();
+    for (const ownerSet of ownersMap.values()) {
+      for (const u of ownerSet) {
+        union.add(u);
+      }
+    }
+    return union.size > 0 ? union : null;
+  }
+
+  private ensurePartitionDownloadMultiplexer(
+    partition: string,
+    ses: IsolatedWindowSessionLike,
+  ): void {
+    const existing = this.attachedDownloadSessionDisposers.get(partition);
+    if (existing) {
+      if (existing.session === ses) {
+        return;
+      }
+      try {
+        existing.session.removeListener?.('will-download', existing.handler);
+      } catch {
+        // Ignore teardown errors on stale session
+      }
+      this.attachedDownloadSessionDisposers.delete(partition);
+    }
+
+    if (typeof ses.on !== 'function') {
+      return;
+    }
+
+    const handler = (...args: unknown[]): void => {
+      const [event, item, webContents] = args as [
+        Electron.Event,
+        Electron.DownloadItem,
+        Electron.WebContents,
+      ];
+      if (this.onPartitionDownload) {
+        try {
+          this.onPartitionDownload(partition, event, item, webContents);
+        } catch {
+          // Never allow global download hook errors to disrupt per-partition listeners
+        }
+      }
+      const listeners = this.downloadListenersByPartition.get(partition);
+      if (!listeners || listeners.size === 0) {
+        return;
+      }
+      for (const fn of Array.from(listeners)) {
+        try {
+          fn(event, item, webContents);
+        } catch {
+          // Isolate per-listener failures so sibling subscribers still execute
+        }
+      }
+    };
+
+    ses.on('will-download', handler);
+    this.attachedDownloadSessionDisposers.set(partition, { session: ses, handler });
+  }
+
+  private detachPartitionDownloadMultiplexer(partition: string): void {
+    const existing = this.attachedDownloadSessionDisposers.get(partition);
+    if (!existing) {
+      return;
+    }
+    try {
+      existing.session.removeListener?.('will-download', existing.handler);
+    } catch {
+      // Ignore detach errors during teardown
+    }
+    this.attachedDownloadSessionDisposers.delete(partition);
+  }
+
+  public registerPartitionDownloadListener(
+    partition: string,
+    listener: PartitionDownloadListener,
+    sessionOverride?: IsolatedWindowSessionLike,
+  ): () => void {
+    let listeners = this.downloadListenersByPartition.get(partition);
+    if (!listeners) {
+      listeners = new Set<PartitionDownloadListener>();
+      this.downloadListenersByPartition.set(partition, listeners);
+    }
+    listeners.add(listener);
+
+    const targetSession = sessionOverride ?? this.sessionsByPartition.get(partition);
+    if (targetSession) {
+      this.sessionsByPartition.set(partition, targetSession);
+      this.ensurePartitionDownloadMultiplexer(partition, targetSession);
+    }
+
+    let disposed = false;
+    return () => {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      const current = this.downloadListenersByPartition.get(partition);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.downloadListenersByPartition.delete(partition);
+          if (!this.onPartitionDownload) {
+            this.detachPartitionDownloadMultiplexer(partition);
+          }
+        }
+      }
+    };
   }
 
   public setOnAccountTelemetrySignal(
@@ -5974,6 +7113,7 @@ export class IsolatedWindowManager {
     alignedGeoOverride?: AlignedGeoLocale,
     options?: {
       initialAllowedDataUrl?: string | null;
+      ownerId?: string;
       surfaceLabel?: string;
       assertActive?: () => void;
     },
@@ -5988,9 +7128,16 @@ export class IsolatedWindowManager {
     const electron = await this.getElectron();
     options?.assertActive?.();
 
-    const partition = `persist:claudedeck-p-${profile.id}`;
+    const partitionEpoch = normalizePartitionEpoch(profile.partitionEpoch ?? 0);
+    const partition = resolveProfilePartition(profile.id, partitionEpoch);
     const ses = electron.session.fromPartition(partition);
     this.instantiatedPartitions.add(partition);
+    this.sessionsByPartition.set(partition, ses);
+    this.lastPartitionEpochByProfile.set(profile.id, partitionEpoch);
+
+    if (this.onPartitionDownload || (this.downloadListenersByPartition.get(partition)?.size ?? 0) > 0) {
+      this.ensurePartitionDownloadMultiplexer(partition, ses);
+    }
 
     const proxyRules = `http=http://127.0.0.1:${proxyPort};https=http://127.0.0.1:${proxyPort};socks=socks5://127.0.0.1:${proxyPort}`;
     await ses.setProxy({
@@ -6016,58 +7163,65 @@ export class IsolatedWindowManager {
       browserPolicy.graphicsBackend,
       osPersona,
     );
+    let hardwareGpuTuple: HardwareGpuTuple | undefined;
+    try {
+      hardwareGpuTuple = selectDeterministicHardwareGpuTuple(
+        profile.fingerprint.machineId,
+        osPersona,
+      );
+    } catch {
+      hardwareGpuTuple = undefined;
+    }
 
+    // Extract the REAL full Chromium version BEFORE sanitizeIsolatedUserAgent zeroes minor/build/patch!
     const rawUa = typeof ses.getUserAgent === 'function' ? ses.getUserAgent() : '';
-    const baseCleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
+    const realFullVersion = extractChromeFullVersion(rawUa);
+    const realMajor = realFullVersion.split('.')[0] ?? DEFAULT_CHROME_MAJOR;
+    const rawBaseCleanUa = sanitizeIsolatedUserAgent(rawUa, electron.app?.getName?.());
+    const baseCleanUa = rawBaseCleanUa.replace(
+      /\bChrome\/\d+\.0\.0\.0/i,
+      `Chrome/${realMajor}.0.0.0`,
+    );
     const cleanUa =
       profile.fingerprint.osPersona !== undefined
         ? alignUserAgentForOsPersona(baseCleanUa, osPersona)
         : baseCleanUa;
     const navigatorPlatform = resolveIsolatedNavigatorPlatform(personaPlatform);
-    const effectiveArch = personaPlatform === process.platform ? process.arch : 'x64';
     const userAgentMetadata = buildChromeUserAgentMetadata(
-      cleanUa,
-      personaPlatform,
-      effectiveArch,
+      rawUa || cleanUa,
+      osPersona,
+      {
+        fullVersion: realFullVersion,
+        seed: profile.fingerprint.machineId,
+        hardwareGpuTuple,
+      },
       browserPolicy.webgl === 'disabled' ? null : webglIdentity.renderer,
     );
     if (typeof ses.setUserAgent === 'function') {
       ses.setUserAgent(cleanUa, alignedGeo.acceptLanguage);
     }
 
-    let allowedDataUrls = this.allowedDataUrlsByPartition.get(partition);
-    if (!allowedDataUrls) {
-      allowedDataUrls = new Set<string>();
-      this.allowedDataUrlsByPartition.set(partition, allowedDataUrls);
-    }
-    const allowGeneratedDataUrl = (dataUrl: string): void => {
-      if (!dataUrl) {
-        return;
-      }
-      if (
-        !allowedDataUrls.has(dataUrl) &&
-        allowedDataUrls.size >= MAX_ALLOWED_GENERATED_DATA_URLS_PER_PARTITION
-      ) {
-        const oldest = allowedDataUrls.keys().next().value;
-        if (oldest !== undefined) {
-          allowedDataUrls.delete(oldest);
-        }
-      }
-      allowedDataUrls.add(dataUrl);
+    const defaultOwnerId = options?.ownerId?.trim() || 'default';
+    const allowGeneratedDataUrl = (dataUrl: string, ownerId = defaultOwnerId): void => {
+      this.addAllowedDataUrl(partition, dataUrl, ownerId);
     };
-    const revokeGeneratedDataUrl = (dataUrl: string): void => {
-      if (dataUrl) {
-        allowedDataUrls.delete(dataUrl);
-      }
+    const revokeGeneratedDataUrl = (dataUrl: string, ownerId = defaultOwnerId): void => {
+      this.removeAllowedDataUrl(partition, dataUrl, ownerId);
+    };
+    const clearOwnerDataUrls = (ownerId = defaultOwnerId): void => {
+      this.clearAllowedDataUrls(partition, ownerId);
     };
     if (options?.initialAllowedDataUrl) {
-      allowGeneratedDataUrl(options.initialAllowedDataUrl);
+      allowGeneratedDataUrl(options.initialAllowedDataUrl, defaultOwnerId);
     }
 
     // Block loopback, private, and non-HTTPS/non-WSS subresources & iframes at the session level.
-    // Only allow exact generated self-test / OAuth confirmation data URLs registered for this partition, plus public https:/wss:.
+    // Only allow exact generated self-test / OAuth confirmation data URLs registered across any live owner for this partition, plus public https:/wss:.
     ses.webRequest?.onBeforeRequest((details, callback) => {
-      const allowed = isAllowedIsolatedRequestUrl(details.url, allowedDataUrls);
+      const allowed = isAllowedIsolatedRequestUrl(
+        details.url,
+        this.getAllowedDataUrlsSnapshot(partition),
+      );
       callback({ cancel: !allowed });
     });
 
@@ -6093,6 +7247,17 @@ export class IsolatedWindowManager {
     };
     const fpPayloadBase64 = Buffer.from(JSON.stringify(fpPayload), 'utf8').toString('base64');
 
+    const deepParityRealmPatchSource = buildDeepParityRealmPatchSource({
+      machineId: profile.fingerprint.machineId,
+      osPersona,
+      webglPolicy: browserPolicy.webgl,
+      canvasPolicy: browserPolicy.canvas,
+      webglVendorOverride: webglIdentity.vendor,
+      webglRendererOverride: webglIdentity.renderer,
+      sharedNativeMapSymbol: DEFAULT_SHARED_NATIVE_FN_MAP_SYMBOL,
+      realmGuardToken,
+    });
+
     const worldScriptParams: IsolatedWorldScriptParams = {
       screenWidth: display.screenWidth,
       screenHeight: display.screenHeight,
@@ -6109,17 +7274,12 @@ export class IsolatedWindowManager {
       realmGuardToken,
       audioSinkName,
       audioMaxChannels,
-    };
-    const deepParityScript = buildDeepHardwareParityScript({
-      machineId: profile.fingerprint.machineId,
       osPersona,
-      webglPolicy: browserPolicy.webgl,
-      canvasPolicy: browserPolicy.canvas,
-      webglVendorOverride: webglIdentity.vendor,
-      webglRendererOverride: webglIdentity.renderer,
-    });
-    const pageWorldScript = `${buildIsolatedPageWorldScript(worldScriptParams)}\n;\n${deepParityScript}`;
-    const workerWorldScript = `${buildIsolatedWorkerWorldScript(worldScriptParams)}\n;\n${deepParityScript}`;
+      machineId: profile.fingerprint.machineId,
+      deepParityRealmPatchSource,
+    };
+    const pageWorldScript = buildIsolatedPageWorldScript(worldScriptParams);
+    const workerWorldScript = buildIsolatedWorkerWorldScript(worldScriptParams);
 
     return {
       profileId: profile.id,
@@ -6140,6 +7300,7 @@ export class IsolatedWindowManager {
       workerWorldScript,
       allowGeneratedDataUrl,
       revokeGeneratedDataUrl,
+      clearOwnerDataUrls,
     };
   }
 
@@ -6331,6 +7492,7 @@ export class IsolatedWindowManager {
       return;
     }
     this.windows.delete(profileId);
+    this.clearAllowedDataUrls(tracked.info.partition, `isolated-window:${profileId}`);
     closeTrackedCompanion(tracked);
 
     const win = tracked.window;
@@ -6467,11 +7629,13 @@ export class IsolatedWindowManager {
       const electron = await this.getElectron();
       assertGenerationActive();
 
-      const partition = `persist:claudedeck-p-${profile.id}`;
-      // Clear stale single-window self-test URLs for this profile before configuring new target
-      this.allowedDataUrlsByPartition.get(partition)?.clear();
+      const partition = resolveProfilePartition(profile.id, profile.partitionEpoch ?? 0);
+      const windowOwnerId = `isolated-window:${profile.id}`;
+      // Clear ONLY stale self-test data URLs owned by this isolated window (never touch embedded tabs sharing this partition)
+      this.clearAllowedDataUrls(partition, windowOwnerId);
       const prepared = await this.prepareProfileIsolatedSession(profile, alignedGeo, {
         initialAllowedDataUrl: selfTestDataUrl,
+        ownerId: windowOwnerId,
         surfaceLabel: 'isolated window',
         assertActive: () => assertGenerationActive(),
       });
@@ -6546,6 +7710,7 @@ export class IsolatedWindowManager {
                 this.windows.delete(profile.id);
                 closeTrackedCompanion(current);
               }
+              this.clearAllowedDataUrls(partition, windowOwnerId);
               if (!win.isDestroyed()) {
                 win.destroy();
               }
@@ -6627,6 +7792,7 @@ export class IsolatedWindowManager {
         if (current && current.window === win) {
           this.windows.delete(profile.id);
         }
+        this.clearAllowedDataUrls(partition, windowOwnerId);
         closeTrackedCompanion(tracked);
         detachDebuggerSafely(win);
         notifyClosedOnce();
@@ -6641,6 +7807,7 @@ export class IsolatedWindowManager {
         if (current && current.window === win) {
           this.windows.delete(profile.id);
         }
+        this.clearAllowedDataUrls(partition, windowOwnerId);
         closeTrackedCompanion(tracked);
         if (!win.isDestroyed()) {
           win.destroy();
@@ -6663,16 +7830,24 @@ export class IsolatedWindowManager {
     });
   }
 
-  public async closeAllConnectionsForProfile(profileId: string): Promise<void> {
+  public async closeAllConnectionsForProfile(
+    profileId: string,
+    partitionEpoch?: number,
+  ): Promise<void> {
     const trimmed = typeof profileId === 'string' ? profileId.trim() : '';
     if (!trimmed) {
       return;
     }
-    const partition = `persist:claudedeck-p-${trimmed}`;
+    const epoch =
+      partitionEpoch !== undefined
+        ? normalizePartitionEpoch(partitionEpoch)
+        : (this.lastPartitionEpochByProfile.get(trimmed) ?? 0);
+    const partition = resolveProfilePartition(trimmed, epoch);
     try {
       const electron = await this.getElectron();
       const ses = electron.session.fromPartition(partition);
       this.instantiatedPartitions.add(partition);
+      this.sessionsByPartition.set(partition, ses);
       if (typeof ses.closeAllConnections === 'function') {
         await ses.closeAllConnections();
       }
@@ -6681,7 +7856,10 @@ export class IsolatedWindowManager {
     }
   }
 
-  public async clearProfilePartition(profileId: string): Promise<void> {
+  public async clearProfilePartition(
+    profileId: string,
+    optionsOrEpoch?: number | { partitionEpoch?: number; previousPartitionEpoch?: number },
+  ): Promise<void> {
     for (const handler of this.externalProfileCleanupHandlers) {
       try {
         await handler(profileId);
@@ -6691,45 +7869,140 @@ export class IsolatedWindowManager {
     }
     await this.runExclusiveForProfile(profileId, async () => {
       await this.closeWindowUnlocked(profileId);
-      const partition = `persist:claudedeck-p-${profileId}`;
-      this.allowedDataUrlsByPartition.delete(partition);
-      const safeFolderName = /^[A-Za-z0-9_-]+$/.test(profileId)
-        ? `claudedeck-p-${profileId}`
-        : null;
-      const partitionDiskDir =
-        this.userDataDir && safeFolderName
-          ? path.join(this.userDataDir, 'Partitions', safeFolderName)
-          : null;
 
-      if (this.userDataDir !== null && !this.instantiatedPartitions.has(partition)) {
-        if (partitionDiskDir && fs.existsSync(partitionDiskDir)) {
-          await fs.promises.rm(partitionDiskDir, { recursive: true, force: true });
+      const targetEpochs = new Set<number>();
+      if (typeof optionsOrEpoch === 'number') {
+        targetEpochs.add(normalizePartitionEpoch(optionsOrEpoch));
+      } else if (optionsOrEpoch && typeof optionsOrEpoch === 'object') {
+        if (optionsOrEpoch.previousPartitionEpoch !== undefined) {
+          targetEpochs.add(normalizePartitionEpoch(optionsOrEpoch.previousPartitionEpoch));
         }
-        return;
+        if (optionsOrEpoch.partitionEpoch !== undefined) {
+          targetEpochs.add(normalizePartitionEpoch(optionsOrEpoch.partitionEpoch));
+        }
       }
 
-      const electron = await this.getElectron();
-      const ses = electron.session.fromPartition(partition);
-      this.instantiatedPartitions.add(partition);
-      if (typeof ses.clearStorageData === 'function') {
-        await ses.clearStorageData();
+      if (targetEpochs.size === 0) {
+        const trackedEpoch = this.lastPartitionEpochByProfile.get(profileId);
+        if (trackedEpoch !== undefined) {
+          targetEpochs.add(trackedEpoch);
+        }
+        const prefix = `persist:claudedeck-p-${profileId}`;
+        for (const instPartition of this.instantiatedPartitions) {
+          if (instPartition === prefix) {
+            targetEpochs.add(0);
+          } else if (instPartition.startsWith(`${prefix}-e`)) {
+            const parsed = Number.parseInt(instPartition.slice(prefix.length + 2), 10);
+            if (Number.isInteger(parsed) && parsed > 0) {
+              targetEpochs.add(parsed);
+            }
+          }
+        }
+        if (targetEpochs.size === 0) {
+          targetEpochs.add(0);
+        }
       }
-      if (typeof ses.clearCache === 'function') {
-        await ses.clearCache();
-      }
-      if (typeof ses.clearAuthCache === 'function') {
-        await ses.clearAuthCache();
-      }
-      if (typeof ses.clearHostResolverCache === 'function') {
-        await ses.clearHostResolverCache();
-      }
-      if (typeof ses.closeAllConnections === 'function') {
-        await ses.closeAllConnections();
-      }
-      if (typeof ses.clearCodeCaches === 'function') {
-        await ses.clearCodeCaches({});
+
+      for (const epoch of targetEpochs) {
+        const partition = resolveProfilePartition(profileId, epoch);
+        const folderName = resolveProfilePartitionDirName(profileId, epoch);
+        this.clearAllowedDataUrls(partition);
+        this.detachPartitionDownloadMultiplexer(partition);
+        this.sessionsByPartition.delete(partition);
+
+        const safeFolderName = PARTITION_DIR_NAME_REGEX.test(folderName) ? folderName : null;
+
+        if (this.userDataDir !== null && !this.instantiatedPartitions.has(partition)) {
+          if (safeFolderName) {
+            const resolvedUserDataDir = path.resolve(this.userDataDir);
+            const userDataStat = fs.lstatSync(resolvedUserDataDir, { throwIfNoEntry: false });
+            const partitionsDir = path.join(resolvedUserDataDir, 'Partitions');
+            const partitionsStat =
+              userDataStat && !userDataStat.isSymbolicLink() && userDataStat.isDirectory()
+                ? fs.lstatSync(partitionsDir, { throwIfNoEntry: false })
+                : undefined;
+
+            if (
+              userDataStat &&
+              !userDataStat.isSymbolicLink() &&
+              userDataStat.isDirectory() &&
+              partitionsStat &&
+              !partitionsStat.isSymbolicLink() &&
+              partitionsStat.isDirectory()
+            ) {
+              const partitionDiskDir = path.resolve(partitionsDir, safeFolderName);
+              const leafStat =
+                path.dirname(partitionDiskDir) === partitionsDir &&
+                path.basename(partitionDiskDir) === safeFolderName
+                  ? fs.lstatSync(partitionDiskDir, { throwIfNoEntry: false })
+                  : undefined;
+
+              if (leafStat && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
+                try {
+                  const realUserDataDir = fs.realpathSync(resolvedUserDataDir);
+                  const realPartitionsDir = fs.realpathSync(partitionsDir);
+                  const realTargetDir = fs.realpathSync(partitionDiskDir);
+                  if (
+                    path.dirname(realPartitionsDir) === realUserDataDir &&
+                    path.basename(realPartitionsDir) === 'Partitions' &&
+                    path.dirname(realTargetDir) === realPartitionsDir &&
+                    path.basename(realTargetDir) === safeFolderName
+                  ) {
+                    await fs.promises.rm(realTargetDir, { recursive: true, force: true });
+                  }
+                } catch {
+                  try {
+                    enqueuePendingPartitionDeleteSync(this.userDataDir, safeFolderName);
+                  } catch {
+                    // Best-effort pending delete queue write
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        const electron = await this.getElectron();
+        const ses = electron.session.fromPartition(partition);
+        this.instantiatedPartitions.add(partition);
+        if (typeof ses.clearStorageData === 'function') {
+          await ses.clearStorageData();
+        }
+        if (typeof ses.clearCache === 'function') {
+          await ses.clearCache();
+        }
+        if (typeof ses.clearAuthCache === 'function') {
+          await ses.clearAuthCache();
+        }
+        if (typeof ses.clearHostResolverCache === 'function') {
+          await ses.clearHostResolverCache();
+        }
+        if (typeof ses.closeAllConnections === 'function') {
+          await ses.closeAllConnections();
+        }
+        if (typeof ses.clearCodeCaches === 'function') {
+          await ses.clearCodeCaches({});
+        }
+        if (typeof ses.flushStorageData === 'function') {
+          await ses.flushStorageData();
+        }
+        if (this.userDataDir !== null && safeFolderName) {
+          try {
+            enqueuePendingPartitionDeleteSync(this.userDataDir, safeFolderName);
+          } catch {
+            // Best-effort pending delete queue write for next early-startup sweep
+          }
+        }
       }
     });
+  }
+
+  public async purgeProfilePartition(
+    profileId: string,
+    optionsOrEpoch?: number | { partitionEpoch?: number; previousPartitionEpoch?: number },
+  ): Promise<void> {
+    return this.clearProfilePartition(profileId, optionsOrEpoch);
   }
 
   public async closeAll(): Promise<void> {
@@ -6890,11 +8163,17 @@ export class IsolatedWindowManager {
       while (Date.now() < asyncProbeDeadline) {
         const webrtcEl = document.getElementById('status-webrtc');
         const batteryEl = document.getElementById('status-battery');
+        const uaFullEl = document.getElementById('status-ua-full-version');
+        const webgpuEl = document.getElementById('status-webgpu');
         const webrtcReady =
           !webrtcEl || (webrtcEl.textContent && webrtcEl.textContent.trim() !== 'PENDING');
         const batteryReady =
           !batteryEl || (batteryEl.textContent && batteryEl.textContent.trim() !== 'PENDING');
-        if (webrtcReady && batteryReady) {
+        const uaFullReady =
+          !uaFullEl || (uaFullEl.textContent && uaFullEl.textContent.trim() !== 'PENDING');
+        const webgpuReady =
+          !webgpuEl || (webgpuEl.textContent && webgpuEl.textContent.trim() !== 'PENDING');
+        if (webrtcReady && batteryReady && uaFullReady && webgpuReady) {
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 40));
@@ -6911,6 +8190,11 @@ export class IsolatedWindowManager {
         ['webdriver', 'status-webdriver'],
         ['audio', 'status-audio'],
         ['battery', 'status-battery'],
+        ['deviceMemory', 'status-device-memory'],
+        ['uaFullVersion', 'status-ua-full-version'],
+        ['webgpu', 'status-webgpu'],
+        ['clientRects', 'status-client-rects'],
+        ['iframeNativeToString', 'status-iframe-native-tostring'],
       ];
       const selfTestStatuses = {};
       for (const [key, domId] of statusPairs) {
