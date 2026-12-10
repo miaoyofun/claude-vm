@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v3';
 
 export const RuntimeModeSchema = z.enum([
   'local-container',
@@ -336,7 +336,7 @@ export const ProxyNodeSchema = z.object({
   sni: z.string().optional(),
   skipCertVerify: z.boolean().default(false),
   transport: ProxyTransportSchema.default('tcp'),
-  outboundConfig: z.record(z.unknown()),
+  outboundConfig: z.record(z.string(), z.unknown()),
   dedupKey: z.string().min(1).max(256).optional(),
   secretRefId: z.string().nullable().default(null),
   latencyMs: z.number().nullable().default(null),
@@ -572,7 +572,7 @@ export const RuntimeInstanceInfoSchema = z.object({
   claudeCodeLaunchCmd: z.string().nullable().optional(),
   codeSessionId: z.string().nullable(),
   tunnelConnected: z.boolean(),
-  appliedEnv: z.record(z.string()),
+  appliedEnv: z.record(z.string(), z.string()),
   mountedPaths: z.array(
     z.object({
       guestPath: z.string(),

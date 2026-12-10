@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v3';
 
 export const TunnelRpcMethodSchema = z.enum([
   'session.ping',
@@ -30,7 +30,7 @@ export const TunnelRpcRequestFrameSchema = z.object({
   type: z.literal('rpc_request'),
   id: z.string().min(1).max(128),
   method: TunnelRpcMethodSchema,
-  params: z.record(z.unknown()).default({}),
+  params: z.record(z.string(), z.unknown()).default({}),
 });
 export type TunnelRpcRequestFrame = z.infer<typeof TunnelRpcRequestFrameSchema>;
 

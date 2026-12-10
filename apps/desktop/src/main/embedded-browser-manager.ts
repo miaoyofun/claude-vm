@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { WebPreferences } from 'electron';
-import type { z } from 'zod';
+import type { z } from 'zod/v3';
 import {
   EmbeddedBrowserBoundsSchema,
   EmbeddedBrowserDownloadItemSchema,

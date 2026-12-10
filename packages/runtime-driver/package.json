@@ -21,6 +21,6 @@
     "@claudedeck/shared": "workspace:*",
     "@claudedeck/tunnel": "workspace:*",
     "yaml": "^2.7.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

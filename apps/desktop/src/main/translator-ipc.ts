@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import type { IpcMainInvokeEvent } from 'electron';
-import { z } from 'zod';
+import { z } from 'zod/v3';
 import { redactHomeDirForDisplay } from '@claudedeck/proxy-core';
 import type {
   ProfileTranslationStreamSnapshot,
