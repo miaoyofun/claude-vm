@@ -10,10 +10,15 @@
 </p>
 
 <p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/miaoyofun/claude-vm/releases/latest">下载安装包</a> ·
   <a href="#核心能力">核心能力</a> ·
   <a href="#源码构建">源码构建</a> ·
-  <a href="./docs/architecture-spec.md">架构文档</a>
+  <a href="./docs/architecture-spec.md">架构文档</a> ·
+  <a href="./LICENSE">许可证</a>
 </p>
 
 ---
@@ -78,3 +83,7 @@ claude-vm/
 ```
 
 </details>
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE) 授权。

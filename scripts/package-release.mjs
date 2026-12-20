@@ -789,7 +789,7 @@ async function stageSelfContainedAppPayload(stageRoot) {
       'Claude-VM — Anti-detect multi-profile isolation console for Claude Desktop, Claude Code, and Chromium',
     version: APP_VERSION,
     private: true,
-    license: 'MIT',
+    license: 'SEE LICENSE IN LICENSE',
     main: './dist-electron/main/index.cjs',
   };
   fs.writeFileSync(
@@ -1064,7 +1064,7 @@ function buildWindowsPackages({
       'VIAddVersionKey "FileDescription" "${APP_NAME} Installer"',
       'VIAddVersionKey "FileVersion" "${APP_VERSION}"',
       'VIAddVersionKey "ProductVersion" "${APP_VERSION}"',
-      'VIAddVersionKey "LegalCopyright" "MIT License"',
+      'VIAddVersionKey "LegalCopyright" "MIT + NO CLAUDE License (MITNC-1.0)"',
       '',
       '!include "MUI2.nsh"',
       '!define MUI_ABORTWARNING',
