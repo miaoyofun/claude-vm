@@ -1064,7 +1064,7 @@ function buildWindowsPackages({
       'VIAddVersionKey "FileDescription" "${APP_NAME} Installer"',
       'VIAddVersionKey "FileVersion" "${APP_VERSION}"',
       'VIAddVersionKey "ProductVersion" "${APP_VERSION}"',
-      'VIAddVersionKey "LegalCopyright" "MIT + NO CLAUDE License (MITNC-1.0)"',
+      'VIAddVersionKey "LegalCopyright" "MIT + No Capture License (MITNC-1.1)"',
       '',
       '!include "MUI2.nsh"',
       '!define MUI_ABORTWARNING',
