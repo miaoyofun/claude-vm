@@ -316,7 +316,7 @@ function resolveFallbackDesktopVersion(): string {
   } catch {
     // Fall back to static semver when package.json cannot be read
   }
-  return '0.2.2';
+  return '0.2.3';
 }
 
 function sanitizeHostDownloadBasename(rawRelativePath: string): string {

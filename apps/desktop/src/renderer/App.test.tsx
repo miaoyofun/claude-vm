@@ -5751,7 +5751,7 @@ describe('Claude-VM Desktop Console UI', () => {
     render(<App />);
 
     const pill = await screen.findByTestId('sidebar-update-pill');
-    expect(pill.textContent).toContain('新版本 v0.2.3');
+    expect(pill.textContent).toContain('新版本 v0.2.4');
     expect(checkSpy).toHaveBeenCalledWith({ forceRefresh: false });
     expect(screen.queryByRole('dialog')).toBeNull();
 
@@ -5761,7 +5761,7 @@ describe('Claude-VM Desktop Console UI', () => {
       name: /应用内安全更新/i,
     });
     expect(within(updateDialog).getByTestId('update-asset-name').textContent).toContain(
-      'Claude-VM-0.2.3-arm64.dmg',
+      'Claude-VM-0.2.4-arm64.dmg',
     );
     expect(within(updateDialog).getByTestId('update-expected-sha256').textContent).toMatch(
       /^[0-9a-f]{64}$/i,
@@ -5774,11 +5774,11 @@ describe('Claude-VM Desktop Console UI', () => {
 
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith({
-        expectedVersion: '0.2.3',
+        expectedVersion: '0.2.4',
         relaunchAfterInstall: false,
       });
       expect(within(updateDialog).getByTestId('update-install-result').textContent).toContain(
-        'v0.2.3',
+        'v0.2.4',
       );
       expect(screen.queryByTestId('sidebar-update-pill')).toBeNull();
     });
@@ -5788,7 +5788,7 @@ describe('Claude-VM Desktop Console UI', () => {
 
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith({
-        expectedVersion: '0.2.3',
+        expectedVersion: '0.2.4',
         relaunchAfterInstall: true,
       });
     });

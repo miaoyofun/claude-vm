@@ -1,6 +1,6 @@
 {
   "name": "claudedeck",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Claude-VM — Anti-detect multi-profile isolation workbench for Claude Desktop, Claude Code, and Browser with fail-closed proxy & project-only tunnel",

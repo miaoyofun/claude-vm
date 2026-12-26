@@ -1649,7 +1649,7 @@ function AppContent() {
               </span>
             ) : (
               <span className="badge mono">
-                v{updateStatus?.currentVersion || '0.2.2'}
+                v{updateStatus?.currentVersion || '0.2.3'}
               </span>
             )}
           </button>
@@ -1974,7 +1974,7 @@ function AppContent() {
           <div className="kv-item">
             <span className="kv-item__key">{t('当前运行版本', 'Current Version')}</span>
             <span className="kv-item__val mono">
-              v{updateStatus?.currentVersion || '0.2.2'}
+              v{updateStatus?.currentVersion || '0.2.3'}
             </span>
           </div>
           <div className="kv-item">

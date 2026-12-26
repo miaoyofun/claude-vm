@@ -1019,8 +1019,8 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
   let mockClaudeDesktopVersion = '0.9.2';
   let mockClaudeCodeVersion = '1.0.24';
   const mockClaudeCodeLatestVersion = '1.0.27';
-  let mockCurrentAppVersion = '0.2.2';
-  const mockLatestAppVersion = '0.2.3';
+  let mockCurrentAppVersion = '0.2.3';
+  const mockLatestAppVersion = '0.2.4';
   let mockWatchdogTotalSweeps = 0;
   let mockWatchdogLastSweepAt: string | null = null;
   let mockWatchdogTotalSeveredCount = 0;

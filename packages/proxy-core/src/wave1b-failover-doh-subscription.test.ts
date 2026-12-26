@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import * as dgram from 'node:dgram';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
@@ -40,7 +41,25 @@ async function getFreeLocalPort(): Promise<number> {
       srv.listen(candidateHint, '127.0.0.1', () => {
         const addr = srv.address();
         const bound = typeof addr === 'object' && addr !== null ? addr.port : 0;
-        srv.close(() => resolve(bound));
+        srv.close(() => {
+          if (bound <= 0) {
+            resolve(0);
+            return;
+          }
+          // Also verify UDP exclusive bind availability (Windows Hyper-V/WinNAT excludes separate UDP port ranges).
+          const udpProbe = dgram.createSocket('udp4');
+          udpProbe.once('error', () => {
+            try {
+              udpProbe.close();
+            } catch {
+              // ignore
+            }
+            resolve(0);
+          });
+          udpProbe.bind({ port: bound, address: '127.0.0.1', exclusive: true }, () => {
+            udpProbe.close(() => resolve(bound));
+          });
+        });
       });
     });
     if (port > 0 && !isSelfReferentialProxyLoopback('127.0.0.1', port)) {
