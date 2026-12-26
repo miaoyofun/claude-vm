@@ -1029,7 +1029,7 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   'GUEST_IP=""',
   'VNC_PORT=""',
   'BROWSER_VNC_PORT=""',
-  'BOOTSTRAP_ENV="/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env"',
+  'BOOTSTRAP_ENV="${4:-/var/lib/claudedeck/${PROFILE_ID}/bootstrap.env}"',
   'if [[ -f "${BOOTSTRAP_ENV}" && ! -L "${BOOTSTRAP_ENV}" ]]; then',
   '  while IFS=\'=\' read -r b_key b_val || [[ -n "${b_key}" ]]; do',
   '    case "${b_key}" in',
@@ -1057,6 +1057,9 @@ const STOP_NAMESPACE_GUEST_SCRIPT = [
   '      MATCH_SCOPED_PID=0',
   '      if [[ -n "${PROC_CMDLINE}" ]]; then',
   '        if [[ "${PROC_CMDLINE}" == *"socat"* ]]; then',
+  '          if [[ "${pid_name}" == socat-vnc.pid && "${PROC_CMDLINE}" == *"UNIX-CONNECT:/run/claudedeck/${PROFILE_ID}/vnc/xvnc.sock "* ]]; then',
+  '            MATCH_SCOPED_PID=1',
+  '          fi',
   '          if [[ ( -n "${PROXY_GATEWAY_IP}" && "${PROC_CMDLINE}" == *"${PROXY_GATEWAY_IP}"* ) || ( -n "${GUEST_IP}" && -n "${VNC_PORT}" && "${PROC_CMDLINE}" == *"${GUEST_IP}:${VNC_PORT}"* ) || ( -n "${GUEST_IP}" && -n "${BROWSER_VNC_PORT}" && "${PROC_CMDLINE}" == *"${GUEST_IP}:${BROWSER_VNC_PORT}"* ) ]]; then',
   '            MATCH_SCOPED_PID=1',
   '          fi',
@@ -1620,15 +1623,9 @@ export function generateLinuxNativeNetnsPlan(
 
   const teardownCommands: HostCommandSpec[] = [
     {
-      binary: 'ip',
-      args: ['netns', 'del', netnsName],
-      description: `Delete isolated network namespace ${netnsName}`,
-      requiresShell: false,
-    },
-    {
-      binary: 'ip',
-      args: ['link', 'del', vethHost],
-      description: `Remove host-side veth interface ${vethHost}`,
+      binary: '/bin/bash',
+      args: ['-c', STOP_NAMESPACE_GUEST_SCRIPT, '--', safeProfileId, netnsName, vethHost, safeBootstrapEnvPath],
+      description: `Stop authenticated VNC, remove session sockets and tear down ${netnsName}`,
       requiresShell: false,
     },
   ];
@@ -1642,14 +1639,14 @@ export function generateLinuxNativeNetnsPlan(
     guestIp: netAlloc.guestIp,
     vncPort: bundle.vncPort,
     browserVncPort: bundle.browserVncPort,
-    workspaceVncTarget: `${netAlloc.guestIp}:${bundle.vncPort}`,
+    workspaceVncTarget: `127.0.0.1:${bundle.vncPort}`,
     browserVncTarget: `${netAlloc.guestIp}:${bundle.browserVncPort}`,
   };
 
   const operatorNotes: string[] = [
     `Bind Mihomo per-profile listenAddress=${netAlloc.proxyGatewayIp} for mixed port ${profile.proxy.dedicatedMixedPort} and DNS port ${profile.proxy.dedicatedDnsPort} (veth gateway ${vethHost} ${netAlloc.gatewayCidr}).`,
-    `Guest Xvnc binds strictly to ${netAlloc.guestIp} (workspace ${netAlloc.guestIp}:${bundle.vncPort}, browser ${netAlloc.guestIp}:${bundle.browserVncPort}) with VncAuth; fail-closed nftables chain input permits new TCP only from ${netAlloc.proxyGatewayIp} over eth0.`,
-    `Configure host/VM WsVncBridge with targetHost=${netAlloc.guestIp} and allowNonLoopbackTarget=true to bridge authenticated VNC traffic across ${vethHost}.`,
+    'Xvnc uses VncAuth over a private Unix socket where supported. Older servers use gateway-restricted TCP.',
+    `Configure WsVncBridge with targetHost=127.0.0.1 and targetPort=${bundle.vncPort} for the workspace display.`,
   ];
 
   return {
@@ -1880,7 +1877,7 @@ export function generateWindowsWsl2BootstrapScript(
     '}',
     '',
     'Write-Host "ClaudeDeck WSL2 profile $ProfileId ($NetnsName) started."',
-    'Write-Host "Namespace VNC endpoints: Workspace=$GuestIp:$WorkspaceVncPort Browser=$GuestIp:$BrowserVncPort"',
+    'Write-Host "VNC bridge Workspace=127.0.0.1:$WorkspaceVncPort"',
     '',
   ];
 

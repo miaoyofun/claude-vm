@@ -712,6 +712,217 @@ describe('@claudedeck/runtime-driver', () => {
     expect(fs.existsSync(bundleDir)).toBe(false);
   });
 
+  describe('guest security policy', () => {
+    const guestDir = path.resolve(__dirname, '../../../guest');
+    const initPath = path.join(guestDir, 'profile-netns-init.sh');
+    const init = fs.readFileSync(initPath, 'utf8').replaceAll('\r\n', '\n');
+    const installer = fs.readFileSync(path.join(guestDir, 'install-claude-guest.sh'), 'utf8');
+    const posix = it.skipIf(process.platform === 'win32');
+
+    function payload(marker: string) {
+      const body = init.split(`<<'${marker}'\n`)[1]?.split(`\n${marker}\n`)[0];
+      expect(body, marker).toBeTruthy();
+      return body!;
+    }
+
+    it('uses a single root-owned Desktop executable for startup and validated URI delivery', () => {
+      const helper = payload('DESKTOP_EXEC_EOF');
+      expect(helper).not.toMatch(/--(?:proxy-server|user-data-dir|use-mock-keychain|password-store)/);
+      expect(helper).toContain('unset ELECTRON_RUN_AS_NODE');
+      expect(init).not.toMatch(/(?:^|\s)claude-desktop\s+--/m);
+      expect(init).toContain('nohup "${DESKTOP_EXEC}" "\\${TARGET_URI}"');
+      expect(payload('LAUNCHER_EOF')).toContain('"${DESKTOP_EXEC}" &');
+      expect(init).toContain('chmod 0755 "${DESKTOP_EXEC}"');
+      expect(installer).toContain('dpkg-query -L claude-desktop');
+      expect(installer).toContain('os.fchown(fd, 0, 0)');
+      expect(installer).toContain('os.fchmod(fd, 0o4755)');
+      expect(installer).toContain('os.O_NOFOLLOW');
+      expect(installer.match(/^  +ensure_desktop_sandbox$/gm)).toHaveLength(3);
+    });
+
+    posix('probes user namespaces as the launch user and keeps the URI a single argument', async () => {
+      const exec = payload('DESKTOP_EXEC_EOF');
+      const uri = 'claude://callback?a=1&b=2';
+      const run = async (userns: boolean, allow: boolean, gpu: boolean, scale: number, suid = false, arg = uri) => {
+        const { stdout } = await execFileAsync('bash', ['-c', `
+          unshare() { [[ "$*" = "-Ur true" ]] && return ${userns ? 0 : 1}; return 1; }
+          test_sandbox() { return ${suid ? 0 : 1}; }
+          claude-desktop() { [[ -z "\${ELECTRON_RUN_AS_NODE+x}" ]] || exit 9; printf '%s\\n' "$@"; }
+          ${exec.replace('exec claude-desktop', 'claude-desktop')
+            .replace(/valid_suid_sandbox\(\) \{[\s\S]*?\n\}/, 'valid_suid_sandbox() { test_sandbox; }')}
+        `, 'desktop', arg], { env: {
+          PATH: '/usr/bin:/bin', ELECTRON_RUN_AS_NODE: '1',
+          CLAUDE_DESKTOP_ALLOW_NO_SANDBOX: allow ? '1' : '0',
+          CLAUDE_DESKTOP_DISABLE_GPU: gpu ? '1' : '0', SCREEN_SCALE: String(scale),
+        } });
+        return stdout.trimEnd().split('\n').filter((arg) => arg !== '--disable-dev-shm-usage');
+      };
+      expect(await run(true, false, false, 1)).toEqual([uri]);
+      expect(await run(false, false, false, 1, true)).toEqual([uri]);
+      expect(await run(false, false, false, 1)).toEqual(['--no-sandbox', uri]);
+      expect(await run(true, true, true, 2)).toEqual([
+        '--no-sandbox', '--disable-gpu', '--force-device-scale-factor=2', uri,
+      ]);
+      await expect(run(true, false, false, 1, false, '--proxy-server=invalid')).rejects.toMatchObject({ code: 2 });
+    });
+
+    posix('only grants setuid to an unchanged, single-link package helper', async () => {
+      const body = installer.split("<<'SANDBOX_EOF'\n")[1]?.split('\nSANDBOX_EOF')[0];
+      expect(body).toBeTruthy();
+      const candidate = path.join(tempRoot, 'chrome-sandbox');
+      fs.writeFileSync(candidate, 'fixture');
+      const harness = `
+import hashlib, os, pathlib, stat, sys, types
+from unittest.mock import patch
+path = pathlib.Path(sys.argv[1])
+trusted = types.SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+digest = hashlib.md5(b"fixture").hexdigest()
+sums = f"{digest}  {path.relative_to('/')}\\n"
+for links, mode, manifest, ok in [(1, 0o755, sums, True), (2, 0o755, sums, False),
+                                  (1, 0o777, sums, False), (1, 0o755, "", False)]:
+    info = types.SimpleNamespace(st_uid=0, st_gid=0, st_nlink=links, st_mode=stat.S_IFREG | mode)
+    with patch.object(pathlib.Path, "lstat", return_value=trusted), patch("os.fstat", return_value=info), \\
+         patch("subprocess.check_output", return_value=manifest), patch("os.fchown") as owner, patch("os.fchmod") as chmod:
+        try:
+            exec(${JSON.stringify(body)})
+        except SystemExit as exc:
+            assert exc.code and not ok
+        assert owner.called == chmod.called == ok
+        if ok:
+            owner.assert_called_once_with(fd, 0, 0)
+            chmod.assert_called_once_with(fd, 0o4755)
+`;
+      await execFileAsync('python3', ['-I', '-c', harness, candidate]);
+      expect(fs.statSync(candidate).mode & 0o4000).toBe(0);
+    });
+
+    it('bridges a private VNC directory across mount namespaces and confines TCP to legacy Xvnc', () => {
+      expect(init).toContain('mount --bind "${VNC_SHARED_DIR}" "${SESSION_RUN_DIR}/vnc"');
+      expect(init).toContain('-rfbunixpath "${VNC_UNIX_SOCK}" -rfbunixmode 0600 -rfbport -1');
+      expect(init).toContain('-interface "${GUEST_IP}" -rfbport "${VNC_PORT}"');
+      expect(init).toContain('UNIX-CONNECT:${VNC_UNIX_SOCK}');
+      expect(init).toContain('TCP-LISTEN:${VNC_PORT},bind=127.0.0.1,reuseaddr,fork');
+      expect(init).toContain('rm -f -- "${VNC_UNIX_SOCK}"');
+      expect(init).not.toContain('wait_for_x11_socket "${VNC_DISPLAY}" || true');
+      expect(init).toContain('-S "${VNC_UNIX_SOCK}"');
+      const teardown = fs.readFileSync(path.join(__dirname, 'platform-drivers.ts'), 'utf8');
+      expect(teardown).toContain('UNIX-CONNECT:/run/claudedeck/${PROFILE_ID}/vnc/xvnc.sock');
+    });
+
+    posix('accepts split RFB banners over AF_UNIX and rejects truncated or invalid data', async () => {
+      const check = payload('RFB_PROBE_EOF');
+      const harness = `
+import socket, sys, threading, time
+from unittest.mock import patch
+
+response = sys.argv[1].encode()
+left, right = socket.socketpair(socket.AF_UNIX)
+def send_banner():
+    with right:
+        right.sendall(b"RFB ")
+        time.sleep(0.01)
+        right.sendall(response)
+threading.Thread(target=send_banner).start()
+with left, patch.object(socket.socket, "connect") as connect, patch.object(socket, "socket", return_value=left):
+    sys.argv = ["probe", "/private/rfb", "", "0"]
+    try:
+        exec(${JSON.stringify(check)})
+    finally:
+        connect.assert_called_once_with("/private/rfb")
+`;
+      const probe = (response: string) => execFileAsync('python3', ['-I', '-c', harness, response]);
+      await expect(probe('003.008\n')).resolves.toMatchObject({ stderr: '' });
+      await expect(probe('bad.bad\n')).rejects.toMatchObject({ code: 1, stderr: '' });
+      await expect(probe('003.')).rejects.toMatchObject({ code: 1, stderr: '' });
+    });
+
+    posix('selects the Xvnc transport from its help and fails closed on an unknown probe', async () => {
+      const policy = init.slice(init.indexOf('HAS_XVNC=0'), init.indexOf('ip netns add "${NETNS_NAME}"'));
+      const probe = (help: string) => execFileAsync('bash', ['-c', `
+        set -euo pipefail
+        Xvnc() { echo "$1 $HELP" >&2; return 1; }
+        socat() { :; }
+        install() { :; }
+        ${policy}
+        echo "$VNC_USE_UNIX"
+      `], { env: { HELP: help, PATH: '/usr/bin:/bin', WORKSPACE_USER: 'dev', VNC_SHARED_DIR: tempRoot } });
+      await expect(probe('-rfbunixpath path -rfbport port')).resolves.toMatchObject({ stdout: '1\n' });
+      await expect(probe('rfbUnixPath   - socket')).resolves.toMatchObject({ stdout: '1\n' });
+      await expect(probe('-rfbport port')).resolves.toMatchObject({ stdout: '0\n' });
+      await expect(probe('unavailable')).rejects.toMatchObject({ code: 1 });
+    });
+
+    it('restricts DMI serials and UUIDs to root and rejects writable bind mounts', () => {
+      expect(init).toContain('product_serial|product_uuid|board_serial|chassis_serial)');
+      expect(init).toContain('mount -o remount,ro,bind "${dmi_target}"');
+      expect(init).not.toMatch(/mount -o remount,ro,bind .*dmi_target.*\|\| true/);
+      expect(init).toContain('! -L "${dmi_target}"');
+    });
+
+    posix('writes only loopback hosts entries and rejects failed hosts isolation', async () => {
+      const command = init.split('\n').find((line) => line.endsWith('> "${ETC_OVERLAY_DIR}/hosts"'))!;
+      await execFileAsync('bash', ['-c', command], {
+        env: { ETC_OVERLAY_DIR: tempRoot, GUEST_HOSTNAME: 'dev-box' },
+      });
+      expect(fs.readFileSync(path.join(tempRoot, 'hosts'), 'utf8')).toBe(
+        '127.0.0.1 localhost\n127.0.1.1 dev-box\n::1 localhost ip6-localhost ip6-loopback\n',
+      );
+      expect(init).toContain('cmp -s "${ETC_OVERLAY_DIR}/hosts" /etc/hosts');
+    });
+
+    it('derives reproducible local Git defaults that differ even across copied workspaces', async () => {
+      const profile = createValidTestProfile();
+      const geo = resolveAlignedGeoLocale({ timezone: 'America/New_York', countryCode: 'US' }, 'en_US');
+      const gitDefaults = async (p: Profile) => {
+        const bundle = await materializeProfileBundle(workRootDir, p, geo, {}, { hostHomeDir: fakeHomeDir });
+        const env = fs.readFileSync(bundle.bootstrapEnvPath, 'utf8');
+        const name = env.match(/^GUEST_GIT_USER_NAME=(.+)$/m)?.[1];
+        const email = env.match(/^GUEST_GIT_USER_EMAIL=(.+)$/m)?.[1];
+        expect(name).toMatch(/^Workspace [a-f0-9]{16}$/);
+        expect(email).toMatch(/^dev_alex\.[a-f0-9]{16}@users\.noreply\.local$/);
+        expect(email).not.toContain(p.fingerprint.machineId);
+        return { name, email };
+      };
+      const first = await gitDefaults(profile);
+      expect(await gitDefaults(profile)).toEqual(first);
+      expect(await gitDefaults({ ...profile, id: crypto.randomUUID() })).not.toEqual(first);
+      expect(await gitDefaults({ ...profile, fingerprint: { ...profile.fingerprint, machineId: 'b'.repeat(32) } })).not.toEqual(first);
+      if (process.platform !== 'win32') {
+        const envFile = path.join(workRootDir, 'runtimes', profile.id, 'bootstrap.env');
+        const valid = fs.readFileSync(envFile, 'utf8');
+        for (const bad of ['GUEST_GIT_USER_NAME=$(id)', 'GUEST_GIT_USER_EMAIL=a@b;id', 'GUEST_GIT_USER_NAME=bad\tname']) {
+          fs.writeFileSync(envFile, valid + bad + '\n');
+          await expect(execFileAsync('bash', [initPath, '--env-file', envFile])).rejects.toMatchObject({ code: 2 });
+        }
+      }
+    });
+
+    posix('creates a private Git config once without following home or config symlinks', async () => {
+      const seed = payload('GIT_CONFIG_EOF');
+      const config = path.join(fakeHomeDir, '.gitconfig');
+      const apply = (home = fakeHomeDir) => execFileAsync('python3', [
+        '-I', '-c', seed, home, 'Workspace abcdef1234567890', 'dev.abcdef1234567890@users.noreply.local',
+      ]);
+      await apply();
+      expect(fs.statSync(config).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(config).uid).toBe(process.getuid!());
+      expect(fs.readFileSync(config, 'utf8')).toContain('email = dev.abcdef1234567890@users.noreply.local');
+      fs.writeFileSync(config, 'custom');
+      await apply();
+      expect(fs.readFileSync(config, 'utf8')).toBe('custom');
+      fs.unlinkSync(config);
+      const target = path.join(tempRoot, 'outside');
+      fs.symlinkSync(target, config);
+      await apply();
+      expect(fs.existsSync(target)).toBe(false);
+      expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+      const linked = path.join(tempRoot, 'linked');
+      fs.symlinkSync(projectDir, linked);
+      await expect(apply(linked)).rejects.toThrow();
+      expect(fs.existsSync(path.join(projectDir, '.gitconfig'))).toBe(false);
+    });
+  });
+
   it('assigns distinct 10.200.<slot>.* /30 subnets and VNC ports across profiles, writes plain KEY=VALUE bootstrap.env, and validates profile-netns-init.sh syntax without source', async () => {
     const profileA = createValidTestProfile({
       proxy: {
@@ -784,7 +995,7 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initScriptContent).toContain('-SecurityTypes VncAuth');
     expect(initScriptContent).toContain('-interface "${GUEST_IP}"');
     expect(initScriptContent.match(/-interface "\$\{GUEST_IP\}"/g)?.length).toBe(1);
-    expect(initScriptContent).not.toContain('-localhost');
+    expect(initScriptContent).not.toMatch(/\s-localhost\b/);
     expect(initScriptContent).toContain('GUEST_IP="${GUEST_IP}"');
     expect(initScriptContent).toContain('-rfbauth "${WS_VNC_PASS}"');
     expect(initScriptContent).not.toContain('-rfbauth "${BR_VNC_PASS}"');
@@ -1798,7 +2009,8 @@ describe('@claudedeck/runtime-driver', () => {
               ).workspaceVncPort;
               await bindSimVncPort(vncPort, nextBannerMode);
             }
-            return { stdout: 'namespace started', stderr: '' };
+            const transport = profId === vmProfile1.id ? 'unix' : 'tcp';
+            return { stdout: `namespace started\nXVNC_TRANSPORT=${transport}\n`, stderr: '' };
           }
 
           if (argv.some((a) => a.includes('workspace.vncsecret'))) {
@@ -1839,6 +2051,7 @@ describe('@claudedeck/runtime-driver', () => {
       });
       expect(info1.status).toBe('running');
       expect(info1.vncAuthPassword).toBe('VncSec88');
+      expect(manager.getGuestVncTransport(vmProfile1.id)).toBe('unix');
       const manifest1 = await fs.promises.readFile(
         path.join(info1.bundleDir!, 'mounts.manifest'),
         'utf8',
@@ -1849,6 +2062,7 @@ describe('@claudedeck/runtime-driver', () => {
       //    Must reuse shared VirtioFS mount in lima.yaml and NEVER invoke `limactl stop`!
       const info2 = await manager.start(vmProfile2);
       expect(info2.status).toBe('running');
+      expect(manager.getGuestVncTransport(vmProfile2.id)).toBe('tcp');
       const manifest2 = await fs.promises.readFile(
         path.join(info2.bundleDir!, 'mounts.manifest'),
         'utf8',
@@ -3876,6 +4090,9 @@ describe('@claudedeck/runtime-driver', () => {
     expect(firstPrep.ready).toBe(true);
     expect(firstPrep.vmStatus).toBe('running');
     expect(firstPrep.guestPackagesReady).toBe(true);
+    expect(executedCommands.some((cmd) => cmd.some((arg) =>
+      arg.includes('dpkg-query -L claude-desktop') && arg.includes('READY_NEEDS_DESKTOP'),
+    ))).toBe(true);
 
     // Confirm VM start, guest script sync to /opt/claudedeck/guest (0755 root:root), comprehensive probe, installer run, and host download prune occurred
     expect(
@@ -4387,7 +4604,8 @@ describe('@claudedeck/runtime-driver', () => {
     expect(initContent).not.toContain('-AcceptSetDesktopSize=0');
     expect(initContent).toContain('install -m 0400 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"');
     expect(initContent).toContain('install -m 0444 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"');
-    expect(initContent).toContain('mount -o remount,ro,bind "/sys/class/dmi/id/${dmi_leaf}"');
+    expect(initContent).toContain('mount -o remount,ro,bind "${dmi_target}"');
+    expect(initContent).toContain('/sys/devices/virtual/dmi/id');
     expect(initContent).toContain('chmod 0555 "${SESSION_CHROMIUM_EXT_DIR}"');
     expect(initContent).toContain('--load-extension=${SESSION_CHROMIUM_EXT_DIR}');
     expect(initContent).toContain('/etc/chromium/policies/managed/claudedeck.json');

@@ -275,6 +275,8 @@ install_base_packages() {
     iproute2 \
     procps \
     libglib2.0-bin \
+    util-linux \
+    diffutils \
     socat \
     tini \
     bindfs \
@@ -333,6 +335,47 @@ install_base_packages() {
     done
     locale-gen
   fi
+}
+
+# Only the installed package can nominate a privileged helper. Never follow
+# links or grant setuid to a user-owned, writable, or modified executable.
+ensure_desktop_sandbox() {
+  if (( SKIP_CLAUDE_DESKTOP_APT || NO_DESKTOP )); then return 0; fi
+  local helper
+  while IFS= read -r helper; do
+    case "${helper}" in
+      /usr/lib/*/chrome-sandbox|/opt/*/chrome-sandbox) ;;
+      *) continue ;;
+    esac
+    [[ -f "${helper}" && ! -L "${helper}" ]] || continue
+    /usr/bin/python3 -I - "${helper}" <<'SANDBOX_EOF'
+import hashlib, os, pathlib, stat, subprocess, sys
+
+path = pathlib.Path(sys.argv[1])
+for parent in path.parents:
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        sys.exit("Unsafe parent of Desktop sandbox helper")
+
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as binary:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid
+            or info.st_mode & 0o022 or not info.st_mode & 0o100):
+        sys.exit("Unsafe Desktop sandbox helper permissions")
+    if info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o4755:
+        sys.exit(0)
+    sums = subprocess.check_output(
+        ["/usr/bin/dpkg-query", "--control-show", "claude-desktop", "md5sums"], text=True)
+    digest = hashlib.md5(usedforsecurity=False)
+    for chunk in iter(lambda: binary.read(65536), b""):
+        digest.update(chunk)
+    if f"{digest.hexdigest()}  {path.relative_to('/')}" not in sums.splitlines():
+        sys.exit("Desktop sandbox helper differs from installed package")
+    os.fchown(fd, 0, 0)
+    os.fchmod(fd, 0o4755)
+SANDBOX_EOF
+  done < <(dpkg-query -L claude-desktop 2>/dev/null)
 }
 
 install_claude_code_cli() {
@@ -488,6 +531,7 @@ if [[ "${UPGRADE_CLAUDE_ONLY}" -eq 1 ]]; then
     else
       configure_anthropic_desktop_apt_repo
     fi
+    ensure_desktop_sandbox
   fi
   cleanup_guest_caches
   install -d -m 0755 /etc/claude-vm
@@ -514,6 +558,7 @@ if [[ "${ENSURE_CLAUDE_DESKTOP_ONLY}" -eq 1 ]]; then
   if [[ "${NEED_DESKTOP}" -eq 1 ]]; then
     configure_anthropic_desktop_apt_repo
   fi
+  ensure_desktop_sandbox
   if [[ "${NEED_BASE_TOOLS}" -eq 1 || "${NEED_DESKTOP}" -eq 1 ]]; then
     cleanup_guest_caches
   fi
@@ -534,6 +579,7 @@ if [[ "${PREPARE_TEMPLATE_ONLY}" -eq 0 ]]; then
   if [[ "${SKIP_CLAUDE_DESKTOP_APT}" -eq 0 ]] && ! command -v claude-desktop >/dev/null 2>&1; then
     configure_anthropic_desktop_apt_repo
   fi
+  ensure_desktop_sandbox
   setup_claudedeck_guest_layout
   cleanup_guest_caches
 fi

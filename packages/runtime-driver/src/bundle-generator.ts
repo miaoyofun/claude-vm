@@ -554,6 +554,20 @@ export function renderChromiumMv3MainWorldScript(params: {
   }).injectMainJs;
 }
 
+const GUEST_GIT_EMAIL = /^[a-z][a-z0-9_]{2,23}\.[a-f0-9]{16}@users\.noreply\.local$/;
+
+export function deriveGuestGitIdentity(profile: Profile): { name: string; email: string } {
+  const { guestUsers: { workspaceUser }, machineId } = profile.fingerprint;
+  if (!/^[a-z][a-z0-9_]{2,23}$/.test(workspaceUser) || !/^[a-f0-9]{32}$/.test(machineId)) {
+    throw new Error('Invalid guest Git identity inputs.');
+  }
+  // Include the profile ID so even restored copies do not share a default author.
+  const suffix = createHash('sha256')
+    .update(['guest-git-v1', profile.id, machineId, workspaceUser].join('\0'))
+    .digest('hex').slice(0, 16);
+  return { name: 'Workspace ' + suffix, email: workspaceUser + '.' + suffix + '@users.noreply.local' };
+}
+
 function formatSafeBootstrapLine(key: string, value: string): string {
   if (!SAFE_BOOTSTRAP_KEY_REGEX.test(key)) {
     throw new Error(`Invalid bootstrap.env variable key "${key}".`);
@@ -562,7 +576,7 @@ function formatSafeBootstrapLine(key: string, value: string): string {
     value.includes('\0') ||
     value.includes('\r') ||
     value.includes('\n') ||
-    !SAFE_BOOTSTRAP_VALUE_REGEX.test(value)
+    !(key === 'GUEST_GIT_USER_EMAIL' ? GUEST_GIT_EMAIL : SAFE_BOOTSTRAP_VALUE_REGEX).test(value)
   ) {
     throw new Error(
       `Refusing to write unsafe bootstrap.env value for "${key}" containing forbidden characters.`,
@@ -962,6 +976,7 @@ export async function materializeProfileBundle(
     normalizedHostProxyUpstream = trimmedUpstream;
   }
 
+  const gitAuthor = deriveGuestGitIdentity(profile);
   const bootstrapEntries: Array<[string, string]> = [
     ['PROFILE_ID', profile.id],
     ['NETNS_NAME', netnsName],
@@ -984,6 +999,8 @@ export async function materializeProfileBundle(
     ['BROWSER_LANG', alignedGeo.browserLang],
     ['WORKSPACE_USER', profile.fingerprint.guestUsers.workspaceUser],
     ['WORKSPACE_HOME', profile.fingerprint.guestUsers.workspaceHome],
+    ['GUEST_GIT_USER_NAME', gitAuthor.name],
+    ['GUEST_GIT_USER_EMAIL', gitAuthor.email],
     ['BROWSER_USER', profile.fingerprint.guestUsers.browserUser],
     ['BROWSER_HOME', profile.fingerprint.guestUsers.browserHome],
     ['AUDIO_SINK_NAME', profile.fingerprint.audioDevice.sinkName],

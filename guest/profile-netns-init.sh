@@ -36,6 +36,8 @@ Required plain KEY=VALUE lines in bootstrap.env:
   BROWSER_LANG         Locked browser BCP-47 tag (default: en-US; opt-in: zh-CN)
   WORKSPACE_USER       Non-reserved Linux account for Claude Desktop & Claude Code
   WORKSPACE_HOME       Home path for WORKSPACE_USER (e.g. /home/dev_ws)
+  GUEST_GIT_USER_NAME  Optional initial Git author (with GUEST_GIT_USER_EMAIL)
+  GUEST_GIT_USER_EMAIL Optional local noreply address for the workspace
   BROWSER_USER         Distinct Linux account for Chromium auth browser
   BROWSER_HOME         Home path for BROWSER_USER (e.g. /home/web_ops)
   AUDIO_SINK_NAME      PulseAudio sink identifier
@@ -45,12 +47,16 @@ Required plain KEY=VALUE lines in bootstrap.env:
   SCREEN_SCALE         Optional HiDPI scale factor 1..3 (defaults to 2 when SCREEN_WIDTH >= 2000)
   WEBGL_POLICY         Optional browser WebGL policy (native | disabled; default: native)
   VNC_DISPLAY          Workspace X11 display (e.g. :2)
-  VNC_PORT             Workspace VNC port bound to GUEST_IP (e.g. 5902)
+  VNC_PORT             VM loopback VNC bridge port (also used by legacy TCP Xvnc)
   BROWSER_VNC_DISPLAY  Isolated browser X11 display (e.g. :3)
   BROWSER_VNC_PORT     Isolated browser VNC port bound to GUEST_IP (e.g. 5903)
   NFT_CONF_PATH        Rendered fail-closed nftables.conf path
   CHROMIUM_FLAGS_PATH  Rendered chromium-flags.json path
   PROFILE_STATE_DIR    Per-profile state root inside base VM (e.g. /var/lib/claudedeck/<id>)
+
+Guest administrator environment overrides (0 or 1, default 0):
+  CLAUDE_DESKTOP_ALLOW_NO_SANDBOX  Force unsandboxed launch for recovery
+  CLAUDE_DESKTOP_DISABLE_GPU       Force software rendering
 EOF
 }
 
@@ -110,6 +116,8 @@ POSIX_LOCALE="en_US.UTF-8"
 BROWSER_LANG="en-US"
 WORKSPACE_USER=""
 WORKSPACE_HOME=""
+GUEST_GIT_USER_NAME=""
+GUEST_GIT_USER_EMAIL=""
 BROWSER_USER=""
 BROWSER_HOME=""
 AUDIO_SINK_NAME=""
@@ -152,6 +160,8 @@ while IFS='=' read -r key val || [[ -n "${key}" ]]; do
     BROWSER_LANG) BROWSER_LANG="${val}" ;;
     WORKSPACE_USER) WORKSPACE_USER="${val}" ;;
     WORKSPACE_HOME) WORKSPACE_HOME="${val}" ;;
+    GUEST_GIT_USER_NAME) GUEST_GIT_USER_NAME="${val}" ;;
+    GUEST_GIT_USER_EMAIL) GUEST_GIT_USER_EMAIL="${val}" ;;
     BROWSER_USER) BROWSER_USER="${val}" ;;
     BROWSER_HOME) BROWSER_HOME="${val}" ;;
     AUDIO_SINK_NAME) AUDIO_SINK_NAME="${val}" ;;
@@ -285,6 +295,13 @@ fi
 assert_regex "POSIX_LOCALE" "${POSIX_LOCALE}" '^(en_[A-Z]{2}|zh_CN)\.UTF-8$'
 assert_regex "BROWSER_LANG" "${BROWSER_LANG}" '^(en-[A-Z]{2}|zh-CN)$'
 assert_regex "WORKSPACE_USER" "${WORKSPACE_USER}" '^[a-z][a-z0-9_]{2,23}$'
+if [[ -n "${GUEST_GIT_USER_NAME}" || -n "${GUEST_GIT_USER_EMAIL}" ]]; then
+  assert_regex "GUEST_GIT_USER_NAME" "${GUEST_GIT_USER_NAME}" '^Workspace [a-f0-9]{16}$'
+  if [[ "${GUEST_GIT_USER_EMAIL}" != "${WORKSPACE_USER}.${GUEST_GIT_USER_NAME#Workspace }@users.noreply.local" ]]; then
+    echo "Error: invalid Git address for workspace" >&2
+    exit 2
+  fi
+fi
 assert_regex "BROWSER_USER" "${BROWSER_USER}" '^[a-z][a-z0-9_]{2,23}$'
 assert_regex "WORKSPACE_HOME" "${WORKSPACE_HOME}" '^/home/[a-zA-Z][a-zA-Z0-9._-]{0,62}$'
 assert_regex "BROWSER_HOME" "${BROWSER_HOME}" '^/home/[a-zA-Z][a-zA-Z0-9._-]{0,62}$'
@@ -293,6 +310,10 @@ assert_regex "AUDIO_SINK_DESC" "${AUDIO_SINK_DESC}" '^[A-Za-z0-9 ._()/-]+$'
 assert_regex "SCREEN_WIDTH" "${SCREEN_WIDTH}" '^[0-9]{3,4}$'
 assert_regex "SCREEN_HEIGHT" "${SCREEN_HEIGHT}" '^[0-9]{3,4}$'
 assert_regex "SCREEN_SCALE" "${SCREEN_SCALE}" '^[1-3]$'
+CLAUDE_DESKTOP_ALLOW_NO_SANDBOX="${CLAUDE_DESKTOP_ALLOW_NO_SANDBOX:-0}"
+CLAUDE_DESKTOP_DISABLE_GPU="${CLAUDE_DESKTOP_DISABLE_GPU:-0}"
+assert_regex "CLAUDE_DESKTOP_ALLOW_NO_SANDBOX" "${CLAUDE_DESKTOP_ALLOW_NO_SANDBOX}" '^[01]$'
+assert_regex "CLAUDE_DESKTOP_DISABLE_GPU" "${CLAUDE_DESKTOP_DISABLE_GPU}" '^[01]$'
 assert_regex "WEBGL_POLICY" "${WEBGL_POLICY}" '^[a-z0-9_-]{3,32}$'
 assert_regex "VNC_DISPLAY" "${VNC_DISPLAY}" '^:[0-9]{1,4}$'
 assert_regex "VNC_PORT" "${VNC_PORT}" '^[0-9]{4,5}$'
@@ -458,7 +479,7 @@ fi
 printf '%s\n' "${MACHINE_ID}" > "${ETC_OVERLAY_DIR}/machine-id"
 printf '%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hostname"
 printf '%s\n' "${TZ_IANA}" > "${ETC_OVERLAY_DIR}/timezone"
-printf '127.0.0.1\tlocalhost\n127.0.1.1\t%s\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hosts"
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost ip6-loopback\n' "${GUEST_HOSTNAME}" > "${ETC_OVERLAY_DIR}/hosts"
 printf 'nameserver %s\noptions edns0 trust-ad single-request use-vc\n' "${PROXY_GATEWAY_IP}" > "${ETC_OVERLAY_DIR}/resolv.conf"
 cp -L "${ZONEINFO_PATH}" "${ETC_OVERLAY_DIR}/localtime"
 chmod 0644 \
@@ -477,6 +498,8 @@ chmod 0644 \
 #    PIDs are tracked ONLY in tmpfs /run/claudedeck/${PROFILE_ID} (never persistent ${PROFILE_STATE_DIR},
 #    where stale PIDs across VM reboots could be recycled to unrelated processes).
 RUNTIME_PID_DIR="/run/claudedeck/${PROFILE_ID}"
+VNC_SHARED_DIR="${RUNTIME_PID_DIR}/vnc"
+VNC_UNIX_SOCK="${VNC_SHARED_DIR}/xvnc.sock"
 install -d -m 0700 -o root -g root /run/claudedeck "${RUNTIME_PID_DIR}"
 rm -f "${PROFILE_STATE_DIR}"/*.pid
 
@@ -490,7 +513,7 @@ kill_verified_runtime_pid() {
   if [[ -z "${cmdline}" ]]; then
     return 0
   fi
-  if [[ ( "${cmdline}" == *"socat"* && ( "${cmdline}" == *"${PROXY_GATEWAY_IP}"* || "${cmdline}" == *"${GUEST_IP}:${VNC_PORT}"* ) ) || \
+  if [[ ( "${cmdline}" == *"socat"* && ( "${cmdline}" == *"${PROXY_GATEWAY_IP}"* || "${cmdline}" == *"${GUEST_IP}:${VNC_PORT}"* || "${cmdline}" == *"UNIX-CONNECT:${VNC_UNIX_SOCK} "* ) ) || \
         ( "${cmdline}" == *"unshare"* && ( "${cmdline}" == *"${PROFILE_ID}"* || "${cmdline}" == *"${PROFILE_STATE_DIR}/"* ) ) || \
         "${cmdline}" == *"${NETNS_NAME}"* ]]; then
     local child_pids cpid
@@ -542,6 +565,8 @@ cleanup_runtime_pid_files() {
       rm -f "${prev_pid_file}"
     fi
   done
+  rm -f -- "${VNC_UNIX_SOCK}"
+  rmdir "${VNC_SHARED_DIR}" 2>/dev/null || true
 }
 
 cleanup_runtime_pid_files
@@ -607,6 +632,23 @@ cleanup_failed_bootstrap() {
 }
 
 trap 'if (( BOOTSTRAP_COMPLETE == 0 )); then cleanup_failed_bootstrap; fi' EXIT
+
+# Probe once in the outer namespace. Some Xvnc releases return nonzero for
+# help and list parameters without a leading dash. Avoid a SIGPIPE under pipefail.
+HAS_XVNC=0
+VNC_USE_UNIX=0
+if command -v Xvnc >/dev/null 2>&1; then
+  HAS_XVNC=1
+  command -v socat >/dev/null || { echo "Error: missing socat for VNC" >&2; exit 1; }
+  xvnc_help="$(Xvnc -help 2>&1 || true)"
+  if grep -Eiq -- '(^|[[:space:]])-?rfbunixpath([[:space:]=]|$)' <<< "${xvnc_help}"; then
+    VNC_USE_UNIX=1
+    install -d -m 0730 -o root -g "${WORKSPACE_USER}" "${VNC_SHARED_DIR}"
+  elif ! grep -Eiq -- '(^|[[:space:]])-?rfbport([[:space:]=]|$)' <<< "${xvnc_help}"; then
+    echo "Error: could not determine Xvnc transport support" >&2
+    exit 1
+  fi
+fi
 
 ip netns add "${NETNS_NAME}"
 ip link add "${VETH_HOST}" type veth peer name eth0 netns "${NETNS_NAME}"
@@ -816,6 +858,14 @@ SESSION_RUN_DIR="/run/desktop-session"
 mkdir -p "${SESSION_RUN_DIR}"
 mount -t tmpfs -o mode=0711,size=32m,uid=0,gid=0 tmpfs "${SESSION_RUN_DIR}"
 
+# The session tmpfs is private. Share only the socket directory, never the
+# root PID files, logs or VNC secret. The two paths reference the same inode.
+if (( VNC_USE_UNIX )); then
+  mkdir -m 0700 "${SESSION_RUN_DIR}/vnc"
+  mount --bind "${VNC_SHARED_DIR}" "${SESSION_RUN_DIR}/vnc"
+  VNC_UNIX_SOCK="${SESSION_RUN_DIR}/vnc/xvnc.sock"
+fi
+
 # Never follow symlinks when bind-mounting /etc files (prevents clobbering /usr/share/zoneinfo/Etc/UTC)
 safe_bind_etc() {
   local src_file="$1"
@@ -883,6 +933,10 @@ else
   fi
   safe_bind_etc "${ETC_OVERLAY_DIR}/localtime" /etc/localtime
 fi
+if [[ -L /etc/hosts || ! -f /etc/hosts ]] || ! cmp -s "${ETC_OVERLAY_DIR}/hosts" /etc/hosts; then
+  echo "Error: profile hosts isolation failed" >&2
+  exit 1
+fi
 
 # Install per-profile Chromium managed policy into /etc/chromium/policies/managed/claudedeck.json
 CHROMIUM_MANAGED_POLICY_SRC="${PROFILE_STATE_DIR}/etc-overlay/chromium-managed-policy.json"
@@ -911,6 +965,28 @@ mount --bind "${PROFILE_STATE_DIR}/homes/ws" "/home/${WORKSPACE_USER}"
 if [[ "${WORKSPACE_HOME}" != "/home/${WORKSPACE_USER}" ]]; then
   install -d -m 0700 -o "${WORKSPACE_USER}" -g "${WORKSPACE_USER}" "${WORKSPACE_HOME}"
   mount --bind "${PROFILE_STATE_DIR}/homes/ws" "${WORKSPACE_HOME}"
+fi
+
+# Older bundles have no Git settings. Never inspect or replace existing user files.
+if [[ -n "${GUEST_GIT_USER_NAME}" ]]; then
+  runuser -u "${WORKSPACE_USER}" -- env -i PATH=/usr/bin:/bin HOME="${WORKSPACE_HOME}" \
+    /usr/bin/python3 -I - "${WORKSPACE_HOME}" "${GUEST_GIT_USER_NAME}" "${GUEST_GIT_USER_EMAIL}" <<'GIT_CONFIG_EOF'
+import os, sys
+
+home, name, email = sys.argv[1:]
+directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    fd = os.open(".gitconfig", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+except FileExistsError:
+    pass
+else:
+    with os.fdopen(fd, "w", encoding="ascii") as config:
+        os.fchmod(fd, 0o600)
+        config.write(f"[user]\n\tname = {name}\n\temail = {email}\n")
+finally:
+    os.close(directory)
+GIT_CONFIG_EOF
 fi
 if [[ "${BROWSER_USER}" != "${WORKSPACE_USER}" && -d "${PROFILE_STATE_DIR}/homes/br" ]]; then
   install -d -m 0700 -o "${BROWSER_USER}" -g "${BROWSER_USER}" "/home/${BROWSER_USER}"
@@ -1007,25 +1083,29 @@ fi
 # Stage synthetic SMBIOS / DMI single-line files into ${SESSION_RUN_DIR}/dmi-id and bind-mount read-only onto /sys/class/dmi/id
 DMI_BUNDLE_DIR="${PROFILE_STATE_DIR}/dmi-id"
 DMI_SESSION_DIR="${SESSION_RUN_DIR}/dmi-id"
-if [[ -d "${DMI_BUNDLE_DIR}" && ! -L "${DMI_BUNDLE_DIR}" ]]; then
+DMI_TARGET_DIR="$(readlink -e /sys/class/dmi/id 2>/dev/null || true)"
+if [[ "${DMI_TARGET_DIR}" != /sys/class/dmi/id ]]; then
+  DMI_TARGET_DIR=/sys/devices/virtual/dmi/id
+fi
+if [[ -d "${DMI_TARGET_DIR}" && ! -L "${DMI_TARGET_DIR}" && -d "${DMI_BUNDLE_DIR}" && ! -L "${DMI_BUNDLE_DIR}" ]]; then
   install -d -m 0755 -o root -g root "${DMI_SESSION_DIR}"
   shopt -s nullglob
   for dmi_entry in "${DMI_BUNDLE_DIR}"/*; do
     [[ -f "${dmi_entry}" && ! -L "${dmi_entry}" ]] || continue
     dmi_leaf="$(basename "${dmi_entry}")"
-    [[ "${dmi_leaf}" =~ ^[a-z0-9_]+$ ]] || continue
+    dmi_target="${DMI_TARGET_DIR}/${dmi_leaf}"
+    [[ -f "${dmi_target}" && ! -L "${dmi_target}" ]] || continue
     case "${dmi_leaf}" in
-      *_serial|product_uuid)
+      product_serial|product_uuid|board_serial|chassis_serial)
         install -m 0400 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"
         ;;
-      *)
+      sys_vendor|board_vendor|chassis_vendor|product_name|board_name)
         install -m 0444 -o root -g root "${dmi_entry}" "${DMI_SESSION_DIR}/${dmi_leaf}"
         ;;
+      *) continue ;;
     esac
-    if [[ -d /sys/class/dmi/id && -e "/sys/class/dmi/id/${dmi_leaf}" && ! -L "/sys/class/dmi/id/${dmi_leaf}" ]]; then
-      mount --bind "${DMI_SESSION_DIR}/${dmi_leaf}" "/sys/class/dmi/id/${dmi_leaf}" 2>/dev/null || true
-      mount -o remount,ro,bind "/sys/class/dmi/id/${dmi_leaf}" 2>/dev/null || true
-    fi
+    mount --bind "${DMI_SESSION_DIR}/${dmi_leaf}" "${dmi_target}"
+    mount -o remount,ro,bind "${dmi_target}"
   done
   shopt -u nullglob
 fi
@@ -1252,6 +1332,57 @@ INNER_PTY_EOF
 chown root:root "${INNER_PTY_SHELL}"
 chmod 0755 "${INNER_PTY_SHELL}"
 
+# Both paths use the same root-owned launcher. Only validated integers cross the
+# clean environment boundary. Probe capabilities as the workspace user.
+DESKTOP_EXEC="${GUEST_HELPERS_DIR}/desktop-exec"
+cat > "${DESKTOP_EXEC}" <<DESKTOP_DEFAULTS_EOF
+#!/usr/bin/env bash
+set -euo pipefail
+SCREEN_SCALE=${SCREEN_SCALE}
+CLAUDE_DESKTOP_ALLOW_NO_SANDBOX=${CLAUDE_DESKTOP_ALLOW_NO_SANDBOX}
+CLAUDE_DESKTOP_DISABLE_GPU=${CLAUDE_DESKTOP_DISABLE_GPU}
+DESKTOP_DEFAULTS_EOF
+cat >> "${DESKTOP_EXEC}" <<'DESKTOP_EXEC_EOF'
+unset ELECTRON_RUN_AS_NODE
+if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != claude://?* ]]; }; then
+  echo "Error: only a single Desktop URI is accepted" >&2
+  exit 2
+fi
+valid_suid_sandbox() {
+  local helper options
+  while IFS= read -r helper; do
+    case "${helper}" in
+      /usr/lib/*/chrome-sandbox|/opt/*/chrome-sandbox) ;;
+      *) continue ;;
+    esac
+    [[ -f "${helper}" && ! -L "${helper}" && -x "${helper}" ]] || continue
+    [[ "$(stat -c '%u:%g:%a:%h' -- "${helper}")" == "0:0:4755:1" ]] || continue
+    options="$(findmnt -n -o OPTIONS -T "${helper}")" || continue
+    [[ ",${options}," == *,nosuid,* ]] || return 0
+  done < <(dpkg-query -L claude-desktop 2>/dev/null)
+  return 1
+}
+
+if [[ "${SCREEN_SCALE}" != 1 ]]; then
+  set -- --force-device-scale-factor="${SCREEN_SCALE}" "$@"
+fi
+shm_kib="$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 {print $4}' || true)"
+if [[ ! -d /dev/shm || ! -w /dev/shm || ! -x /dev/shm || ! "${shm_kib}" =~ ^[0-9]+$ ]] || (( shm_kib < 65536 )); then
+  set -- --disable-dev-shm-usage "$@"
+fi
+if [[ "${CLAUDE_DESKTOP_DISABLE_GPU}" == 1 ]]; then
+  set -- --disable-gpu "$@"
+fi
+if [[ "${CLAUDE_DESKTOP_ALLOW_NO_SANDBOX}" == 1 ]] || \
+   { ! unshare -Ur true 2>/dev/null && ! valid_suid_sandbox; }; then
+  echo "Warning: Desktop sandbox disabled by override or unavailable in this guest." >&2
+  set -- --no-sandbox "$@"
+fi
+exec claude-desktop "$@"
+DESKTOP_EXEC_EOF
+chown root:root "${DESKTOP_EXEC}"
+chmod 0755 "${DESKTOP_EXEC}"
+
 # Install fail-closed in-namespace OAuth callback & claude:// deep-link delivery helper under WORKSPACE_USER
 cat > "${INNER_OAUTH_DELIVER}" <<INNER_OAUTH_EOF
 #!/usr/bin/env bash
@@ -1333,7 +1464,7 @@ case "\${SUBCMD}" in
       echo "Error: claude-desktop is not installed inside guest namespace." >&2
       exit 1
     fi
-    nohup claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" "\${TARGET_URI}" >/dev/null 2>&1 </dev/null &
+    nohup "${DESKTOP_EXEC}" "\${TARGET_URI}" >/dev/null 2>&1 </dev/null &
     printf '{"ok":true,"detail":"Delivered claude:// deep link to guest Claude Desktop."}\n'
     exit 0
     ;;
@@ -1809,6 +1940,12 @@ if command -v Xvnc >/dev/null 2>&1; then
   chown "${WORKSPACE_USER}:${WORKSPACE_USER}" "${WS_VNC_PASS}"
   chmod 0600 "${WS_VNC_PASS}"
 
+  if (( VNC_USE_UNIX )); then
+    vnc_transport=(-rfbunixpath "${VNC_UNIX_SOCK}" -rfbunixmode 0600 -rfbport -1)
+  else
+    vnc_transport=(-interface "${GUEST_IP}" -rfbport "${VNC_PORT}")
+  fi
+
   runuser -u "${WORKSPACE_USER}" -- env -i \
     HOME="${WORKSPACE_HOME}" \
     USER="${WORKSPACE_USER}" \
@@ -1829,10 +1966,9 @@ if command -v Xvnc >/dev/null 2>&1; then
       -UseBlacklist=0 \
       -SendPrimary=0 \
       -SetPrimary=0 \
-      -interface "${GUEST_IP}" \
       -SecurityTypes VncAuth \
       -rfbauth "${WS_VNC_PASS}" \
-      -rfbport "${VNC_PORT}" > "${SESSION_LOG_DIR}/xvnc-ws.log" 2>&1 &
+      "${vnc_transport[@]}" > "${SESSION_LOG_DIR}/xvnc-ws.log" 2>&1 &
 
   XVNC_STARTED=1
 fi
@@ -2158,7 +2294,7 @@ fi
 
 # Launch lightweight Openbox WM + D-Bus + official Claude Desktop under unified isolated workspaceUser
 if [[ "${XVNC_STARTED}" -eq 1 ]]; then
-  wait_for_x11_socket "${VNC_DISPLAY}" || true
+  wait_for_x11_socket "${VNC_DISPLAY}"
   merge_xft_dpi "${WORKSPACE_USER}" "${WORKSPACE_HOME}" "${VNC_DISPLAY}" "${WS_XAUTH}"
   : > "${HOST_SYNC_AUTH_DIR}/vnc.ready"
   chmod 0600 "${HOST_SYNC_AUTH_DIR}/vnc.ready"
@@ -2252,6 +2388,7 @@ if command -v claude-desktop >/dev/null 2>&1; then
 set -euo pipefail
 export CLAUDE_VM_OPEN_SOURCE="claude-desktop"
 export GTK_USE_PORTAL="0"
+DESKTOP_EXEC="${0%/*}/desktop-exec"
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0700 "${XDG_RUNTIME_DIR}"
 if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -L "${XDG_RUNTIME_DIR}/bus-address" ]]; then
@@ -2309,8 +2446,7 @@ rm -f "${HOME}/.config/Claude/SingletonLock" "${HOME}/.config/Claude/SingletonSo
 RESPAWN_BACKOFF=1
 while (( STOP_REQUESTED == 0 )); do
   LAUNCH_START="${SECONDS}"
-  # Official Linux claude-desktop refuses to start if debugging (--remote-debugging-*) or network-override switches are present.
-  claude-desktop --no-sandbox --disable-gpu --disable-dev-shm-usage --force-device-scale-factor="${SCREEN_SCALE}" &
+  "${DESKTOP_EXEC}" &
   CLAUDE_CHILD_PID=$!
   wait "${CLAUDE_CHILD_PID}" || true
   CLAUDE_CHILD_PID=""
@@ -2465,6 +2601,8 @@ nohup ip netns exec "${NETNS_NAME}" \
     BROWSER_LANG="${BROWSER_LANG}" \
     WORKSPACE_USER="${WORKSPACE_USER}" \
     WORKSPACE_HOME="${WORKSPACE_HOME}" \
+    GUEST_GIT_USER_NAME="${GUEST_GIT_USER_NAME}" \
+    GUEST_GIT_USER_EMAIL="${GUEST_GIT_USER_EMAIL}" \
     BROWSER_USER="${BROWSER_USER}" \
     BROWSER_HOME="${BROWSER_HOME}" \
     AUDIO_SINK_NAME="${AUDIO_SINK_NAME}" \
@@ -2472,9 +2610,13 @@ nohup ip netns exec "${NETNS_NAME}" \
     SCREEN_WIDTH="${SCREEN_WIDTH}" \
     SCREEN_HEIGHT="${SCREEN_HEIGHT}" \
     SCREEN_SCALE="${SCREEN_SCALE}" \
+    CLAUDE_DESKTOP_ALLOW_NO_SANDBOX="${CLAUDE_DESKTOP_ALLOW_NO_SANDBOX}" \
+    CLAUDE_DESKTOP_DISABLE_GPU="${CLAUDE_DESKTOP_DISABLE_GPU}" \
     WEBGL_POLICY="${WEBGL_POLICY}" \
     VNC_DISPLAY="${VNC_DISPLAY}" \
     VNC_PORT="${VNC_PORT}" \
+    VNC_USE_UNIX="${VNC_USE_UNIX}" \
+    VNC_SHARED_DIR="${VNC_SHARED_DIR}" \
     BROWSER_VNC_DISPLAY="${BROWSER_VNC_DISPLAY}" \
     BROWSER_VNC_PORT="${BROWSER_VNC_PORT}" \
     CHROMIUM_FLAGS_PATH="${CHROMIUM_FLAGS_PATH}" \
@@ -2484,14 +2626,33 @@ nohup ip netns exec "${NETNS_NAME}" \
 NS_BG_PID=$!
 echo "${NS_BG_PID}" > "${RUNTIME_PID_DIR}/namespace.pid"
 
-# Wait for inner namespace bootstrap (code-shell + mounts, plus Xvnc + VncAuth secret when Xvnc is installed)
-HAS_XVNC=0
-if command -v Xvnc >/dev/null 2>&1; then
-  HAS_XVNC=1
-fi
+# Verify a bounded RFB greeting before exposing the VM loopback bridge.
+verify_rfb_banner() {
+  /usr/bin/python3 -I - "$1" "${GUEST_IP}" "${VNC_PORT}" <<'RFB_PROBE_EOF'
+import re, socket, sys, time
 
-boot_wait_attempts=100
-while (( boot_wait_attempts > 0 )); do
+path, host, port = sys.argv[1:]
+try:
+    with socket.socket(socket.AF_UNIX if path else socket.AF_INET) as client:
+        deadline = time.monotonic() + 1
+        client.settimeout(1)
+        client.connect(path if path else (host, int(port)))
+        banner = b""
+        while len(banner) < 12:
+            client.settimeout(max(0, deadline - time.monotonic()))
+            chunk = client.recv(12 - len(banner))
+            if not chunk:
+                sys.exit(1)
+            banner += chunk
+        sys.exit(0 if re.fullmatch(rb"RFB 003\.00[378]\n", banner) else 1)
+except OSError:
+    sys.exit(1)
+RFB_PROBE_EOF
+}
+
+boot_deadline=$((SECONDS + 10))
+VNC_READY=0
+while (( SECONDS < boot_deadline )); do
   if ! kill -0 "${NS_BG_PID}" 2>/dev/null; then
     break
   fi
@@ -2499,12 +2660,28 @@ while (( boot_wait_attempts > 0 )); do
     break
   fi
   if [[ -f "${PROFILE_AUTH_DIR}/boot.ready" ]]; then
-    if (( HAS_XVNC == 0 )) || [[ -f "${PROFILE_AUTH_DIR}/vnc.ready" && -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+    if (( HAS_XVNC == 0 )); then
       break
+    fi
+    if [[ -f "${PROFILE_AUTH_DIR}/vnc.ready" && -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+      if (( VNC_USE_UNIX )); then
+        if [[ -S "${VNC_UNIX_SOCK}" ]]; then
+          # Revoke directory writes before root connects. A workspace process
+          # must not be able to swap in a symlink to another service's socket.
+          chmod 0500 "${VNC_SHARED_DIR}"
+          [[ ! -L "${VNC_UNIX_SOCK}" && -S "${VNC_UNIX_SOCK}" ]] || exit 1
+          [[ "$(stat -c '%u:%a' -- "${VNC_UNIX_SOCK}")" == "$(id -u "${WORKSPACE_USER}"):600" ]] || exit 1
+          verify_rfb_banner "${VNC_UNIX_SOCK}" || { echo "Error: invalid Unix RFB greeting" >&2; exit 1; }
+          VNC_READY=1
+          break
+        fi
+      elif verify_rfb_banner ""; then
+        VNC_READY=1
+        break
+      fi
     fi
   fi
   sleep 0.1
-  boot_wait_attempts=$((boot_wait_attempts - 1))
 done
 
 if ! kill -0 "${NS_BG_PID}" 2>/dev/null || [[ "$(cat "/proc/${NS_BG_PID}/stat" 2>/dev/null || true)" == *") Z "* ]]; then
@@ -2513,7 +2690,7 @@ if ! kill -0 "${NS_BG_PID}" 2>/dev/null || [[ "$(cat "/proc/${NS_BG_PID}/stat" 2
   exit 1
 fi
 
-if (( HAS_XVNC == 1 )) && [[ ! -f "${PROFILE_AUTH_DIR}/vnc.ready" || ! -s "${PROFILE_AUTH_DIR}/workspace.vncsecret" ]]; then
+if (( HAS_XVNC == 1 && VNC_READY == 0 )); then
   echo "Error: isolated Xvnc did not become ready within 10s (see ${RUN_LOG_DIR}/namespace.log)" >&2
   cleanup_failed_bootstrap
   exit 1
@@ -2530,13 +2707,23 @@ if [[ "${NS_INNER_PID}" =~ ^[0-9]+$ && "${NS_INNER_PID}" -gt 1 ]]; then
   echo "${NS_INNER_PID}" > "${RUNTIME_PID_DIR}/ns-inner.pid"
 fi
 
-if (( HAS_XVNC == 1 )) && command -v socat >/dev/null 2>&1; then
+if (( HAS_XVNC == 1 )); then
+  if (( VNC_USE_UNIX )); then
+    vnc_target="UNIX-CONNECT:${VNC_UNIX_SOCK}"
+  else
+    vnc_target="TCP:${GUEST_IP}:${VNC_PORT}"
+  fi
   nohup socat \
     "TCP-LISTEN:${VNC_PORT},bind=127.0.0.1,reuseaddr,fork" \
-    "TCP:${GUEST_IP}:${VNC_PORT}" \
+    "${vnc_target}" \
     > "${RUN_LOG_DIR}/socat-vnc.log" 2>&1 &
   SOCAT_VNC_PID=$!
   echo "${SOCAT_VNC_PID}" > "${RUNTIME_PID_DIR}/socat-vnc.pid"
+  if (( VNC_USE_UNIX )); then
+    echo 'XVNC_TRANSPORT=unix'
+  else
+    echo 'XVNC_TRANSPORT=tcp'
+  fi
 fi
 
 BOOTSTRAP_COMPLETE=1

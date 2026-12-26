@@ -472,6 +472,7 @@ interface ActiveManagedRuntime {
   vncBridge: WsVncBridge | null;
   limaVmName: string | null;
   vncTargetPort: number | null;
+  guestVncTransport?: 'unix' | 'tcp';
   consecutiveVncProbeFailures: number;
   validatedMounts: AuthorizedMount[];
 }
@@ -936,8 +937,26 @@ function sanitizeTelemetryPlan(candidate: unknown): string | null {
 }
 const SAFE_PURGE_PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_GUEST_ACCOUNT_REGEX = /^[a-z][a-z0-9_]{2,23}$/;
-const GUEST_PROVISION_READINESS_PROBE_SCRIPT =
-  'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && (command -v claude >/dev/null 2>&1 || [[ -x /usr/local/bin/claude ]] || [[ -f /etc/claude-vm/guest-provisioned ]]) && (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then echo READY_NEEDS_COMPACT; elif [[ -f /etc/claude-vm/guest-provisioned && ! -f /run/claudedeck/.claude-desktop-ensured ]] && (! command -v claude-desktop >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1); then echo READY_NEEDS_DESKTOP; else echo READY; fi; else echo MISSING; fi';
+const GUEST_PROVISION_READINESS_PROBE_SCRIPT = [
+  'sandbox_needs_setup() {',
+  '  local helper',
+  '  while IFS= read -r helper; do',
+  '    case "$helper" in /usr/lib/*/chrome-sandbox|/opt/*/chrome-sandbox) ;; *) continue ;; esac',
+  '    if [[ -f "$helper" && ! -L "$helper" && "$(stat -c %u:%g:%a -- "$helper")" != 0:0:4755 ]]; then return 0; fi',
+  '  done < <(dpkg-query -L claude-desktop 2>/dev/null)',
+  '  return 1',
+  '}',
+  'if command -v Xvnc >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 &&',
+  '   (command -v claude >/dev/null 2>&1 || [[ -x /usr/local/bin/claude ]] || [[ -f /etc/claude-vm/guest-provisioned ]]) &&',
+  '   (command -v claude-desktop >/dev/null 2>&1 || [[ -f /etc/claude-vm/guest-provisioned ]]); then',
+  '  if [[ -f /etc/claude-vm/guest-provisioned && ! -f /etc/claude-vm/guest-cache-compacted ]]; then',
+  '    echo READY_NEEDS_COMPACT',
+  '  elif sandbox_needs_setup || { [[ -f /etc/claude-vm/guest-provisioned && ! -f /run/claudedeck/.claude-desktop-ensured ]] &&',
+  '       (! command -v claude-desktop >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1 || ! command -v gio >/dev/null 2>&1); }; then',
+  '    echo READY_NEEDS_DESKTOP',
+  '  else echo READY; fi',
+  'else echo MISSING; fi',
+].join('\n');
 
 function isAsarSegmentPath(candidatePath: string): boolean {
   const normalized = candidatePath.replace(/\\/g, '/').toLowerCase();
@@ -3084,6 +3103,7 @@ export class ProfileRuntimeManager {
     let vncAuthPassword: string | null = null;
     let activeLimaVmName: string | null = null;
     let resolvedVncTargetPort: number | null = null;
+    let guestVncTransport: ActiveManagedRuntime['guestVncTransport'];
     let claudeCodeLaunchCmd: string | null = null;
     let defaultSurface: WorkbenchSurface = 'claude-desktop';
 
@@ -3214,7 +3234,9 @@ export class ProfileRuntimeManager {
             limactlBin,
           );
           activeLimaVmName = this.limaVmName;
-          await this.execLimaSpec(startSpec, limaEnv, 45_000);
+          const started = await this.execLimaSpec(startSpec, limaEnv, 45_000);
+          const transport = /^XVNC_TRANSPORT=(unix|tcp)\r?$/m.exec(started.stdout)?.[1];
+          if (transport === 'unix' || transport === 'tcp') guestVncTransport = transport;
 
           await waitForLocalRfbBanner('127.0.0.1', bundle.vncPort, 15_000);
 
@@ -3293,6 +3315,7 @@ export class ProfileRuntimeManager {
         vncBridge,
         limaVmName: activeLimaVmName,
         vncTargetPort: resolvedVncTargetPort,
+        guestVncTransport,
         consecutiveVncProbeFailures: 0,
         validatedMounts: preflight.validatedMounts,
       });
@@ -3902,6 +3925,12 @@ export class ProfileRuntimeManager {
     const active = this.runtimes.get(profileId);
     if (!active) return null;
     return this.snapshotRuntimeInfo(active);
+  }
+
+  /** Boot evidence stays in the owning runtime and never changes the IPC schema. */
+  public getGuestVncTransport(profileId: string): 'unix' | 'tcp' | null {
+    const active = this.runtimes.get(profileId);
+    return active?.info.status === 'running' ? active.guestVncTransport ?? null : null;
   }
 
   public getProjectBridge(profileId: string): JailedProjectBridge | null {

@@ -424,11 +424,13 @@ describe('platform-drivers & guest provisioning', () => {
       guestIp: '10.200.5.2',
       vncPort: 5910,
       browserVncPort: 5911,
-      workspaceVncTarget: '10.200.5.2:5910',
+      workspaceVncTarget: '127.0.0.1:5910',
       browserVncTarget: '10.200.5.2:5911',
     });
     expect(linuxPlan.operatorNotes.some((n) => n.includes('listenAddress=10.200.5.1'))).toBe(true);
-    expect(linuxPlan.operatorNotes.some((n) => n.includes('targetHost=10.200.5.2'))).toBe(true);
+    expect(linuxPlan.operatorNotes.some((n) => n.includes('targetHost=127.0.0.1'))).toBe(true);
+    expect(linuxPlan.teardownCommands.some((c) =>
+      c.args.some((arg) => arg.includes('UNIX-CONNECT:/run/claudedeck/')))).toBe(true);
     const nftRaw = await fs.promises.readFile(bundle.nftablesPath, 'utf8');
     expect(nftRaw).toContain(
       'iifname "eth0" ip saddr 10.200.5.1 tcp dport { 5910, 5911 } ct state new accept',
@@ -481,10 +483,8 @@ describe('platform-drivers & guest provisioning', () => {
     expect(wslScript).toContain(`$GuestIp = '${bundle.guestIp}'`);
     expect(wslScript).toContain(`$WorkspaceVncPort = ${bundle.vncPort}`);
     expect(wslScript).toContain(`$BrowserVncPort = ${bundle.browserVncPort}`);
-    expect(wslScript).toContain(
-      'Workspace=$GuestIp:$WorkspaceVncPort Browser=$GuestIp:$BrowserVncPort',
-    );
-    expect(wslScript).not.toContain('Workspace=127.0.0.1:');
+    expect(wslScript).toContain('Workspace=127.0.0.1:$WorkspaceVncPort');
+    expect(wslScript).not.toContain('Workspace=$GuestIp:');
     expect(wslScript).not.toContain('Browser=127.0.0.1:');
 
     // Verify wsl --terminate executes AFTER writing /etc/wsl.conf and BEFORE staging artifacts
@@ -1113,6 +1113,23 @@ exit 1
     const umountOut = fs.readFileSync(umountLog, 'utf8');
     expect(umountOut).toContain('bind-proj');
     expect(umountOut).not.toContain('virtio-proj');
+
+    if (process.platform !== 'win32') {
+      for (const owner of ['other-profile', profileId]) {
+        const dir = path.join(simRunDir, profileId);
+        fs.mkdirSync(path.join(dir, 'vnc'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'vnc', 'xvnc.sock'), 'stale');
+        fs.writeFileSync(path.join(dir, 'socat-vnc.pid'), '7171\n');
+        fs.writeFileSync(path.join(simProcDir, '7171', 'cmdline'),
+          `socat\0TCP-LISTEN:5910,bind=127.0.0.1,reuseaddr,fork\0UNIX-CONNECT:${simRunDir}/${owner}/vnc/xvnc.sock\0`);
+        fs.writeFileSync(killLog, '');
+        await execFileAsync('bash', [simStopPath, profileId, 'cd_prof_aaaaaaaa', 'vh_aaaaaaaa'], {
+          env: { PATH: `${fakeBin}:/usr/bin:/bin` },
+        });
+        expect(fs.readFileSync(killLog, 'utf8').includes('kill_ext -KILL 7171')).toBe(owner === profileId);
+        expect(fs.existsSync(dir)).toBe(false);
+      }
+    }
   });
 
   it('WSL2 bootstrap enforces UTF-8/BOM stripping, conditional wsl.conf without unnecessary --terminate, guest script staging, and pixelRatio-matched SCREEN_SCALE', async () => {

@@ -193,7 +193,7 @@ describe('DeckStateStore & DeckService', () => {
     expect(loaded.profiles[0]!.status).toBe('stopped');
   });
 
-  it('orchestrates proxies, chains, mount jailing, identity reset, runtime preflight, and 5-point security diagnostics', async () => {
+  it('orchestrates proxies, chains, mount jailing, identity reset, runtime preflight, and guest security diagnostics', async () => {
     const dataDir = makeWorkspaceTemp('svc-data-');
     // Create an allowed non-dot project directory outside $HOME root
     const projectParent = makeWorkspaceTemp('claudedeck_proj_');
@@ -345,7 +345,7 @@ describe('DeckStateStore & DeckService', () => {
     expect(runtime.bundleDir).toBeTruthy();
     expect(fs.existsSync(path.join(runtime.bundleDir!, 'nftables.conf'))).toBe(true);
 
-    // 7. Verify all 5 security diagnostics pass
+    // 7. Verify all security diagnostics pass
     const diag = await service.getProfileDiagnostics(created.id);
     expect(diag.securityChecks.map((c) => c.id)).toEqual([
       'proxy-bound',
@@ -353,10 +353,92 @@ describe('DeckStateStore & DeckService', () => {
       'tz-locale-aligned',
       'mounts-jailed',
       'env-sanitized',
+      'guest-cli-flags-clean',
+      'vnc-unix-socket-zero-tcp',
+      'guest-dmi-permissions',
+      'isolated-git-and-mount-paths',
+      'clean-hosts-and-doh-dns',
     ]);
     expect(diag.securityChecks.every((c) => c.passed)).toBe(true);
 
     await service.shutdown();
+  });
+
+  it('reports guest policy without launching a VM, exposing host paths, or certifying runtime state', async () => {
+    const dataDir = makeWorkspaceTemp('guest-policy-');
+    const scripts = path.join(dataDir, 'guest');
+    fs.mkdirSync(scripts);
+    const filename = path.join(scripts, 'profile-netns-init.sh');
+    // Keep this a recognized guest directory if the launcher disappears.
+    fs.writeFileSync(path.join(scripts, 'install-claude-guest.sh'), '#!/bin/bash\n');
+    const original = fs.readFileSync(path.resolve(__dirname, '../../../../guest/profile-netns-init.sh'), 'utf8');
+    fs.writeFileSync(filename, original);
+    const service = new DeckService({ dataDir, guestScriptsDir: scripts, mihomoManager: createStubMihomo() });
+    const imported = await service.importProxyContent({
+      sourceName: 'Diagnostics', kind: 'uri-list', contentOrUrl: 'socks5://n1.example.org:1080#Test',
+    });
+    const input = {
+      name: 'Guest policy', group: 'Test', tags: [], notes: '', accentColor: '#6366f1',
+      runtimeMode: 'preview-sandbox' as const, localeMode: 'en_US' as const,
+      proxyMode: 'node' as const, proxyTargetId: imported.nodes[0]!.id, initialMounts: [],
+      expectedCountryCode: 'US',
+    };
+    const profile = await service.createProfile(input);
+    const getChecks = async () => (await service.getProfileDiagnostics(profile.id)).securityChecks.slice(5);
+    const before = service.store.getState();
+    const good = await getChecks();
+    expect(good).toHaveLength(5);
+    expect(good.every((c) => c.passed)).toBe(true);
+    expect(good[1]?.detail).toMatch(/policy.*fallback/i);
+    expect(JSON.stringify(good)).not.toContain(dataDir);
+    expect(JSON.stringify(good)).not.toContain(profile.fingerprint.machineId);
+    expect(service.store.getState()).toEqual(before);
+    expect(await service.getRuntimeStatus(profile.id)).toBeNull();
+    const transport = vi.spyOn(ProfileRuntimeManager.prototype, 'getGuestVncTransport');
+    transport.mockReturnValue('tcp');
+    expect((await getChecks())[1]).toMatchObject({ passed: false, detail: expect.stringContaining('TCP fallback') });
+    transport.mockReturnValue('unix');
+    expect((await getChecks())[1]).toMatchObject({ passed: true, detail: expect.stringContaining('at startup') });
+    transport.mockRestore();
+
+    // A different packaged launcher must not inherit the results from the previous read.
+    fs.writeFileSync(filename, original
+      .replace('exec claude-desktop "$@"', 'exec claude-desktop --no-sandbox "$@"')
+      .replace('-rfbport -1', '-rfbport 5902')
+      .replace('127.0.0.1 localhost', '127.0.0.1 example.org')
+      .replace('os.O_EXCL', 'os.O_TRUNC')
+      .replace('install -m 0400', 'install -m 0444'));
+    expect((await getChecks()).map((c) => c.passed)).toEqual([false, false, false, false, false]);
+    fs.writeFileSync(filename, original);
+
+    const clone = await service.cloneProfile(profile.id);
+    service.store.mutate((state) => {
+      const other = state.profiles.find((p) => p.id === clone.id)!;
+      other.fingerprint.hardwareUuid = profile.fingerprint.hardwareUuid;
+      const selected = state.profiles.find((p) => p.id === profile.id)!;
+      selected.proxy.dedicatedMixedPort = 7890;
+      selected.proxy.dedicatedDnsPort = other.proxy.dedicatedDnsPort;
+      selected.authorizedMounts = [{ id: 'bad', hostPath: os.homedir(), guestAlias: 'repo', readOnly: true }];
+    });
+    const invalid = await getChecks();
+    expect(invalid.map((c) => c.passed)).toEqual([true, false, false, false, false]);
+    expect(JSON.stringify(invalid)).not.toContain(os.homedir());
+    fs.unlinkSync(filename);
+    expect((await getChecks()).every((c) => !c.passed)).toBe(true);
+    await service.shutdown();
+
+    const { resetMockBridgeForTesting, getBridgeApi } = await import('../renderer/bridge/mock-bridge.js');
+    resetMockBridgeForTesting();
+    try {
+      const mock = getBridgeApi({ MODE: 'test' });
+      const preview = await mock.createProfile({ ...input, proxyTargetId: null });
+      const mockChecks = (await mock.getProfileDiagnostics(preview.id)).securityChecks.slice(5);
+      expect(mockChecks.map((c) => c.id)).toEqual(good.map((c) => c.id));
+      expect(mockChecks.every((c) => c.detail.includes('Preview'))).toBe(true);
+      expect(mockChecks.at(-1)?.passed).toBe(false);
+    } finally {
+      resetMockBridgeForTesting();
+    }
   });
 
   it('strips password, uuid, and private-key from state.json and getProxiesState() while rehydrating Mihomo in-memory', async () => {
@@ -4239,7 +4321,7 @@ describe('DeckStateStore & DeckService', () => {
       expect(instance.appliedEnv.LANGUAGE).toBe('zh_CN');
       expect(instance.appliedEnv.ANTHROPIC_API_KEY).toBeUndefined();
 
-      // 4. Diagnostics pass all 5 security checks cleanly
+      // 4. Diagnostics pass all security checks cleanly
       const diag = await service.getProfileDiagnostics(created.id);
       expect(diag.securityChecks.every((c) => c.passed)).toBe(true);
       const tzLocaleCheck = diag.securityChecks.find((c) => c.id === 'tz-locale-aligned');

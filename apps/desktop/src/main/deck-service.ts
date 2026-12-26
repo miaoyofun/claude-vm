@@ -272,6 +272,8 @@ import {
 } from './proxy-secrets.js';
 import { SecretVault, type SafeStorageAdapter } from './secret-vault.js';
 import { DeckStateStore } from './state-store.js';
+import { guestDiagnostics } from '../guest-diagnostics.js';
+import { inspectGuestPolicy } from './guest-policy.js';
 import {
   isForbiddenSubscriptionIp,
   isPrivateOrLoopbackHost,
@@ -797,6 +799,8 @@ class AbortedRuntimeStartError extends Error {
 }
 
 export interface RuntimeDriverLike {
+  resolveHostGuestScriptsDir?(): string | null;
+  getGuestVncTransport?(profileId: string): 'unix' | 'tcp' | null;
   start(
     profile: Profile,
     secretLookup?: (secretId: string) => string | null,
@@ -4929,6 +4933,11 @@ export class DeckService implements ClaudeDeckBridgeApi {
       envDetail = err instanceof Error ? err.message : String(err);
     }
 
+    const scriptsDir = this.runtimeManager.resolveHostGuestScriptsDir
+      ? this.runtimeManager.resolveHostGuestScriptsDir()
+      : fileURLToPath(new URL('../../../../guest/', import.meta.url));
+    const guestPolicy = await inspectGuestPolicy(scriptsDir, profile, state, mountsPassed);
+    guestPolicy.transport = this.runtimeManager.getGuestVncTransport?.(profileId) ?? null;
     return {
       profile: runtime ? { ...profile, status: runtime.status } : profile,
       runtime,
@@ -4975,6 +4984,7 @@ export class DeckService implements ClaudeDeckBridgeApi {
           passed: envPassed,
           detail: envDetail,
         },
+        ...guestDiagnostics(profile, state.profiles, runtime, guestPolicy),
       ],
     };
   }

@@ -164,6 +164,7 @@ import {
   type WorkbenchSurface,
   type WorkbenchViewId,
 } from '@claudedeck/shared';
+import { guestDiagnostics } from '../../guest-diagnostics.js';
 import {
   validateMountPathClientPreview,
   type MountClientValidationPreview,
@@ -2974,6 +2975,13 @@ function createInMemoryMockBridge(): ClaudeDeckBridgeApi {
             passed: true,
             detail: `Zero host process.env inheritance — ANTHROPIC_*, SSH_*, $HOME stripped; guest HOME=${profile.fingerprint.guestUsers.workspaceHome}.`,
           },
+          ...guestDiagnostics(profile, profiles, runtime, {
+            desktop: true,
+            unixVnc: true,
+            dmiPermissions: true,
+            git: true,
+            network: proxyBound,
+          }, true),
         ],
       };
     },
